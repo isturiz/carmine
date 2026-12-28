@@ -334,3 +334,17 @@ test "a fixed box fades with its group, also in a tile that the group's clip lea
     painter.draw(s.look(l), mut hand, rect(140.0, 0.0, 50.0, 20.0), 1.0, mut tile)
     assert tile.pixels[(5 * 50 + 20) * 4] == 127u8
 }
+
+test "light text has thicker strokes, turned or not" {
+    let ink = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    for (i, color, back, t) in [(0u64, base.BLACK, base.WHITE, false), (1u64, base.WHITE, base.BLACK, false), (2u64, base.BLACK, base.WHITE, true), (3u64, base.WHITE, base.BLACK, true)] {
+        let p = Sketch.new(100.0, 40.0)
+        let st = plain(back)
+        if t { st.transform = .Some(turn(3.0)) }
+        let a = p.block(1, rect(-50.0, -50.0, 300.0, 200.0), move st)
+        let _ = p.words(a, 10.0, 28.0, "heavy", 20.0, color)
+        let s = shot(p)
+        for y in 0u32..40u32 { for x in 0u32..100u32 { let v = (s.at(x, y) & 255u32).to_f64(); ink[i] += if i % 2 == 0 { 255.0 - v } else { v } } }
+    }
+    assert ink[1] > ink[0] * 1.08 && ink[3] > ink[2] * 1.08
+}

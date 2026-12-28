@@ -25,10 +25,11 @@ fn Drawing.draw_words<G: Glyphs>(mut d: Drawing, mut p: Painter, l: List, t: Lin
     for at in t.from..t.to {
         let run = l.runs[at.to_u64()]
         let size = known(run.size) * k
-        if size > TALLEST { d.draw_run_warped(mut p, l, run, base_x, base_y, m, mut g, color, seen); continue }
+        if size > TALLEST { d.draw_run_warped(mut p, l, run, base_x, base_y, m, mut g, t.color, seen); continue }
         if !(size > SMALLEST) || (color == 0u32) { continue }
         let px = size.to_f32()
-        let strike = p.prints.strike(run.face, px)
+        let face = g.toned(run.face, t.color)
+        let strike = p.prints.strike(face, px)
         let pen = (base_x + known(run.x)) * k + m.e
         for i in run.from..run.to {
             let q = l.glyphs[i.to_u64()]
@@ -38,7 +39,7 @@ fn Drawing.draw_words<G: Glyphs>(mut d: Drawing, mut p: Painter, l: List, t: Lin
             // Far away glyphs need no picture. Those next to a tile do when they leave a gap in a line.
             if spot > seen.bounds.x1 + 1000 || spot < seen.bounds.x0 - 3000 { continue }
             let quarter = (quarters - std.f64.floor(quarters / 4.0) * 4.0).to_u8()
-            let .Some(print) = p.prints.get(mut g, strike, run.face, q.id, px, quarter) else { continue }
+            let .Some(print) = p.prints.get(mut g, strike, face, q.id, px, quarter) else { continue }
             let (x, y) = (spot + print.left, line_y - whole(known(q.dy) * k) - print.top)
             if t.decor == 0 && t.shadows == 0 && (x >= seen.bounds.x1 || y >= seen.bounds.y1 || x + print.w.to_i32() <= seen.bounds.x0 || y + print.h.to_i32() <= seen.bounds.y0) { continue }
             d.frame.stamps.push(Stamp { x, y, w: print.w, h: print.h, at: print.at, colored: print.colored })
@@ -227,7 +228,7 @@ priv fn Drawing.draw_turned_words<G: Glyphs>(mut d: Drawing, mut p: Painter, l: 
         if c.under { d.fill(l, strip(item.rect, y + known(c.offset ?? q.underline_at), w), 0, m, ink, seen, false) }
         if c.above { d.fill(l, strip(item.rect, y - known(q.ascent), w), 0, m, ink, seen, false) }
     }
-    for i in t.from..t.to { d.draw_run_warped(mut p, l, l.runs[i.to_u64()], x, y, m, mut g, color, seen) }
+    for i in t.from..t.to { d.draw_run_warped(mut p, l, l.runs[i.to_u64()], x, y, m, mut g, t.color, seen) }
     for k in 0..chain.len() {
         let c = l.decors[chain[chain.len() - 1 - k].to_u64()]
         if !c.through { continue }
@@ -237,13 +238,15 @@ priv fn Drawing.draw_turned_words<G: Glyphs>(mut d: Drawing, mut p: Painter, l: 
 }
 
 /// The glyphs of a run, each sampled from its picture.
-priv fn Drawing.draw_run_warped<G: Glyphs>(mut d: Drawing, mut p: Painter, l: List, run: TextRun, x: f64, y: f64, m: Matrix, mut g: G, color: u32, seen: Seen) {
+priv fn Drawing.draw_run_warped<G: Glyphs>(mut d: Drawing, mut p: Painter, l: List, run: TextRun, x: f64, y: f64, m: Matrix, mut g: G, tone: base.Color, seen: Seen) {
+    let color = premultiplied(tone)
     let size = std.f64.min(known(run.size) * m.stretch(), TALLEST)
     if !(size > SMALLEST) || color == 0u32 { return }
     let px = size.to_f32()
     // Mask pixels to a CSS pixel.
     let k = size / known(run.size)
-    let strike = p.prints.strike(run.face, px)
+    let face = g.toned(run.face, tone)
+    let strike = p.prints.strike(face, px)
     let pen = x + known(run.x)
     let from = d.frame.warps.len()
     let bounds = Pixels {}
@@ -251,7 +254,7 @@ priv fn Drawing.draw_run_warped<G: Glyphs>(mut d: Drawing, mut p: Painter, l: Li
         let q = l.glyphs[i.to_u64()]
         let (gx, gy) = (pen + known(q.dx), y - known(q.dy))
         pen += known(q.advance)
-        let .Some(print) = p.prints.get(mut g, strike, run.face, q.id, px, 0u8) else { continue }
+        let .Some(print) = p.prints.get(mut g, strike, face, q.id, px, 0u8) else { continue }
         let place_of = Matrix { a: 1.0 / k, d: 1.0 / k, e: gx + print.left.to_f64() / k, f: gy - print.top.to_f64() / k }.then(m)
         let box_ = touched(place_of.around(Span2 { x0: -1.0, y0: -1.0, x1: print.w.to_f64() + 1.0, y1: print.h.to_f64() + 1.0 })).meet(seen.bounds)
         if box_.is_empty() { continue }

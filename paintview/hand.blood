@@ -67,12 +67,15 @@ impl paint.Glyphs for Hand {
         text.Metrics { ascent: size * 0.95, descent: size * 0.25, line_gap: 0.0, x_height: size * 0.46, cap_height: size * 0.69, underline_at: size * 0.1, underline_width: size * 0.06 }
     }
 
+    /// Faces 2 and 3 are 0 and 1 for light text.
+    fn toned(mut g: Hand, face: text.Face, color: base.Color) -> text.Face { let _ = g.asked; if color.g > 200 && face.ix < 2 { text.Face { ix: face.ix + 2 } } else { face } }
+
     /// Coverage from the distance to the nearest stroke.
     fn mask(mut g: Hand, face: text.Face, glyph: u32, size: f32, quarter: u8) -> text.Mask {
         g.asked += 1
         let nothing = text.Mask { left: 0, top: 0, w: 0, h: 0, coverage: [] }
         let .Some(l) = g.letters.get_view(glyph) else { return nothing }
-        let half = size * (if face.ix == 1 { 0.065 } else { 0.036 })
+        let half = size * (if face.ix % 2 == 1 { 0.065 } else { 0.036 }) * (if face.ix >= 2 { 1.15 } else { 1.0 })
         let unit = size * UNIT
         let shift = quarter.to_f32() / 4.0 + unit * 0.8
         let (x0, x1, y0, y1): (f32, f32, f32, f32) = (1.0e9, -1.0e9, 1.0e9, -1.0e9)

@@ -5,11 +5,14 @@ namespace paint
 pub trait Glyphs {
     fn metrics(mut g: Self, face: text.Face, size: f32) -> text.Metrics
     fn mask(mut g: Self, face: text.Face, glyph: u32, size: f32, quarter: u8) -> text.Mask
+    /// The face with strokes as thick as they have to be in a colour: light text gets thicker ones.
+    fn toned(mut g: Self, face: text.Face, color: base.Color) -> text.Face
 }
 
 impl Glyphs for text.Fonts {
     fn metrics(mut g: text.Fonts, face: text.Face, size: f32) -> text.Metrics { text.Fonts.metrics(mut g, face, size) }
     fn mask(mut g: text.Fonts, face: text.Face, glyph: u32, size: f32, quarter: u8) -> text.Mask { text.Fonts.mask(mut g, face, glyph, size, quarter) }
+    fn toned(mut g: text.Fonts, face: text.Face, color: base.Color) -> text.Face { text.Fonts.toned(mut g, face, color) }
 }
 
 /// The largest glyphs that are asked for, in device pixels. Larger ones are stretched.
