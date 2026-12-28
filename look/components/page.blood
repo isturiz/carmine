@@ -9,7 +9,10 @@ fn body(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Sh
     v.row("body", ui.Box { h: .Fill, pad }) { mut v =>
         if l.plan.panel is .Left && !(w.panel is .None) { side_panel(mut v, l, s, w, shown) }
         let st = ui.Style { bg: .Some(l.ink.paper.color()), clip_children: true, radius: l.radius.page }
-        v.stack("sheet", ui.Box { w: .Fill, h: .Fill, style: v.style(st) }) { mut v => content(mut v, l, s, w, shown) }
+        v.stack("sheet", ui.Box { w: .Fill, h: .Fill, style: v.style(st) }) { mut v =>
+            content(mut v, l, s, w, shown)
+            files(mut v, l, s, w)
+        }
         if l.plan.panel is .Right && !(w.panel is .None) { side_panel(mut v, l, s, w, shown) }
     }
 }

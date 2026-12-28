@@ -9,6 +9,8 @@ pub const MAX_TITLE: u64 = 300
 pub enum Arrival {
     /// The page itself goes from the loader to the page process without passing here. `url` is the address after redirects.
     Page { url: str, connection: Connection }
+    /// Not a page but a file, of which more is coming. `total` is its size, when the server says it.
+    File { url: str, name: str, total: Option<u64> }
     Failed { why: Failure }
 }
 
@@ -40,6 +42,7 @@ pub fn State.arrived(mut s: State, tab: TabId, load: u64, what: Arrival, mut out
             }
             if s.windows[w].tabs[t].zoom != 100 { out.push(.Send { tab, message: .Zoom { factor: s.windows[w].tabs[t].zoom.to_f32() / 100.0 } }) }
         }
+        .File { url, name, total } => s.file_came(w, t, load, url, name, total, mut out)
         .Failed { why } => {
             s.arrive(w, t, going.url, going.place)
             s.windows[w].tabs[t].content = .Failed { why }

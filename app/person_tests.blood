@@ -62,6 +62,19 @@ fn Person.until(mut p: Person, what: str, done: |Browser| -> bool) needs { Pages
     p.turn()
 }
 
+/// Goes on for so many milliseconds, and says how long the longest round took.
+fn Person.longest_turn(mut p: Person, ms: u64) -> u64 needs { Pages, Loader, Store, Desk, ui.WindowHost, std.sys.Clock } {
+    let longest: u64 = 0
+    let began = std.sys.Clock.now()
+    while std.sys.Clock.now() - began < ms * 1_000_000 {
+        let from = std.sys.Clock.now()
+        p.turn()
+        longest = std.num.max(longest, std.sys.Clock.now() - from)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    longest / 1_000_000
+}
+
 fn Person.told(p: Person) -> str {
     if p.b.state.windows.is_empty() { return "no window" }
     let t = p.b.state.windows[0].tab()
@@ -113,6 +126,12 @@ fn Person.on_page(p: Person, x: f32, y: f32) -> (f32, f32) {
 fn Person.click_page(mut p: Person, x: f32, y: f32, mods: u32 = 0) needs { ui.WindowHost } {
     let (at_x, at_y) = p.on_page(x, y)
     p.click(at_x, at_y, mods)
+}
+
+/// Clicks at the button at the right end of the newest file's card, which is the one that says yes.
+fn Person.click_file(mut p: Person) needs { ui.WindowHost } {
+    let z = p.b.look(p.b.state.windows[0]).size
+    p.click(p.size.w - z.gap_large - z.card_pad - 20.0, p.size.h - z.gap_large - z.card_pad - z.address / 2.0)
 }
 
 /// Turns the wheel over the page. More than 0 goes down.
@@ -170,6 +189,7 @@ layer Desk.Session: Desk needs { std.sys.Clock, std.sys.Fs } {
     fn hold_windows() {}
     fn move_window() {}
     fn open(url: str) { let _ = url }
+    fn reveal(path: str) { let _ = path }
     fn seed() -> [u8; 16] { [7; 16] }
     fn fonts(mut into: Vec<Vec<u8>>) { for f in text.system_fonts() { if f.at_start && read_font(f.path) is .Some(bytes) { into.push(bytes.clone()) } } }
     fn font(path: str) -> Option<Vec<u8>> { for f in text.system_fonts() { if f.path == path { return read_font(f.path) } }; .None }

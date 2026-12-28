@@ -26,6 +26,13 @@ pub layer Desk.Mac: Desk needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std
         std.sys.arg(mut cmd, url)
         let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
     }
+    fn reveal(path: str) {
+        // The folder is shown and nothing is opened: what came from the network stays closed until someone opens it.
+        if !path.starts_with("/") { return }
+        let cmd = std.sys.command("/usr/bin/open")
+        for a in ["-R", path.clone()] { std.sys.arg(mut cmd, a) }
+        let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
+    }
     fn seed() -> [u8; 16] {
         let out: [u8; 16] = [0; 16]
         let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return out }

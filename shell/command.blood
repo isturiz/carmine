@@ -72,6 +72,11 @@ pub enum Command {
     OpenSettings
     /// The answer to what a page asked for.
     Answer { yes: bool }
+    /// Puts a file into the Downloads folder.
+    KeepFile { id: u64 }
+    /// Refuses a file, stops it, or puts away what is said about it.
+    DropFile { id: u64 }
+    ShowFile { id: u64 }
 
     SetStyle { name: str }
     SetAppearance { to: Appearance }
@@ -84,7 +89,7 @@ pub enum Command {
     Quit
 }
 
-pub fn Command.count() -> u64 { 62 }
+pub fn Command.count() -> u64 { 65 }
 
 /// The place of a command's kind in the list, so that a test can tell that it has seen them all.
 pub fn Command.kind(c: Command) -> u64 {
@@ -103,6 +108,7 @@ pub fn Command.kind(c: Command) -> u64 {
         .OpenMenu { .. } => 49, .CloseMenu => 50, .TogglePanel { .. } => 51, .ToggleBookmarksBar => 52, .OpenSettings => 53, .Answer { .. } => 54
         .SetStyle { .. } => 55, .SetAppearance { .. } => 56, .SetEngine { .. } => 57, .SetStart { .. } => 58, .ForgetAll => 59
         .Fullscreen => 60, .Quit => 61
+        .KeepFile { .. } => 62, .DropFile { .. } => 63, .ShowFile { .. } => 64
     }
 }
 
@@ -119,7 +125,7 @@ pub fn Command.every(tab: TabId) -> Vec<Command> {
         .ZoomIn, .ZoomOut, .ZoomReset, .Copy, .Cut, .Paste, .SelectAll, .CopyText { text: "a" }
         .OpenMenu { menu: .Main }, .CloseMenu, .TogglePanel { panel: .History }, .ToggleBookmarksBar, .OpenSettings, .Answer { yes: true }
         .SetStyle { name: "side" }, .SetAppearance { to: .Dark }, .SetEngine { to: .Wikipedia }, .SetStart { to: .LastTabs }, .ForgetAll
-        .Fullscreen, .Quit
+        .Fullscreen, .Quit, .KeepFile { id: 1 }, .ShowFile { id: 1 }, .DropFile { id: 1 }
         .CloseTabsAfter { tab }, .CloseOtherTabs { tab }, .CloseTab { tab }, .ReopenTab, .CloseThisTab, .CloseWindow
     ]
 }

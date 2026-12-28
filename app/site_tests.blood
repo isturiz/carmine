@@ -44,7 +44,8 @@ priv fn run_site(move a: SiteArgs) needs { std.sys.Net, std.sys.Clock } {
                 }
                 let words = std.text.from_utf8_lossy(got.view_of()).split(" ")
                 let page = page_at(if words.len() > 1 { words[1].clone() } else { "" })
-                let head = "HTTP/1.1 ${if page is .Some(_) { "200 OK" } else { "404 Not Found" }}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close"
+                let kind = if words.len() > 1 && words[1] == "/plan" { "application/pdf\r\nContent-Disposition: attachment; filename*=UTF-8''plan%20de%20a%C3%B1o.pdf" } else { "text/html; charset=utf-8" }
+                let head = "HTTP/1.1 ${if page is .Some(_) { "200 OK" } else { "404 Not Found" }}\r\nContent-Type: $kind\r\nCache-Control: no-store\r\nConnection: close"
                 let body = page ?? "<title>Nothing here</title>"
                 let reply = std.bytes.Bytes.from_vec(std.bytes.of_str("$head\r\nContent-Length: ${body.len()}\r\n\r\n$body"))
                 while reply.len() > 0 { match (try std.sys.Net.send_from(fd, reply, 0)) { .Ok(n) => reply.consume(n), .Err(_) => std.sys.Clock.sleep(std.time.millis(1)) } }
@@ -62,7 +63,8 @@ priv const PAGE_STYLE: str = "<style>body { margin: 0; font: 16px sans-serif } .
 
 /// The pages. `/long` is 4000 pixels high and has the word `needle` in three places.
 priv fn page_at(path: str) -> Option<str> {
-    if path == "/" { return .Some("<title>Start</title>${PAGE_STYLE}<a class=at style='top:100px' href='/long'>Long</a><a class=at style='top:200px' href='/form'>Form</a><a class=at style='top:300px' href='/gone'>Gone</a>") }
+    if path == "/" { return .Some("<title>Start</title>${PAGE_STYLE}<a class=at style='top:100px' href='/long'>Long</a><a class=at style='top:200px' href='/form'>Form</a><a class=at style='top:300px' href='/gone'>Gone</a><a class=at style='top:400px' href='/plan' target=_blank>Plan</a>") }
+    if path == "/plan" { return .Some("%PDF ${"x".repeat(300_000)}") }
     if path == "/long" {
         let lines = ""
         for i in 0..98u64 { lines.push(if i % 10 == 9 { "<p><a href='#end' style='display: block'>To the end</a></p>" } else if i == 5 || i == 40 || i == 90 { "<p>A needle in line $i</p>" } else { "<p>Line $i</p>" }) }

@@ -1,0 +1,83 @@
+/// Files that come from the network and don't belong into a tab. Someone is asked about each of them, and doing nothing keeps none.
+namespace shell
+
+/// As long as that many wait for an answer, no more are asked about. A page could send people into questions without end.
+pub const MAX_ASKED: u64 = 3
+pub const MAX_FILES: u64 = 50
+
+@derive(Eq, Show)
+pub struct File {
+    /// The number of the load that brought it.
+    pub id: u64
+    /// The window that shows it.
+    pub window: WindowId
+    pub private: bool = false
+    pub name: str
+    pub site: str
+    pub received: u64 = 0
+    /// Known when the server says it.
+    pub total: Option<u64> = .None
+    pub step: FileStep = .Asked
+}
+
+@derive(Eq, Show)
+pub enum FileStep {
+    /// Nobody has said yet whether to keep it. It's coming already.
+    Asked
+    Coming
+    Kept { path: str }
+    /// The connection broke, or the server sent nonsense.
+    Broken
+    /// The disk is full, or Carmine may not use the folder.
+    NotWritten
+}
+
+/// What is new about a file.
+@derive(Eq, Show)
+pub enum FileNews { Progress { received: u64, total: Option<u64> }, Kept { path: str }, Broken, NotWritten }
+
+/// Whether more is going to happen to it.
+pub fn File.is_open(f: File) -> bool { f.step is .Asked | .Coming }
+
+/// A load turned out to be a file. The tab stays where it was, and one that was opened just for this closes.
+fn State.file_came(mut s: State, w: u64, t: u64, id: u64, url: str, name: str, total: Option<u64>, mut out: Vec<Effect>) {
+    if s.files.count({ f => f.step is .Asked }) >= MAX_ASKED { out.push(.DropFile { id }) } else {
+        s.files.push(File { id, window: s.windows[w].id, private: s.windows[w].private, name: name.clone(), site: short_site(url), total })
+        // The oldest that is over makes room.
+        if s.files.len() > MAX_FILES && s.files.find_index({ f => !f.is_open() }) is .Some(old) { let _ = s.files.try_remove(old) }
+    }
+    let tab = s.windows[w].tabs[t].id
+    if s.windows[w].tabs[t].stops.is_empty() && s.windows[w].tabs[t].opener is .Some(_) && s.windows[w].tabs.len() > 1 { s.close_tab(tab, mut out) }
+}
+
+pub fn State.file_news(mut s: State, id: u64, news: FileNews) {
+    let .Some(at) = s.files.find_index({ f => f.id == id }) else { return }
+    match news {
+        .Progress { received, total } => { s.files[at].received = received; s.files[at].total = total }
+        .Kept { path } => s.files[at].step = .Kept { path: path.clone() }
+        .Broken => s.files[at].step = .Broken
+        .NotWritten => s.files[at].step = .NotWritten
+    }
+}
+
+fn State.keep_file(mut s: State, id: u64, mut out: Vec<Effect>) {
+    let .Some(at) = s.files.find_index({ f => f.id == id }) else { return }
+    if !(s.files[at].step is .Asked) { return }
+    s.files[at].step = .Coming
+    out.push(.KeepFile { id, name: s.files[at].name.clone() })
+}
+
+/// Refuses a file, stops it, or puts away what is said about one that is over.
+fn State.drop_file(mut s: State, id: u64, mut out: Vec<Effect>) {
+    let .Some(at) = s.files.find_index({ f => f.id == id }) else { return }
+    if s.files[at].is_open() { out.push(.DropFile { id }) }
+    let _ = s.files.try_remove(at)
+}
+
+/// A window has closed. Its questions are answered with no, private files end with it, and another window shows the rest.
+fn State.leave_files(mut s: State, window: WindowId, mut out: Vec<Effect>) {
+    for f in s.files { if f.window == window && f.is_open() && (f.step is .Asked || f.private) { out.push(.DropFile { id: f.id }) } }
+    let next = if s.windows.is_empty() { Option<WindowId>.None } else { Option.Some(s.windows[0].id) }
+    s.files.retain { f => f.window != window || f.step is .Coming && !f.private && next is .Some(_) }
+    if next is .Some(to) { for i in 0..s.files.len() { if s.files[i].window == window { s.files[i].window = to } } }
+}

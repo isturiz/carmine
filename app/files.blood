@@ -1,0 +1,153 @@
+/// Files on their way to the disk, on a thread of their own: a disk can be slow, and the first time macOS asks the person whether Carmine may use the Downloads folder.
+/// A file waits apart until it is complete and someone wants it. Then it gets a name that nothing else has.
+namespace app
+
+/// Where files go. Without `downloads`, nothing can be kept.
+@derive(Eq, Show)
+pub struct FileFolders {
+    /// Where they are until they are complete and wanted. Whatever is left there from another run is deleted.
+    pub waiting: str = ""
+    pub downloads: str = ""
+}
+
+enum FileOrder {
+    Begin { id: u64 }
+    Write { id: u64, bytes: Vec<u8> }
+    /// All of it has come.
+    End { id: u64 }
+    /// Someone wants it, under this name if it's free.
+    Keep { id: u64, name: str }
+    Drop { id: u64 }
+}
+
+@derive(Eq, Show)
+enum FileNews { Kept { id: u64, path: str }, NotKept { id: u64 } }
+
+priv struct Waiting { id: u64, path: str, is_complete: bool = false, name: Option<str> = .None, is_broken: bool = false }
+
+priv linear struct FilesArgs { orders: std.sync.Receiver<FileOrder>, news: std.sync.Sink<FileNews>, folders: FileFolders }
+
+linear struct Files { orders: std.sync.Channel<FileOrder>, news: std.sync.Channel<FileNews>, thread: Vec<std.sys.Thread<()>> }
+
+fn Files.start(folders: FileFolders) -> Files needs { std.sys.Fs, std.sys.Threads } {
+    let orders: std.sync.Channel<FileOrder> = std.sync.Channel.unbounded()
+    let news: std.sync.Channel<FileNews> = std.sync.Channel.unbounded()
+    let args = FilesArgs { orders: orders.with_receiver { r => r.share() }, news: news.sink(), folders: folders.clone() }
+    let thread: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("carmine files") }, { move a => run_files(move a) }) {
+        .Ok(t) => thread.push_linear(t)
+        .Err(failed) => { let std.sys.Thread.SpawnError { arg, .. } = failed; drop_files(move arg) }
+    }
+    Files { orders, news, thread }
+}
+
+/// Without a thread, the order is lost and the file with it.
+fn Files.order(f: Files, move o: FileOrder) { let _ = f.orders.send(move o) }
+
+fn Files.poll(f: Files, mut into: Vec<FileNews>) { let _ = f.news.drain(mut into) }
+
+/// Waits for what is being written.
+fn Files.close(move f: Files) {
+    let Files { orders, news, thread } = f
+    std.sync.Channel.close(orders)
+    thread.drain_with { move t => std.sys.Thread.join(move t) }
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move news)
+}
+
+priv fn drop_files(move a: FilesArgs) {
+    let FilesArgs { orders, news, .. } = a
+    orders.release()
+    news.release()
+}
+
+priv fn run_files(move a: FilesArgs) needs { std.sys.Fs } {
+    let (folder, lock) = own_folder(a.folders.waiting)
+    let folders = FileFolders { waiting: folder, downloads: a.folders.downloads.clone() }
+    let files: Vec<Waiting> = []
+    loop {
+        let order = a.orders.recv() catch { std.sync.ChannelClosed => break }
+        if obey(mut files, folders, order) is .Some(n) { let _ = a.news.send(n) }
+    }
+    for f in files { std.sys.Fs.remove(f.path) ?? () }
+    if move lock is .Some(l) { l.release() }
+    drop_files(move a)
+}
+
+/// A folder for the files that wait, without what another run has left there. A second Carmine gets another one.
+priv fn own_folder(wanted: str) -> (str, Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    if wanted.is_empty() { return ("", .None) }
+    for n in 0..100u64 {
+        let folder = if n == 0 { wanted.clone() } else { "$wanted-$n" }
+        std.sys.Fs.make_dir_all(folder) ?? ()
+        let locked = try std.sys.Fs.try_lock_path("$folder/lock")
+        match move locked {
+            .Ok(.Some(l)) => {
+                for e in std.sys.Fs.list(folder) ?? [] { if e.name.ends_with(".part") { std.sys.Fs.remove("$folder/${e.name}") ?? () } }
+                return (folder, .Some(l))
+            }
+            .Ok(.None) => ()
+            .Err(_) => return (folder, .None)
+        }
+    }
+    (wanted.clone(), .None)
+}
+
+/// Does one step for one file. Says when a file has its place, or can't have one.
+priv fn obey(mut files: Vec<Waiting>, folders: FileFolders, order: FileOrder) -> Option<FileNews> needs { std.sys.Fs } {
+    match order {
+        .Begin { id } => {
+            files.push(Waiting { id, path: "${folders.waiting}/$id.part" })
+            return .None
+        }
+        .Write { id, bytes } => {
+            let .Some(at) = files.find_index({ f => f.id == id }) else { return .None }
+            if files[at].is_broken { return .None }
+            if (try append(files[at].path, bytes)) is .Err(_) { files[at].is_broken = true }
+        }
+        .End { id } => if files.find_index({ f => f.id == id }) is .Some(at) { files[at].is_complete = true }
+        .Keep { id, name } => if files.find_index({ f => f.id == id }) is .Some(at) { files[at].name = .Some(name.clone()) }
+        .Drop { id } => {
+            if files.find_index({ f => f.id == id }) is .Some(at) {
+                std.sys.Fs.remove(files[at].path) ?? ()
+                let _ = files.try_remove(at)
+            }
+            return .None
+        }
+    }
+    // Only one that someone wants has anything to say.
+    let .Some(at) = files.find_index({ f => f.name is .Some(_) && (f.is_complete || f.is_broken) }) else { return .None }
+    let .Some(f) = files.try_remove(at) else { return .None }
+    let name = f.name ?? ""
+    let place = if f.is_broken { Option<str>.None } else { put(f.path, folders.downloads, name) }
+    std.sys.Fs.remove(f.path) ?? ()
+    .Some(if place is .Some(path) { .Kept { id: f.id, path } } else { .NotKept { id: f.id } })
+}
+
+priv fn append(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Moves a file into a folder. Nothing that is there already is replaced: the name gets a number instead.
+priv fn put(from: str, folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if folder.is_empty() { return .None }
+    // An empty file was never written.
+    if !(std.sys.Fs.exists(from) ?? false) && (try append(from, [])) is .Err(_) { return .None }
+    for n in 0..1000u64 {
+        let to = "$folder/${numbered(name, n)}"
+        // Taking the name first leaves nobody the time to take it in between.
+        let taken = try std.sys.Fs.open(to, .ReadWriteCreateNew)
+        match move taken {
+            .Ok(fd) => std.sys.Fs.close_quiet(move fd)
+            .Err(e) => if e.kind is .Exists { continue } else { return .None }
+        }
+        if (try std.sys.Fs.rename(from, to)) is .Ok(_) { return .Some(to) }
+        // Another disk needs a copy.
+        if (try std.sys.Fs.copy_file(from, to)) is .Ok(_) { return .Some(to) }
+        std.sys.Fs.remove(to) ?? ()
+        return .None
+    }
+    .None
+}

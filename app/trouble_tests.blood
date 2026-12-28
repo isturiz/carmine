@@ -23,7 +23,7 @@ test "a page that dies or hangs costs neither the window nor another tab" {
         let site = open_site()?
         defer close_site(move site)
         let start = "http://site.test:${site.port}/"
-        provide { Store.Memory(Kept {}), Pages.With(PagesConfig { program: .Some(program.clone()), spare: false, hang_ms: 8_000 }), Loader.Net(network_of(site)) } {
+        provide { Store.Memory(Kept {}), Pages.With(PagesConfig { program: .Some(program.clone()), spare: false, hang_ms: 8_000 }), Loader.Net(network_of(site), FileFolders {}) } {
             let p = sit_down()
             p.go_to("${start}long")
             p.until("the first tab", { b => shows(b, "Long") })
@@ -49,15 +49,7 @@ test "a page that dies or hangs costs neither the window nor another tab" {
             assert third.len() == 1
             std.sys.Process.kill(third[0], std.os.SIGSTOP)?
             p.wheel(100.0)
-            let longest: u64 = 0
-            let began = std.sys.Clock.now()
-            while std.sys.Clock.now() - began < 2_500_000_000 {
-                let from = std.sys.Clock.now()
-                p.turn()
-                longest = std.num.max(longest, std.sys.Clock.now() - from)
-                std.sys.Clock.sleep(std.time.millis(1))
-            }
-            assert longest < 500_000_000
+            assert p.longest_turn(2_500) < 500
             p.command('1')
             p.press(ui.engine.HOST_KEY_DOWN)
             p.until("the other tab still goes on", { b => shows(b, "Long") && b.state.windows[0].tab().scroll.y == 80.0 })

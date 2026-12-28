@@ -43,6 +43,7 @@ These are the same in every style:
 | New tab page | clock of 84 points, tiles of 56 in steps of 108, at most six across |
 
 Type is the system's: 13 for text, 13.5 in the address bar, 11 for notes, 17 for titles, 24 for headings.
+- **Files**: cards of 340 points in the lower right corner of the page, the newest at the bottom, four at most. Each has the file's name, shortened in the middle so that its ending stays in sight. First it asks, naming the site that sends the file and the size. Then a bar shows how much has come, and in the end where the file is. The cards stay when the tab changes, and the page around them can be used.
 
 ## Colours
 
@@ -56,7 +57,7 @@ Weak fills, such as the one under the mouse, are worked out over the colour belo
 
 ## Pictures
 
-`pictures/` holds a selection. All of them, 72, come from
+`pictures/` holds a selection. All of them, 74, come from
 
 ```sh
 blood run app.gallery.main FOLDER [PART OF A NAME]

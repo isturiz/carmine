@@ -1,0 +1,61 @@
+/// Files that come from the network: whether to keep them, how far they are, and where they went.
+namespace look
+
+fn files(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window) {
+    let mine = [f.clone() for f in s.files if f.window == w.id]
+    if mine.is_empty() { return }
+    let z = l.size
+    v.col("files", ui.Box { h: .Fill, align: .End, justify: .End, gap: z.gap, pad: ui.Insets.all(z.gap_large) }) { mut v =>
+        for i in mine.len().saturating_sub(FILES_MOST)..mine.len() { file_card(mut v, l, mine[i]) }
+    }
+}
+
+priv fn file_card(mut v: ui.View<Msg>, l: Look, f: shell.File) {
+    let z = l.size
+    let st = ui.Style { pad: ui.Insets.all(z.card_pad), ..card_style(l) }
+    v.col("file${f.id}", ui.Box { w: .Fixed(z.card), h: .Hug, gap: z.gap + z.gap_small, style: v.style(st) }) { mut v =>
+        let is_bad = f.step is .Broken | .NotWritten
+        v.row("head", ui.Box { gap: z.gap, align: .Center }) { mut v =>
+            icon(mut v, "icon", if is_bad { .Warning } else if f.step is .Kept { .. } { .Check } else { .Download }, z.icon, z.stroke, if is_bad { l.ink.danger } else { l.ink.accent })
+            line_of(mut v, "name", shorten(f.name, NAME_MOST), l.letters.body, ui.FACE_SEMIBOLD, l.ink.text, .Fill)
+            if !(f.step is .Asked) { small_button(mut v, l, "close", .Close, l.say(if f.is_open() { .StopFile } else { .Close }), l.ink.text, l.ink.raised, l.run(.DropFile { id: f.id })) }
+        }
+        match f.step {
+            .Asked => {
+                paragraph(mut v, l, "text", l.lang.fill(.AskKeepText, end_of(f.site, NAME_MOST), if f.total is .Some(n) { l.lang.size_text(n) } else { l.say(.SizeUnknown) }), l.letters.body, l.ink.text)
+                v.row("answers", ui.Box { gap: z.gap, justify: .End }) { mut v =>
+                    word_button(mut v, l, "no", l.say(.DontKeep), .Outlined, l.ink.raised, l.run(.DropFile { id: f.id }))
+                    word_button(mut v, l, "yes", l.say(.Keep), .Filled, l.ink.raised, l.run(.KeepFile { id: f.id }))
+                }
+            }
+            .Coming => {
+                if f.total is .Some(n) && n > 0 {
+                    let part = std.num.min(f.received.to_f32() / n.to_f32(), 1.0)
+                    v.row("bar", ui.Box { h: .Fixed(z.gap_small), style: v.style(ui.Style { bg: .Some(l.ink.line.color()), radius: z.gap_small / 2.0, clip_children: true }) }) { mut v =>
+                        v.row("done", ui.Box { w: .Fixed((z.card - z.card_pad * 2.0) * part), h: .Fill, style: v.style(ui.Style { bg: .Some(l.ink.accent.color()) }) }) { mut _v => () }
+                    }
+                }
+                let so_far = l.lang.size_text(f.received)
+                line_of(mut v, "text", if f.total is .Some(n) { l.lang.fill(.SizeOf, so_far, l.lang.size_text(n)) } else { so_far }, l.letters.small, ui.FACE_REGULAR, l.ink.dim, .Fill)
+            }
+            .Kept { .. } => v.row("answers", ui.Box { gap: z.gap, align: .Center }) { mut v =>
+                line_of(mut v, "text", l.say(.InDownloads), l.letters.body, ui.FACE_REGULAR, l.ink.dim, .Fill)
+                word_button(mut v, l, "show", l.say(.ShowFile), .Outlined, l.ink.raised, l.run(.ShowFile { id: f.id }))
+            }
+            .Broken => paragraph(mut v, l, "text", l.say(.FileBroken), l.letters.body, l.ink.text)
+            .NotWritten => paragraph(mut v, l, "text", l.say(.FileNotWritten), l.letters.body, l.ink.text)
+        }
+    }
+}
+
+/// A name of at most so many characters. What is left out is in the middle, because the ending says what kind of file it is.
+fn shorten(name: str, most: u64) -> str {
+    let all = [c for c in name.chars()]
+    if all.len() <= most { return name.clone() }
+    let tail = std.num.min(most / 2, ENDING_MOST)
+    let out = ""
+    for c in all[0..most - tail - 1] { out.push(std.text.from_scalar(c)) }
+    out.push("…")
+    for c in all[all.len() - tail..all.len()] { out.push(std.text.from_scalar(c)) }
+    out
+}

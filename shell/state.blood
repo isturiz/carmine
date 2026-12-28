@@ -191,6 +191,8 @@ pub struct State {
     /// How many seconds the clocks in this place are ahead of that.
     pub zone: i64 = 0
     pub keeping: Keeping = .Kept
+    /// The newest last.
+    pub files: Vec<File> = []
     priv next: u64 = 1
 }
 
@@ -223,6 +225,11 @@ pub enum Effect {
     Paste { tab: TabId }
     /// Hands an address to the app that macOS has for it.
     OpenElsewhere { url: str }
+    /// Someone wants the file of the load with this number, or doesn't.
+    KeepFile { id: u64, name: str }
+    DropFile { id: u64 }
+    /// Shows a file in the Finder.
+    ShowFile { path: str }
     Save { what: Kept }
     /// Deletes cookies, cache and stored data, not only the list of visits.
     ForgetSites

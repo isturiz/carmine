@@ -1,0 +1,85 @@
+namespace shell
+
+/// A window with a page, and a file that came from a link in it.
+priv fn with_file(private: bool) -> (State, u64) {
+    let s = State.fresh()
+    let effects: Vec<Effect> = []
+    if private { let _ = s.open_window(true); let _ = s.windows.try_remove(0) }
+    let id = s.windows[0].id
+    s.run(id, .Open { url: "https://a.test/" }, mut effects)
+    let _ = land(mut s, .Page { url: "https://a.test/", connection: .Secure }, mut effects)
+    s.run(id, .Open { url: "https://a.test/x.zip" }, mut effects)
+    let load = land(mut s, .File { url: "https://cdn.test/x.zip", name: "x.zip", total: .Some(9) }, mut effects)
+    (s, load)
+}
+
+/// Answers the load of the tab in front. Returns its number.
+priv fn land(mut s: State, what: Arrival, mut out: Vec<Effect>) -> u64 {
+    let tab = s.windows[0].tab().to_owned()
+    let .Some(g) = tab.going else { assert false; return 0 }
+    let _ = s.arrived(tab.id, g.load, what, mut out)
+    g.load
+}
+
+test "a file leaves the page where it is and asks" {
+    let (s, load) = with_file(false)
+    let t = s.windows[0].tab()
+    assert t.url == "https://a.test/" && t.content is .Site && t.going is .None && t.stops.len() == 1
+    assert s.files.len() == 1 && s.files[0].id == load && s.files[0].site == "cdn.test" && s.files[0].step is .Asked
+}
+
+test "a file is kept only when someone says so, and once" {
+    let (s, load) = with_file(false)
+    let id = s.windows[0].id
+    let out: Vec<Effect> = []
+    s.file_news(load, .Progress { received: 4, total: .Some(9) })
+    assert s.files[0].step is .Asked && s.files[0].received == 4
+    s.run(id, .KeepFile { id: load }, mut out)
+    s.run(id, .KeepFile { id: load }, mut out)
+    assert out == [Effect.KeepFile { id: load, name: "x.zip" }]
+    s.run(id, .ShowFile { id: load }, mut out)
+    assert out.len() == 1
+    s.file_news(load, .Kept { path: "/d/x.zip" })
+    s.run(id, .ShowFile { id: load }, mut out)
+    assert out[1] == .ShowFile { path: "/d/x.zip" }
+    // Putting the card away touches nothing on the disk.
+    s.run(id, .DropFile { id: load }, mut out)
+    assert out.len() == 2 && s.files.is_empty()
+}
+
+test "no is no, also in the middle, and by closing the window" {
+    for closes in [false, true] {
+        for wanted in [false, true] {
+            let (s, load) = with_file(true)
+            let id = s.windows[0].id
+            let out: Vec<Effect> = []
+            if wanted { s.run(id, .KeepFile { id: load }, mut out) }
+            s.run(id, if closes { .CloseWindow } else { .DropFile { id: load } }, mut out)
+            assert out.contains(.DropFile { id: load }) && s.files.is_empty()
+        }
+    }
+    // A file that someone wants goes on in another window, unless it's private.
+    let (s, load) = with_file(false)
+    let id = s.windows[0].id
+    let out: Vec<Effect> = []
+    let other = s.open_window(false)
+    s.run(id, .KeepFile { id: load }, mut out)
+    s.run(id, .CloseWindow, mut out)
+    assert s.files.len() == 1 && s.files[0].window == other && !out.contains(.DropFile { id: load })
+}
+
+test "a page can't ask without end, and a tab that was only for a file closes" {
+    let s = State.fresh()
+    let out: Vec<Effect> = []
+    let id = s.windows[0].id
+    s.run(id, .Open { url: "https://a.test/" }, mut out)
+    let _ = land(mut s, .Page { url: "https://a.test/", connection: .Secure }, mut out)
+    for i in 0..5u64 {
+        s.run(id, .OpenInTab { url: "https://a.test/$i.zip", behind: false }, mut out)
+        assert s.windows[0].tabs.len() == 2
+        let _ = land(mut s, .File { url: "https://a.test/$i.zip", name: "$i.zip", total: .None }, mut out)
+        assert s.files.len() == std.num.min(i + 1, MAX_ASKED)
+        assert s.windows[0].tabs.len() == 1 && s.windows[0].tab().url == "https://a.test/"
+    }
+    assert out.count({ e => e is .DropFile { .. } }) == 2
+}

@@ -24,6 +24,13 @@ pub struct Wanted {
 pub enum Loaded {
     /// All of it, with the address after redirects.
     Arrived { reply: ipc.Reply, connection: shell.Connection }
+    /// Not a page but a file, of which more is coming. It waits apart until `keep` or `cancel`. After this only `File...` and `Failed` follow.
+    File { url: str, name: str, total: Option<u64> }
+    FileProgress { received: u64, total: Option<u64> }
+    /// It has its place.
+    FileKept { path: str }
+    /// The disk is full, or Carmine may not use the folder.
+    FileNotWritten
     Failed { why: shell.Failure }
 }
 
@@ -39,6 +46,8 @@ pub service Loader {
     fn start(id: u64, move wanted: Wanted)
     /// The answer isn't wanted any more. It may still come.
     fn cancel(id: u64)
+    /// Moves a file into the Downloads folder under this name, or one like it, as soon as it is complete.
+    fn keep(id: u64, name: str)
     /// Moves what has arrived to `into`, without waiting.
     fn poll(mut into: Vec<(u64, Loaded)>)
     /// What sites have changed since the last call, for the store. Nothing of private windows is ever in it.
@@ -90,6 +99,8 @@ pub service Desk {
     fn move_window()
     /// Hands an address to the app that is there for it.
     fn open(url: str)
+    /// Shows a file in the Finder.
+    fn reveal(path: str)
     /// The key for the hash tables of a new page process.
     fn seed() -> [u8; 16]
     /// The font files that every page process gets at its start.

@@ -1,0 +1,113 @@
+/// What a file from the network is called on this Mac. The server and the page have their say, but never about where it goes.
+namespace app
+
+/// In bytes. Names on a Mac may have 255, and a number may have to fit behind it.
+priv const MAX_NAME: u64 = 200
+
+/// The usual ending for types that are often sent without one.
+priv const ENDINGS: [(str, str); 8] = [
+    ("application/pdf", "pdf"), ("application/zip", "zip"), ("application/gzip", "gz"), ("application/x-apple-diskimage", "dmg")
+    ("audio/mpeg", "mp3"), ("video/mp4", "mp4"), ("application/epub+zip", "epub"), ("text/csv", "csv")
+]
+
+/// The name that the server gives, or else the last part of the address (RFC 6266).
+fn file_name(headers: Vec<(str, str)>, url: str) -> str {
+    let name = ""
+    let type_of = ""
+    for (key, value) in headers {
+        if std.text.eq_ignore_ascii_case(key, "content-disposition") { name = clean_name(given_name(value)) }
+        if std.text.eq_ignore_ascii_case(key, "content-type") { type_of = std.text.lower(value.split(";")[0].trim()) }
+    }
+    if name.is_empty() {
+        let path = url.split("#")[0].split("?")[0].clone()
+        let rest = if path.contains("://") { path.split("://")[1].clone() } else { path }
+        if std.bytes.rfind_byte(rest, '/') is .Some(at) { name = clean_name(from_percent(rest[at + 1..rest.len()])) }
+    }
+    if name.is_empty() { name = "download" }
+    if !name.contains(".") { for (kind, ending) in ENDINGS { if kind == type_of { name.push(".$ending") } } }
+    name
+}
+
+/// The file name in a `Content-Disposition`. `filename*` says more than `filename`.
+priv fn given_name(value: str) -> str {
+    let plain = ""
+    for (key, text) in parameters(value) {
+        if key == "filename*" {
+            let parts = text.split("'")
+            if parts.len() >= 3 && std.text.eq_ignore_ascii_case(parts[0], "utf-8") { return from_percent(parts[2]) }
+        }
+        // Many servers write percent signs here, although they shouldn't.
+        if key == "filename" { plain = from_percent(text) }
+    }
+    plain
+}
+
+/// `name=value` between semicolons. A value in quotes may have semicolons and escaped signs in it.
+priv fn parameters(value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let b: [u8] = value
+    let at = std.bytes.find_byte(b, 0, b.len, ';')
+    while at < b.len {
+        at += 1
+        let end = at
+        while end < b.len && b[end] != '=' && b[end] != ';' { end += 1 }
+        let key = std.text.lower(value[at..end].trim())
+        if end >= b.len || b[end] == ';' { at = end; continue }
+        at = end + 1
+        while at < b.len && b[at] == ' ' { at += 1 }
+        let text: Vec<u8> = []
+        if at < b.len && b[at] == '"' {
+            at += 1
+            while at < b.len && b[at] != '"' {
+                if b[at] == '\\' && at + 1 < b.len { at += 1 }
+                text.push(b[at])
+                at += 1
+            }
+            at = std.bytes.find_byte(b, at, b.len, ';')
+        } else {
+            let to = std.bytes.find_byte(b, at, b.len, ';')
+            text = std.bytes.of_str(value[at..to].trim())
+            at = to
+        }
+        out.push((key, std.text.from_utf8_lossy(text)))
+    }
+    out
+}
+
+priv fn from_percent(text: str) -> str {
+    let b: [u8] = text
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < b.len {
+        if b[at] == '%' && at + 2 < b.len && hex(b[at + 1]) is .Some(high) && hex(b[at + 2]) is .Some(low) { out.push(high * 16 + low); at += 3 } else { out.push(b[at]); at += 1 }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) } else { .None }
+}
+
+/// Without anything that leads to another folder, hides the file or its ending, or breaks a line.
+fn clean_name(name: str) -> str {
+    let plain = shell.clean(name, 1000).replace("/", "-").replace("\\", "-").replace(":", "-").trim().clone()
+    let from = std.text.skip_bytes(plain, 0) { b => b == '.' || b == ' ' }
+    plain = plain[from..plain.len()].clone()
+    if plain.len() <= MAX_NAME { return plain }
+    let (stem, ending) = split_name(plain)
+    let room = MAX_NAME - ending.len()
+    "${stem[0..stem.floor_char_boundary(room)]}$ending"
+}
+
+/// `report.tar` and `.gz`: what comes before the last point, and the rest with it. Only a short ending is one.
+fn split_name(name: str) -> (str, str) {
+    if std.bytes.rfind_byte(name, '.') is .Some(at) && at > 0 && name.len() - at <= 12 { return (name[0..at].clone(), name[at..name.len()].clone()) }
+    (name.clone(), "")
+}
+
+/// The name to try after `n` others were taken: `report (1).pdf`.
+fn numbered(name: str, n: u64) -> str {
+    if n == 0 { return name.clone() }
+    let (stem, ending) = split_name(name)
+    "$stem ($n)$ending"
+}

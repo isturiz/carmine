@@ -18,6 +18,7 @@ pub enum Word {
     SecureTitle, SecureText, PlainTitle, PlainText, LocalTitle, LocalText, NotSecure
     NotBlocked, NotBlockedText, IsolatedTitle, IsolatedText
     AskOpen, AskOpenText, Allow, DontAllow
+    AskKeepText, Keep, DontKeep, SizeUnknown, SizeOf, StopFile, InDownloads, ShowFile, FileBroken, FileNotWritten
     BadAddress, BadAddressText, NoSuchHost, NoSuchHostText, LookupFailed, LookupFailedText, Refused, RefusedText, Unreachable, UnreachableText
     Closed, ClosedText, TimedOut, TimedOutText, Offline, OfflineText
     BadCertificate, Expired, NotYetValid, WrongHost, Untrusted, IssuerNotAllowed, BadSignature, WrongUse, Unreadable, BadCertificateText
@@ -37,6 +38,16 @@ fn Word.all() -> Vec<Word> { [std.arena.Ordinal.of(i) for i in 0..Word.Earlier.i
 priv fn both(w: Word) -> (str, str) {
     match w {
         .NewTab => ("Nueva pestaña", "New tab")
+        .AskKeepText => ("{1} envía este archivo ({2}). ¿Quieres guardarlo en Descargas?", "{1} is sending this file ({2}). Do you want to save it to Downloads?")
+        .Keep => ("Guardar", "Save")
+        .DontKeep => ("No guardar", "Don't save")
+        .SizeUnknown => ("tamaño desconocido", "unknown size")
+        .SizeOf => ("{1} de {2}", "{1} of {2}")
+        .StopFile => ("Detener la descarga", "Stop the download")
+        .InDownloads => ("Guardado en Descargas", "Saved to Downloads")
+        .ShowFile => ("Mostrar", "Show")
+        .FileBroken => ("La descarga se interrumpió y no quedó nada guardado. Puedes volver a intentarlo desde la página.", "The download broke off, and nothing was saved. You can try again from the page.")
+        .FileNotWritten => ("Carmine no pudo escribir en la carpeta Descargas. Revisa que haya espacio y que tenga permiso en Ajustes del Sistema.", "Carmine couldn't write to the Downloads folder. Check that there is space, and that it has permission in System Settings.")
         .NewWindow => ("Nueva ventana", "New window")
         .NewPrivateWindow => ("Nueva ventana privada", "New private window")
         .Private => ("Privada", "Private")
@@ -212,6 +223,21 @@ priv const MONTHS: [(str, str); 12] = [
 priv const DAY: u64 = 86400
 
 /// The time of day in 24 hours, from local seconds since 1970.
+/// A size as macOS writes it, in steps of a thousand: `812 KB`, `1,4 MB`.
+pub fn Lang.size_text(l: Lang, bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    let units = ["KB", "MB", "GB", "TB"]
+    let unit: u64 = 1000
+    let at: u64 = 0
+    // Whatever would read as 1000 of one is 1 of the next.
+    while bytes + unit / 2 >= unit * 1000 && at + 1 < units.len() { unit *= 1000; at += 1 }
+    let whole = bytes / unit
+    if whole >= 100 { return "${whole + if bytes % unit >= unit / 2 { 1u64 } else { 0 }} ${units[at]}" }
+    let tenths = (bytes + unit / 20) / (unit / 10)
+    if tenths % 10 == 0 || tenths >= 1000 { return "${tenths / 10} ${units[at]}" }
+    "${tenths / 10}${if l is .Es { "," } else { "." }}${tenths % 10} ${units[at]}"
+}
+
 pub fn clock_text(now: u64) -> str {
     let (hour, minute) = (now % DAY / 3600, now % 3600 / 60)
     "${two(hour)}:${two(minute)}"

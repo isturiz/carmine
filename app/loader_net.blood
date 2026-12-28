@@ -2,7 +2,7 @@
 namespace app
 
 /// A load that hasn't ended: the window's number for it, the loader's, and as much of the answer as is there.
-priv struct Open { id: u64, load: net.LoadId, private: bool, page: bool, reply: ipc.Reply }
+priv struct Open { id: u64, load: net.LoadId, private: bool, page: bool, reply: ipc.Reply, is_file: bool = false }
 
 priv linear struct Nets {
     /// Empty when it couldn't be started.
@@ -17,6 +17,7 @@ priv linear struct Nets {
     /// Answers that need no loader.
     ready: Vec<(u64, Loaded)>
     keeper: Keeper
+    files: Files
 }
 
 /// A thread that starts loaders for private windows and sees them out. Both take time, and an operation of a layer with state may not start threads itself.
@@ -30,12 +31,13 @@ priv linear struct KeeperArgs { orders: std.sync.Receiver<Order>, made: std.sync
 /// What the loader for private windows keeps of the usual configuration: how it asks, and nothing that was kept.
 fn private_config(c: net.Config) -> net.Config { net.Config { cache_folder: "", cookies: [], secure_hosts: [], ..c.clone() } }
 
-pub layer Loader.Net(move config: net.Config): Loader needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads } {
-    let nets: std.sync.Mutex<Nets> = open_nets(config)
+pub layer Loader.Net(move config: net.Config, move folders: FileFolders): Loader needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads } {
+    let nets: std.sync.Mutex<Nets> = open_nets(config, folders)
     defer close_nets(move nets)
 
     fn start(id: u64, move wanted: Wanted) { nets.with { mut n => n.begin(id, wanted, config) } }
     fn cancel(id: u64) { nets.with { mut n => n.cancel(id) } }
+    fn keep(id: u64, name: str) { nets.with { n => n.files.order(.Keep { id, name: clean_name(name) }) } }
     fn poll(mut into: Vec<(u64, Loaded)>) { nets.with { mut n => n.poll(mut into) } }
     fn take_changes() -> SiteChanges {
         nets.with { n => if n.usual.is_empty_linear() { SiteChanges {} } else { SiteChanges { cookies: n.usual[0].take_cookie_changes(), hosts: n.usual[0].take_host_changes() } } }
@@ -49,7 +51,7 @@ pub layer Loader.Net(move config: net.Config): Loader needs { std.sys.Net, std.s
     }
 }
 
-priv fn open_nets(config: net.Config) -> std.sync.Mutex<Nets>
+priv fn open_nets(config: net.Config, folders: FileFolders) -> std.sync.Mutex<Nets>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads } {
     let orders: std.sync.Channel<Order> = std.sync.Channel.unbounded()
     let made: std.sync.Channel<Made> = std.sync.Channel.unbounded()
@@ -59,7 +61,7 @@ priv fn open_nets(config: net.Config) -> std.sync.Mutex<Nets>
         .Ok(t) => thread.push_linear(t)
         .Err(failed) => { let std.sys.Thread.SpawnError { arg, .. } = failed; drop_keeper(move arg) }
     }
-    let n = Nets { usual: Vec.new_linear(), private: Vec.new_linear(), awaited: false, waiting: [], open: [], ready: [], keeper: Keeper { orders, made, thread } }
+    let n = Nets { usual: Vec.new_linear(), private: Vec.new_linear(), awaited: false, waiting: [], open: [], ready: [], keeper: Keeper { orders, made, thread }, files: Files.start(folders) }
     // A failure shows at every load, which then says that something in Carmine is broken.
     let started = try net.Loader.start(config)
     if move started is .Ok(l) { n.usual.push_linear(move l) }
@@ -98,11 +100,12 @@ priv fn drop_keeper(move a: KeeperArgs) {
 }
 
 priv fn close_nets(move nets: std.sync.Mutex<Nets>) {
-    let Nets { usual, private, keeper, .. } = std.sync.Mutex.into_inner<Nets>(move nets)
+    let Nets { usual, private, keeper, files, .. } = std.sync.Mutex.into_inner<Nets>(move nets)
     for i in 0..usual.len_linear() { usual[i].stop() }
     for i in 0..private.len_linear() { private[i].stop() }
     usual.drain_with { move l => net.Loader.close(move l) }
     private.drain_with { move l => net.Loader.close(move l) }
+    files.close()
     let Keeper { orders, made, thread } = keeper
     std.sync.Channel.close(orders)
     thread.drain_with { move t => std.sys.Thread.join(move t) }
@@ -164,6 +167,7 @@ fn request_for(w: Wanted) -> Option<net.Request> {
 priv fn Nets.cancel(mut n: Nets, id: u64) {
     n.ready.retain { r => r.0 != id }
     n.waiting.retain { w => w.0 != id }
+    n.files.order(.Drop { id })
     let .Some(at) = n.open.find_index({ o => o.id == id }) else { return }
     let .Some(o) = n.open.try_remove(at) else { return }
     n.stop_load(o)
@@ -181,6 +185,9 @@ priv fn Nets.poll(mut n: Nets, mut into: Vec<(u64, Loaded)>) {
         for (id, wanted) in std.mem.take(mut n.waiting) { n.ask(id, wanted) }
     }
     into.append_move(std.mem.take(mut n.ready))
+    let news: Vec<FileNews> = []
+    n.files.poll(mut news)
+    for e in news { into.push(match e { .Kept { id, path } => (id, .FileKept { path: path.clone() }), .NotKept { id } => (id, .FileNotWritten) }) }
     for private in [false, true] {
         let events: Vec<(net.LoadId, net.Event)> = []
         if private { if !n.private.is_empty_linear() { n.private[0].poll(mut events) } } else if !n.usual.is_empty_linear() { n.usual[0].poll(mut events) }
@@ -195,21 +202,33 @@ priv fn Nets.take(mut n: Nets, private: bool, load: net.LoadId, move event: net.
         .Redirected { .. } => ()
         .Head { head } => {
             if n.open[at].page && !can_show(head.headers) {
-                // Not a page. Better to know that now than after a gigabyte.
-                let .Some(o) = n.open.try_remove(at) else { return }
-                into.push((o.id, .Failed { why: .Unsupported }))
-                n.stop_load(o)
+                // Not a page, so it goes to the disk and not into memory.
+                let id = n.open[at].id
+                n.open[at].is_file = true
+                n.files.order(.Begin { id })
+                into.push((id, .File { name: file_name(head.headers, head.url), url: head.url, total: size_of(head.headers) }))
                 return
             }
             n.open[at].reply = ipc.Reply { url: head.url, status: head.status, headers: head.headers, body: [] }
         }
-        .Body { bytes, .. } => n.open[at].reply.body.append_move(move bytes)
+        .Body { bytes, progress } => {
+            if !n.open[at].is_file { n.open[at].reply.body.append_move(move bytes); return }
+            let id = n.open[at].id
+            n.files.order(.Write { id, bytes: move bytes })
+            // Only the newest count is worth anything.
+            into.retain { x => !(x.0 == id && x.1 is .FileProgress { .. }) }
+            into.push((id, .FileProgress { received: progress.received, total: progress.total }))
+        }
         .Done { .. } => {
             let .Some(o) = n.open.try_remove(at) else { return }
+            if o.is_file { n.files.order(.End { id: o.id }); return }
             let Open { id, reply, .. } = move o
             into.push((id, .Arrived { connection: connection_of(reply.url), reply }))
         }
-        .Failed { error } => if n.open.try_remove(at) is .Some(o) { into.push((o.id, .Failed { why: failure_of(error) })) }
+        .Failed { error } => if n.open.try_remove(at) is .Some(o) {
+            if o.is_file { n.files.order(.Drop { id: o.id }) }
+            into.push((o.id, .Failed { why: failure_of(error) }))
+        }
     }
 }
 
@@ -224,6 +243,16 @@ priv fn Nets.forget_private(mut n: Nets) {
             if n.keeper.orders.try_send(.End { loader: move l }) is .Err(back) { drop_unasked(move back) }
         }
     }
+}
+
+/// What the server says about the size.
+priv fn size_of(headers: Vec<(str, str)>) -> Option<u64> {
+    for (name, value) in headers {
+        // Of a compressed answer it's another size than the file's.
+        if std.text.eq_ignore_ascii_case(name, "content-encoding") { return .None }
+    }
+    for (name, value) in headers { if std.text.eq_ignore_ascii_case(name, "content-length") { return try std.num.parse_u64(value.trim()) } }
+    .None
 }
 
 /// `net` answers with `https:` only after it has checked the certificate.

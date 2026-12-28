@@ -1,0 +1,101 @@
+namespace app
+
+priv fn disposition(value: str) -> Vec<(str, str)> { [("Content-Disposition", value.clone())] }
+
+test "a file is called what the server says, or what its address says" {
+    let url = "https://a.test/files/annual%20report.pdf?x=1/2#p"
+    assert file_name([], url) == "annual report.pdf"
+    assert file_name(disposition("attachment; filename=plan.txt"), url) == "plan.txt"
+    assert file_name(disposition("attachment; filename=\"a; \\\"b\\\".txt\"; size=3"), url) == "a; \"b\".txt"
+    assert file_name(disposition("attachment; filename=\"x.txt\"; filename*=UTF-8''%C3%B1and%C3%BA.txt"), url) == "ñandú.txt"
+    assert file_name(disposition("attachment"), url) == "annual report.pdf"
+    assert file_name([("content-type", "application/pdf")], "https://a.test/") == "download.pdf"
+    assert file_name([("content-type", "application/pdf; x=y")], "https://a.test/show") == "show.pdf"
+}
+
+test "no name leads out of the folder or hides what the file is" {
+    for (given, name) in [
+        ("../../etc/passwd", "-..-etc-passwd"), ("/etc/passwd", "-etc-passwd"), ("..", "download"), (".bashrc", "bashrc"), ("a\\b", "a-b"), ("a:b", "a-b")
+        ("invoice\u{202E}fdp.exe", "invoicefdp.exe"), ("two\nlines.txt", "two lines.txt"), ("", "download"), ("   ", "download")
+    ] {
+        let got = file_name(disposition("attachment; filename=\"${given}\""), "https://a.test/")
+        // A backslash in quotes stands for the sign behind it.
+        if given == "a\\b" { assert got == "ab" } else { assert got == name }
+    }
+    let long = file_name(disposition("attachment; filename=\"${"ñ".repeat(500)}.tar\""), "https://a.test/")
+    assert long.len() <= 200 && long.ends_with("ñ.tar")
+    assert numbered("a.tar.gz", 2) == "a.tar (2).gz" && numbered("a", 1) == "a (1)" && numbered("a", 0) == "a"
+}
+
+test "any answer gives a name that a folder can hold" {
+    verify.property(seed: 79, trials: 3000) { mut t =>
+        let pieces = ["attachment", ";", "filename", "*", "=", "\"", "'", "UTF-8", "%2F", "%00", "/", "..", ".", "\\", "ñ", " ", "\u{202E}", "a", "%", "\n"]
+        let value = ""
+        for _ in 0..t.pick(20) { value.push(pieces[t.pick(pieces.len())]) }
+        let name = file_name([("content-disposition", value.clone())], "https://a.test/${value}")
+        !name.is_empty() && name.len() <= 210 && !name.contains("/") && !name.contains("\0") && !name.contains("\n") && !name.starts_with(".")
+    }
+}
+
+/// Waits for what the thread has to say, for five seconds at most.
+priv fn next_news(f: Files) -> Option<FileNews> needs { std.sys.Clock } {
+    for _ in 0..5000 {
+        let news: Vec<FileNews> = []
+        f.poll(mut news)
+        if !news.is_empty() { return .Some(news[0].clone()) }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+test "a file gets its place when it's complete and wanted, and never another one's" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-files")?
+        defer dir.close_quiet()
+        let folders = FileFolders { waiting: dir.join("waiting")?, downloads: dir.join("Downloads")? }
+        std.sys.Fs.make_dir_all(folders.waiting)?
+        std.sys.Fs.write("${folders.waiting}/9.part", std.bytes.of_str("left by another run"))?
+        std.sys.Fs.make_dir_all(folders.downloads)?
+        std.sys.Fs.write("${folders.downloads}/a.txt", std.bytes.of_str("mine"))?
+        let files = Files.start(folders)
+        for id in [1u64, 2, 3] {
+            files.order(.Begin { id })
+            files.order(.Write { id, bytes: std.bytes.of_str("one ") })
+        }
+        // Wanted before it is complete.
+        files.order(.Keep { id: 1, name: "a.txt" })
+        files.order(.Write { id: 1, bytes: std.bytes.of_str("two") })
+        files.order(.End { id: 1 })
+        assert next_news(files) == .Some(.Kept { id: 1, path: "${folders.downloads}/a (1).txt" })
+        // Complete before it is wanted.
+        files.order(.End { id: 2 })
+        files.order(.Keep { id: 2, name: "a.txt" })
+        assert next_news(files) == .Some(.Kept { id: 2, path: "${folders.downloads}/a (2).txt" })
+        files.order(.Drop { id: 3 })
+        // Nothing ever came of this one, and it's a file all the same.
+        files.order(.Begin { id: 4 })
+        files.order(.End { id: 4 })
+        files.order(.Keep { id: 4, name: "empty" })
+        assert next_news(files) == .Some(.Kept { id: 4, path: "${folders.downloads}/empty" })
+        files.close()
+        assert std.sys.Fs.read_text("${folders.downloads}/a.txt")? == "mine" && std.sys.Fs.read_text("${folders.downloads}/a (1).txt")? == "one two"
+        assert !std.sys.Fs.list(folders.waiting)?.any({ e => e.name.ends_with(".part") }) && std.sys.Fs.list(folders.downloads)?.len() == 4
+    }
+}
+
+test "a file that can't be written says so" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-files")?
+        defer dir.close_quiet()
+        std.sys.Fs.write(dir.join("a file")?, [1])?
+        for folders in [FileFolders { waiting: dir.join("waiting")? }, FileFolders { waiting: dir.join("waiting")?, downloads: dir.join("a file/b")? }, FileFolders { waiting: dir.join("a file/c")?, downloads: dir.join("a file")? }] {
+            let files = Files.start(folders)
+            files.order(.Begin { id: 1 })
+            files.order(.Write { id: 1, bytes: [1, 2, 3] })
+            files.order(.End { id: 1 })
+            files.order(.Keep { id: 1, name: "x" })
+            assert next_news(files) == .Some(.NotKept { id: 1 })
+            files.close()
+        }
+    }
+}

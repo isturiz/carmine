@@ -100,7 +100,7 @@ test "private windows start without cookies, and leave none behind" {
         let server = echo()?
         defer end_echo(move server)
         let url = "http://site.test:${server.port}/"
-        provide { Loader.Net(here()) } {
+        provide { Loader.Net(here(), FileFolders {}) } {
             Loader.start(1, page_from(url, false))
             assert body(answer(1)) == "cookie= origin="
             Loader.start(2, page_from(url, false))
@@ -131,7 +131,7 @@ test "cookies outlive a run, and those of private windows never leave it" {
         let folder = dir.join("profile")?
         let url = "http://site.test:${server.port}/keep"
         provide { Store.InFolder(folder) } {
-            provide { Loader.Net(here()) } {
+            provide { Loader.Net(here(), FileFolders {}) } {
                 Loader.start(1, page_from(url, true))
                 assert body(answer(1)) == "cookie= origin="
                 assert Loader.take_changes() == SiteChanges {}
@@ -144,7 +144,7 @@ test "cookies outlive a run, and those of private windows never leave it" {
         }
         provide { Store.InFolder(folder) } {
             let left = Store.sites()
-            provide { Loader.Net(net.Config { cookies: left.cookies, secure_hosts: left.hosts, ..here() }) } {
+            provide { Loader.Net(net.Config { cookies: left.cookies, secure_hosts: left.hosts, ..here() }, FileFolders {}) } {
                 Loader.start(1, page_from(url, true))
                 assert body(answer(1)) == "cookie= origin="
                 Loader.start(2, page_from(url, false))
@@ -157,23 +157,48 @@ test "cookies outlive a run, and those of private windows never leave it" {
     }
 }
 
-test "files are refused before they are loaded, and cancelled loads stay silent" {
+/// Waits until something with `id` says what `which` wants, for three seconds at most.
+priv fn next_of(id: u64, which: |Loaded| -> bool) -> Option<Loaded> needs { Loader, std.sys.Clock } {
+    for _ in 0..3000 {
+        let got: Vec<(u64, Loaded)> = []
+        Loader.poll(mut got)
+        for (n, what) in got { if n == id && which(what) { return .Some(what.clone()) } }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+test "files wait apart until someone wants them, and cancelled loads stay silent" {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let server = echo()?
         defer end_echo(move server)
-        provide { Loader.Net(here()) } {
-            Loader.start(1, page_from("http://site.test:${server.port}/file", false))
-            assert answer(1) == .Some(.Failed { why: .Unsupported })
+        let dir = std.r#test.TempDir.with_prefix("carmine-loader")?
+        defer dir.close_quiet()
+        let folders = FileFolders { waiting: dir.join("waiting")?, downloads: dir.join("down")? }
+        std.sys.Fs.make_dir_all(folders.downloads)?
+        let url = "http://site.test:${server.port}/file"
+        provide { Loader.Net(here(), folders.clone()) } {
+            Loader.start(1, page_from(url, false))
+            assert next_of(1, { x => x is .File { .. } }) == .Some(.File { url: url.clone(), name: "file.zip", total: .Some(15) })
+            assert std.sys.Fs.list(folders.downloads)?.is_empty()
+            Loader.keep(1, "../file.zip")
+            assert next_of(1, { x => x is .FileKept { .. } }) == .Some(.FileKept { path: "${folders.downloads}/-file.zip" })
+            assert std.sys.Fs.read_text("${folders.downloads}/-file.zip")? == "cookie= origin="
+            // One that nobody wants leaves nothing.
+            Loader.start(4, page_from(url, false))
+            assert next_of(4, { x => x is .File { .. } }) is .Some(_)
+            Loader.cancel(4)
             Loader.start(2, page_from("http://site.test:${server.port}/", false))
             Loader.cancel(2)
             Loader.start(3, page_from("http://site.test:${server.port}/", false))
             assert answered_within(300) == [3]
         }
+        assert std.sys.Fs.list(folders.downloads)?.len() == 1 && !std.sys.Fs.list(folders.waiting)?.any({ e => e.name.ends_with(".part") })
     }
 }
 
 test "loads without a server end in a reason" {
-    provide { std.sys.Host, std.sys.Threads.Live, Loader.Net(here()) } {
+    provide { std.sys.Host, std.sys.Threads.Live, Loader.Net(here(), FileFolders {}) } {
         Loader.start(1, page_from("https://nobody.invalid/", false))
         assert answer(1) is .Some(.Failed { why: .NoSuchHost | .LookupFailed | .Offline })
         Loader.start(2, page_from("http://site.test:25/", false))

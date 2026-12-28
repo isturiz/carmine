@@ -7,7 +7,7 @@ priv const NOW: u64 = 1_798_400_460
 
 @derive(Copy)
 priv enum Setup {
-    Page, NewTab, MainMenu, SiteCard, PlainSiteCard, TabMenu, LinkMenu, Suggestions, Bookmarks, History, Find, Prompt, Certificate, NoSuchHost, Ended, Settings, Private, Loading, TabList
+    Page, NewTab, MainMenu, SiteCard, PlainSiteCard, TabMenu, LinkMenu, Suggestions, Bookmarks, History, Find, Prompt, Certificate, NoSuchHost, Ended, Settings, Private, Loading, TabList, Files
 }
 
 /// What one picture shows.
@@ -42,6 +42,7 @@ priv fn shots() -> Vec<Shot> {
         out.push(Shot { name: "$style-prompt", style: style.clone(), setup: .Prompt })
         out.push(Shot { name: "$style-no-such-host", style: style.clone(), dark: true, setup: .NoSuchHost })
         out.push(Shot { name: "$style-ended", style: style.clone(), setup: .Ended })
+        out.push(Shot { name: "$style-files", style: style.clone(), dark: style == "side", setup: .Files })
         out.push(Shot { name: "$style-loading", style: style.clone(), setup: .Loading })
         out.push(Shot { name: "$style-english-menu", style: style.clone(), lang: .En, setup: .MainMenu })
     }
@@ -137,6 +138,13 @@ priv fn stage(shot: Shot) -> Stage {
         .Settings => s.run(id, .OpenSettings, mut out)
         .Loading => s.run(id, .Open { url: "https://docs.quillstone.example/en/guides/splices" }, mut out)
         .TabList => s.run(id, .OpenMenu { menu: .Tabs }, mut out)
+        .Files => for (name, total, got, step) in [
+            ("knots-and-hitches.epub", 2_400_000u64, 2_400_000u64, shell.FileStep.Kept { path: "/knots-and-hitches.epub" })
+            ("harbour-tide-tables-for-the-whole-winter.zip", 48_200_000, 31_700_000, .Coming)
+            ("winter-mosaic.pdf", 1_310_000, 200_000, .Asked)
+        ] {
+            s.files.push(shell.File { id: s.files.len(), window: id, name: name.clone(), site: "tessera.example", received: got, total: .Some(total), step: step.clone() })
+        }
     }
     Stage { s, shown, dark: shot.dark, lang: shot.lang }
 }

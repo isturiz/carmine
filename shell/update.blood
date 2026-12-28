@@ -120,6 +120,9 @@ pub fn State.run(mut s: State, window: WindowId, move command: Command, mut out:
         .TogglePanel { panel } => { s.windows[w].panel = if s.windows[w].panel == panel { .None } else { panel } }
         .ToggleBookmarksBar => { s.settings.bookmarks_bar = !s.settings.bookmarks_bar; out.push(.Save { what: .Settings }) }
         .OpenSettings => s.open_settings(w, mut out)
+        .KeepFile { id } => s.keep_file(id, mut out)
+        .DropFile { id } => s.drop_file(id, mut out)
+        .ShowFile { id } => if s.files.find_index({ f => f.id == id }) is .Some(at) && s.files[at].step is .Kept { path } { out.push(.ShowFile { path: path.clone() }) }
         .Answer { yes } => {
             let asked = std.mem.take(mut s.windows[w].tabs[t].prompt)
             if yes && asked is .Some(.OpenElsewhere { url, .. }) { out.push(.OpenElsewhere { url: url.clone() }) }
@@ -202,7 +205,7 @@ priv fn State.move_tab(mut s: State, w: u64, tab: TabId, to: u64) {
 }
 
 /// Closes a tab. The next one from the same page comes to the front, or that page, or whatever is beside it. A window without tabs closes.
-priv fn State.close_tab(mut s: State, tab: TabId, mut out: Vec<Effect>) {
+fn State.close_tab(mut s: State, tab: TabId, mut out: Vec<Effect>) {
     let .Some((w, t)) = s.place(tab) else { return }
     if s.windows[w].tabs.len() == 1 { s.close_window(w, mut out); return }
     if s.windows[w].active == tab {
@@ -247,7 +250,9 @@ priv fn State.close_where(mut s: State, w: u64, mut out: Vec<Effect>, which: |u6
 priv fn State.close_window(mut s: State, w: u64, mut out: Vec<Effect>) {
     if !s.windows[w].private { out.push(.Save { what: .Session }) }
     while !s.windows[w].tabs.is_empty() { s.drop_tab(w, s.windows[w].tabs.len() - 1, mut out) }
+    let id = s.windows[w].id
     let _ = s.windows.try_remove(w)
+    s.leave_files(id, mut out)
 }
 
 priv fn State.reopen(mut s: State, w: u64, mut out: Vec<Effect>) {

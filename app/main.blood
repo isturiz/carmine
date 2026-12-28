@@ -8,7 +8,7 @@ pub fn main() -> u8 {
         let .Some(asked) = Asked.read(std.os.args()) else { std.sys.Stdio.eprintln("usage: carmine [--profile FOLDER] [ADDRESS...]"); return 2 }
         let place = Folders.of(asked, std.os.env("HOME") ?? "")
         provide { ui.WindowHost, mac.AppKit, mac.Windows.Live, Desk.Mac, Store.InFolder(place.profile) } {
-            provide { Pages.Live, Loader.Net(network(place.cache.clone())) } {
+            provide { Pages.Live, Loader.Net(network(place.cache.clone()), place.files()) } {
                 let code = run(asked.addresses)
                 // Everything is saved by now. Taking the services down in order would wait for name lookups that the system may
                 // not finish for half a minute. Page processes end by themselves when this one is gone.
@@ -39,15 +39,18 @@ fn Asked.read(args: Vec<str>) -> Option<Asked> {
 
 /// Where things are kept.
 @derive(Eq, Show)
-struct Folders { profile: str, cache: str }
+struct Folders { profile: str, cache: str, downloads: str }
 
 /// The usual places on a Mac, or everything in the folder that was asked for.
 fn Folders.of(asked: Asked, home: str) -> Folders {
-    if !asked.profile.is_empty() { return Folders { profile: asked.profile.clone(), cache: "${asked.profile}/cache" } }
+    if !asked.profile.is_empty() { return Folders { profile: asked.profile.clone(), cache: "${asked.profile}/cache", downloads: "${asked.profile}/Downloads" } }
     // Without a home there is no place, and the profile then says that nothing is kept.
-    if home.is_empty() { return Folders { profile: "", cache: "" } }
-    Folders { profile: "$home/Library/Application Support/Carmine", cache: "$home/Library/Caches/Carmine" }
+    if home.is_empty() { return Folders { profile: "", cache: "", downloads: "" } }
+    Folders { profile: "$home/Library/Application Support/Carmine", cache: "$home/Library/Caches/Carmine/net", downloads: "$home/Downloads" }
 }
+
+/// Files wait beside what is kept of the network, and only complete ones get to the person's folder.
+fn Folders.files(f: Folders) -> FileFolders { if f.cache.is_empty() { FileFolders {} } else { FileFolders { waiting: "${f.cache}-files", downloads: f.downloads.clone() } } }
 
 /// How the network is asked for things, and what it starts with.
 fn network(move cache: str) -> net.Config needs { Desk, Store } {

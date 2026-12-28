@@ -18,7 +18,7 @@ priv struct SiteIcon { pixels: Vec<u8>, turn: u64 }
 
 /// Why something is being loaded.
 @derive(Copy, Eq, Show)
-priv enum Reason { Page { tab: shell.TabId, load: u64 }, Part { page: PageId, id: u64 } }
+priv enum Reason { Page { tab: shell.TabId, load: u64 }, Part { page: PageId, id: u64 }, File { file: u64 } }
 
 @derive(Copy) priv struct Job { id: u64, reason: Reason }
 
@@ -249,8 +249,8 @@ pub fn Browser.work(mut b: Browser) -> Vec<Need> needs { Pages, Loader, Store, D
 /// How long the window may sleep before it asks again, in milliseconds.
 pub fn Browser.patience(b: Browser) -> u64 {
     if b.changed { return 0 }
-    if b.ticks < b.lively_until || !b.jobs.is_empty() || b.held.any({ h => h.coming is .Some(_) }) { return 4 }
-    if b.held.is_empty() { 1000 } else { 50 }
+    if b.ticks < b.lively_until || b.jobs.any({ j => !(j.reason is .File { .. }) }) || b.held.any({ h => h.coming is .Some(_) }) { return 4 }
+    if b.held.is_empty() && b.jobs.is_empty() { 1000 } else { 50 }
 }
 
 /// Has every window drawn again at the next turn.
@@ -331,20 +331,42 @@ priv fn Browser.number(mut b: Browser) -> u64 { b.next += 1; b.next }
 /// An answer of the loader.
 priv fn Browser.take(mut b: Browser, id: u64, move what: Loaded) needs { Pages, Desk } {
     let .Some(at) = b.jobs.find_index({ j => j.id == id }) else { return }
-    let .Some(job) = b.jobs.try_remove(at) else { return }
     b.changed = true
+    if what is .File { .. } | .FileProgress { .. } { b.file_goes_on(at, what); return }
+    let .Some(job) = b.jobs.try_remove(at) else { return }
     match job.reason {
         .Page { tab, load } => match move what {
             .Failed { why } => { let _ = b.state.arrived(tab, load, .Failed { why }, mut b.effects) }
+            .File { .. } | .FileProgress { .. } | .FileKept { .. } | .FileNotWritten => ()
             .Arrived { reply, connection } => {
                 if !can_show(reply.headers) { let _ = b.state.arrived(tab, load, .Failed { why: .Unsupported }, mut b.effects); return }
                 if b.state.arrived(tab, load, .Page { url: reply.url.clone(), connection }, mut b.effects) { b.open_page(tab, move reply) }
             }
         }
         .Part { page, id: part } => {
-            let reply: Option<ipc.Reply> = match move what { .Arrived { reply, .. } => .Some(reply), .Failed { .. } => .None }
+            let reply: Option<ipc.Reply> = match move what { .Arrived { reply, .. } => .Some(reply),  _ => .None }
             Pages.send(page, .Fetched { id: part, reply })
         }
+        .File { file } => match move what {
+            .FileKept { path } => b.state.file_news(file, .Kept { path })
+            .FileNotWritten => b.state.file_news(file, .NotWritten)
+            _ => b.state.file_news(file, .Broken)
+        }
+    }
+}
+
+/// A load is a file, or there is more of one.
+priv fn Browser.file_goes_on(mut b: Browser, at: u64, what: Loaded) {
+    match b.jobs[at].reason {
+        .Page { tab, load } => if what is .File { url, name, total } {
+            b.jobs[at].reason = .File { file: load }
+            // Nobody waits for it any more when the tab has gone elsewhere.
+            let before = b.state.files.len()
+            let _ = b.state.arrived(tab, load, .File { url: url.clone(), name: name.clone(), total }, mut b.effects)
+            if b.state.files.len() <= before && !b.effects.any({ e => e == .DropFile { id: load } }) { b.effects.push(.DropFile { id: load }) }
+        }
+        .File { file } => if what is .FileProgress { received, total } { b.state.file_news(file, .Progress { received, total }) }
+        .Part { .. } => ()
     }
 }
 
@@ -454,6 +476,9 @@ priv fn Browser.carry_out(mut b: Browser, mut out: Vec<Need>) needs { Pages, Loa
             .Copy { text } => out.push(.Copy { text: text.clone() })
             .Paste { tab } => out.push(.Paste { tab })
             .OpenElsewhere { url } => Desk.open(url)
+            .KeepFile { id, name } => for j in b.jobs { if j.reason is .File { file } && file == id { Loader.keep(j.id, name) } }
+            .DropFile { id } => b.end_jobs() { r => r == .File { file: id } }
+            .ShowFile { path } => Desk.reveal(path)
             .Save { what } => match what {
                 .Settings => Store.save_settings(b.state.settings)
                 .Bookmarks => Store.save_bookmarks(b.state.bookmarks)

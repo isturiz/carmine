@@ -50,6 +50,8 @@ pub fn info_plist() -> str {
     let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n"
     for (key, value) in rows { out.push("\t<key>$key</key>\n\t<string>$value</string>\n") }
     out.push("\t<key>CFBundleLocalizations</key>\n\t<array>\n\t\t<string>es</string>\n\t\t<string>en</string>\n\t</array>\n")
+    // Files that the app writes are marked as coming from the network, so that macOS checks programs among them.
+    out.push("\t<key>LSFileQuarantineEnabled</key>\n\t<true/>\n")
     out.push("\t<key>NSHighResolutionCapable</key>\n\t<true/>\n</dict>\n</plist>\n")
     out
 }
