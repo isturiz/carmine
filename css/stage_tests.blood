@@ -1,0 +1,222 @@
+/// Transitions and animations with a clock that the tests turn.
+namespace css
+
+struct Player { pub doc: dom.Document, pub sheets: Vec<Sheet>, pub styler: Styler, pub now: f64 }
+
+fn playing(body: str, sheet: str) -> Player {
+    let doc = page_of("<html><body>$body</body></html>")
+    let sheets: Vec<Sheet> = [parse_sheet(sheet, .Page, mut doc.names)]
+    let styler = Styler.new(doc, sheets, Media { width: 1000.0, height: 800.0 })
+    styler.clock(1000.0)
+    styler.style(doc, sheets, Interaction {})
+    Player { doc, sheets, styler, now: 1000.0 }
+}
+
+/// Lets some milliseconds pass.
+pub fn Player.wait(mut p: Player, ms: f64) -> u64 { p.now += ms; p.styler.tick(p.doc, p.sheets, p.now).len() }
+
+/// Gives an element a class and styles what that changes, or everything.
+pub fn Player.class(mut p: Player, id: str, name: str, whole: bool = false) {
+    let n = by_id(p.doc, id)
+    p.doc.set_attr(n, "class", name)
+    if whole { p.styler.style(p.doc, p.sheets, Interaction {}) } else { let _ = p.styler.restyle(p.doc, p.sheets, Interaction {}, [n]) }
+}
+
+pub fn Player.of(mut p: Player, id: str, name: str, pseudo: str = "") -> str from {} { let n = by_id(p.doc, id); p.styler.value(p.doc, p.sheets, n, pseudo, name, .None) }
+pub fn Player.style(p: Player, id: str) -> view Computed { p.styler.styles().get(by_id(p.doc, id)) }
+/// How long until something looks different, or -1.
+pub fn Player.wakes(p: Player) -> f64 { if p.styler.wakes() is .Some(t) { t - p.now } else { -1.0 } }
+pub fn Player.events(mut p: Player) -> str from {} { std.text.join(["${e.kind.name()} ${p.doc.attr(e.node, "id") ?? "?"}${e.pseudo} ${e.name} ${number(e.elapsed)}" for e in p.styler.take_events()], "; ") }
+
+fn number(v: f32) -> str { let out = ""; put_number(mut out, v); out }
+
+test "a transition goes from the old value to the new one" {
+    for whole in [false, true] {
+        let p = playing("<div id=a></div>", "#a { opacity: 1; transition: opacity 100ms linear, width 1s } .b { opacity: 0 !important }")
+        assert p.wakes() == -1.0 && p.events() == ""
+        p.class("a", "b", whole)
+        assert p.style("a").opacity == 1.0 && p.wakes() == 0.0 && p.events() == "transitionrun a opacity 0; transitionstart a opacity 0"
+        assert p.wait(25.0) == 1 && p.style("a").opacity == 0.75 && p.of("a", "opacity") == "0.75" && p.events() == ""
+        // Styling again in the middle changes nothing about it.
+        p.class("a", "b c", whole)
+        assert p.wait(25.0) == 1 && p.style("a").opacity == 0.5
+        assert p.wait(50.0) == 1 && p.style("a").opacity == 0.0 && p.wakes() == -1.0 && p.events() == "transitionend a opacity 0.1"
+        assert p.wait(50.0) == 0 && p.of("a", "opacity") == "0"
+    }
+}
+
+test "a transition waits, and turns back in the time that it took" {
+    let p = playing("<div id=a></div>", "#a { left: 0px; transition: left 100ms linear 50ms } .b { left: 100px !important }")
+    p.class("a", "b")
+    assert p.wakes() == 50.0 && p.wait(20.0) == 0 && p.of("a", "left") == "0px" && p.wakes() == 30.0
+    let _ = p.wait(60.0)
+    assert p.of("a", "left") == "30px"
+    p.class("a", "")
+    assert p.events() == "transitionrun a left 0; transitionstart a left 0; transitioncancel a left 0.03; transitionrun a left 0"
+    // It has 30 of 100 to go back, after the same wait.
+    let _ = p.wait(65.0)
+    assert p.of("a", "left") == "15px" && p.wait(15.0) == 1 && p.of("a", "left") == "0px" && p.wakes() == -1.0
+}
+
+test "what is handed down goes along" {
+    let p = playing("<div id=a><p id=b><i id=c>x</i></p><u id=d></u></div>", "div { color: rgb(0, 0, 0); border: 1px solid; transition: color 100ms linear; font-size: 10px } .x { color: rgb(200, 100, 0) !important } #b::before { content: 'a' } #d { color: blue }")
+    p.class("a", "x")
+    assert p.styler.styles().before.lookup(by_id(p.doc, "b").ix).is_some()
+    let _ = p.wait(50.0)
+    let half = rgb(0x643200)
+    let s = p.styler.styles()
+    let b = by_id(p.doc, "b")
+    assert p.style("a").text.color == half && p.style("a").border[0].color == half && p.style("c").text.color == half && s.get(p.doc.node(by_id(p.doc, "c")).first).text.color == half
+    assert p.style("d").text.color == rgb(0xff)
+    assert s.before.lookup(b.ix).is_some()
+    assert s.before.lookup(b.ix) is .Some(v) && s.list[v.to_u64()].text.color == half && s.list[v.to_u64()].content == .Some("a") && p.style("d").text.color == rgb(0xff)
+    assert p.of("c", "color") == "rgb(100, 50, 0)" && p.of("a", "border-top-color") == "rgb(100, 50, 0)" && p.of("b", "color", "::before") == "rgb(100, 50, 0)"
+    let _ = p.wait(50.0)
+    let end = rgb(0xc86400)
+    let t = p.styler.styles()
+    assert p.style("c").text.color == end && t.before.lookup(b.ix) is .Some(w) && t.list[w.to_u64()].text.color == end && p.wakes() == -1.0
+}
+
+test "an animation goes through its steps" {
+    let p = playing("<div id=a></div>", "@keyframes k { from { left: 0px } 50% { left: 100px; animation-timing-function: step-end } to { left: 40px; opacity: 0 } } #a { position: relative; opacity: 1; left: 7px; animation: k 100ms linear 50ms 2 alternate }")
+    assert p.of("a", "left") == "7px" && p.wakes() == 50.0 && p.events() == ""
+    let _ = p.wait(75.0)
+    assert p.of("a", "left") == "50px" && p.of("a", "opacity") == "0.75" && p.events() == "animationstart a k 0"
+    let _ = p.wait(50.0)
+    assert p.of("a", "left") == "100px" && p.of("a", "opacity") == "0.25"
+    let _ = p.wait(50.0)
+    // The second round goes backwards.
+    assert p.of("a", "left") == "100px" && p.events() == "animationiteration a k 0.1" && p.wait(50.0) == 1 && p.of("a", "left") == "50px"
+    let _ = p.wait(25.0)
+    assert p.of("a", "left") == "7px" && p.wakes() == -1.0 && p.events() == "animationend a k 0.2"
+}
+
+test "fills, pauses and names" {
+    let p = playing("<div id=a></div><p id=b></p><p id=c></p>", "@keyframes k { from { width: 10px } to { width: 20px } } @keyframes w { to { width: 90px } } #a { width: 1px; animation: k 100ms linear 50ms both } #b { animation: k 1s linear infinite paused -500ms } .r { animation-play-state: running !important } #c { width: 50px; animation: k 1s, w 1s linear; height: 3px !important }")
+    assert p.of("a", "width") == "10px" && p.of("b", "width") == "15px" && p.wakes() == 0.0
+    let _ = p.wait(500.0)
+    assert p.of("a", "width") == "20px" && p.of("b", "width") == "15px" && p.of("c", "width") == "54.012px"
+    p.class("b", "r")
+    let _ = p.wait(100.0)
+    assert p.of("b", "width") == "16px"
+    p.class("b", "")
+    let _ = p.wait(100.0)
+    assert p.of("b", "width") == "16px" && p.of("a", "width") == "20px"
+    let n = by_id(p.doc, "b")
+    p.doc.detach(n)
+    let _ = p.styler.take_events()
+    let _ = p.styler.restyle(p.doc, p.sheets, Interaction {}, [by_id(p.doc, "a"), p.doc.node(by_id(p.doc, "a")).parent])
+    assert p.styler.take_events().any({ e => e.kind == .AnimationCancel && e.node == n })
+}
+
+test "important declarations stay, and boxes have animations too" {
+    let p = playing("<p id=a></p>", "@keyframes k { from { opacity: 0; content: 'x' } to { opacity: 1; content: 'y' } } @keyframes m { from { width: 0px; height: 0px } to { width: 100px; height: 100px } } #a { width: 5px !important; animation: m 100ms linear } #a::before { content: 'z'; animation: k 100ms linear infinite }")
+    let _ = p.wait(25.0)
+    assert p.of("a", "width") == "5px" && p.of("a", "height") == "25px" && p.of("a", "opacity", "::before") == "0.25"
+    let s = p.styler.styles()
+    assert s.before.lookup(by_id(p.doc, "a").ix) is .Some(v) && s.list[v.to_u64()].opacity == 0.25 && s.list[v.to_u64()].content == .Some("x")
+    let _ = p.wait(50.0)
+    let t = p.styler.styles()
+    assert t.before.lookup(by_id(p.doc, "a").ix) is .Some(w) && t.list[w.to_u64()].opacity == 0.75 && t.list[w.to_u64()].content == .Some("y") && p.events() == "animationstart a m 0; animationstart a::before k 0"
+}
+
+test "steps let the page sleep" {
+    let p = playing("<p id=a></p>", "@keyframes k { from { opacity: 0 } to { opacity: 1 } } #a { animation: k 1s steps(4) infinite }")
+    assert p.wakes() == 250.0 && p.wait(100.0) == 0 && p.wakes() == 150.0 && p.wait(150.0) == 1 && p.of("a", "opacity") == "0.25" && p.wakes() == 250.0
+}
+
+test "values between two others" {
+    let of = [
+        ("transform", "none", "rotate(360deg)", "matrix(-1, 0, 0, -1, 0, 0)"), ("transform", "translateX(10px) rotate(0deg)", "translateX(30px) rotate(180deg)", "matrix(0, 1, -1, 0, 20, 0)"), ("transform", "scale(2)", "none", "matrix(1.5, 0, 0, 1.5, 0, 0)")
+        ("transform", "rotate(90deg)", "scale(3)", "matrix(1.41421, 1.41421, -1.41421, 1.41421, 0, 0)"), ("scale", "1", "3 5", "2 3"), ("translate", "none", "10px 20px", "5px 10px"), ("rotate", "0deg", "50deg", "25deg")
+        ("background-color", "transparent", "rgb(200, 0, 0)", "rgba(200, 0, 0, 0.5)"), ("width", "10px", "50%", "calc(25% + 5px)"), ("margin-top", "-10px", "20px", "5px"), ("line-height", "10px", "20px", "15px"), ("font-weight", "400", "700", "550"), ("z-index", "1", "4", "3")
+        ("box-shadow", "none", "rgb(0, 0, 0) 2px 4px 6px 8px", "rgba(0, 0, 0, 0.5) 1px 2px 3px 4px"), ("visibility", "hidden", "visible", "visible"), ("transform-origin", "0% 0%", "100% 50%", "50% 25%"), ("border-top-left-radius", "10px", "20px 40px", "15px 25px")
+        ("letter-spacing", "0px", "3px", "1.5px"), ("background-position-x", "0%", "100%", "50%"), ("flex-grow", "0", "3", "1.5"), ("outline-offset", "0px", "3px", "1.5px")
+        // Nothing lies between these, and the second counts from the middle on.
+        ("width", "auto", "10px", "10px"), ("display", "block", "flex", "flex"), ("background-image", "none", "url(\"a\")", "url(\"a\")"), ("z-index", "auto", "2", "2")
+    ]
+    for (name, from, to, half) in of {
+        let more = if name == "z-index" { "position: relative;" } else { "" }
+        let p = playing("<p id=a></p>", "@keyframes k { from { $name: $from } to { $name: $to } } #a { $more background-image: url(b); animation: k 100ms linear }")
+        let _ = p.wait(50.0)
+        let got = p.of("a", name)
+        if got != half { dbg(name.clone()); dbg(from.clone()); dbg(to.clone()) }
+        assert got == half
+    }
+}
+
+test "without a clock things look as they do at the end" {
+    let s = "@keyframes k { from { opacity: 0 } to { opacity: .5 } } p { opacity: 1 }"
+    for (rule, want) in [("animation: k 1s", 1.0f32), ("animation: k 1s forwards", 0.5), ("animation: k 1s both 2 alternate", 0.0), ("animation: k 1s infinite both", 1.0), ("animation: k 1s paused both", 0.0)] {
+        let r = styled("<p id=x></p>", "$s p { $rule }")
+        assert r.at("x").opacity == want
+    }
+}
+
+/// What nodes and boxes show, without places in lists.
+fn shown(p: Player) -> Vec<str> { looks(p.doc, p.styler.styles()) }
+
+/// Classes come and go at random while a clock runs. At each moment, moving on by a tick shows what styling everything at that time shows; and
+/// when all is over, the page looks as if nothing had ever moved.
+test "any way to a moment shows the same" (seed: u64) {
+    let dice = Dice { state: seed.wrapping_mul(977) }
+    let rules = [
+        "div { transition: all 90ms linear }", "p { transition: color 50ms, left 120ms ease-in 30ms }", ".a { color: rgb(200, 0, 0); left: 40px }", ".b { opacity: .5; font-size: 24px; transform: rotate(90deg) }", ".c { color: rgb(0, 90, 0); padding: 1em; transform: scale(2) }"
+        ".b p { width: 3em; color: inherit }", "p::before { content: 'x'; transition: opacity 70ms steps(3) }", ".a::before { opacity: .2 }", ".c > * { letter-spacing: .1em }", "@keyframes k { 30% { margin-left: 30px; color: blue } to { opacity: 0; width: 5em } }", ".d { animation: k 80ms 2 alternate }"
+        ".c .d { animation-play-state: paused }", "i { display: inline-block; transition: opacity 40ms -10ms }", ".e { display: none }", "@keyframes f { from { font-size: 10px } }", ".b.d { animation: k 60ms both, f 100ms reverse }", "div:hover { left: 3px }"
+    ]
+    let sheet = ""
+    for r in rules { if dice.pick(5) != 0 { sheet.push(r); sheet.push(" ") } }
+    let body = "<div id=n0 class=a><p id=n1><i id=n2>x</i></p><div id=n3><p id=n4 class=d>y<i id=n5></i></p></div></div><p id=n6 class='b d'><i id=n7 class=c></i></p>"
+    let one = playing(body, sheet)
+    let two = playing(body, sheet)
+    let classes = ["", "a", "b", "c", "d", "e", "a b", "b d", "c d", "a c"]
+    for _ in 0..24 {
+        if dice.pick(3) == 0 {
+            let id = "n${dice.pick(8)}"
+            let name = classes[dice.pick(classes.len())]
+            one.class(id, name)
+            two.class(id, name, true)
+        } else {
+            let ms = (dice.pick(40) + 1).to_f64()
+            let _ = one.wait(ms)
+            two.now += ms
+            two.styler.clock(two.now)
+            two.styler.style(two.doc, two.sheets, Interaction {})
+        }
+        let (x, y) = (shown(one), shown(two))
+        for n in 0..x.len() { if x[n] != y[n] { dbg(sheet.clone()) }; assert x[n] == y[n] }
+        assert one.events() == two.events() && one.styler.wakes() == two.styler.wakes()
+    }
+    // Endless pauses stay; everything else ends within a second.
+    let _ = one.wait(1000.0)
+    let _ = one.wait(1000.0)
+    let still = Styler.new(one.doc, one.sheets, Media { width: 1000.0, height: 800.0 })
+    still.clock(0.0)
+    if !sheet.contains("paused") && !sheet.contains("both") && !sheet.contains(".d {") { still.style(one.doc, one.sheets, Interaction {}); assert looks(one.doc, still.styles()) == shown(one) }
+}
+
+/// Whatever two values are, what lies between them, or beyond with a curve that overshoots, is something that layout and paint can take.
+test "between any two values" (seed: u64) {
+    let dice = Dice { state: seed.wrapping_mul(613) }
+    for _ in 0..30 {
+        let body = ""
+        let sheet = "@keyframes k { "
+        for at in ["0%", "40%", "100%"] {
+            sheet.push("$at { ")
+            for _ in 0..12 { let p = SMOOTH[dice.pick(SMOOTH.len())]; sheet.push("${prop_text(p)}: ${PIECES[dice.pick(PIECES.len())]} ${if dice.pick(3) == 0 { PIECES[dice.pick(PIECES.len())] } else { "" }};") }
+            sheet.push("} ")
+        }
+        let p = playing("<div><p id=a>$body</p></div>", "$sheet } #a { position: relative; border: 1px solid; background-image: url(a), url(b); animation: k 100ms cubic-bezier(.1, -2, .9, 3) }")
+        for _ in 0..10 {
+            let _ = p.wait(11.0)
+            let c = p.style("a")
+            for v in [c.opacity, c.text.font_size, c.grow, c.shrink, c.border[0].width, c.text.letter_spacing, c.outline.width, c.padding[0].px, c.row_gap.px, c.origin_x.px] { assert std.f32.is_finite(v) }
+            assert c.opacity >= 0.0 && c.opacity <= 1.0 && c.text.font_size >= 0.0 && c.border[1].width >= 0.0 && c.padding[1].resolve(0.0) >= 0.0 && c.text.font_weight >= 1
+            if c.transform is .Some(t) { assert std.f32.is_finite(t.a) && std.f32.is_finite(t.d) && std.f32.is_finite(t.e.px) }
+            if c.width is .Set { to } { assert to.resolve(0.0) >= 0.0 && std.f32.is_finite(to.resolve(100.0)) }
+            for n in SMOOTH { let _ = p.of("a", prop_text(n)) }
+        }
+        assert p.wakes() == -1.0
+    }
+}

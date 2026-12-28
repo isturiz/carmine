@@ -57,7 +57,13 @@ pub fn Run.path_to(mut r: Run, e: Env, node: dom.NodeId, kind: Pseudo) -> Vec<Fr
         out.push(Frame { node: at, style })
         above = style
     }
-    if kind != .None { r.gather_hits(e, node.ix); r.box_hits(kind); out.push(Frame { node: node.ix, style: r.styled(e, node.ix, above, kind) }) }
+    if kind != .None {
+        r.gather_hits(e, node.ix)
+        r.box_hits(kind)
+        let style = r.styled(e, node.ix, above, kind)
+        if r.stage.actor(node.ix, kind) is .Some(a) { style = a.shown }
+        out.push(Frame { node: node.ix, style })
+    }
     out.reverse()
     out
 }
@@ -84,8 +90,9 @@ pub fn Run.look(mut r: Run, e: Env, path: Vec<Frame>, kind: Pseudo, move of: Vec
         r.gather_hits(e, f.node)
         if what != .None { r.box_hits(what) }
         r.cascade(e, parent)
-        r.finish_animations(e, parent)
         r.settle(e, r.extra[f.style.to_u64()].scope)
+        // Properties that come whole from a keyframe, with its declarations.
+        let late: Vec<(u64, Vec<Stretch>)> = []
         for k in 0..of.len() {
             if out[k].is_some() { continue }
             if n == 0 {
@@ -94,6 +101,13 @@ pub fn Run.look(mut r: Run, e: Env, path: Vec<Frame>, kind: Pseudo, move of: Vec
                 if out[k].is_some() { continue }
             }
             let size = if n == 0 && what == .None && used is .Some(u) { border_box(r.out.list[f.style.to_u64()], u) } else { (0f32, 0f32) }
+            // What moves shows where it is.
+            out[k] = r.on_its_way(f, what, of[k], size)
+            if out[k].is_some() { continue }
+            if r.stage.actor(f.node, what) is .Some(a) {
+                for s in a.sudden { if s.0 == of[k] { for p in a.playing { for x in p.steps { if x.style == s.1 { late.push((k, x.from.clone())) } } } } }
+                if late.any({ x => x.0 == k }) { continue }
+            }
             match r.told(e, f, what, of[k], size) {
                 .Text { of: t } => { out[k] = .Some(t) }
                 // `currentcolor` is inherited as itself, and means the colour of the one who asks (css-color-4, 9.3).
@@ -101,14 +115,31 @@ pub fn Run.look(mut r: Run, e: Env, path: Vec<Frame>, kind: Pseudo, move of: Vec
                 .Colour => {
                     // The colour of the text stands for the property from here on.
                     of[k] = .Color
-                    if r.told(e, f, what, .Color, (0.0, 0.0)) is .Text { of: t } { out[k] = .Some(t) }
+                    out[k] = r.on_its_way(f, what, .Color, size)
+                    if out[k].is_none() && r.told(e, f, what, .Color, size) is .Text { of: t } { out[k] = .Some(t) }
                 }
                 .Parent => ()
             }
         }
+        for x in late {
+            r.cascade(e, parent)
+            r.over = x.1.clone()
+            r.overlay(e, parent)
+            r.over = []
+            r.settle(e, r.extra[f.style.to_u64()].scope)
+            if r.told(e, f, what, of[x.0], (0.0, 0.0)) is .Text { of: t } { out[x.0] = .Some(t) } else { out[x.0] = .Some(own.clone()) }
+        }
     }
     // What nobody declared up to the root is initial.
     [out[k].clone() ?? (if of[k] == .Color { color_text(r.out.list[0].text.color) } else if of[k] is .TextFill | .CaretColor { own.clone() } else { owned(initial_text(of[k])) }) for k in 0..of.len()]
+}
+
+/// The value of a property that something moves at the moment.
+pub fn Run.on_its_way(r: Run, f: Frame, kind: Pseudo, p: Prop, size: (f32, f32)) -> Option<str> {
+    let a = r.stage.actor(f.node, kind)?
+    if !a.values.any({ v => v.0 == p }) { return .None }
+    let t = r.amount(f.style, p).text(p, size.0, size.1)
+    if t.is_empty() { .None } else { .Some(t) }
 }
 
 /// Where the value of a property is: here, in `color`, or with the parent.

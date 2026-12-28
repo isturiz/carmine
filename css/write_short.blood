@@ -18,7 +18,8 @@ priv fn initial_text(p: Prop) -> str {
         .BorderTopColor | .BorderRightColor | .BorderBottomColor | .BorderLeftColor | .BorderBlockStartColor | .BorderInlineEndColor | .BorderBlockEndColor | .BorderInlineStartColor | .ColumnRuleColor | .TextDecorationColor => "currentcolor"
         .OverflowX | .OverflowY | .OverflowInline | .OverflowBlock => "visible", .VerticalAlign => "baseline", .BackgroundColor => "transparent", .BackgroundPositionX | .BackgroundPositionY => "0%", .BackgroundSize | .MaskSize => "auto", .BackgroundRepeat | .MaskRepeat => "repeat"
         .BackgroundAttachment => "scroll", .BackgroundOrigin => "padding-box", .BackgroundClip | .MaskOrigin | .MaskClip => "border-box", .MaskPosition => "0% 0%", .MaskComposite => "add", .MaskMode => "match-source", .Opacity => "1", .TransformOrigin | .ObjectPosition => "50% 50%"
-        .TextDecorationStyle => "solid", .TextOverflow => "clip", .BoxOrient => "inline-axis", .FlexDirection | .GridAutoFlow => "row", .FlexWrap => "nowrap", .FlexGrow | .Order => "0", .FlexShrink => "1", .Content => "normal", .ObjectFit => "fill", .AnimationIterationCount => "1"
+        .TextDecorationStyle => "solid", .TextOverflow => "clip", .BoxOrient => "inline-axis", .FlexDirection | .GridAutoFlow => "row", .FlexWrap => "nowrap", .FlexGrow | .Order => "0", .FlexShrink => "1", .Content => "normal", .ObjectFit => "fill", .AnimationIterationCount => "1", .AnimationDuration | .AnimationDelay | .TransitionDuration | .TransitionDelay => "0s", .AnimationTimingFunction | .TransitionTimingFunction => "ease"
+        .AnimationDirection | .TransitionBehavior => "normal", .AnimationPlayState => "running", .TransitionProperty => "all"
         _ => "auto"
     }
 }
@@ -109,13 +110,21 @@ priv fn short_text(p: Prop, t: Vec<str>, whole: bool = false) -> Option<str> {
         }
         .Columns => .Some(telling(of, t, "auto"))
         .Container => .Some(if t[1] == "normal" { t[0].clone() } else { "${t[0]} / ${t[1]}" })
-        .Animation => {
+        .Animation | .Transition => {
             let parts = [comma_parts(x) for x in t]
             if parts.any({ x => x.len() != parts[0].len() }) { return .None }
-            .Some(std.text.join([telling([.AnimationFillMode, .AnimationIterationCount, .AnimationName], [parts[1][n].clone(), parts[2][n].clone(), parts[0][n].clone()], "none") for n in 0..parts[0].len()], ", "))
+            .Some(std.text.join([timing_text(p, of, [x[n].clone() for x in parts]) for n in 0..parts[0].len()], ", "))
         }
         _ => .None
     }
+}
+
+/// One part of a `transition` or `animation`. The time that it takes has to be there when it waits, and the name goes last in an animation.
+priv fn timing_text(p: Prop, of: Vec<Prop>, t: Vec<str>) -> str {
+    let rest = telling(of.slice(1, of.len()), t.slice(1, t.len()), "")
+    if t[1] == "0s" && t[3] != "0s" { rest = if rest.is_empty() { "0s" } else { "0s $rest" } }
+    let name = if t[0] == initial_text(of[0]) && !rest.is_empty() { "" } else { t[0].clone() }
+    if name.is_empty() { rest } else if rest.is_empty() { name } else if p == .Animation { "$rest $name" } else { "$name $rest" }
 }
 
 /// The first space outside of brackets, or the length.

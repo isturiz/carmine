@@ -111,6 +111,27 @@ test "shadow trees without measure" {
     assert q.of.len() == e.nodes.len()
 }
 
+test "animations without measure" {
+    let d = wide_page(20_000)
+    let steps = ""
+    for n in 0..5000 { steps.push("${n.to_f64() / 50.0}% { left: ${n}px; opacity: .5 } ") }
+    let names = std.text.join(["a$n 1s infinite" for n in 0u64..200], ", ")
+    let s: Vec<Sheet> = [parse_sheet("@keyframes a1 { $steps } @keyframes a7 { from { color: red } } p { animation: $names; transition: all 1s } .c { left: 5px }", .Page, mut d.names)]
+    let t = Styler.new(d, s, Media { width: 1000.0, height: 800.0 })
+    t.clock(0.0)
+    t.style(d, s, Interaction {})
+    for n in 1..4 { let _ = t.tick(d, s, n.to_f64() * 10.0); assert t.wakes().is_some() }
+    assert t.styles().list.len() < 200_000 && t.take_events().len() <= 20_000
+    // Things that move inside of things that move.
+    let e = deep_page(3000)
+    let q: Vec<Sheet> = [parse_sheet("@keyframes k { from { color: red; font-size: 2em } } div { animation: k 1s infinite }", .Page, mut e.names)]
+    let u = Styler.new(e, q, Media { width: 1000.0, height: 800.0 })
+    u.clock(0.0)
+    u.style(e, q, Interaction {})
+    let _ = u.tick(e, q, 20.0)
+    assert u.wakes() == .Some(20.0)
+}
+
 test "numbers without measure" {
     let c = style_with("width: 1e999px; height: calc(1px / 0); margin-left: calc(-1e38px * 1e38); z-index: 99999999999999; font-size: 1e30px; line-height: 1e30; opacity: 1e30; flex-grow: 1e39; position: relative; padding: calc(0px * infinity)")
     assert c.width is .Set { to } && std.f32.is_finite(to.px) && c.height is .Set { to: h } && std.f32.is_finite(h.px) && c.margin[3] is .Some(m) && std.f32.is_finite(m.px)

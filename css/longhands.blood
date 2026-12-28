@@ -151,8 +151,7 @@ pub fn Store.longhand(mut s: Store, p: Prop, mut i: In) -> Option<Val> {
         .CounterReset | .CounterIncrement | .CounterSet => s.counters(p, mut i)
         .AnimationName => s.animation_names(mut i), .WillChange | .ContainerName => { let none = if p == .WillChange { Word.Auto } else { Word.None }; if i.eat(none) { return .Some(.Word { w: none }) }; let of = names(mut i)?; .Some(s.put(.Names { of })) }
         .Contain => { let of = words(mut i) { w => w is .None | .Strict | .Content | .Size | .InlineSize | .Layout | .Paint | .Style }?; .Some(s.put(.Words { of })) }
-        .AnimationFillMode => words(mut i) { w => w is .None | .Forwards | .Backwards | .Both }.map { move of => s.put(.Words { of }) }
-        .AnimationIterationCount => { let of: Vec<bool> = []; while true { if i.eat(.Infinite) { of.push(false) } else { let _ = s.plain_number(mut i)?; of.push(true) }; if !i.eat_kind(.Comma) { break } }; .Some(s.put(.Flags { of })) }
+        .AnimationFillMode | .AnimationIterationCount | .AnimationDuration | .AnimationTimingFunction | .AnimationDelay | .AnimationDirection | .AnimationPlayState | .TransitionProperty | .TransitionDuration | .TransitionTimingFunction | .TransitionDelay | .TransitionBehavior => s.timing(p, mut i)
         _ => .None
     }
 }

@@ -53,7 +53,9 @@ pub fn Writer.put_rich(w: Writer, mut out: str, p: Prop, r: Rich) {
         }
         .Repeats { of } => { for n in 0..of.len() { between(mut out, n, ", "); out.push(match of[n] { (true, true) => "repeat", (true, false) => "repeat-x", (false, true) => "repeat-y", _ => "no-repeat" }) } }
         .Areas { of } => { for n in 0..of.len() { between(mut out, n, ", "); out.push(area_text(of[n])) } }
-        .Flags { of } => { for n in 0..of.len() { between(mut out, n, ", "); out.push(if p == .BackgroundAttachment { if of[n] { "fixed" } else { "scroll" } } else if of[n] { "1" } else { "infinite" }) } }
+        .Flags { of } => { for n in 0..of.len() { between(mut out, n, ", "); out.push(if of[n] { "fixed" } else { "scroll" }) } }
+        .Counts { of } => { for n in 0..of.len() { between(mut out, n, ", "); if std.f32.is_finite(of[n]) { put_number(mut out, of[n]) } else { out.push("infinite") } } }
+        .Easings { of } => { for n in 0..of.len() { between(mut out, n, ", "); out.push(easing_text(of[n])) } }
         .Moves { of } => w.put_moves(mut out, p, of)
         .Tracks { of } => w.put_tracks(mut out, of)
         .GridAreas { rows, columns, of } => put_grid_areas(mut out, rows, columns, of)
@@ -78,7 +80,7 @@ pub fn Writer.put_rich(w: Writer, mut out: str, p: Prop, r: Rich) {
         .Words { of } => {
             if of.is_empty() { out.push("normal") }
             if p == .GridAutoFlow { out.push(if of.contains(.Column) { if of.contains(.Dense) { "column dense" } else { "column" } } else if of.contains(.Dense) { "dense" } else { "row" }); return }
-            for n in 0..of.len() { between(mut out, n, if p is .MaskComposite | .MaskMode | .AnimationFillMode { ", " } else { " " }); out.push(word_text(of[n])) }
+            for n in 0..of.len() { between(mut out, n, if p is .MaskComposite | .MaskMode | .AnimationFillMode | .AnimationDirection | .AnimationPlayState | .TransitionBehavior { ", " } else { " " }); out.push(word_text(of[n])) }
         }
     }
 }
@@ -130,9 +132,7 @@ pub fn Writer.put_image(w: Writer, mut out: str, i: ImageSpec) {
 pub fn Writer.put_moves(w: Writer, mut out: str, p: Prop, of: Vec<Move>) {
     if p == .Transform && w.worth is .Some(x) {
         // The computed list is shown as one matrix (css-transforms-1, 16).
-        let t = Transform {}
-        x.moves(mut t, of)
-        out.push(matrix_text(t, w.width, w.height))
+        out.push(matrix_text(steps_matrix(x.steps(of), w.width), w.width, w.height))
         return
     }
     for n in 0..of.len() {

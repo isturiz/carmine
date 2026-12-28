@@ -29,6 +29,9 @@ struct Extra {
     pub grid: u32 = 0
     pub counts: u32 = 0
     pub content: u32 = 0
+    /// Places in `Run.moves` and `Run.motions`, from 1.
+    pub moved: u32 = 0
+    pub motion: u32 = 0
     /// The style of text inside, once some asked for it.
     pub text: u32 = NOWHERE
     /// Children become blocks: the element is a flex or grid container.
@@ -93,6 +96,13 @@ struct Run {
     pub grids: Vec<GridNames> = []
     pub counts: Vec<Counts> = []
     pub contents: Vec<Got> = []
+    pub moves: Vec<Moved> = []
+    pub motions: Vec<Motion> = []
+    pub stage: Stage = Stage {}
+    /// While the style of a keyframe is made: its declarations, the properties that they set, and its timing function.
+    pub over: Vec<Stretch> = []
+    pub over_props: Vec<Prop> = []
+    pub over_curve: Option<Easing> = .None
     /// The styles of the boxes before (twice the node) and after (one more) each element, without the text that depends on the place.
     pub made: Map<u64, u32> = Map.new<u64, u32>()
     /// Styles of elements that aren't shown, which scripts asked for.
@@ -456,43 +466,6 @@ pub fn Run.settle(mut r: Run, e: Env, scope: u32) {
                 if g.val is .Wide { to: .Revert | .RevertLayer } { g.val = .Wide { to: .Unset } }
             }
             r.got[i] = g
-        }
-    }
-}
-
-/// Animations that end and keep their last step: the page looks as it does afterwards, since nothing moves here yet.
-pub fn Run.finish_animations(mut r: Run, e: Env, parent: u32) {
-    if !has_bit(r.has, .AnimationName) || !has_bit(r.has, .AnimationFillMode) { return }
-    let (a, f) = (r.won[Prop.AnimationName.index()], r.won[Prop.AnimationFillMode.index()])
-    let .Rich { at: names } = store_of(e.units, r.mine, a.unit).decls[a.decl.to_u64()].val else { return }
-    let .Rich { at: fills } = store_of(e.units, r.mine, f.unit).decls[f.decl.to_u64()].val else { return }
-    let ends: Vec<bool> = [true]
-    if has_bit(r.has, .AnimationIterationCount) {
-        let c = r.won[Prop.AnimationIterationCount.index()]
-        if store_of(e.units, r.mine, c.unit).decls[c.decl.to_u64()].val is .Rich { at } && store_of(e.units, r.mine, c.unit).rich[at.to_u64()] is .Flags { of } { ends = of.clone() }
-    }
-    let todo: Vec<(u32, u32, u32)> = []
-    if store_of(e.units, r.mine, a.unit).rich[names.to_u64()] is .Names { of: list } && store_of(e.units, r.mine, f.unit).rich[fills.to_u64()] is .Words { of: modes } {
-        for n in 0..list.len() {
-            if !(modes[n % modes.len()] is .Forwards | .Both) || !ends[n % ends.len()] { continue }
-            // Of two with the same name the last counts.
-            for u in 0..e.units.len() {
-                // Steps of the rule's own tree, or of the document (css-scoping-1, 3.5).
-                if e.units[u].tree > MAIN_TREE && e.units[u].tree != (if a.unit == MINE { r.memo.tree } else { e.units[a.unit.to_u64()].tree }) { continue }
-                let s = e.units[u].sheet
-                for k in s.frames { if k.name == list[n] && e.units[u].on[k.cond.to_u64()] && k.frames.len() > 0 && k.frames[k.frames.len() - 1].at == 1.0 { let q = k.frames[k.frames.len() - 1]; todo.push((u.to_u32(), q.from, q.to)) } }
-            }
-        }
-    }
-    for t in todo {
-        for at in t.1..t.2 {
-            let d = e.units[t.0.to_u64()].sheet.store.decls[at.to_u64()]
-            if d.prop.is_shorthand() || d.prop == .Custom || d.val is .Wide { to: .Revert | .RevertLayer } { continue }
-            let p = if d.prop.is_logical() { r.physical(e, d.prop, parent) } else { d.prop }
-            if has_bit(r.fixed, p) { continue }
-            let i = p.index()
-            r.has[i / 64] |= 1u64 << (i % 64)
-            r.won[i] = Won { unit: t.0, decl: at }
         }
     }
 }
