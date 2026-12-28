@@ -80,9 +80,22 @@ priv fn kernel(sigma: f64) -> Vec<f32> {
     [(v / sum).to_f32() for v in raw]
 }
 
-/// A Gaussian blur, first along the rows and then along the columns.
+/// A shape, blurred.
 priv fn blurred(shape: Round, w: u64, h: u64, sx: f64, sy: f64) -> Vec<u8> {
     let row = Row.new(0, w.to_i32())
+    let cover = Vec.zeroed_u8(w * h)
+    for y in 0..h {
+        row.round(shape, y.to_i32())
+        for s in row.segs { for x in s.x0..s.x1 { cover[y * w + x.to_u64()] = if s.cover == MASKED { row.mask[x.to_u64()] } else { s.cover.to_u8() } } }
+    }
+    blurred_by(cover, w, h, sx, sy)
+}
+
+/// Any coverage, blurred by the same amount in both directions.
+fn blurred_bytes(cover: Vec<u8>, w: u64, h: u64, sigma: f64) -> Vec<u8> { blurred_by(cover, w, h, sigma, sigma) }
+
+/// A Gaussian blur, first along the rows and then along the columns.
+priv fn blurred_by(cover: Vec<u8>, w: u64, h: u64, sx: f64, sy: f64) -> Vec<u8> {
     let kx = kernel(sx)
     let ky = kernel(sy)
     let rx = kx.len() / 2
@@ -90,10 +103,7 @@ priv fn blurred(shape: Round, w: u64, h: u64, sx: f64, sy: f64) -> Vec<u8> {
     let across = Vec.filled<f32>(w * h, 0.0)
     let padded = Vec.filled<f32>(w + 2 * rx, 0.0)
     for y in 0..h {
-        for i in 0..padded.len() { padded[i] = 0.0 }
-        row.round(shape, y.to_i32())
-        if row.segs.is_empty() { continue }
-        for s in row.segs { for x in s.x0..s.x1 { padded[rx + x.to_u64()] = (if s.cover == MASKED { row.mask[x.to_u64()].to_u32() } else { s.cover }).to_f32() } }
+        for x in 0..w { padded[rx + x] = cover[y * w + x].to_f32() }
         for k in 0..kx.len() { add_scaled(mut across.slice_mut(y * w, (y + 1) * w), padded.view_of()[k..k + w], kx[k]) }
     }
     let out = Vec.with_capacity<u8>(w * h)

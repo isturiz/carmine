@@ -92,8 +92,8 @@ priv fn Drawing.draw_item<G: Glyphs>(mut d: Drawing, mut p: Painter, look: Look,
         .Image { at, corners, shy } => if d.near(m, item.rect, 1.0, seen) { d.draw_backdrop(mut p, l, l.backdrops[at.to_u64()], item, corners, shy, m, pictures, seen) }
         .Border { at, corners } | .Outline { at, corners } => if d.near(m, item.rect, 1.0, seen) { d.draw_frame(l, l.frames[at.to_u64()], item.rect, corners, m, seen) }
         .Shadow { at, corners } => d.draw_shadow(mut p, l, l.shadows[at.to_u64()], item.rect, corners, m, seen)
-        .Picture => if d.near(m, item.rect, 1.0, seen) {
-            d.draw_picture(mut p, item.node, item.rect, m, pictures, seen)
+        .Picture { sharp } => if d.near(m, item.rect, 1.0, seen) {
+            d.draw_picture(mut p, item.node, sharp, item.rect, m, pictures, seen)
             if marks.selected.contains(item.node) { d.fill(l, item.rect, 0, m, Ink.Flat { color: dim(premultiplied(marks.selection), 128u32) }, seen, false) }
         }
         .Text { line } => { let t = l.lines[line.to_u64()]; if d.near(m, t.ink, 1.0, seen) { d.draw_words(mut p, l, t, item, m, mut g, marks, seen) } }

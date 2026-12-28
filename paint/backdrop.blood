@@ -13,7 +13,7 @@ priv fn Painter.natural(mut p: Painter, i: css.Image, pictures: Pictures) -> Opt
 }
 
 /// A length of `background-size`, `None` for `auto`.
-priv fn given(e: css.Extent, whole_len: f64) -> Option<f64> { if e is .Set { to } { .Some(std.f64.max(known(to.px) + known(to.percent) / 100.0 * whole_len, 0.0)) } else { .None } }
+priv fn given(e: css.Extent, whole_len: f64) -> Option<f64> { if e is .Set { to } { .Some(std.f64.max(known(to.resolve(whole_len.to_f32())), 0.0)) } else { .None } }
 
 /// A size with the ratio `r`: as large as fits into `w` by `h`, or as small as covers it.
 priv fn filled(w: f64, h: f64, r: f64, cover: bool) -> (f64, f64) { if (w / r > h) != cover { (h * r, h) } else { (w, w / r) } }
@@ -45,7 +45,7 @@ fn Drawing.draw_backdrop(mut d: Drawing, mut p: Painter, l: List, b: Backdrop, i
     let .Some(natural) = p.natural(b.image.image, pictures) else { return }
     let (tw, th) = tile_size(b.image, b.origin, natural)
     if !(tw > 0.0) || !(th > 0.0) { return }
-    let (ox, oy) = (known(b.origin.x) + known(b.image.x.px) + known(b.image.x.percent) / 100.0 * (known(b.origin.w) - tw), known(b.origin.y) + known(b.image.y.px) + known(b.image.y.percent) / 100.0 * (known(b.origin.h) - th))
+    let (ox, oy) = (known(b.origin.x) + known(b.image.x.resolve(b.origin.w - tw.to_f32())), known(b.origin.y) + known(b.image.y.resolve(b.origin.h - th.to_f32())))
     if !m.is_upright() { d.draw_turned_backdrop(mut p, l, b, item, corners, m, pictures, seen, Span2 { x0: ox, y0: oy, x1: ox + tw, y1: oy + th }); return }
     let tile = snapped(m.around(Span2 { x0: ox, y0: oy, x1: ox + tw, y1: oy + th }))
     // A repeated tile keeps its rounded size, whatever its first copy was snapped to.
@@ -68,7 +68,7 @@ fn Drawing.draw_backdrop(mut d: Drawing, mut p: Painter, l: List, b: Backdrop, i
     let small = tile.width().to_i64() * tile.height().to_i64() <= TILE
     if vector && !once && small {
         // One tile as a picture, then copies of it.
-        let picture = d.frame.tile_of(b.image.image, tile.width(), tile.height(), tile.width().to_f64() / m.a, tile.height().to_f64() / m.d)
+        let picture = d.frame.tile_of(b.image, tile.width(), tile.height(), tile.width().to_f64() / m.a, tile.height().to_f64() / m.d)
         if picture is .Some(at) { d.frame.uses.push(Use { local: true, picture: at, fit: Fit.Grid { x: tile.x0, y: tile.y0 } }); d.frame.shape(form, Ink.Picture { at: (d.frame.uses.len() - 1).to_u32() }, area, seen) }
         return
     }
@@ -86,7 +86,7 @@ fn Drawing.draw_backdrop(mut d: Drawing, mut p: Painter, l: List, b: Backdrop, i
             let (fx, fy) = (x.to_f64(), y.to_f64())
             // Lengths in the gradient are CSS pixels.
             let back = Matrix { a: 1.0 / m.a, d: 1.0 / m.d, e: -fx / m.a, f: -fy / m.d }
-            if d.frame.gradient(b.image.image, Span2 { x1: w.to_f64() / m.a, y1: h.to_f64() / m.d }, back) is .Some(ink) { d.frame.shape(form, ink, area.meet(spot), seen) }
+            if d.frame.gradient(b.image, Span2 { x1: w.to_f64() / m.a, y1: h.to_f64() / m.d }, back) is .Some(ink) { d.frame.shape(form, ink, area.meet(spot), seen) }
             y += h
         }
         x += w
@@ -100,9 +100,9 @@ fn floor_div(a: i32, b: i32) -> i32 { let q = a / b; if a % b < 0 { q - 1 } else
 priv fn url_of(i: css.Image) -> str { if i is .Url { href } { href.clone() } else { "" } }
 
 /// A gradient, `width` by `height` CSS pixels large, drawn into a picture of its own.
-priv fn Frame.tile_of(mut f: Frame, image: css.Image, w: i32, h: i32, width: f64, height: f64) -> Option<u32> {
+priv fn Frame.tile_of(mut f: Frame, of: css.Background, w: i32, h: i32, width: f64, height: f64) -> Option<u32> {
     let small = Frame { w, h, background: 0 }
-    let .Some(ink) = small.gradient(image, Span2 { x1: width, y1: height }, Matrix { a: width / w.to_f64(), d: height / h.to_f64() }) else { return .None }
+    let .Some(ink) = small.gradient(of, Span2 { x1: width, y1: height }, Matrix { a: width / w.to_f64(), d: height / h.to_f64() }) else { return .None }
     let line = w.to_u64() * 4
     let pixels = Vec.zeroed_u8(line * h.to_u64())
     let opaque = true
@@ -123,7 +123,7 @@ priv fn Frame.tile_of(mut f: Frame, image: css.Image, w: i32, h: i32, width: f64
 }
 
 /// Which picture to look for: that of a node, or one with an address.
-struct PictureOf { node: u32, href: Option<str> }
+struct PictureOf { node: u32, href: Option<str>, sharp: bool = false }
 
 /// The ink of a picture that fills `tile` and repeats from there.
 fn Drawing.picture_ink(mut d: Drawing, mut p: Painter, of: PictureOf, tile: Pixels, pictures: Pictures) -> Option<Ink> {
@@ -141,27 +141,27 @@ fn Drawing.picture_ink(mut d: Drawing, mut p: Painter, of: PictureOf, tile: Pixe
 /// `unit` is how many of the `w` by `h` device pixels make a CSS pixel.
 fn Album.find(mut a: Album, of: PictureOf, pictures: Pictures, w: u32, h: u32, unit: f64) -> Option<u32> {
     if of.href is .Some(href) {
-        if pictures.by_url.get_view(href) is .Some(i) { return a.sized(NOBODY, href, i, w, h) }
+        if pictures.by_url.get_view(href) is .Some(i) { return a.sized(NOBODY, href, i, w, h, of.sharp) }
         if pictures.vectors_by_url.get_view(href) is .Some(bytes) { return a.vector(NOBODY, href, bytes, w, h, unit) }
         return .None
     }
-    if pictures.by_node.get_view(of.node) is .Some(i) { return a.sized(of.node, "", i, w, h) }
+    if pictures.by_node.get_view(of.node) is .Some(i) { return a.sized(of.node, "", i, w, h, of.sharp) }
     if pictures.vectors_by_node.get_view(of.node) is .Some(bytes) { return a.vector(of.node, "", bytes, w, h, unit) }
     .None
 }
 
 /// The picture of an element in its place.
-fn Drawing.draw_picture(mut d: Drawing, mut p: Painter, node: u32, r: base.Rect, m: Matrix, pictures: Pictures, seen: Seen) {
+fn Drawing.draw_picture(mut d: Drawing, mut p: Painter, node: u32, sharp: bool, r: base.Rect, m: Matrix, pictures: Pictures, seen: Seen) {
     if m.is_upright() {
         let px = snapped(m.around(Span2.of(r)))
         if px.meet(seen.bounds).is_empty() { return }
-        if d.picture_ink(mut p, PictureOf { node, href: .None }, px, pictures) is .Some(ink) { d.frame.shape(Form.Box, ink, px, seen) }
+        if d.picture_ink(mut p, PictureOf { node, href: .None, sharp }, px, pictures) is .Some(ink) { d.frame.shape(Form.Box, ink, px, seen) }
         return
     }
     let bounds = touched(m.around(Span2.of(r)))
     if bounds.meet(seen.bounds).is_empty() { return }
     let s = Span2.of(r)
-    if d.turned_ink(mut p, PictureOf { node, href: .None }, s, m, pictures, false) is .Some(ink) {
+    if d.turned_ink(mut p, PictureOf { node, href: .None, sharp }, s, m, pictures, false) is .Some(ink) {
         let form = d.path_of(Round { x0: s.x0, y0: s.y0, x1: s.x1, y1: s.y1 }, m)
         d.frame.shape(form, ink, bounds, seen)
     }
@@ -193,11 +193,11 @@ priv fn Drawing.draw_turned_backdrop(mut d: Drawing, mut p: Painter, l: List, b:
     let .Some(back) = m.inverse() else { return }
     let inside_tile = tile.x0 <= area.x0 && tile.y0 <= area.y0 && tile.x1 >= area.x1 && tile.y1 >= area.y1
     let ink: Option<Ink> = if b.image.image is .Url { .. } { d.turned_ink(mut p, PictureOf { node: NOBODY, href: .Some(url_of(b.image.image)) }, tile, m, pictures, !inside_tile) }
-        else if inside_tile { d.frame.gradient(b.image.image, tile, back) }
+        else if inside_tile { d.frame.gradient(b.image, tile, back) }
         else {
             let k = m.stretch()
             let (w, h) = (std.f64.clamp(std.f64.ceil((tile.x1 - tile.x0) * k), 1.0, 1000.0), std.f64.clamp(std.f64.ceil((tile.y1 - tile.y0) * k), 1.0, 1000.0))
-            if d.frame.tile_of(b.image.image, w.to_i32(), h.to_i32(), tile.x1 - tile.x0, tile.y1 - tile.y0) is .Some(at) {
+            if d.frame.tile_of(b.image, w.to_i32(), h.to_i32(), tile.x1 - tile.x0, tile.y1 - tile.y0) is .Some(at) {
                 let (kx, ky) = (w / (tile.x1 - tile.x0), h / (tile.y1 - tile.y0))
                 d.frame.uses.push(Use { local: true, picture: at, fit: Fit.Smooth { m: back.then(Matrix { a: kx, d: ky, e: -tile.x0 * kx, f: -tile.y0 * ky }), repeat: true } })
                 .Some(Ink.Picture { at: (d.frame.uses.len() - 1).to_u32() })

@@ -68,6 +68,16 @@ pub fn Dice.style(mut d: Dice) -> css.Computed {
     let shown = d.below(16)
     if shown == 0 { s.display = .Inline } else if shown == 1 { s.display = .InlineBlock } else if shown == 2 { s.display = .Flex } else if shown == 3 { s.float = .Left }
     if d.one_in(20) { s.text.visibility = .Hidden }
+    if d.one_in(10) { let r = d.length(40.0); s.radius_y = .Some(css.Corners { of: [r, r, d.length(40.0), r] }) }
+    if d.one_in(12) { s.clip = if d.one_in(2) { .Circle { r: d.length(60.0), x: d.length(60.0), y: d.length(60.0) } } else { .Inset { by: [d.length(20.0), d.length(20.0), d.length(20.0), d.length(20.0)], radius: d.length(20.0) } } }
+    for b in mut s.backgrounds {
+        let areas = [css.Area.Border, css.Area.Padding, css.Area.Content]
+        b.origin = areas[d.below(3)]
+        b.clip = areas[d.below(3)]
+        b.to_corner = d.one_in(3)
+        b.reach = [css.Reach.ClosestSide, css.Reach.FarthestSide, css.Reach.ClosestCorner, css.Reach.FarthestCorner, css.Reach.Set { rx: d.length(50.0), ry: d.length(50.0) }][d.below(5)]
+    }
+    if d.one_in(10) { s.decoration_thickness = .Some(d.span(0.0, 8.0)); s.underline_offset = .Some(d.span(-10.0, 10.0)) }
     if d.one_in(6) { s.underline = true; s.line_through = d.one_in(3); s.decoration_style = lines[d.below(10)] }
     s
 }
@@ -90,6 +100,7 @@ pub fn Dice.scene(mut d: Dice, n: u64, w: f32, h: f32) -> Scene {
             s.pictures.by_node.insert(s.page.node(at).ix, if d.one_in(2) { zone_plate(40, 30) } else { checks(4, 2) })
         } else if k < 4 && !(s.page.fragments[parent.to_u64()].content is .Text { .. }) {
             let t = s.page.words(parent, r.x, r.y, SAYINGS[d.below(4)], d.span(6.0, 40.0), d.color(), d.one_in(3))
+            if d.one_in(4) { for _ in 0..1 + d.below(2) { s.page.styles[s.page.fragments[t.to_u64()].style.to_u64()].text.text_shadows.push(css.Shadow { dx: d.span(-9.0, 9.0), dy: d.span(-9.0, 9.0), blur: if d.one_in(2) { 0.0 } else { d.span(0.0, 20.0) }, color: d.color() }) } }
             if d.one_in(4) { s.marks.selected.insert(s.page.node(t).ix, paint.Selected { start: d.below(6).to_u32(), end: d.below(30).to_u32() }) }
             if d.one_in(8) { s.marks.caret = .Some(paint.Caret { node: s.page.node(t), byte: d.below(12).to_u32(), color: d.color() }) }
         } else {

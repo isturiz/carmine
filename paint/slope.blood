@@ -92,11 +92,12 @@ priv fn average(stops: Vec<Shade>) -> u32 {
 priv const RAMP: f64 = 4096.0
 
 /// The ink of a gradient that fills `tile`, which is in the coordinates that `back` leads to from device pixels.
-fn Frame.gradient(mut f: Frame, image: css.Image, tile: Span2, back: Matrix) -> Option<Ink> {
+fn Frame.gradient(mut f: Frame, of: css.Background, tile: Span2, back: Matrix) -> Option<Ink> {
     let (w, h) = (tile.x1 - tile.x0, tile.y1 - tile.y0)
     if !(w > 0.0) || !(h > 0.0) || !back.is_finite() { return .None }
-    match image {
-        .Linear { degrees, stops, repeating } => {
+    match of.image {
+        .Linear { stops, repeating, .. } => {
+            let degrees = of.angle(w.to_f32(), h.to_f32())
             if stops.is_empty() { return .None }
             let turn = std.f64.rem_euclid(known(degrees), 360.0)
             let (sin, cos) = std.f64.sin_cos(turn * std.f64.PI / 180.0)
@@ -111,10 +112,8 @@ fn Frame.gradient(mut f: Frame, image: css.Image, tile: Span2, back: Matrix) -> 
         }
         .Radial { circle, x, y, stops, repeating } => {
             if stops.is_empty() { return .None }
-            let (cx, cy) = (known(x.px) + known(x.percent) / 100.0 * w, known(y.px) + known(y.percent) / 100.0 * h)
-            // The farthest corner, which is the only size the style can ask for so far.
-            let (sx, sy) = (std.f64.max(std.f64.abs(cx), std.f64.abs(w - cx)), std.f64.max(std.f64.abs(cy), std.f64.abs(h - cy)))
-            let (rx, ry) = if circle { let r = std.f64.hypot(sx, sy); (r, r) } else { (sx * std.f64.sqrt(2.0), sy * std.f64.sqrt(2.0)) }
+            let (cx, cy) = (known(x.resolve(w.to_f32())), known(y.resolve(h.to_f32())))
+            let (rx, ry) = radii_of(of.reach, circle, (cx, cy), (w, h))
             let (ax, ay) = (tile.x0 + cx, tile.y0 + cy)
             let u = (back.a / rx, back.c / rx, (back.e - ax) / rx)
             let v = (back.b / ry, back.d / ry, (back.f - ay) / ry)
@@ -122,6 +121,22 @@ fn Frame.gradient(mut f: Frame, image: css.Image, tile: Span2, back: Matrix) -> 
         }
         _ => .None
     }
+}
+
+/// How far a radial gradient goes (section 3.2.1). Never 0, which would leave no way to divide.
+priv fn radii_of(reach: css.Reach, circle: bool, at: (f64, f64), size: (f64, f64)) -> (f64, f64) {
+    let (l, r) = (std.f64.abs(at.0), std.f64.abs(size.0 - at.0))
+    let (t, b) = (std.f64.abs(at.1), std.f64.abs(size.1 - at.1))
+    let (near_x, near_y, far_x, far_y) = (std.f64.min(l, r), std.f64.min(t, b), std.f64.max(l, r), std.f64.max(t, b))
+    let root = std.f64.sqrt(2.0)
+    let (rx, ry): (f64, f64) = match reach {
+        .ClosestSide => if circle { (std.f64.min(near_x, near_y), std.f64.min(near_x, near_y)) } else { (near_x, near_y) }
+        .FarthestSide => if circle { (std.f64.max(far_x, far_y), std.f64.max(far_x, far_y)) } else { (far_x, far_y) }
+        .ClosestCorner => if circle { (std.f64.hypot(near_x, near_y), std.f64.hypot(near_x, near_y)) } else { (near_x * root, near_y * root) }
+        .FarthestCorner => if circle { (std.f64.hypot(far_x, far_y), std.f64.hypot(far_x, far_y)) } else { (far_x * root, far_y * root) }
+        .Set { rx: a, ry: c } => (known(a.resolve(size.0.to_f32())), known(c.resolve(size.1.to_f32())))
+    }
+    (std.f64.max(rx, 1.0e-4), std.f64.max(ry, 1.0e-4))
 }
 
 priv fn Frame.ramp(mut f: Frame, stops: Vec<Shade>, repeat: bool, radial: bool, u: (f64, f64, f64), v: (f64, f64, f64)) -> Option<Ink> {

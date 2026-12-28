@@ -44,7 +44,7 @@ struct Backdrop { origin: base.Rect, image: css.Background }
 
 /// Lines under, over or through text, from the element that asks for them to the text inside it.
 @derive(Copy, Eq, Show)
-struct Decor { parent: u32, under: bool, above: bool, through: bool, color: base.Color, style: css.LineStyle, size: f32 }
+struct Decor { parent: u32, under: bool, above: bool, through: bool, color: base.Color, style: css.LineStyle, size: f32, thickness: Option<f32>, offset: Option<f32> }
 
 @derive(Copy, Eq, Show)
 struct TextRun { face: text.Face, size: f32, rtl: bool, x: f32, width: f32, start: u32, end: u32, from: u32, to: u32 }
@@ -52,6 +52,9 @@ struct TextRun { face: text.Face, size: f32, rtl: bool, x: f32, width: f32, star
 /// A text fragment. `start` and `end` are bytes of the node's text.
 @derive(Copy, Eq, Show)
 struct Line {
+    /// Shadows of the text, `shadows[from..]` of the list.
+    shadow: u32
+    shadows: u32
     baseline: f32
     color: base.Color
     decor: u32
@@ -74,7 +77,7 @@ enum What {
     Outline { at: u32, corners: u32 }
     Shadow { at: u32, corners: u32 }
     /// The picture of a replaced element.
-    Picture
+    Picture { sharp: bool }
     Text { line: u32 }
     Bullet { kind: css.Marker, color: base.Color }
     Bars { at: u32 }
@@ -151,7 +154,7 @@ fn List.corners_of(mut l: List, s: css.Computed, rect: base.Rect, ends: Ends) ->
     for i in 0..4 {
         // An inline box has its corners only where it begins and ends.
         if ((i == 0 || i == 3) && !ends.left) || ((i == 1 || i == 2) && !ends.right) { continue }
-        let (rx, ry) = (s.radius[i].resolve(rect.w), s.radius[i].resolve(rect.h))
+        let (rx, ry) = (s.radius[i].resolve(rect.w), (if s.radius_y is .Some(v) { v.of[i] } else { s.radius[i] }).resolve(rect.h))
         if rx > 0.0 && ry > 0.0 { c.rx[i] = rx; c.ry[i] = ry; any = true }
     }
     if !any { return 0 }
@@ -195,8 +198,10 @@ fn List.draw_box(mut l: List, s: css.Computed, f: layout.Fragment, ix: u32, at: 
         if !sh.inset && paints(sh.color) { l.shadow(sh, f.rect, corners, at, f.node, ix) }
     }
     if !canvas {
-        if paints(s.background_color) { l.add(What.Fill { color: s.background_color, corners, shy }, f.rect, at, f.node, ix) }
-        l.draw_images(s, f.rect, inner, at, corners, shy, f.node, ix)
+        // The colour is cut like the image at the bottom.
+        let last = if s.backgrounds.is_empty() { css.Area.Border } else { s.backgrounds[s.backgrounds.len() - 1].clip }
+        if paints(s.background_color) && !(last is .Text) { l.add(What.Fill { color: s.background_color, corners: l.area_corners(last, corners, f), shy }, area_of(last, f), at, f.node, ix) }
+        l.draw_images(s, f, at, corners, shy, ix)
     }
     for k in 0..n {
         let sh = s.shadows[n - 1 - k]
@@ -204,6 +209,8 @@ fn List.draw_box(mut l: List, s: css.Computed, f: layout.Fragment, ix: u32, at: 
     }
     let frame = Frame4 { widths: f.border, styles: [s.border[0].style, s.border[1].style, s.border[2].style, s.border[3].style], colors: [s.border[0].color, s.border[1].color, s.border[2].color, s.border[3].color] }
     let widths = [f.border.top, f.border.right, f.border.bottom, f.border.left]
+    // Collapsed borders come from the table.
+    if s.text.border_collapse && s.display is .Table | .InlineTable | .TableCell { return }
     let any = false
     for i in 0..4 {
         if !(widths[i] > 0.0) || frame.styles[i] is .None | .Hidden { frame.colors[i] = base.TRANSPARENT }
@@ -224,14 +231,25 @@ priv fn List.shadow(mut l: List, sh: css.Shadow, rect: base.Rect, corners: u32, 
     l.add(What.Shadow { at: (l.shadows.len() - 1).to_u32(), corners }, rect, at, node, ix)
 }
 
+/// The part of a box that a background is placed in or cut to.
+fn area_of(a: css.Area, f: layout.Fragment) -> base.Rect {
+    match a { .Border | .Text => f.rect, .Padding => inside(f.rect, f.border), .Content => inside(f.rect, sum(f.border, f.padding)) }
+}
+
+/// The corners of that part.
+fn List.area_corners(mut l: List, a: css.Area, corners: u32, f: layout.Fragment) -> u32 {
+    match a { .Border | .Text => corners, .Padding => l.inner_corners(corners, f.rect, f.border), .Content => l.inner_corners(corners, f.rect, sum(f.border, f.padding)) }
+}
+
 /// The images of a background, the last one at the bottom.
-fn List.draw_images(mut l: List, s: css.Computed, area: base.Rect, origin: base.Rect, at: Place, corners: u32, shy: bool, node: dom.NodeId, ix: u32) {
+fn List.draw_images(mut l: List, s: css.Computed, f: layout.Fragment, at: Place, corners: u32, shy: bool, ix: u32) {
     let n = s.backgrounds.len()
     for k in 0..n {
         let b = s.backgrounds[n - 1 - k]
-        if b.image is .None { continue }
-        l.backdrops.push(Backdrop { origin, image: b.clone() })
-        l.add(What.Image { at: (l.backdrops.len() - 1).to_u32(), corners, shy }, area, at, node, ix)
+        // Images cut to the text aren't drawn yet.
+        if b.image is .None || b.clip is .Text { continue }
+        l.backdrops.push(Backdrop { origin: area_of(b.origin, f), image: b.clone() })
+        l.add(What.Image { at: (l.backdrops.len() - 1).to_u32(), corners: l.area_corners(b.clip, corners, f), shy: shy && b.clip is .Border }, area_of(b.clip, f), at, f.node, ix)
     }
 }
 
@@ -274,7 +292,13 @@ fn List.draw_text(mut l: List, s: css.Computed, f: layout.Fragment, ix: u32, at:
         l.runs.push(TextRun { face: r.face, size: r.size, rtl: r.rtl, x, width: r.width, start: r.start, end: r.end, from: first, to: l.glyphs.len().to_u32() })
         x += r.width
     }
-    l.lines.push(Line { baseline, color: s.text.color, decor, from, to: l.runs.len().to_u32(), start, end, ink: base.Rect { x: ink.x0.to_f32(), y: ink.y0.to_f32(), w: (ink.x1 - ink.x0).to_f32(), h: (ink.y1 - ink.y0).to_f32() }, digest: d.h })
+    let shadow = l.shadows.len().to_u32()
+    for sh in s.text.text_shadows {
+        l.shadows.push(sh)
+        let by = known(sh.blur) * 1.5 + 2.0
+        ink = ink.join(Span2.of(f.rect).grown(by).moved(known(sh.dx), known(sh.dy)))
+    }
+    l.lines.push(Line { shadow, shadows: s.text.text_shadows.len().to_u32(), baseline, color: s.text.color, decor, from, to: l.runs.len().to_u32(), start, end, ink: base.Rect { x: ink.x0.to_f32(), y: ink.y0.to_f32(), w: (ink.x1 - ink.x0).to_f32(), h: (ink.y1 - ink.y0).to_f32() }, digest: d.h })
     let line = (l.lines.len() - 1).to_u32()
     l.add(What.Text { line }, f.rect, at, f.node, ix)
     .Some(line)

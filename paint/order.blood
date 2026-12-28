@@ -100,6 +100,9 @@ struct Sorter {
     placed: Vec<Placed> = []
     /// For each node, the stacking context it makes, or 0.
     made: Vec<u32>
+    /// For sticky fragments and for tables with collapsed borders, their places in the tree's lists.
+    sticky: std.BTreeMap<u32, u64>
+    rules: std.BTreeMap<u32, Vec<u64>>
 }
 
 @derive(Copy)
@@ -111,7 +114,7 @@ enum Hang { Flow, Away, Float { layer: u32 } }
 
 /// Puts the page in painting order (CSS 2.2, appendix E).
 pub fn list(doc: dom.Document, styles: css.Styles, tree: layout.Tree) -> List {
-    let l = List { size: tree.size, spaces: [Space { parent: 0, motion: .Still }, Space { parent: 0, motion: .Window }], clips: [Clip { parent: 0, space: 0, rect: base.Rect {}, corners: 0 }], corners: [Corners { rx: [0.0; 4], ry: [0.0; 4] }], decors: [Decor { parent: 0, under: false, above: false, through: false, color: base.BLACK, style: .Solid, size: 0.0 }] }
+    let l = List { size: tree.size, spaces: [Space { parent: 0, motion: .Still }, Space { parent: 0, motion: .Window }], clips: [Clip { parent: 0, space: 0, rect: base.Rect {}, corners: 0 }], corners: [Corners { rx: [0.0; 4], ry: [0.0; 4] }], decors: [Decor { parent: 0, under: false, above: false, through: false, color: base.BLACK, style: .Solid, size: 0.0, thickness: .None, offset: .None }] }
     let n = tree.fragments.len()
     l.items.reserve(n)
     l.regions.reserve(n)
@@ -120,10 +123,19 @@ pub fn list(doc: dom.Document, styles: css.Styles, tree: layout.Tree) -> List {
     l.view = base.Size { w: first.w, h: first.h }
     let (canvas, root) = canvas_of(doc, styles)
     l.draw_canvas(styles, tree, canvas, root)
-    let s = Sorter { layers: [Layer { f: 0, real: true }], own: Vec.filled<Own>(n, Own {}), seen: Vec.filled<bool>(n, false), around: [Around { holder: base.Rect { w: tree.size.w, h: tree.size.h } }], stack: [Visit { f: 0, around: 0 }], made: Vec.filled<u32>(doc.nodes.len(), 0u32) }
+    let s = Sorter { layers: [Layer { f: 0, real: true }], own: Vec.filled<Own>(n, Own {}), seen: Vec.filled<bool>(n, false), around: [Around { holder: base.Rect { w: tree.size.w, h: tree.size.h } }], stack: [Visit { f: 0, around: 0 }], made: Vec.filled<u32>(doc.nodes.len(), 0u32), sticky: std.BTreeMap.new<u32, u64>(), rules: std.BTreeMap.new<u32, Vec<u64>>() }
+    for i in 0..tree.sticky.len() { s.sticky.insert(tree.sticky[i].fragment, i) }
+    let i: u64 = 0
+    while i < tree.rules.len() {
+        // The rules of a table are next to each other.
+        let table = tree.rules[i].table
+        let all = if s.rules.get_cloned(table) is .Some(before) { before } else { [] }
+        while i < tree.rules.len() && tree.rules[i].table == table { all.push(i); i += 1 }
+        s.rules.insert(table, move all)
+    }
     let ends = line_ends(styles, tree)
     while s.stack.try_pop() is .Some(v) { sort_one(mut s, mut l, styles, tree, v, canvas, root, ends) }
-    settle(mut s, doc)
+    settle(mut s, doc, tree)
     emit(mut l, s, styles, tree, canvas)
     l.count = l.items.len()
     move l
@@ -155,7 +167,13 @@ priv fn List.draw_canvas(mut l: List, styles: css.Styles, tree: layout.Tree, can
         if f.node != root || !(f.part is .Itself) { continue }
         let far = 4_000_000.0
         let endless = base.Rect { x: -far, y: -far, w: 2.0 * far, h: 2.0 * far }
-        l.draw_images(s, endless, inside(f.rect, f.border), Place {}, 0, false, root, 0)
+        let n = s.backgrounds.len()
+        for k in 0..n {
+            let b = s.backgrounds[n - 1 - k]
+            if b.image is .None { continue }
+            l.backdrops.push(Backdrop { origin: area_of(b.origin, f), image: b.clone() })
+            l.add(What.Image { at: (l.backdrops.len() - 1).to_u32(), corners: 0, shy: false }, endless, Place {}, root, 0)
+        }
         return
     }
 }
@@ -186,14 +204,19 @@ priv fn sort_one(mut s: Sorter, mut l: List, styles: css.Styles, tree: layout.Tr
     let floating = !anonymous && !c.items && !(st.float is .None) && position is .Static
     let out_of_flow = position is .Absolute | .Fixed
     let inline = !anonymous && !atomic && !floating && !out_of_flow && st.display is .Inline
-    if position is .Sticky && ix != 0 { place = l.stick(tree, st, f, c, place) }
+    if position is .Sticky && s.sticky.get_cloned(v.f) is .Some(k) { place = l.stick(tree, tree.sticky[k], place) }
     let turns = !anonymous && !(inline && !replaced) && st.transform.is_some()
     if turns && st.transform is .Some(t) {
         l.spaces.push(Space { parent: place.space, motion: .Turned { m: turned(t, st, f.rect) } })
         place.space = (l.spaces.len() - 1).to_u32()
     }
+    if !anonymous && cut_out(st.clip, f.rect) is .Some((r, radius)) {
+        let shape = css.Computed { radius: [css.Length { px: radius }, css.Length { px: radius }, css.Length { px: radius }, css.Length { px: radius }] }
+        l.clips.push(Clip { parent: place.clip, space: place.space, rect: r, corners: l.corners_of(shape, r, Ends {}) })
+        place.clip = (l.clips.len() - 1).to_u32()
+    }
     let opacity = if anonymous { 1.0 } else { st.opacity }
-    let real = !anonymous && (opacity < 1.0 || turns || position is .Fixed | .Sticky || (st.z_index.is_some() && (!(position is .Static) || c.items)))
+    let real = !anonymous && (st.stacks() || (st.z_index.is_some() && c.items))
     let positioned = !(position is .Static)
     let inside_of = c
     // An inline element that goes on in the next line is still one group.
@@ -226,7 +249,7 @@ priv fn sort_one(mut s: Sorter, mut l: List, styles: css.Styles, tree: layout.Tr
     if !anonymous {
         if st.outline.width > 0.0 && !(st.outline.style is .None | .Hidden) { s.layers[inside_of.context.to_u64()].last.push(v.f) }
         if st.underline || st.overline || st.line_through {
-            l.decors.push(Decor { parent: inside_of.decor, under: st.underline, above: st.overline, through: st.line_through, color: st.decoration_color ?? st.text.color, style: st.decoration_style, size: st.text.font_size })
+            l.decors.push(Decor { parent: inside_of.decor, under: st.underline, above: st.overline, through: st.line_through, color: st.decoration_color ?? st.text.color, style: st.decoration_style, size: st.text.font_size, thickness: st.decoration_thickness, offset: st.underline_offset })
             inside_of.decor = (l.decors.len() - 1).to_u32()
         }
     }
@@ -248,12 +271,13 @@ priv fn sort_one(mut s: Sorter, mut l: List, styles: css.Styles, tree: layout.Tr
             inside_of.flow.space = (l.spaces.len() - 1).to_u32()
             inside_of.scroller = v.f
             l.scrollers.push(Scroller { fragment: v.f, rect: port, content, space: place.space, clip: inside_of.flow.clip, x: st.overflow_x is .Auto | .Scroll, y: st.overflow_y is .Auto | .Scroll })
-            own.bars = .Some((l.scrollers.len() - 1).to_u32())
+            if !st.hide_scrollbar { own.bars = .Some((l.scrollers.len() - 1).to_u32()) }
             s.layers[inside_of.context.to_u64()].last.push(v.f)
         }
     }
-    if positioned || turns { inside_of.absolute = inside_of.flow }
-    if turns { inside_of.fixed = inside_of.flow }
+    let holds = !anonymous && !(inline && !replaced) && st.holds_fixed()
+    if positioned || holds { inside_of.absolute = inside_of.flow }
+    if holds { inside_of.fixed = inside_of.flow }
     inside_of.items = !anonymous && st.display is .Flex | .InlineFlex | .Grid | .InlineGrid
     s.own[ix] = own
     if f.children.is_empty() { return }
@@ -275,7 +299,7 @@ priv struct Spot { begin: u32 = 0, end: u32 = 0, context: u32 = 0 }
 
 /// Puts layers in their stacking contexts, in document order. The tree of fragments can't tell either for a box that is out of the flow: it hangs
 /// from its containing block, and a parent that fades without being positioned is somewhere else.
-priv fn settle(mut s: Sorter, doc: dom.Document) {
+priv fn settle(mut s: Sorter, doc: dom.Document, tree: layout.Tree) {
     if s.placed.is_empty() { return }
     let spots = Vec.filled<Spot>(doc.nodes.len(), Spot {})
     let at = dom.DOCUMENT
@@ -296,12 +320,10 @@ priv fn settle(mut s: Sorter, doc: dom.Document) {
             at = here.parent
         }
     }
-    let ranks = Vec.filled<u32>(s.layers.len(), 0u32)
+    let ranks = [tree.fragments[y.f.to_u64()].order for y in s.layers]
     for p in s.placed {
         let context = p.context
         if p.node.at() < spots.len() && spots[p.node.at()].begin != 0u32 {
-            let spot = spots[p.node.at()]
-            ranks[p.layer.to_u64()] = match p.part { .Itself | .Anonymous => spot.begin, .After => spot.end, _ => spot.begin + 1 }
             if !(p.how is .Flow) {
                 // Generated content is inside of its element.
                 let around = if p.part is .Itself { doc.node(p.node).parent } else { p.node }
@@ -341,11 +363,9 @@ priv fn by_order(mut stack: Vec<Visit>, from: u64, styles: css.Styles, tree: lay
     for k in 0..n { stack.push(items[n - 1 - k].2) }
 }
 
-priv fn List.stick(mut l: List, tree: layout.Tree, st: css.Computed, f: layout.Fragment, c: Around, place: Place) -> Place {
-    let port = if c.scroller == 0 { base.Rect { w: l.view.w, h: l.view.h } } else { let b = tree.fragments[c.scroller.to_u64()]; inside(b.rect, b.border) }
-    let inset = [Option<f32>.None, Option<f32>.None, Option<f32>.None, Option<f32>.None]
-    for i in 0..4 { if st.inset[i] is .Some(len) { inset[i] = .Some(len.resolve(if i == 0 || i == 2 { port.h } else { port.w })) } }
-    l.stickies.push(Sticky { scroller: c.scroller, port, inset, own: f.rect, holder: c.holder })
+priv fn List.stick(mut l: List, tree: layout.Tree, k: layout.Sticky, place: Place) -> Place {
+    let port = if k.scroller == 0 { base.Rect { w: l.view.w, h: l.view.h } } else { let b = tree.fragments[k.scroller.to_u64()]; inside(b.rect, b.border) }
+    l.stickies.push(Sticky { scroller: k.scroller, port, inset: k.inset, own: k.rect, holder: k.limit })
     l.spaces.push(Space { parent: place.space, motion: .Stuck { at: (l.stickies.len() - 1).to_u32() } })
     Place { space: (l.spaces.len() - 1).to_u32(), clip: place.clip }
 }
@@ -375,7 +395,12 @@ priv fn emit(mut l: List, s: Sorter, styles: css.Styles, tree: layout.Tree, canv
                 let v = s.layers[at.to_u64()].below
                 if next < v.len() { steps.push(Step.Below { at, next: next + 1 }); steps.push(Step.Open { at: v[next] }) }
             }
-            .Blocks { at } => { for f in s.layers[at.to_u64()].blocks { l.draw_fragment(s, styles, tree, f, canvas, mute > 0) } }
+            .Blocks { at } => {
+                let y = s.layers[at.to_u64()]
+                for f in y.blocks { l.draw_fragment(s, styles, tree, f, canvas, mute > 0) }
+                // Collapsed borders are over the backgrounds of all cells (CSS 2.2, section 17.6.2).
+                if mute == 0 && !s.rules.is_empty() { l.draw_rules(s, styles, tree, y.f); for f in y.blocks { l.draw_rules(s, styles, tree, f) } }
+            }
             .Floats { at, next } => {
                 let v = s.layers[at.to_u64()].floats
                 if next < v.len() { steps.push(Step.Floats { at, next: next + 1 }); steps.push(Step.Open { at: v[next] }) }
@@ -417,6 +442,43 @@ priv fn List.mark_lone(mut l: List, opacity: f32) {
     if n >= 2 && l.items[n - 2].what is .Open { .. } && l.items[n - 1].what is .Fill { .. } { l.items[n - 2].what = What.Open { opacity, lone: true } }
 }
 
+/// The collapsed borders of a table, each a line of its own.
+priv fn List.draw_rules(mut l: List, s: Sorter, styles: css.Styles, tree: layout.Tree, ix: u32) {
+    let .Some(all) = s.rules.get_view(ix) else { return }
+    let f = tree.fragments[ix.to_u64()]
+    if !(styles.list[f.style.to_u64()].text.visibility is .Visible) { return }
+    for i in all {
+        let r = tree.rules[i]
+        if !paints(r.border.color) || r.border.style is .None | .Hidden { continue }
+        // A line between two cells is the one border of a box that is nothing but that.
+        let side = if r.vertical { 3u64 } else { 0u64 }
+        let widths = if r.vertical { base.Edges { left: r.rect.w } } else { base.Edges { top: r.rect.h } }
+        let colors = [base.TRANSPARENT; 4]
+        colors[side] = r.border.color
+        l.frames.push(Frame4 { widths, styles: [r.border.style; 4], colors })
+        l.add(What.Border { at: (l.frames.len() - 1).to_u32(), corners: 0 }, r.rect, s.own[ix.to_u64()].place, f.node, ix)
+    }
+}
+
+/// What `clip-path` leaves, as a rectangle with corners (CSS Masking 1, section 5). `None` when it leaves everything.
+priv fn cut_out(clip: css.Clip, r: base.Rect) -> Option<(base.Rect, f32)> {
+    match clip {
+        .None => .None
+        .Inset { by, radius } => {
+            let (t, ri, b, le) = (by[0].resolve(r.h), by[1].resolve(r.w), by[2].resolve(r.h), by[3].resolve(r.w))
+            .Some((base.Rect { x: r.x + le, y: r.y + t, w: std.f32.max(r.w - le - ri, 0.0), h: std.f32.max(r.h - t - b, 0.0) }, radius.resolve(r.w)))
+        }
+        .Rect { edges } => {
+            let (t, ri, b, le) = (edges[0] ?? 0.0, edges[1] ?? r.w, edges[2] ?? r.h, edges[3] ?? 0.0)
+            .Some((base.Rect { x: r.x + le, y: r.y + t, w: std.f32.max(ri - le, 0.0), h: std.f32.max(b - t, 0.0) }, 0.0))
+        }
+        .Circle { r: radius, x, y } => {
+            let size = std.f32.max(radius.resolve(std.f32.hypot(r.w, r.h) / std.f32.sqrt(2.0)), 0.0)
+            .Some((base.Rect { x: r.x + x.resolve(r.w) - size, y: r.y + y.resolve(r.h) - size, w: 2.0 * size, h: 2.0 * size }, size))
+        }
+    }
+}
+
 /// The box of a fragment, or its text.
 priv fn List.draw_fragment(mut l: List, s: Sorter, styles: css.Styles, tree: layout.Tree, ix: u32, canvas: dom.NodeId, mute: bool) {
     let f = tree.fragments[ix.to_u64()]
@@ -451,7 +513,7 @@ priv fn List.draw_body(mut l: List, s: Sorter, styles: css.Styles, tree: layout.
         l.clips.push(Clip { parent: place.clip, space: place.space, rect: room, corners })
         place.clip = (l.clips.len() - 1).to_u32()
     }
-    l.add(What.Picture, rect, place, f.node, ix)
+    l.add(What.Picture { sharp: styles.list[f.style.to_u64()].text.pixelated }, rect, place, f.node, ix)
 }
 
 priv fn List.draw_last(mut l: List, s: Sorter, styles: css.Styles, tree: layout.Tree, ix: u32) {

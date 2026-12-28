@@ -48,7 +48,7 @@ priv fn converted(i: image.Image) -> Picture {
 }
 
 /// The picture as `w` by `h` device pixels, or a smaller one that has to be enlarged when drawn.
-fn Album.sized(mut a: Album, node: u32, url: str, i: image.Image, w: u32, h: u32) -> Option<u32> {
+fn Album.sized(mut a: Album, node: u32, url: str, i: image.Image, w: u32, h: u32, sharp: bool) -> Option<u32> {
     if !sound(i) || w == 0 || h == 0 { return .None }
     let key = PictureKey { node, url: url.clone(), w, h }
     if a.places.get_cloned(key) is .Some(at) { return .Some(at) }
@@ -61,6 +61,8 @@ fn Album.sized(mut a: Album, node: u32, url: str, i: image.Image, w: u32, h: u32
         converted(less)
     }
     if sw == w && sh == h { return .Some(a.keep(move key, move small)) }
+    // `image-rendering: pixelated` shows the picture's own pixels.
+    if sharp && w.to_u64() * h.to_u64() <= ENLARGED { return .Some(a.keep(move key, stepped(small, w, h))) }
     if w.to_u64() * h.to_u64() > ENLARGED {
         // Draws of this size share the picture that isn't enlarged.
         let whole = PictureKey { node, url: url.clone(), w: sw, h: sh }
@@ -69,6 +71,15 @@ fn Album.sized(mut a: Album, node: u32, url: str, i: image.Image, w: u32, h: u32
     }
     let large = enlarged(small, w, h)
     .Some(a.keep(move key, move large))
+}
+
+priv fn stepped(p: Picture, w: u32, h: u32) -> Picture {
+    let pixels = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h.to_u64() {
+        let line = y * p.h.to_u64() / h.to_u64() * p.w.to_u64()
+        for x in 0..w.to_u64() { pixels.push_u32_le(std.bytes.load_u32_le(p.pixels, (line + x * p.w.to_u64() / w.to_u64()) * 4)) }
+    }
+    Picture { w, h, opaque: p.opaque, pixels }
 }
 
 priv fn enlarged(p: Picture, w: u32, h: u32) -> Picture {

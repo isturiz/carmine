@@ -89,7 +89,27 @@ pub fn Sketch.words(mut s: Sketch, parent: u32, x: f32, y: f32, words: str, size
 
 pub fn Sketch.node(s: Sketch, f: u32) -> dom.NodeId { s.fragments[f.to_u64()].node }
 
-pub fn Sketch.tree(s: Sketch) -> layout.Tree { layout.Tree { fragments: s.fragments.clone(), size: s.size } }
+/// With what layout adds for sticky boxes: the scroller around each, and the box it stays in. Node ids go up in document order here.
+pub fn Sketch.tree(s: Sketch) -> layout.Tree {
+    let t = layout.Tree { fragments: s.fragments.clone(), size: s.size }
+    let parents = Vec.filled<u32>(t.fragments.len(), 0u32)
+    for i in 0..t.fragments.len() {
+        for c in t.fragments[i].children { if c.to_u64() < parents.len() && c.to_u64() > i { parents[c.to_u64()] = i.to_u32() } }
+        t.fragments[i].order = t.fragments[i].node.ix
+        let f = t.fragments[i]
+        if f.style.to_u64() >= s.styles.len() || f.content is .Text { .. } { continue }
+        let st = s.styles[f.style.to_u64()]
+        if !(st.position is .Sticky) { continue }
+        let holder = t.fragments[parents[i].to_u64()]
+        let scroller = parents[i]
+        while scroller != 0 && t.fragments[scroller.to_u64()].scroll.is_none() { scroller = parents[scroller.to_u64()] }
+        let port = if scroller == 0 { t.fragments[0].rect } else { t.fragments[scroller.to_u64()].rect }
+        let inset = [Option<f32>.None, Option<f32>.None, Option<f32>.None, Option<f32>.None]
+        for k in 0..4 { if st.inset[k] is .Some(l) { inset[k] = .Some(l.resolve(if k % 2 == 0 { port.h } else { port.w })) } }
+        t.sticky.push(layout.Sticky { fragment: i.to_u32(), scroller, inset, rect: f.rect, limit: holder.rect })
+    }
+    t
+}
 
 pub fn Sketch.list(s: Sketch) -> paint.List { paint.list(s.doc, s.computed(), s.tree()) }
 

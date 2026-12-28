@@ -40,11 +40,12 @@ fn Drawing.draw_words<G: Glyphs>(mut d: Drawing, mut p: Painter, l: List, t: Lin
             let quarter = (quarters - std.f64.floor(quarters / 4.0) * 4.0).to_u8()
             let .Some(print) = p.prints.get(mut g, strike, run.face, q.id, px, quarter) else { continue }
             let (x, y) = (spot + print.left, line_y - whole(known(q.dy) * k) - print.top)
-            if t.decor == 0 && (x >= seen.bounds.x1 || y >= seen.bounds.y1 || x + print.w.to_i32() <= seen.bounds.x0 || y + print.h.to_i32() <= seen.bounds.y0) { continue }
+            if t.decor == 0 && t.shadows == 0 && (x >= seen.bounds.x1 || y >= seen.bounds.y1 || x + print.w.to_i32() <= seen.bounds.x0 || y + print.h.to_i32() <= seen.bounds.y0) { continue }
             d.frame.stamps.push(Stamp { x, y, w: print.w, h: print.h, at: print.at, colored: print.colored })
         }
     }
     let to = d.frame.stamps.len()
+    for i in 0..t.shadows { d.shade_words(p.prints, l.shadows[(t.shadow + t.shadows - 1 - i).to_u64()], (from, to), k, seen) }
     let (x0, x1) = (whole(base_x * k + m.e), whole((base_x + known(item.rect.w)) * k + m.e))
     if t.decor != 0 { d.draw_lines(p.prints, l, t, mut g, k, line_y, (x0, x1), (from, to), true, seen_all) }
     if to > from {
@@ -54,6 +55,46 @@ fn Drawing.draw_words<G: Glyphs>(mut d: Drawing, mut p: Painter, l: List, t: Lin
         if !b.is_empty() { let cut = d.frame.needed(seen.cut, b); d.frame.tasks.push(Task { op: Op.Glyphs { from: from.to_u32(), to: to.to_u32(), color }, bounds: b, cut }) }
     }
     if t.decor != 0 { d.draw_lines(p.prints, l, t, mut g, k, line_y, (x0, x1), (from, to), false, seen_all) }
+}
+
+/// Pixels in the picture of a text shadow at most. Longer lines go without theirs.
+priv const SHADED: i64 = 6_000_000
+
+/// A shadow of some glyphs (CSS Text Decoration 3, section 4), blurred in a picture of its own.
+priv fn Drawing.shade_words(mut d: Drawing, prints: Prints, s: css.Shadow, stamps: (u64, u64), k: f64, seen: Seen) {
+    if stamps.0 == stamps.1 || !paints(s.color) { return }
+    let (dx, dy) = (whole(known(s.dx) * k), whole(known(s.dy) * k))
+    let color = premultiplied(s.color)
+    let sigma = std.f64.clamp(known(s.blur) * 0.5 * k, 0.0, 64.0)
+    let all = Pixels {}
+    for i in stamps.0..stamps.1 { let g = d.frame.stamps[i]; all = all.join(Pixels { x0: g.x, y0: g.y, x1: g.x + g.w.to_i32(), y1: g.y + g.h.to_i32() }) }
+    if sigma < 0.1 {
+        let from = d.frame.stamps.len()
+        for i in stamps.0..stamps.1 { let g = d.frame.stamps[i]; d.frame.stamps.push(Stamp { x: g.x + dx, y: g.y + dy, ..g }) }
+        let b = Pixels { x0: all.x0 + dx, y0: all.y0 + dy, x1: all.x1 + dx, y1: all.y1 + dy }.meet(seen.bounds)
+        if !b.is_empty() { let cut = d.frame.needed(seen.cut, b); d.frame.tasks.push(Task { op: Op.Glyphs { from: from.to_u32(), to: d.frame.stamps.len().to_u32(), color }, bounds: b, cut }) }
+        return
+    }
+    let room = all.grown(reach(sigma))
+    if room.width().to_i64() * room.height().to_i64() > SHADED { return }
+    let (w, h) = (room.width().to_u64(), room.height().to_u64())
+    let cover = Vec.zeroed_u8(w * h)
+    for i in stamps.0..stamps.1 {
+        let g = d.frame.stamps[i]
+        for y in 0..g.h.to_u64() {
+            let to = ((g.y - room.y0).to_u64() + y) * w + (g.x - room.x0).to_u64()
+            for x in 0..g.w.to_u64() {
+                let c = if g.colored { prints.bytes[g.at + (y * g.w.to_u64() + x) * 4 + 3] } else { prints.bytes[g.at + y * stride(g.w) + x] }
+                if c > cover[to + x] { cover[to + x] = c }
+            }
+        }
+    }
+    let soft = blurred_bytes(cover, w, h, sigma)
+    let pixels = Vec.with_capacity<u8>(w * h * 4)
+    for c in soft { pixels.push_u32_le(dim(color, c.to_u32())) }
+    d.frame.tiles.push(Picture { w: w.to_u32(), h: h.to_u32(), opaque: false, pixels })
+    d.frame.uses.push(Use { local: true, picture: (d.frame.tiles.len() - 1).to_u32(), fit: Fit.Grid { x: room.x0 + dx, y: room.y0 + dy } })
+    d.frame.shape(Form.Box, Ink.Picture { at: (d.frame.uses.len() - 1).to_u32() }, Pixels { x0: room.x0 + dx, y0: room.y0 + dy, x1: room.x1 + dx, y1: room.y1 + dy }, seen)
 }
 
 /// Where the bytes `start..end` of the node begin and end in the line, from its left edge.
@@ -91,9 +132,10 @@ priv fn Drawing.draw_lines<G: Glyphs>(mut d: Drawing, prints: Prints, l: List, t
         let c = l.decors[ix.to_u64()]
         if !paints(c.color) || (below && !c.under && !c.above) || (!below && !c.through) { continue }
         let q = g.metrics(face, c.size)
-        let thick = std.num.max(whole(std.f64.min(known(q.underline_width) * k, 100.0)), 1)
+        let thick = std.num.max(whole(std.f64.min(known(c.thickness ?? q.underline_width) * k, 100.0)), 1)
+        let drop = known(c.offset ?? q.underline_at)
         let color = premultiplied(c.color)
-        if below && c.under { d.draw_line(prints, c.style, color, span, line_y + std.num.max(whole(known(q.underline_at) * k), 1), thick, stamps, seen) }
+        if below && c.under { d.draw_line(prints, c.style, color, span, line_y + (if c.offset.is_some() { whole(drop * k) } else { std.num.max(whole(drop * k), 1) }), thick, stamps, seen) }
         if below && c.above { d.draw_line(prints, c.style, color, span, line_y - whole(known(q.ascent) * k), thick, (0, 0), seen) }
         if !below { d.draw_line(prints, c.style, color, span, line_y - whole(known(q.x_height) * k * 0.5) - thick / 2, thick, (0, 0), seen) }
     }
@@ -181,8 +223,8 @@ priv fn Drawing.draw_turned_words<G: Glyphs>(mut d: Drawing, mut p: Painter, l: 
         let c = l.decors[chain[chain.len() - 1 - k].to_u64()]
         let q = g.metrics(face, c.size)
         let ink = Ink.Flat { color: premultiplied(c.color) }
-        let w = known(q.underline_width)
-        if c.under { d.fill(l, strip(item.rect, y + known(q.underline_at), w), 0, m, ink, seen, false) }
+        let w = known(c.thickness ?? q.underline_width)
+        if c.under { d.fill(l, strip(item.rect, y + known(c.offset ?? q.underline_at), w), 0, m, ink, seen, false) }
         if c.above { d.fill(l, strip(item.rect, y - known(q.ascent), w), 0, m, ink, seen, false) }
     }
     for i in t.from..t.to { d.draw_run_warped(mut p, l, l.runs[i.to_u64()], x, y, m, mut g, color, seen) }
@@ -190,7 +232,7 @@ priv fn Drawing.draw_turned_words<G: Glyphs>(mut d: Drawing, mut p: Painter, l: 
         let c = l.decors[chain[chain.len() - 1 - k].to_u64()]
         if !c.through { continue }
         let q = g.metrics(face, c.size)
-        d.fill(l, strip(item.rect, y - known(q.x_height) / 2.0, known(q.underline_width)), 0, m, Ink.Flat { color: premultiplied(c.color) }, seen, false)
+        d.fill(l, strip(item.rect, y - known(q.x_height) / 2.0, known(c.thickness ?? q.underline_width)), 0, m, Ink.Flat { color: premultiplied(c.color) }, seen, false)
     }
 }
 
