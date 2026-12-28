@@ -1,20 +1,18 @@
-/// Icons of sites. They come from anywhere, so they are decoded with small limits, and whatever isn't an icon is left out.
-namespace app
+/// Icons of sites. They come from anywhere, so they are decoded here, in the page process, with small limits, and whatever isn't an icon is left out. The browser process only gets the pixels.
+namespace page
 
-/// Icons are shown at 16 points, so this is enough for screens with two pixels to a point.
-pub const ICON_SIDE: u32 = 32
 priv const MAX_ICON_BYTES: u64 = 524288
 priv const MAX_ICON_SIDE: u32 = 1024
 
-/// The picture in straight RGBA, `ICON_SIDE` wide and high.
+/// The picture in straight RGBA, `ipc.ICON_SIDE` wide and high.
 pub fn small_icon(bytes: Vec<u8>) -> Option<Vec<u8>> {
     if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES { return .None }
     let caps = image.Caps { max_pixels: MAX_ICON_SIDE.to_u64() * MAX_ICON_SIDE.to_u64(), ..image.Caps.default() }
     let picture = if is_ico(bytes) { best_of_ico(bytes, caps) } else { (try image.decode(bytes, caps)).ok() }
     let .Some(p) = picture else { return .None }
     if p.w == 0 || p.h == 0 || p.w > MAX_ICON_SIDE || p.h > MAX_ICON_SIDE { return .None }
-    if p.w == ICON_SIDE && p.h == ICON_SIDE { return .Some(p.pixels.clone()) }
-    if (try image.resize(p, ICON_SIDE, ICON_SIDE)) is .Ok(small) { .Some(small.pixels.clone()) } else { .None }
+    if p.w == ipc.ICON_SIDE && p.h == ipc.ICON_SIDE { return .Some(p.pixels.clone()) }
+    if (try image.resize(p, ipc.ICON_SIDE, ipc.ICON_SIDE)) is .Ok(small) { .Some(small.pixels.clone()) } else { .None }
 }
 
 priv fn u16_at(b: Vec<u8>, at: u64) -> u32 { if at + 1 < b.len() { b[at].to_u32() | (b[at + 1].to_u32() << 8) } else { 0 } }
@@ -32,7 +30,7 @@ priv fn best_of_ico(b: Vec<u8>, caps: image.Caps) -> Option<image.Image> {
         let side = if b[at] == 0 { 256u32 } else { b[at].to_u32() }
         let (size, from) = (u32_at(b, at + 8).to_u64(), u32_at(b, at + 12).to_u64())
         if size < 40 || from > b.len() || size > b.len() - from { continue }
-        let better = if best is .Some(old) { if old.0 < ICON_SIDE { side > old.0 } else { side >= ICON_SIDE && side < old.0 } } else { true }
+        let better = if best is .Some(old) { if old.0 < ipc.ICON_SIDE { side > old.0 } else { side >= ipc.ICON_SIDE && side < old.0 } } else { true }
         if better { best = .Some((side, from, size)) }
     }
     let .Some((_, from, size)) = best else { return .None }

@@ -15,7 +15,7 @@ priv fn some_headers(mut t: std.Tape) -> Vec<(str, str)> {
 
 priv const INPUTS: u64 = 9u64
 priv const TO_PAGE: u64 = 13u64
-priv const FROM_PAGE: u64 = 15u64
+priv const FROM_PAGE: u64 = 16u64
 
 priv fn some_input(which: u64, mut t: std.Tape) -> Input {
     match which {
@@ -83,7 +83,8 @@ priv fn some_from_page(which: u64, mut t: std.Tape) -> FromPage {
         11 => .Console { level: t.pick(5).to_u8(), text: words(mut t) },
         12 => .Found { at: small(mut t), of: small(mut t) },
         13 => .Selection { text: words(mut t) },
-        _ => .Evaluated { id: t.pick_any(), value: words(mut t), failed: t.bool() },
+        14 => .Evaluated { id: t.pick_any(), value: words(mut t), failed: t.bool() },
+        _ => .IconPixels { pixels: Vec.filled<u8>(ICON_BYTES, t.pick(256).to_u8()) },
     }
 }
 
@@ -224,6 +225,15 @@ test "lengths over the limits fail before anything is allocated for them" {
     head.push_u32_le(MAX_HEADERS.to_u32())
     assert (try Frame { head }.into_from_page()) is .Err(e) && e == Bad.Cut
     assert std.perf.heap_bytes() - before < 4096
+}
+
+test "an icon has one size, on both sides" {
+    for n in [0u64, 1, ICON_BYTES - 1, ICON_BYTES + 1] {
+        assert (try FromPage.IconPixels { pixels: Vec.filled<u8>(n, 1) }.into_frame()) is .Err(e) && e == Bad.Value
+        let f = FromPage.IconPixels { pixels: Vec.filled<u8>(ICON_BYTES, 1) }.into_frame()?
+        f.body = Vec.filled<u8>(n, 1)
+        assert (try f.into_from_page()) is .Err(e) && e == Bad.Value
+    }
 }
 
 test "what can't be read isn't sent" {

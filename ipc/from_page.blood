@@ -84,13 +84,17 @@ pub fn FromPage.into_frame(move m: FromPage) -> Frame fails { Bad } {
             put_bool(mut out, failed)
             finish(move out)?
         }
+        .IconPixels { pixels } => {
+            if pixels.len() != ICON_BYTES { fail Bad.Value }
+            finish(head(16), move pixels)?
+        }
     }
 }
 
 /// The message in a frame. Any bytes give a message or a failure.
 pub fn Frame.into_from_page(move f: Frame) -> FromPage fails { Bad } {
     let (tag, r) = fields(f)?
-    if tag != 2 && tag != 8 { bodiless(f)? }
+    if tag != 2 && tag != 8 && tag != 16 { bodiless(f)? }
     let m = match tag {
         1 => FromPage.Ready,
         2 => {
@@ -124,6 +128,11 @@ pub fn Frame.into_from_page(move f: Frame) -> FromPage fails { Bad } {
         13 => FromPage.Found { at: get_u32(mut r)?, of: get_u32(mut r)? },
         14 => FromPage.Selection { text: get_text(mut r, MAX_TEXT)? },
         15 => FromPage.Evaluated { id: get_u64(mut r)?, value: get_text(mut r, MAX_TEXT)?, failed: get_bool(mut r)? },
+        16 => {
+            if f.body.len() != ICON_BYTES { fail Bad.Value }
+            finished(r)?
+            return FromPage.IconPixels { pixels: std.mem.take(mut f.body) }
+        }
         _ => fail Bad.Unknown,
     }
     finished(r)?

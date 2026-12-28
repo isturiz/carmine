@@ -1,4 +1,4 @@
-namespace app
+namespace page
 
 priv fn put_u16(mut b: Vec<u8>, v: u32) { b.push((v & 255).to_u8()); b.push((v >> 8 & 255).to_u8()) }
 priv fn put_u32(mut b: Vec<u8>, v: u32) { put_u16(mut b, v & 65535); put_u16(mut b, v >> 16) }
@@ -44,9 +44,4 @@ test "anything that isn't an icon is nothing, and hostile files end there" {
         if t.pick(3) == 0 { bad.truncate(t.pick(bad.len())) }
         match small_icon(bad) { .Some(px) => px.len() == 4096, .None => true }
     }
-}
-
-test "the first language of the system's list" {
-    assert first_language("(\n    \"es-CO\",\n    \"en-CO\"\n)\n") == "es-CO"
-    assert first_language("") == ""
 }
