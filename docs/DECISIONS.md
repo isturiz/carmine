@@ -27,3 +27,9 @@ Measured with `spikes/fetch`: nine of nine large sites answered over TLS 1.3. `p
 The user wants a first version that looks much like Brave, on a base where other interfaces can be chosen later. Colour themes alone wouldn't allow that, since tabs at the side are another arrangement. So behaviour, style data and components are apart from the start, and a second style, `side`, proves that they are. `ui` already gives the window a transparent title bar with the native window buttons, which tabs in the title bar need, and `SurfaceMode.Standard { tabbed: true }` passes Cmd+W to the app.
 
 Blood has no `dyn`, which also speaks for styles as data and variants as enums.
+
+## 7. TLS 1.2 as a client, in a package of our own (2026-12-27)
+
+Counted with `openssl s_client`: 14 of the first 100 names in the Tranco list that answer TLS refuse version 1.3, and 15 of 70 sites in Spanish, a sample chosen by hand. Universities, banks and public services are among them, so leaving 1.2 out would close them to the people this browser is for. Only its safe part is built: ECDHE with an authenticated cipher and the extended master secret, no renegotiation, and protection against a downgrade.
+
+Certificates that are expired, not yet valid, for another host, self-signed, from an unknown issuer, for another use, issued by a leaf, badly signed or from an untrusted root are refused. Three of these were tested through the function that the handshake calls and not in a live handshake. **Revoked certificates are accepted**, because nothing checks revocation yet.
