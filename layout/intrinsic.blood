@@ -228,7 +228,7 @@ priv fn paragraph_range(e: Env, mut o: Out, b: u32) -> Range {
                     line.put(c.max)
                     word.put(c.min)
                 } else if it.kind == .Tab {
-                    let w = tab_stop(line.w, tab_width(e, it.box)) - line.w
+                    let w = tab_stop(line.w, tab_width(e, it.box, b)) - line.w
                     line.put(w)
                     word.put(w)
                 }
@@ -274,20 +274,21 @@ fn Paragraph.trimmed(p: Paragraph, it: Item, from: u32, to: u32) -> u32 {
     end
 }
 
-/// The width between two tab stops, and that of a space.
-priv fn tab_width(e: Env, b: u32) -> (f32, f32) {
-    let space = e.font(b).space
-    match e.style(b).text.tab_size {
-        .Spaces { count } => (within(count, 0.0, 1000.0) * space, space)
-        .Px { to } => (at_least(snap(to), 0.0), space)
+/// The width between two tab stops, and the least that a tab moves on (CSS Text 3, 4.2). An inline box may say how many spaces a tab is, but their width with its spacing is that of the block container `block`.
+priv fn tab_width(e: Env, b: u32, block: u32) -> (f32, f32) {
+    let f = e.font(block)
+    let t = e.style(block).text
+    let step = match e.style(b).text.tab_size {
+        .Spaces { count } => within(count, 0.0, 1000.0) * at_least(f.space + finite(t.letter_spacing) + finite(t.word_spacing), 0.0)
+        .Px { to } => at_least(snap(to), 0.0)
     }
+    (step, f.zero / 2.0)
 }
 
-/// The next tab stop after `x`, at least half a space away.
+/// The next tab stop after `x`.
 priv fn tab_stop(x: f32, width: (f32, f32)) -> f32 {
-    let (step, space) = width
+    let (step, least) = width
     if !(step > 0.0) { return x }
-    let n = floor(x / step) + 1.0
-    let at = n * step
-    snap(if at - x < space / 2.0 { at + step } else { at })
+    let at = (floor(x / step) + 1.0) * step
+    snap(if at - x < least { at + step } else { at })
 }

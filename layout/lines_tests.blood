@@ -47,6 +47,16 @@ test "tab-size" {
     assert p.words("c") == "a@0,40 | b@10,40"
 }
 
+test "tabs in inline boxes and with spacing" {
+    let p = page("<pre id=a style='tab-size:10'><span style='font-size:4px;tab-size:3'>\tb</span></pre><pre id=b style='letter-spacing:2px;word-spacing:3px;tab-size:2'>\tb</pre>")
+    // Three of the block's spaces; 4 px text reaches 3 px above the baseline.
+    assert p.words("a") == "b@30,13"
+    assert p.words("b") == "b@30,20"
+    // A stop that is less than half a zero away is too near: 5 px of 10.
+    let q = page("<pre id=a style='tab-size:14px'>a\tb</pre>")
+    assert q.words("a") == "a@0,0 | b@28,0"
+}
+
 test "line breaks and break opportunities" {
     let p = page("<div id=a>one<br>two<br><br>three<br></div><div id=b style='width:50px'>aaaa<wbr>bbbb</div><div id=c style='width:50px'>aaa&shy;bbb</div>")
     assert p.words("a") == "one@0,0 | two@0,20 | three@0,60"
@@ -205,6 +215,7 @@ test "text-transform" {
     // A word goes on through an inline box, and behind an apostrophe.
     assert p.words("b") == "It's O@0,20 | n@60,20 | e \u{c9}a Day@70,20"
     assert p.words("c") == "abc@0,40"
+    assert page("<p id=a style='text-transform:capitalize'>\u{24d0}b</p>").words("a") == "\u{24d0}b@0,0"
 }
 
 test "bytes survive letters that change their length" {

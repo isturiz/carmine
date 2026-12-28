@@ -35,6 +35,12 @@ test "an inline box with a direction of its own doesn't mix with the text around
     assert p.words("a") == "x@0,0 | \u{5d1}\u{5d0}@10,0 |  12@30,0"
 }
 
+test "preserved spaces at the end hang to the left of a line from right to left" {
+    let p = page("<div id=a style='direction:rtl;white-space:pre-wrap;width:100px'>\u{5d0}\u{5d1} </div><div id=b style='direction:rtl;white-space:pre-wrap;width:100px'>ab  </div>")
+    assert p.words("a") == " @70,0 | \u{5d1}\u{5d0}@80,0"
+    assert p.words("b") == "  @60,20 | ab@80,20"
+}
+
 test "the order of levels" {
     assert visual_order([0, 1, 1, 0]) == [0, 2, 1, 3]
     assert visual_order([1, 2, 2, 1]) == [3, 1, 2, 0]

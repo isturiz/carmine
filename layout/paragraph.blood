@@ -195,7 +195,7 @@ fn Collector.add(mut c: Collector, raw: str, t: css.Inherited, b: u32) {
         let low = std.text.lower_char(d.c)
         let high = std.text.upper_char(d.c)
         let is_letter = low != high || d.c >= 128 || (d.c >= 48 && d.c <= 57)
-        let to = match t.text_transform { .Uppercase => high, .Lowercase => low, .Capitalize => if inside { d.c } else { high }, .None => d.c }
+        let to = match t.text_transform { .Uppercase => high, .Lowercase => low, .Capitalize => if inside || is_circled(d.c) { d.c } else { high }, .None => d.c }
         // An apostrophe doesn't end a word.
         inside = is_letter && d.c != 0xa0 || (inside && (d.c == 39 || d.c == 0x2019))
         std.text.push_char(mut words, to)
@@ -219,6 +219,9 @@ fn Collector.add(mut c: Collector, raw: str, t: css.Inherited, b: u32) {
         last = own
     }
 }
+
+/// Letters in circles are symbols: they have capitals, but they aren't the letters that `capitalize` looks for.
+priv fn is_circled(c: u32) -> bool { c >= 0x24b6 && c <= 0x24e9 }
 
 priv fn ends_with_space(s: str) -> bool {
     let b: [u8] = s

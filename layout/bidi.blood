@@ -24,8 +24,8 @@ fn Paragraph.split_levels(mut p: Paragraph, levels: Vec<Level>) {
     p.items = move items
 }
 
-priv fn has_levels(p: Paragraph, bits: Vec<Bit>) -> bool {
-    for b in bits { if p.items[b.item.to_u64()].level != 0 { return true } }
+priv fn has_levels(bits: Vec<Bit>) -> bool {
+    for b in bits { if b.level != 0 { return true } }
     false
 }
 
@@ -87,7 +87,7 @@ priv fn place_visually(e: Env, mut o: Out, p: Paragraph, l: Lines, bits: Vec<Bit
             continue
         }
         content.push((i.to_u32(), open))
-        levels.push(it.level)
+        levels.push(bit.level)
     }
     let order = visual_order(levels)
     for k in 0..order.len() {

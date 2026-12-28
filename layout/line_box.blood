@@ -27,7 +27,7 @@ priv fn leading(st: css.Computed, f: Font) -> Reach {
 
 /// Part of an item on a line. `w` has the margins of a box in it, `shift` is how far its baseline is below the line's, and `after` is whether there's text or a box before it on the line.
 @derive(Copy)
-struct Bit { item: u32, start: u32, end: u32, w: f32, frag: u32 = NIL, group: u32 = 0, shift: f32 = 0.0, spread: f32 = 0.0, gone: bool = false, after: bool = false }
+struct Bit { item: u32, start: u32, end: u32, w: f32, frag: u32 = NIL, group: u32 = 0, shift: f32 = 0.0, spread: f32 = 0.0, gone: bool = false, after: bool = false, level: u8 = 0 }
 
 /// An inline box that is open while its content is looked at. `group` is a set of boxes that are aligned with each other: 0 with the line's baseline, others with its top or bottom.
 @derive(Copy)
@@ -70,8 +70,8 @@ priv fn build_line(e: Env, mut o: Out, p: Paragraph, l: Lines, cut: Cut, y: f32)
     let indent = if l.first { px(st.text.text_indent, cb.w) } else { 0.0 }
     let w = indent
     for b in bits { w += b.w }
-    let hang = trim_end(p, mut bits)
-    w -= hang
+    let (gone, hangs) = trim_end(p, st.text.direction == .Rtl, mut bits)
+    w -= gone
     let carried = std.mem.take(mut o.carried)
     carried.clear()
     let size = align_bits(e, o, p, l, mut bits, mut carried)
@@ -87,6 +87,7 @@ priv fn build_line(e: Env, mut o: Out, p: Paragraph, l: Lines, cut: Cut, y: f32)
     let x = cut.left
     let align = line_align(st, cut.forced)
     if align == .Justify && free > 0.0 { justify(p, mut bits, free) } else { x = snap(x + free_before(align, rtl, free)) }
+    if rtl { x -= hangs }
     x += if rtl { 0.0 } else { indent }
     let cursor = place_bits(e, mut o, p, l, bits, carried, x, y, size)
     if end_piece != NIL {
@@ -128,7 +129,7 @@ priv fn collect_bits(e: Env, mut o: Out, p: Paragraph, l: Lines, cut: Cut, mut b
         let it = p.items[i.to_u64()]
         let start = if i == l.spot.item { std.num.max(it.start, l.spot.at) } else { it.start }
         let end = if i == cut.end.item { cut.end.at } else { it.end }
-        let bit = Bit { item: i, start, end, w: 0.0, after: filled }
+        let bit = Bit { item: i, start, end, w: 0.0, after: filled, level: it.level }
         if it.kind is .Text | .Atomic | .Tab { filled = true }
         match it.kind {
             .Text => {
@@ -155,7 +156,7 @@ priv fn collect_bits(e: Env, mut o: Out, p: Paragraph, l: Lines, cut: Cut, mut b
                 bits.push(bit)
             }
             .Tab => {
-                bit.w = tab_stop(x, tab_width(e, it.box)) - x
+                bit.w = tab_stop(x, tab_width(e, it.box, l.b)) - x
                 bits.push(bit)
             }
             .Out | .Newline => bits.push(bit)
@@ -166,9 +167,9 @@ priv fn collect_bits(e: Env, mut o: Out, p: Paragraph, l: Lines, cut: Cut, mut b
     }
 }
 
-/// Takes the white space off the end of a line, or lets it hang (CSS Text 3, 4.1.2). Returns the width that no longer counts.
-priv fn trim_end(p: Paragraph, mut bits: Vec<Bit>) -> f32 {
-    let hang: f32 = 0.0
+/// Takes the white space off the end of a line, or lets it hang (CSS Text 3, 4.1.2). Returns the width that no longer counts, and how much of it hangs. In a paragraph from right to left what hangs goes to the far left, whatever is in front of it (UAX #9, L1).
+priv fn trim_end(p: Paragraph, rtl: bool, mut bits: Vec<Bit>) -> (f32, f32) {
+    let (gone, hangs) = (0.0f32, 0.0f32)
     let i = bits.len()
     while i > 0 {
         i -= 1
@@ -179,14 +180,21 @@ priv fn trim_end(p: Paragraph, mut bits: Vec<Bit>) -> f32 {
         let end = p.trimmed(it, b.start, b.end)
         if end == b.end { break }
         let blank = p.advance(end, b.end)
-        hang += blank
+        gone += blank
         if it.spaces == .Collapse {
             bits[i].end = end
             bits[i].w -= blank
+        } else {
+            hangs += blank
+            if rtl && end == b.start { bits[i].level = 1 } else if rtl {
+                bits[i].end = end
+                bits[i].w -= blank
+                let _ = bits.insert_copy(i + 1, Bit { start: end, w: blank, level: 1, ..b }) ?? ()
+            }
         }
         if end > b.start { break }
     }
-    hang
+    (gone, hangs)
 }
 
 /// Vertical alignment: sets the shift of every bit, and of the inline boxes that go on from the line before in `carried`. Returns how far the line reaches from its baseline.
