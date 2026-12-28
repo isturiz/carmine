@@ -308,6 +308,10 @@ test "tiny: a square is a square when glyphs are drawn exactly" {
     // White text as well, and pictures from before the switch aren't used.
     let white = f.toned(face, base.WHITE)
     assert f.mask(white, A, 100.0, 0u8) == exact && usual != exact
+    // Edges between two pixels go to the nearer side when the glyph takes all of its place, as `V` does: 35 wide and 49 high at 70, 35.35 and 49.49 at 70.7. The `A` has room at its sides and keeps soft edges.
+    let full = f.mask(face, V, 70.7, 0u8)
+    assert (full.left, full.top, full.w, full.h) == (0, 49, 35, 49) && full.coverage.all { c => c == 255u8 }
+    assert !f.mask(face, A, 70.7, 0u8).coverage.all { c => c == 255u8 }
     f.draw_exactly(false)
     assert f.mask(face, A, 100.0, 0u8) == usual
 }

@@ -66,7 +66,7 @@ pub struct Fonts {
     priv exact: bool = false
 }
 
-/// With `on`, every glyph is drawn as the font has it, without the thickening that macOS gives to text. For tests that compare letters with boxes, as those with the font Ahem do; for a style, `Query.antialiased` says the same.
+/// With `on`, every glyph is drawn as the font has it, without the thickening that macOS gives to text, and a glyph that is a box from one side of its place to the other has its edges between pixels, where `paint` puts those of boxes. For tests that compare letters with boxes, as those with the font Ahem do; other browsers draw that font without smoothing in their tests. For a style, `Query.antialiased` leaves out the thickening alone.
 pub fn Fonts.draw_exactly(mut f: Fonts, on: bool) {
     if on == f.exact { return }
     f.exact = on
@@ -280,6 +280,10 @@ priv fn drawn(font: Font, from: Instance, data: [u8], key: MaskKey, size: f32, e
         shape.embolden(by)
         // What grows upwards leaves the baseline sharp.
         shape.lift(by / 2.0)
+    }
+    if exact && shape.fills(font.usual_advance(data, key.glyph)) {
+        shape.on_pixels(scale, shift)
+        return canvas.draw(shape, 1.0, 0.0)
     }
     canvas.draw(shape, scale, shift)
 }

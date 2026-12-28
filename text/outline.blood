@@ -117,6 +117,30 @@ priv fn add_contour(dots: [Dot], mut out: Vec<PathStep>) {
 priv fn halfway(a: Dot, b: Dot) -> Dot { Dot { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, kind: Kind.On } }
 
 /// Leans the shape to the right, for an italic that the family doesn't have.
+/// Whether it has only level and upright edges and takes all of its advance, so that it touches the glyphs beside it.
+fn Outline.fills(o: Outline, advance: f32) -> bool {
+    let around = o.bounds()
+    if around.left != 0.0 || around.right != advance || advance <= 0.0 { return false }
+    let from: u64 = 0
+    for end in o.ends {
+        let last = o.dots[end.to_u64() - 1]
+        for d in o.dots[from..end.to_u64()] {
+            if d.kind != .On || d.x != last.x && d.y != last.y { return false }
+            last = d
+        }
+        from = end.to_u64()
+    }
+    true
+}
+
+/// The same shape in pixels, with every point on a corner of them.
+fn Outline.on_pixels(mut o: Outline, scale: f32, shift: f32) {
+    for i in 0..o.dots.len() {
+        o.dots[i].x = std.f32.round(o.dots[i].x * scale + shift)
+        o.dots[i].y = std.f32.round(o.dots[i].y * scale)
+    }
+}
+
 fn Outline.lean(mut o: Outline) { for i in 0..o.dots.len() { o.dots[i].x += o.dots[i].y * 0.25 } }
 
 fn Outline.lift(mut o: Outline, by: f32) { for i in 0..o.dots.len() { o.dots[i].y += by } }
