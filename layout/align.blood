@@ -43,11 +43,11 @@ priv fn aligned(a: css.Align, free: f32, before: bool, after: bool, turned: bool
     }
 }
 
-/// The edge that an alignment stands for, on an axis that may run backwards.
+/// The edge that an alignment stands for, on an axis that may run backwards. A baseline that nobody shares falls back to its side.
 priv fn edge_of(a: css.Align, turned: bool) -> Edge {
     match a {
         .Center | .SpaceAround | .SpaceEvenly => Edge.Center
-        .End => if turned { Edge.Start } else { Edge.End }
+        .End | .LastBaseline => if turned { Edge.Start } else { Edge.End }
         _ => if turned { Edge.End } else { Edge.Start }
     }
 }

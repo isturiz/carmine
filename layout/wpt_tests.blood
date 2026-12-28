@@ -143,3 +143,40 @@ test "a box that was measured without a height is measured again with one" {
     let p = page("<div style='display:flex'><div id=a style='display:flex;height:60px'><div><img src=p style='height:100%;display:block'></div></div></div>", .{ images: [("p", 10.0, 10.0)] })
     assert p.at("a") == "0 0 60 60"
 }
+
+test "tracks that auto-fit collapses are still lines, without gaps" {
+    // css-grid/abspos/grid-positioned-items-and-autofit-tracks-001.html to 007
+    let p = page("<div style='position:relative;display:grid;width:200px;padding:5px;gap:10px;grid-template-columns:repeat(auto-fit,30px)'><div id=a></div><div id=b style='grid-column:4'></div><div id=c style='position:absolute;inset:0;grid-column:1 / 4'></div><div id=d style='position:absolute;inset:0;grid-column:1 / 6'></div><div id=e style='position:absolute;inset:0;grid-column:4 / 6'></div></div>")
+    assert p.at("a") == "5 5 30 0"
+    assert p.at("b") == "45 5 30 0"
+    assert p.at("c") == "5 0 30 10"
+    assert p.at("d") == "5 0 70 10"
+    assert p.at("e") == "45 0 30 10"
+}
+
+test "space between tracks passes over the collapsed ones" {
+    let p = page("<div style='display:grid;width:200px;justify-content:space-between;grid-template-columns:repeat(auto-fit,30px)'><div id=a></div><div id=b style='grid-column:3'></div><div id=c style='grid-column:5'></div></div>")
+    assert p.at("a") == "0 0 30 0"
+    assert p.at("b") == "85 0 30 0"
+    assert p.at("c") == "170 0 30 0"
+}
+
+test "tracks repeat to fill a least size that is more than the largest" {
+    // css-grid/grid-definition/grid-auto-repeat-max-size-002.html
+    let p = page("<div id=g style='display:inline-grid;min-width:100px;max-width:50px;grid-template-columns:repeat(auto-fill,20px)'><div id=a style='grid-column:-2'></div></div>")
+    assert p.fragment("g").rect.w == 100.0
+    assert p.fragment("a").rect.x == 80.0
+}
+
+test "white space alone makes no item, even where it is kept" {
+    // css-grid/grid-items/whitespace-in-grid-item-001.html
+    let p = page("<div style='display:grid;white-space:pre'>\n   <div id=a>x</div>\n   </div><div style='display:flex;white-space:pre'>  y<div id=b>x</div>  </div>")
+    assert p.at("a") == "0 0 800 20"
+    assert p.at("b") == "30 20 10 20"
+}
+
+test "a last baseline that nobody shares is the end" {
+    // css-grid/abspos/grid-abspos-staticpos-align-self-last-baseline-001.html
+    let p = page("<div style='position:relative;display:grid;width:100px;height:100px'><div id=a style='position:absolute;align-self:last baseline;justify-self:last baseline;width:10px;height:10px'></div></div>")
+    assert p.at("a") == "90 90 10 10"
+}

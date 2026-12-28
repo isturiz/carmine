@@ -7,11 +7,18 @@ fn Gen.is_blank(g: Gen, doc: dom.Document, styles: css.Styles, b: u32) -> bool {
     if x.kind != .Text { return false }
     let ws = g.style(styles, b).text.white_space
     if ws is .Pre | .PreWrap | .BreakSpaces { return false }
+    g.is_white(doc, b, ws == .PreLine)
+}
+
+/// Whether a text has nothing but white space, whatever becomes of that, and, if they are `kept`, no line breaks.
+fn Gen.is_white(g: Gen, doc: dom.Document, b: u32, kept: bool) -> bool {
+    let x = g.boxes[b.to_u64()]
+    if x.kind != .Text { return false }
     let s: view str = if x.string == NIL { doc.node(x.node).text } else { g.strings[x.string.to_u64()] }
     let bytes: [u8] = s
     for i in 0..bytes.len() {
         let c = bytes[i]
-        if c == 10 && ws == .PreLine { return false }
+        if c == 10 && kept { return false }
         if !(c == 32 || c == 9 || c == 10 || c == 13 || c == 12) { return false }
     }
     true
@@ -138,25 +145,28 @@ fn Gen.wrap_table_parts(mut g: Gen, doc: dom.Document, styles: css.Styles, b: u3
     g.set_children(b, made)
 }
 
-/// The items of a flex or grid container: text gets a block, and `order` puts them in place.
+/// The items of a flex or grid container: text gets a block, unless all of it is white space, even preserved one (CSS Flexbox 1, 4). `order` puts them in place.
 fn Gen.arrange_items(mut g: Gen, doc: dom.Document, styles: css.Styles, b: u32, mut kids: Vec<u32>, mut made: Vec<u32>) {
     g.children(b, mut kids)
     made.clear()
     let open = NIL
     let ordered = false
+    let spaces: Vec<u32> = []
     for k in kids {
         let c = g.boxes[k.to_u64()]
         if c.kind is .Text | .LineBreak | .WordBreak {
             if open == NIL {
-                if g.is_blank(doc, styles, k) { continue }
+                if g.is_white(doc, k, false) { spaces.push(k); continue }
                 open = g.wrapper(styles, b, Kind.Block)
                 g.boxes[open.to_u64()].alone = true
                 made.push(open)
+                for s in spaces { g.attach(open, s) }
             }
             g.attach(open, k)
             continue
         }
         open = NIL
+        spaces.clear()
         if g.style(styles, k).order != 0 { ordered = true }
         made.push(k)
     }

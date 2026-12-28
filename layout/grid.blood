@@ -15,44 +15,46 @@ priv fn is_shaped(e: Env, b: u32) -> bool { e.box(b).kind == .Replaced || e.styl
 
 /// The size of the tracks `from` to `to` with the gaps between them.
 priv fn track_span(t: Vec<TrackSize>, from: u32, to: u32, gap: f32) -> f32 {
-    let sum = (to - from - 1).to_f32() * gap
+    let sum = gaps_in(t, from.to_u64(), to.to_u64(), gap)
     for i in from..to { sum += t[i.to_u64()].base }
     sum
 }
 
+/// The explicit tracks of an axis, of which `repeat(auto-fill, ..)` or `auto-fit` made those from `from` to `to`. `gone` marks those that collapsed.
+struct Explicit { tracks: Vec<css.Track>, from: u64 = 0, to: u64 = 0, gone: Vec<bool> = [] }
+
 /// The explicit tracks of a grid container: the columns, or the rows. `room` is the space for them, or what limits it, and `least` what they have to fill: `repeat(auto-fill, ..)` depends on both.
-priv fn explicit_tracks(st: css.Computed, sideways: bool, room: Option<f32>, least: f32, gap: f32) -> Vec<css.Track> {
+priv fn explicit_tracks(st: css.Computed, sideways: bool, room: Option<f32>, least: f32, gap: f32) -> Explicit {
     let list = if sideways { st.columns } else { st.rows }
     let repeat = if sideways { st.column_repeat } else { st.row_repeat }
-    let .Some(r) = repeat else { return list.clone() }
-    let count = repeat_count(list, r.tracks, room, least, gap)
+    let .Some(r) = repeat else { return Explicit { tracks: list.clone() } }
+    // A least size wins over a largest one that is smaller.
+    let count = repeat_count(list, r.tracks, if room is .Some(px) { .Some(px.max(least)) } else { .None }, least, gap)
     let at = std.num.min(r.at.to_u64(), list.len())
     let out: Vec<css.Track> = []
     for i in 0..at { out.push(list[i]) }
     for _ in 0..count { for t in r.tracks { out.push(t) } }
+    let to = out.len()
     for i in at..list.len() { out.push(list[i]) }
-    out
+    Explicit { tracks: out, from: at, to }
 }
 
-/// `auto-fit`: repeated tracks without an item have no size. The last ones go away with their gaps; between others a gap stays, unlike in 7.2.3.2.
-priv fn fit_tracks(repeat: Option<css.AutoRepeat>, mut plan: GridPlan, sideways: bool, mut tracks: Vec<css.Track>) {
+/// The explicit rows of a grid whose content box has the height `inner_h`, if that is known.
+priv fn explicit_rows(st: css.Computed, fr: Frame, inner_h: Option<f32>, base_h: Option<f32>, gap: f32) -> Explicit {
+    let limit = most_height(st, fr, base_h)
+    explicit_tracks(st, false, if inner_h.is_some() { inner_h } else if limit < FAR { Option<f32>.Some(at_least(limit - fr.along(), 0.0)) } else { .None }, least_height(st, fr, base_h) - fr.along(), gap)
+}
+
+/// `auto-fit`: repeated tracks without an item collapse, so that nothing but their lines is left (7.2.3.2).
+priv fn fit_tracks(repeat: Option<css.AutoRepeat>, plan: GridPlan, sideways: bool, mut own: Explicit) {
     let .Some(r) = repeat else { return }
     if !r.fit { return }
     let before = if sideways { plan.cols_before } else { plan.rows_before }
-    let count = tracks.len()
-    let used = Vec.filled<bool>(count, false)
+    own.gone = [i >= own.from && i < own.to for i in 0..own.tracks.len()]
     for it in plan.items {
         let (from, to) = if sideways { (it.col, it.col + it.cols) } else { (it.row, it.row + it.rows) }
-        for k in from..to { if k >= before && (k - before).to_u64() < count { used[(k - before).to_u64()] = true } }
+        for k in from..to { if k >= before && (k - before).to_u64() < own.gone.len() { own.gone[(k - before).to_u64()] = false } }
     }
-    let all = if sideways { plan.cols } else { plan.rows }
-    let left = count
-    if all == before + count.to_u32() {
-        while left > r.at.to_u64() && !used[left - 1] { left -= 1 }
-        tracks.truncate(left)
-        if sideways { plan.cols = before + left.to_u32() } else { plan.rows = before + left.to_u32() }
-    }
-    for i in r.at.to_u64()..left { if !used[i] { tracks[i] = css.Track.Set { to: css.Length {} } } }
 }
 
 /// How often `repeat(auto-fill, ..)` repeats (7.2.3.2): as often as it fits in `room`, or else often enough to fill `least`.
@@ -76,7 +78,7 @@ priv fn track_length(t: css.Track, base: Option<f32>) -> f32 {
 }
 
 /// The sizes of the columns in `room`. `base` is the width that percentages count from, and `heights` are those of the items' areas, as far as they are known: an item with a shape or a percentage inside may be wider for them.
-priv fn grid_columns(e: Env, mut o: Out, b: u32, plan: GridPlan, explicit: Vec<css.Track>, heights: Vec<Option<f32>>, room: Room, base: Option<f32>, gap: f32) -> Vec<TrackSize> {
+priv fn grid_columns(e: Env, mut o: Out, b: u32, plan: GridPlan, explicit: Explicit, heights: Vec<Option<f32>>, room: Room, base: Option<f32>, gap: f32) -> Vec<TrackSize> {
     let st = e.style(b)
     let tracks = make_tracks(explicit, st.auto_columns, plan.cols_before, plan.cols, base)
     let needs: Vec<Need> = []
@@ -114,7 +116,7 @@ priv fn known_heights(plan: GridPlan, rows: Vec<TrackSize>, gap: f32) -> Vec<Opt
 
 /// The size of tracks that all have a fixed largest size.
 priv fn fixed_limit(t: Vec<TrackSize>, from: u32, to: u32, gap: f32) -> Option<f32> {
-    let sum = (to - from - 1).to_f32() * gap
+    let sum = gaps_in(t, from.to_u64(), to.to_u64(), gap)
     for i in from..to { if t[i.to_u64()].max is .Fixed { px } { sum += px } else { return .None } }
     .Some(sum)
 }
@@ -148,11 +150,10 @@ priv fn layout_grid(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     let col_gap = at_least(px(st.column_gap, inner_w), 0.0)
     let row_gap = at_least(px(st.row_gap, inner_h ?? 0.0), 0.0)
     let own_cols = explicit_tracks(st, true, .Some(inner_w), 0.0, col_gap)
-    let limit = most_height(st, fr, s.base_h)
-    let own_rows = explicit_tracks(st, false, if inner_h.is_some() { inner_h } else if limit < FAR { Option<f32>.Some(at_least(limit - fr.along(), 0.0)) } else { .None }, least_height(st, fr, s.base_h) - fr.along(), row_gap)
-    let plan = o.take_plan(e, b, own_rows.len(), own_cols.len())
-    fit_tracks(st.column_repeat, mut plan, true, mut own_cols)
-    fit_tracks(st.row_repeat, mut plan, false, mut own_rows)
+    let own_rows = explicit_rows(st, fr, inner_h, s.base_h, row_gap)
+    let plan = o.take_plan(e, b, own_rows.tracks.len(), own_cols.tracks.len())
+    fit_tracks(st.column_repeat, plan, true, mut own_cols)
+    fit_tracks(st.row_repeat, plan, false, mut own_rows)
     let base_h = if set.is_some() && s.set_h.is_some() && !s.firm { Option<f32>.None } else { inner_h }
     let template = make_tracks(own_rows, st.auto_rows, plan.rows_before, plan.rows, inner_h)
     let heights = known_heights(plan, template, row_gap)
@@ -161,7 +162,7 @@ priv fn layout_grid(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     let xs = track_starts(cols, col_gap, justify, inner_w)
     let widths = area_widths(plan, cols, xs, col_gap)
     let shared = Shared { up: [], down: [] }
-    let limits = (at_least(least_height(st, fr, s.base_h) - fr.along(), 0.0), at_least(limit - fr.along(), 0.0))
+    let limits = (at_least(least_height(st, fr, s.base_h) - fr.along(), 0.0), at_least(most_height(st, fr, s.base_h) - fr.along(), 0.0))
     let sized = size_rows(e, mut o, st, plan, own_rows, widths, inner_h, limits, mut shared)
     // The rows may have changed how wide items want to be: then once more (11.1, steps 3 and 4).
     let now = [Option<f32>.Some(track_span(sized.rows, it.row, it.row + it.rows, sized.gap)) for it in plan.items]
@@ -220,7 +221,7 @@ priv fn area_widths(plan: GridPlan, cols: Vec<TrackSize>, xs: Vec<f32>, gap: f32
 struct SizedRows { rows: Vec<TrackSize>, gap: f32, held: f32 }
 
 /// Sizes the rows for items in areas of these widths. `limits` are the least and the largest height of the content box.
-priv fn size_rows(e: Env, mut o: Out, st: css.Computed, plan: GridPlan, explicit: Vec<css.Track>, widths: Vec<f32>, inner_h: Option<f32>, limits: (f32, f32), mut shared: Shared) -> SizedRows {
+priv fn size_rows(e: Env, mut o: Out, st: css.Computed, plan: GridPlan, explicit: Explicit, widths: Vec<f32>, inner_h: Option<f32>, limits: (f32, f32), mut shared: Shared) -> SizedRows {
     let gap = at_least(px(st.row_gap, inner_h ?? 0.0), 0.0)
     let rows = make_tracks(explicit, st.auto_rows, plan.rows_before, plan.rows, inner_h)
     shared = Shared { up: Vec.filled<f32>(plan.rows.to_u64(), 0.0), down: Vec.filled<f32>(plan.rows.to_u64(), 0.0) }
@@ -284,9 +285,9 @@ priv fn row_needs(e: Env, mut o: Out, st: css.Computed, plan: GridPlan, widths: 
 }
 
 /// Whether rows or their gaps have percentages, which count from the container's height.
-priv fn needs_height(st: css.Computed, explicit: Vec<css.Track>) -> bool {
+priv fn needs_height(st: css.Computed, explicit: Explicit) -> bool {
     if leans(st.row_gap) || track_leans(st.auto_rows) { return true }
-    for t in explicit { if track_leans(t) { return true } }
+    for t in explicit.tracks { if track_leans(t) { return true } }
     false
 }
 
@@ -297,7 +298,12 @@ priv fn area_edges(from: Option<u32>, to: Option<u32>, starts: Vec<f32>, t: Vec<
     let count = t.len()
     let start_of: Option<f32> = .None
     let end_of: Option<f32> = .None
-    if from is .Some(l) { start_of = .Some(if l.to_u64() < count { starts[l.to_u64()] } else if count > 0 { starts[count - 1] + t[count - 1].base } else { 0.0 }) }
+    if from is .Some(l) {
+        // The gap between tracks goes behind the lines of collapsed ones.
+        let at = l.to_u64()
+        while at < count && t[at].gone { at += 1 }
+        start_of = .Some(if at < count { starts[at] } else if count > 0 { starts[count - 1] + t[count - 1].base } else { 0.0 })
+    }
     if to is .Some(l) { end_of = .Some(if l > 0 { starts[l.to_u64() - 1] + t[l.to_u64() - 1].base } else { 0.0 }) }
     if mirror is .Some(w) { return (if end_of is .Some(x) { snap(origin + w - x) } else { first }, if start_of is .Some(x) { snap(origin + w - x) } else { last }) }
     (if start_of is .Some(x) { snap(origin + x) } else { first }, if end_of is .Some(x) { snap(origin + x) } else { last })
@@ -323,15 +329,17 @@ priv fn baseline_shift(a: css.Align, it: GridItem, shared: Shared, g: Frag, m: b
     }
 }
 
-/// Where each track starts, with one more for the end.
+/// Where each track starts.
 priv fn track_starts(t: Vec<TrackSize>, gap: f32, align: css.Align, space: f32) -> Vec<f32> {
-    let (at, between) = spread(align, space - sum_bases(t, gap), t.len())
-    let out: Vec<f32> = Vec.with_capacity<f32>(t.len() + 1)
+    let (at, between) = spread(align, space - sum_bases(t, gap), track_count(t, 0, t.len()))
+    let out: Vec<f32> = Vec.with_capacity<f32>(t.len())
+    let first = true
     for x in t {
+        if !x.gone && !first { at += gap + between }
         out.push(at)
-        at += x.base + gap + between
+        at += x.base
+        if !x.gone { first = false }
     }
-    out.push(at)
     out
 }
 
@@ -369,13 +377,17 @@ priv fn grid_range(e: Env, mut o: Out, b: u32) -> Range {
     let gap = at_least(px(st.column_gap, 0.0), 0.0)
     let hi = fixed(st, st.max_width, .None, 0.0)
     let own_cols = explicit_tracks(st, true, hi, fixed(st, st.min_width, .None, 0.0) ?? 0.0, gap)
-    let plan = o.take_plan(e, b, st.rows.len(), own_cols.len())
+    let row_gap = at_least(px(st.row_gap, o.base_h ?? 0.0), 0.0)
+    let own_rows = explicit_rows(st, frame_of(st, 0.0), o.set_h, o.base_h, row_gap)
+    let plan = o.take_plan(e, b, own_rows.tracks.len(), own_cols.tracks.len())
+    fit_tracks(st.column_repeat, plan, true, mut own_cols)
+    fit_tracks(st.row_repeat, plan, false, mut own_rows)
     // Rows of a definite size give their items a height already.
-    let template = make_tracks(st.rows, st.auto_rows, plan.rows_before, plan.rows, o.base_h)
-    let heights = known_heights(plan, template, at_least(px(st.row_gap, o.base_h ?? 0.0), 0.0))
+    let template = make_tracks(own_rows, st.auto_rows, plan.rows_before, plan.rows, o.base_h)
+    let heights = known_heights(plan, template, row_gap)
     let least = sum_bases(grid_columns(e, mut o, b, plan, own_cols, heights, Room.Least, .None, gap), gap)
     let most = sum_bases(grid_columns(e, mut o, b, plan, own_cols, heights, Room.Most, .None, gap), gap)
-    if needs_height(st, st.rows) { o.asked = true }
+    if needs_height(st, own_rows) { o.asked = true }
     o.keep_plan(b, move plan)
     Range { min: snap_up(least), max: snap_up(most.max(least)) }
 }
