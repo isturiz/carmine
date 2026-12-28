@@ -16,10 +16,59 @@ priv fn track_span(t: Vec<TrackSize>, from: u32, to: u32, gap: f32) -> f32 {
     sum
 }
 
-/// The explicit tracks of a grid container: the columns, or the rows. `room` is the space for them, or what limits it, and `least` what they have to fill: `repeat(auto-fill, ..)` depends on both, once `css` can say it.
+/// The explicit tracks of a grid container: the columns, or the rows. `room` is the space for them, or what limits it, and `least` what they have to fill: `repeat(auto-fill, ..)` depends on both.
 priv fn explicit_tracks(st: css.Computed, sideways: bool, room: Option<f32>, least: f32, gap: f32) -> Vec<css.Track> {
-    let _ = (room, least, gap)
-    if sideways { st.columns.clone() } else { st.rows.clone() }
+    let list = if sideways { st.columns } else { st.rows }
+    let repeat = if sideways { st.column_repeat } else { st.row_repeat }
+    let .Some(r) = repeat else { return list.clone() }
+    let count = repeat_count(list, r.tracks, room, least, gap)
+    let at = std.num.min(r.at.to_u64(), list.len())
+    let out: Vec<css.Track> = []
+    for i in 0..at { out.push(list[i]) }
+    for _ in 0..count { for t in r.tracks { out.push(t) } }
+    for i in at..list.len() { out.push(list[i]) }
+    out
+}
+
+/// `auto-fit`: repeated tracks without an item have no size. The last ones go away with their gaps; between others a gap stays, unlike in 7.2.3.2.
+priv fn fit_tracks(repeat: Option<css.AutoRepeat>, mut plan: GridPlan, sideways: bool, mut tracks: Vec<css.Track>) {
+    let .Some(r) = repeat else { return }
+    if !r.fit { return }
+    let before = if sideways { plan.cols_before } else { plan.rows_before }
+    let count = tracks.len()
+    let used = Vec.filled<bool>(count, false)
+    for it in plan.items {
+        let (from, to) = if sideways { (it.col, it.col + it.cols) } else { (it.row, it.row + it.rows) }
+        for k in from..to { if k >= before && (k - before).to_u64() < count { used[(k - before).to_u64()] = true } }
+    }
+    let all = if sideways { plan.cols } else { plan.rows }
+    let left = count
+    if all == before + count.to_u32() {
+        while left > r.at.to_u64() && !used[left - 1] { left -= 1 }
+        tracks.truncate(left)
+        if sideways { plan.cols = before + left.to_u32() } else { plan.rows = before + left.to_u32() }
+    }
+    for i in r.at.to_u64()..left { if !used[i] { tracks[i] = css.Track.Set { to: css.Length {} } } }
+}
+
+/// How often `repeat(auto-fill, ..)` repeats (7.2.3.2): as often as it fits in `room`, or else often enough to fill `least`.
+priv fn repeat_count(list: Vec<css.Track>, repeated: Vec<css.Track>, room: Option<f32>, least: f32, gap: f32) -> u64 {
+    if repeated.is_empty() { return 0 }
+    let fixed_sum: f32 = 0.0
+    for t in list { fixed_sum += track_length(t, room) + gap }
+    let each: f32 = 0.0
+    for t in repeated { each += track_length(t, room) + gap }
+    each = each.max(1.0)
+    let most = 1000 / repeated.len()
+    let n: f32 = if room is .Some(r) { floor((r + gap - fixed_sum + SLACK) / each) } else if least > 0.0 { -(floor(-((least + gap - fixed_sum - SLACK) / each))) } else { 1.0 }
+    std.num.clamp(n.max(1.0).to_u64(), 1, std.num.max(most, 1))
+}
+
+/// The definite size of a track: its largest, or else its least.
+priv fn track_length(t: css.Track, base: Option<f32>) -> f32 {
+    let s = track_sizes(t, base)
+    if s.max is .Fixed { px } { return if s.min is .Fixed { px: lo } { px.max(lo) } else { px } }
+    if s.min is .Fixed { px } { px } else { 0.0 }
 }
 
 /// The sizes of the columns in `room`. `base` is the width that percentages count from.
@@ -81,6 +130,8 @@ priv fn layout_grid(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     let limit = most_height(st, fr, s.base_h)
     let own_rows = explicit_tracks(st, false, if inner_h.is_some() { inner_h } else if limit < FAR { Option<f32>.Some(at_least(limit - fr.along(), 0.0)) } else { .None }, least_height(st, fr, s.base_h) - fr.along(), row_gap)
     let plan = o.take_plan(e, b, own_rows.len(), own_cols.len())
+    fit_tracks(st.column_repeat, mut plan, true, mut own_cols)
+    fit_tracks(st.row_repeat, mut plan, false, mut own_rows)
     let cols = grid_columns(e, mut o, b, plan, own_cols, Room.Definite { px: inner_w }, .Some(inner_w), col_gap)
 
     // Every item in its columns, as high as it wants to be.

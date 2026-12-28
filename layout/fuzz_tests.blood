@@ -15,11 +15,11 @@ fn Dice.pick(mut d: Dice, from: [str]) -> str { from[d.next(from.len())].clone()
 
 priv const TAGS: [str; 22] = ["div", "div", "div", "p", "span", "span", "b", "a", "ul", "li", "table", "tr", "td", "tbody", "center", "pre", "button", "caption", "ol", "fieldset", "thead", "th"]
 priv const LEAVES: [str; 6] = ["<br>", "<img src=p>", "<img src=q width=10 height=0>", "<input value=x>", "<wbr>", "<input type=checkbox>"]
-priv const SIZES: [str; 18] = ["0", "1px", "10px", "33.3px", "200px", "50%", "100%", "150%", "auto", "min-content", "max-content", "fit-content", "calc(50% - 30px)", "-20px", "1000000000px", "99999999999999999999px", "0.001px", "3em"]
+priv const SIZES: [str; 21] = ["min(50%,33px)", "max(10px,200%)", "min(1000000000px,-5%)", "0", "1px", "10px", "33.3px", "200px", "50%", "100%", "150%", "auto", "min-content", "max-content", "fit-content", "calc(50% - 30px)", "-20px", "1000000000px", "99999999999999999999px", "0.001px", "3em"]
 priv const EDGES: [str; 12] = ["0", "1px", "7.77px", "-15px", "10%", "auto", "-50%", "30px", "2000000000px", "-2000000000px", "0.4px", "5px"]
 priv const DISPLAYS: [str; 16] = ["block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "table", "inline-table", "table-cell", "table-row", "table-row-group", "table-caption", "flow-root", "contents", "list-item"]
 priv const WORDS: [str; 9] = ["a", "word ", " two words ", "\n", "longlonglonglonglong", "x\ty", "ünï çödé", "  ", "soft&shy;hyphen-and more text in here"]
-priv const TRACKS: [str; 8] = ["1fr", "100px", "auto", "min-content", "max-content", "minmax(10px,2fr)", "fit-content(50px)", "0.3fr"]
+priv const TRACKS: [str; 12] = ["repeat(auto-fill,minmax(1px,1fr))", "repeat(auto-fit,100px)", "minmax(min-content,10%)", "minmax(2fr,max-content)", "1fr", "100px", "auto", "min-content", "max-content", "minmax(10px,2fr)", "fit-content(50px)", "0.3fr"]
 
 fn Dice.style(mut d: Dice) -> str {
     let out = ""
@@ -49,7 +49,7 @@ fn Dice.style(mut d: Dice) -> str {
             27 => "flex:${d.pick(["1", "2 1 10%", "0 0 auto", "1000000000 1 0", "none", "0.1 100000000000 200px"])}"
             28 => "flex-direction:${d.pick(["row-reverse", "column", "column-reverse"])}"
             29 => "flex-wrap:${d.pick(["wrap", "wrap-reverse"])}"
-            30 => "grid-template-columns:${d.pick(TRACKS)} ${d.pick(TRACKS)}"
+            30 => "display:grid;grid-template-columns:${d.pick(TRACKS)} ${d.pick(TRACKS)};grid-template-rows:${d.pick(TRACKS)}"
             31 => "grid-column:${d.pick(["1", "span 3", "-5", "7", "2000000000", "2 / 1"])}"
             32 => "align-items:${d.pick(["center", "baseline", "end", "start"])};justify-content:${d.pick(["center", "space-between", "end", "space-evenly"])}"
             33 => "gap:${d.pick(["1px", "10%", "1000000000px", "3px 7px"])}"

@@ -28,8 +28,20 @@ priv fn track_sizes(t: css.Track, base: Option<f32>) -> TrackSize {
     if t is .MaxContent { return TrackSize { min: Sizing.MaxContent, max: Sizing.MaxContent } }
     if t is .Between { min, max_fr } { return TrackSize { min: if px_of(min, base) is .Some(v) { Sizing.Fixed { px: at_least(v, 0.0) } } else { Sizing.Auto }, max: Sizing.Flex { of: within(max_fr, 0.0, 1.0e6) } } }
     if t is .FitContent { limit } && px_of(limit, base) is .Some(v) { return TrackSize { min: Sizing.Auto, max: Sizing.Fit { limit: at_least(v, 0.0) } } }
-    // `auto`, and whatever `css` may add before layout knows it.
+    if t is .MinMax { min, max } { return TrackSize { min: breadth_size(min, base, true), max: breadth_size(max, base, false) } }
+    // `auto`, and what `css` may add before layout knows it.
     auto
+}
+
+/// One side of `minmax()`. A flexible least size counts as `auto`.
+priv fn breadth_size(b: css.Breadth, base: Option<f32>, least: bool) -> Sizing {
+    match b {
+        .Auto => Sizing.Auto
+        .MinContent => Sizing.MinContent
+        .MaxContent => Sizing.MaxContent
+        .Fr { of } => if least { Sizing.Auto } else { Sizing.Flex { of: within(of, 0.0, 1.0e6) } }
+        .Set { to } => if px_of(to, base) is .Some(v) { Sizing.Fixed { px: at_least(v, 0.0) } } else { Sizing.Auto }
+    }
 }
 
 /// The tracks of an axis: the explicit ones between implicit ones, which repeat `auto`.

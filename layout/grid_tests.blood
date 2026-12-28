@@ -37,6 +37,40 @@ test "rows, gaps and items that stretch" {
     assert p.at("f") == "0 150 800 150"
 }
 
+test "all kinds of minmax()" {
+    let p = page("<div style='display:grid;width:500px;grid-template-columns:minmax(100px,1fr) minmax(min-content,50px) minmax(20px,max-content) minmax(auto,60px)'><div id=a>a</div><div id=b>bbbbbbb</div><div id=c>cc cc</div><div id=d>d</div></div>")
+    // 70 for a word that is wider than 50, 50 for two words, 60; the first takes the rest of 500.
+    assert p.at("a") == "0 0 320 20"
+    assert p.at("b") == "320 0 70 20"
+    assert p.at("c") == "390 0 50 20"
+    assert p.at("d") == "440 0 60 20"
+    // The first keeps its 100 px where there's no room.
+    let q = page("<div style='display:grid;width:120px;grid-template-columns:minmax(100px,1fr) 80px'><div id=a>a</div></div>")
+    assert q.at("a") == "0 0 100 20"
+}
+
+test "tracks that repeat as often as they fit" {
+    let two = "<div id=a>a</div><div id=b>b</div>"
+    let fill = page("<div style='display:grid;gap:10px;width:650px;grid-template-columns:repeat(auto-fill,minmax(200px,1fr))'>$two</div>")
+    // Three columns of 210 with two gaps between them.
+    assert (fill.at("a"), fill.at("b")) == ("0 0 210 20", "220 0 210 20")
+    let fit = page("<div style='display:grid;gap:10px;width:650px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr))'>$two</div>")
+    // The third one is empty and gives its place to the others.
+    assert (fit.at("a"), fit.at("b")) == ("0 0 320 20", "330 0 320 20")
+    let mixed = page("<div style='display:grid;width:200px;grid-template-columns:50px repeat(auto-fill,30px,20px) 40px'><div id=a style='grid-column:-2'>a</div></div>")
+    // 110 px hold 30 and 20 twice.
+    assert mixed.at("a") == "150 0 40 20"
+    let rows = page("<div style='display:grid;height:100px;grid-template-rows:repeat(auto-fill,30px);grid-auto-columns:10px;grid-auto-flow:column;width:100px'><div></div><div></div><div></div><div id=a></div></div>")
+    assert rows.at("a") == "10 0 10 30"
+    let narrow = page("<div id=g style='display:grid;width:100px;grid-template-columns:repeat(auto-fill,minmax(200px,1fr))'><div id=a>a</div></div>")
+    assert narrow.at("a") == "0 0 200 20"
+}
+
+test "a page can't ask for more repeated tracks than there's use for" {
+    let p = page("<div id=g style='display:grid;width:1000000px;grid-template-columns:repeat(auto-fill,0.001px)'><div id=a>a</div></div>")
+    assert p.at("a") != ""
+}
+
 test "lines, spans and negative lines" {
     let p = page("<div style='display:grid;grid-template-columns:100px 100px 100px;grid-auto-rows:10px'><div id=a style='grid-column:2 / 4'></div><div id=b style='grid-column:1 / -1'></div><div id=c style='grid-row:1;grid-column:1'></div><div id=d style='grid-column:span 2'></div><div id=e style='grid-row:4 / span 2;grid-column:3'></div></div>")
     assert p.at("a") == "100 0 200 10"

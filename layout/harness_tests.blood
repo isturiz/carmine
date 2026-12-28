@@ -265,7 +265,10 @@ priv fn track_from(v: str) -> css.Track {
     if v.starts_with("minmax(") {
         let inside = v[7..v.len() - 1].clone()
         let p = inside.split(",")
-        return css.Track.Between { min: length(p[0]), max_fr: number_from(p[1][0..p[1].len() - 2]) }
+        let (min, max) = (breadth_from(p[0]), breadth_from(p[1]))
+        // As `css` does: the usual case has a variant of its own.
+        if min is .Set { to } && max is .Fr { of } { return css.Track.Between { min: to, max_fr: of } }
+        return css.Track.MinMax { min, max }
     }
     if v.starts_with("fit-content(") { return css.Track.FitContent { limit: length(v[12..v.len() - 1]) } }
     if v.ends_with("fr") { return css.Track.Fr { of: number_from(v[0..v.len() - 2]) } }
@@ -275,6 +278,24 @@ priv fn track_from(v: str) -> css.Track {
         "max-content" => css.Track.MaxContent
         _ => css.Track.Set { to: length(v) }
     }
+}
+
+priv fn breadth_from(v: str) -> css.Breadth {
+    if v.ends_with("fr") { return css.Breadth.Fr { of: number_from(v[0..v.len() - 2]) } }
+    match v { "auto" => css.Breadth.Auto, "min-content" => css.Breadth.MinContent, "max-content" => css.Breadth.MaxContent, _ => css.Breadth.Set { to: length(v) } }
+}
+
+/// The tracks of `100px repeat(auto-fill,20px,30px) auto`, and the part that repeats. `auto-fit` works the same.
+priv fn tracks_from(v: str) -> (Vec<css.Track>, Option<css.AutoRepeat>) {
+    let list: Vec<css.Track> = []
+    let repeat: Option<css.AutoRepeat> = .None
+    for t in v.split(" ") {
+        if !t.starts_with("repeat(auto-fi") { list.push(track_from(t)); continue }
+        let inside = t[(t.find(",") ?? 0) + 1..t.len() - 1].clone()
+        let tracks: Vec<css.Track> = if inside.starts_with("minmax(") { [track_from(inside)] } else { [track_from(x) for x in inside.split(",")] }
+        repeat = .Some(css.AutoRepeat { at: list.len().to_u32(), tracks: move tracks, fit: t.starts_with("repeat(auto-fit") })
+    }
+    (move list, move repeat)
 }
 
 priv fn grid_line(v: str) -> css.GridLine {
@@ -362,8 +383,8 @@ fn declare(mut st: css.Computed, css_text: str) {
             "align-content" => st.align_content = align_from(v)
             "align-items" => st.align_items = align_from(v)
             "align-self" => st.align_self = align_from(v)
-            "grid-template-columns" => st.columns = [track_from(t) for t in v.split(" ")]
-            "grid-template-rows" => st.rows = [track_from(t) for t in v.split(" ")]
+            "grid-template-columns" => { let (list, repeat) = tracks_from(v); st.columns = move list; st.column_repeat = move repeat }
+            "grid-template-rows" => { let (list, repeat) = tracks_from(v); st.rows = move list; st.row_repeat = move repeat }
             "grid-auto-columns" => st.auto_columns = track_from(v)
             "grid-auto-rows" => st.auto_rows = track_from(v)
             "grid-auto-flow" => { st.flow_columns = v.contains("column"); st.dense = v.contains("dense") }
