@@ -7,8 +7,8 @@ pub struct Face { pub ix: u32 }
 
 @derive(Copy, Eq, Show) pub enum FontError { Unsupported, Malformed, TooLarge }
 
-/// What a style asks for. Families are in order of preference; generic names such as `serif` count. `lang` is the element's language (`lang="tr"`), which some fonts write differently.
-pub struct Query { pub families: Vec<str>, pub weight: u16 = 400, pub italic: bool = false, pub lang: str = "" }
+/// What a style asks for. Families are in order of preference; generic names such as `serif` count. `lang` is the element's language (`lang="tr"`), which some fonts write differently. `antialiased` is `-webkit-font-smoothing: antialiased`: glyphs without the thickening that macOS gives to text.
+pub struct Query { pub families: Vec<str>, pub weight: u16 = 400, pub italic: bool = false, pub lang: str = "", pub antialiased: bool = false }
 
 /// In CSS pixels for the asked size. `descent` is positive, `underline_at` is below the baseline. `ascent`, `descent` and `line_gap` are whole pixels, as in other browsers, and their sum is `line-height: normal`.
 @derive(Copy, Eq, Show)
@@ -38,7 +38,7 @@ struct Instance {
     drop: f32 = 0.0
 }
 
-@derive(Copy, Eq) struct Wanted { weight: u16, optical: u16, bold: bool, slant: bool, italic: bool }
+@derive(Copy, Eq) struct Wanted { weight: u16, optical: u16, bold: bool = false, slant: bool = false, italic: bool = false, thin: bool = false }
 
 /// All faces a page can use, with their caches.
 pub struct Fonts {
@@ -114,7 +114,7 @@ priv fn Fonts.insert(mut f: Fonts, move font: Font, move web: Option<WebFace>) -
     // Styles chose among the fonts there were.
     f.forget()
     let ix = (f.fonts.len() - 1).to_u32()
-    Face { ix: f.open(ix, Wanted { weight: 0, optical: 0, bold: false, slant: false, italic: false }) }
+    Face { ix: f.open(ix, Wanted { weight: 0, optical: 0 }) }
 }
 
 fn Fonts.forget(mut f: Fonts) {
@@ -166,7 +166,7 @@ pub fn Fonts.pick(mut f: Fonts, q: Query) -> Option<Face> {
     if f.fonts.is_empty() { return .None }
     let style = f.style(q)
     let pick = f.styles[style.to_u64()].picks[0]
-    .Some(Face { ix: f.open_pick(pick, q.weight, 0.0) })
+    .Some(Face { ix: f.open_pick(pick, q.weight, 0.0, q.antialiased) })
 }
 
 pub fn Fonts.metrics(mut f: Fonts, face: Face, size: f32) -> Metrics {
@@ -211,6 +211,9 @@ priv fn Fonts.draw_mask(mut f: Fonts, key: MaskKey, size: f32) -> u64 {
     f.masks.keep(key, move mask)
 }
 
+/// How many pixels thicker macOS draws strokes than the font has them, for dark text on a light ground: 1.16% of the size, and never more than 0.595. Measured with CoreText on the stems of an `H` from 8 to 200 pixels. For light text on a dark ground it adds more, but the colour isn't known here.
+priv fn thickening(size: f32) -> f32 { std.num.min(size * 0.0116, 0.595) }
+
 priv fn drawn(font: Font, from: Instance, data: [u8], key: MaskKey, size: f32, mut canvas: Canvas) -> Mask {
     let shift = key.quarter.to_f32() / 4.0
     if font.tables.sbix.is_there() {
@@ -226,5 +229,11 @@ priv fn drawn(font: Font, from: Instance, data: [u8], key: MaskKey, size: f32, m
     // As thick as Skia makes it: a 24th of the size for small text, a 32nd for large.
     if from.wanted.bold { shape.embolden(font.units / std.num.clamp(24.0 + (size - 9.0) * 8.0 / 27.0, 24.0, 32.0)) }
     if from.wanted.slant { shape.lean() }
+    if !from.wanted.thin {
+        let by = thickening(size) / scale
+        shape.embolden(by)
+        // What grows upwards leaves the baseline sharp.
+        shape.lift(by / 2.0)
+    }
     canvas.draw(shape, scale, shift)
 }

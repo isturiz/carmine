@@ -1,0 +1,65 @@
+/// Measures a page of text: `blood run --release textview.bench.main -- FILE [FAMILY]` shapes the first 50,000 characters of FILE line by line at 16 pixels, and draws every glyph at 32, first with empty caches and then again.
+namespace textview.bench
+
+priv const CHARACTERS: u64 = 50_000
+
+priv struct Took { shape: u64, draw: u64, glyphs: u64, pixels: u64 }
+
+/// Lines of about 90 characters, cut at spaces.
+priv fn lines(page: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let count: u64 = 0
+    let line = ""
+    let length: u64 = 0
+    for c in page.chars() {
+        if count == CHARACTERS { break }
+        count += 1
+        std.text.push_char(mut line, if c == 10 || c == 13 || c == 9 { std.text.Char(32) } else { c })
+        length += 1
+        if length >= 90 && c == 32 || length > 200 {
+            out.push(line.clone())
+            line = ""
+            length = 0
+        }
+    }
+    if !line.is_empty() { out.push(move line) }
+    out
+}
+
+priv fn page(mut f: text.Fonts, lines: Vec<str>, q: text.Query) -> Took {
+    let t = Took { shape: 0, draw: 0, glyphs: 0, pixels: 0 }
+    let start = std.perf.now_ns()
+    let shaped = [f.shape(line, q, 16.0) for line in lines]
+    t.shape = std.perf.now_ns() - start
+    start = std.perf.now_ns()
+    for runs in shaped {
+        let pen: f32 = 0.0
+        for r in runs {
+            for g in r.glyphs {
+                let at = (pen + g.dx) * 2.0
+                let mask = f.mask_view(r.face, g.id, 32.0, ((at - std.f32.floor(at)) * 4.0).to_u8())
+                t.pixels += mask.w.to_u64() * mask.h.to_u64()
+                t.glyphs += 1
+                pen += g.advance
+            }
+        }
+    }
+    t.draw = std.perf.now_ns() - start
+    t
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, text.FontError } {
+    let args = std.os.args()
+    let page_lines = lines(std.sys.Fs.read_text(args[0])?)
+    let family = if args.len() > 1 { args[1].clone() } else { "Helvetica" }
+    let f = text.Fonts.new()
+    let start = std.perf.now_ns()
+    for name in ["Helvetica.ttc", "Times.ttc", "Menlo.ttc", "SFNS.ttf", "SFArabic.ttf", "Supplemental/Arial.ttf", "Supplemental/Georgia.ttf"] { let _ = f.add_all(std.sys.Fs.read("/System/Library/Fonts/$name")?)? }
+    std.sys.Stdio.eprintln("fonts read in ${(std.perf.now_ns() - start) / 1000} us")
+    let q = text.Query { families: [move family] }
+    for pass in ["first", "again", "again"] {
+        let allocations = std.perf.heap_allocs()
+        let t = page(mut f, page_lines, q)
+        std.sys.Stdio.eprintln("$pass: shape ${t.shape / 1000} us, draw ${t.draw / 1000} us, ${t.glyphs} glyphs, ${t.pixels} pixels, ${std.perf.heap_allocs() - allocations} allocations")
+    }
+}

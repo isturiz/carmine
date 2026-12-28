@@ -24,20 +24,11 @@ fn Canvas.new() -> Canvas { Canvas { stride: 0, h: 0, cells: [] } }
 /// Draws a shape at `scale` pixels to a font unit, moved right by `shift` pixels.
 fn Canvas.draw(mut c: Canvas, o: Outline, scale: f32, shift: f32) -> Mask {
     if o.dots.is_empty() { return Mask.empty() }
-    let min_x: f32 = 1.0e30
-    let min_y: f32 = 1.0e30
-    let max_x: f32 = -1.0e30
-    let max_y: f32 = -1.0e30
-    for d in o.dots {
-        min_x = std.num.min(min_x, d.x)
-        max_x = std.num.max(max_x, d.x)
-        min_y = std.num.min(min_y, d.y)
-        max_y = std.num.max(max_y, d.y)
-    }
-    let left = std.f32.floor(min_x * scale + shift)
-    let top = std.f32.ceil(max_y * scale)
-    let w = std.f32.ceil(max_x * scale + shift) - left
-    let h = top - std.f32.floor(min_y * scale)
+    let around = o.bounds()
+    let left = std.f32.floor(around.left * scale + shift)
+    let top = std.f32.ceil(around.top * scale)
+    let w = std.f32.ceil(around.right * scale + shift) - left
+    let h = top - std.f32.floor(around.bottom * scale)
     if !(w > 0.0 && h > 0.0 && w <= MAX_SIDE && h <= MAX_SIDE && std.f32.abs(left) < 1.0e6 && std.f32.abs(top) < 1.0e6) { return Mask.empty() }
     // An edge at the right border still changes the pixel after it.
     c.stride = w.to_u64() + 2

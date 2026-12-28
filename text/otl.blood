@@ -355,10 +355,10 @@ priv fn tagged(t: [u8], at: u64, count: u64, want: u32) -> [u8] {
     t[0..0]
 }
 
-/// The lookups of a table for a script and language, in the order they are applied, and whether there is a feature `kern`.
-fn Layout.steps(l: Layout, coords: [f32], script: u64, lang: u32, wanted: [Feature]) -> (Vec<Step>, bool) {
+/// The lookups of a table for a script and language, in the order they are applied, and whether there are features `kern` and `mark`.
+fn Layout.steps(l: Layout, coords: [f32], script: u64, lang: u32, wanted: [Feature]) -> (Vec<Step>, bool, bool) {
     let t = l.table
-    if t.len() < 10 { return ([], false) }
+    if t.len() < 10 { return ([], false, false) }
     let scripts = follow(t, 4)
     let count = u16_at(scripts, 0)
     let names: [u8] = SCRIPT_TAGS
@@ -371,6 +371,7 @@ fn Layout.steps(l: Layout, coords: [f32], script: u64, lang: u32, wanted: [Featu
     let swaps = l.feature_swaps(coords)
     let out: Vec<Step> = []
     let kerns = false
+    let marks = false
     let required = u16_at(system, 2)
     for n in 0..std.num.min(u16_at(system, 4), 1024) + 1 {
         // The one that the language always needs comes first.
@@ -381,6 +382,7 @@ fn Layout.steps(l: Layout, coords: [f32], script: u64, lang: u32, wanted: [Featu
         for w in wanted { if w.tag == name { found = .Some(w) } }
         let .Some(f) = found else { continue }
         if name == tag("kern") { kerns = true }
+        if name == tag("mark") { marks = true }
         let body = follow(list, 2 + index * 6 + 4)
         for i in 0..std.num.min(u16_at(swaps, 4), 1024) { if u16_at(swaps, 6 + i * 6) == index { body = follow_long(swaps, 8 + i * 6) } }
         for i in 0..std.num.min(u16_at(body, 2), 1024) {
@@ -397,7 +399,7 @@ fn Layout.steps(l: Layout, coords: [f32], script: u64, lang: u32, wanted: [Featu
             steps.push(Step { digest: l.digest(s.lookup.to_u64()), ..s })
         }
     }
-    (steps, kerns)
+    (steps, kerns, marks)
 }
 
 /// `FeatureVariations`: other lookups for a feature at some places of the axes. Returns the table of the first set of conditions that holds.

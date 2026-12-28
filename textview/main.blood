@@ -1,6 +1,6 @@
 /// Draws lines of text into a PNG file, the way the page's painter does: black on white, or the other way around with `--dark`.
 ///
-/// `blood run textview.main -- [OPTIONS] OUT.png TEXT...` with `--font FILE` (may repeat), `--family NAME`, `--size 12,16,32`, `--scale 1,2`, `--weight 400`, `--italic`, `--rtl`, `--lang tr`, `--letter 0`, `--glyphs` to list the glyphs too. Without `--font` it uses the system's list.
+/// `blood run textview.main -- [OPTIONS] OUT.png TEXT...` with `--font FILE` (may repeat), `--family NAME`, `--size 12,16,32`, `--scale 1,2`, `--weight 400`, `--italic`, `--rtl`, `--thin` for `-webkit-font-smoothing: antialiased`, `--lang tr`, `--letter 0`, `--glyphs` to list the glyphs too. Without `--font` it uses the system's list.
 namespace textview
 
 struct Options {
@@ -14,6 +14,7 @@ struct Options {
     italic: bool = false
     rtl: bool = false
     dark: bool = false
+    thin: bool = false
     glyphs: bool = false
     lang: str = ""
     letter: f32 = 0.0
@@ -37,6 +38,7 @@ priv fn options(args: Vec<str>) -> Options {
             "--letter" => o.letter = numbers(next)[0]
             "--italic" => { o.italic = true; takes = false }
             "--rtl" => { o.rtl = true; takes = false }
+            "--thin" => { o.thin = true; takes = false }
             "--dark" => { o.dark = true; takes = false }
             "--glyphs" => { o.glyphs = true; takes = false }
             _ => {
@@ -83,7 +85,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
     let o = options(std.os.args())
     let fonts = text.Fonts.new()
     for path in o.fonts { let _ = fonts.add_all(std.sys.Fs.read(path)?)? }
-    let q = text.Query { families: o.families.clone(), weight: o.weight, italic: o.italic, lang: o.lang.clone() }
+    let q = text.Query { families: o.families.clone(), weight: o.weight, italic: o.italic, lang: o.lang.clone(), antialiased: o.thin }
     let w: f32 = 0.0
     let h: f32 = 0.0
     let lines: Vec<(Vec<text.Run>, f32, f32, f32)> = []

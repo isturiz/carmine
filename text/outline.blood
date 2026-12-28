@@ -9,6 +9,17 @@ namespace text
 /// Closed contours. `ends` has the place after the last point of each.
 struct Outline { dots: Vec<Dot>, ends: Vec<u32> }
 
+/// The rectangle around a shape; empty when `right` isn't more than `left`.
+@derive(Copy) struct Box2 { left: f32 = 0.0, right: f32 = 0.0, bottom: f32 = 0.0, top: f32 = 0.0 }
+
+fn Outline.bounds(o: Outline) -> Box2 {
+    if o.dots.is_empty() { return Box2 {} }
+    let first = o.dots[0]
+    let b = Box2 { left: first.x, right: first.x, bottom: first.y, top: first.y }
+    for d in o.dots { b = Box2 { left: std.num.min(b.left, d.x), right: std.num.max(b.right, d.x), bottom: std.num.min(b.bottom, d.y), top: std.num.max(b.top, d.y) } }
+    b
+}
+
 /// How much work one glyph may cost. A hostile font can ask for far more than its size.
 @derive(Copy) struct Budget { steps: u64 = 4_000_000, parts: u64 = 512 }
 
@@ -47,6 +58,8 @@ fn Font.outline(f: Font, data: [u8], coords: [f32], glyph: u32) -> Outline {
 
 /// Leans the shape to the right, for an italic that the family doesn't have.
 fn Outline.lean(mut o: Outline) { for i in 0..o.dots.len() { o.dots[i].x += o.dots[i].y * 0.25 } }
+
+fn Outline.lift(mut o: Outline, by: f32) { for i in 0..o.dots.len() { o.dots[i].y += by } }
 
 /// Makes strokes thicker by `by` units, for a bold that the family doesn't have. Each point moves away from the ink between its neighbours.
 fn Outline.embolden(mut o: Outline, by: f32) {

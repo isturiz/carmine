@@ -1,14 +1,15 @@
 /// Which font shows a text: families, weights and styles (CSS Fonts 4, section 5.2), and what to do when none has a character.
 namespace text
 
-/// A font for a style, and what it lacks.
-@derive(Copy, Eq) struct Pick { font: u32, bold: bool, slant: bool }
+/// A font for a style, and what has to be done to it: thicker strokes, a slant, or its own axis for italics.
+@derive(Copy, Eq) struct Pick { font: u32, bold: bool, slant: bool, lean: bool }
 
 /// A query with its answer.
 struct Style {
     families: Vec<str>
     weight: u16
     italic: bool
+    antialiased: bool
     lang: str
     /// Fonts of the asked families, best first. There is always one.
     picks: Vec<Pick>
@@ -55,7 +56,7 @@ priv fn stand_in(name: str) -> str {
 fn Fonts.style(mut f: Fonts, q: Query) -> u32 {
     for i in 0..f.styles.len() {
         let s = f.styles[i]
-        if s.weight == q.weight && s.italic == q.italic && s.families == q.families && s.lang == q.lang { return i.to_u32() }
+        if s.weight == q.weight && s.italic == q.italic && s.antialiased == q.antialiased && s.families == q.families && s.lang == q.lang { return i.to_u32() }
     }
     if f.styles.len() >= MAX_STYLES { f.forget() }
     let picks: Vec<Pick> = []
@@ -70,7 +71,7 @@ fn Fonts.style(mut f: Fonts, q: Query) -> u32 {
     }
     if picks.is_empty() { for name in generic("serif") { if picks.is_empty() { let _ = f.choose(name, q.weight, q.italic, mut picks) } } }
     if picks.is_empty() { picks.push(f.pick_of(0, q.weight, q.italic)) }
-    f.styles.push(Style { families: q.families.clone(), weight: q.weight, italic: q.italic, lang: q.lang.clone(), picks: move picks })
+    f.styles.push(Style { families: q.families.clone(), weight: q.weight, italic: q.italic, antialiased: q.antialiased, lang: q.lang.clone(), picks: move picks })
     (f.styles.len() - 1).to_u32()
 }
 
@@ -132,14 +133,15 @@ priv fn weight_distance(want: u64, lo: u64, hi: u64) -> u64 {
 fn Fonts.pick_of(f: Fonts, i: u32, weight: u16, italic: bool) -> Pick {
     let (_, hi) = f.weights(i.to_u64())
     let color = f.fonts[i.to_u64()].tables.sbix.is_there()
-    Pick { font: i, bold: weight >= 600 && hi < 600 && !color, slant: italic && !f.is_italic(i.to_u64()) && !f.can_lean(i.to_u64()) && !color }
+    let missing = italic && !f.is_italic(i.to_u64()) && !color
+    let axis = f.can_lean(i.to_u64())
+    Pick { font: i, bold: weight >= 600 && hi < 600 && !color, slant: missing && !axis, lean: missing && axis }
 }
 
 /// Opens the font of a pick for a size in CSS pixels. Fonts with an axis for the optical size follow the size in whole steps, so that there are few of them.
-fn Fonts.open_pick(mut f: Fonts, p: Pick, weight: u16, size: f32) -> u32 {
+fn Fonts.open_pick(mut f: Fonts, p: Pick, weight: u16, size: f32, thin: bool) -> u32 {
     let w: u16 = 0
     let optical: u16 = 0
-    let italic = false
     for a in f.fonts[p.font.to_u64()].axes {
         if a.tag == tag("wght") { w = std.num.clamp(weight.to_f32(), a.min, a.max).to_u16() }
         if a.tag == tag("opsz") && size > 0.0 {
@@ -149,5 +151,5 @@ fn Fonts.open_pick(mut f: Fonts, p: Pick, weight: u16, size: f32) -> u32 {
     }
     // Emoji have a size of their own at each size of small text.
     if f.fonts[p.font.to_u64()].apple_emoji && size > 0.0 { optical = std.num.clamp(std.f32.round(size), 1.0, 24.0).to_u16() }
-    f.open(p.font, Wanted { weight: w, optical, bold: p.bold, slant: p.slant, italic })
+    f.open(p.font, Wanted { weight: w, optical, bold: p.bold, slant: p.slant, italic: p.lean, thin })
 }
