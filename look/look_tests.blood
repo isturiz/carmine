@@ -280,3 +280,48 @@ test "the strip never shows more tabs than fit, and always the one in front" {
         }
     }
 }
+
+priv fn asks(mut b: Bench, kind: ipc.Question) {
+    let id = b.h.s.windows[0].active
+    b.h.s.said(id, .Ask { id: 5, kind, text: "Sure?", value: "abc" }, mut b.h.out)
+    b.send(.Follow { window: b.h.s.windows[0].id })
+}
+
+test "a question takes the keys of its page, and only those" {
+    for name in ["classic", "side"] {
+        let s = sample(2)
+        s.settings.style = name.clone()
+        let b = Bench.of(move s, 1000.0, 700.0)
+        for (key, yes) in [(ui.KeyIn.Enter, true), (ui.KeyIn.Escape, false)] {
+            b.h.out.clear()
+            asks(mut b, .Confirm)
+            b.give(.Key { key, mods: ui.Mods {} })
+            assert b.h.out.contains(.Send { tab: b.h.s.windows[0].active, message: .Answer { id: 5, yes, text: "" } })
+            assert b.h.s.windows[0].tab().dialog is .None && b.scene.focused() == b.h.look().page_id()
+        }
+        // What someone types into the answer goes along, and the address bar still has its own keys.
+        b.h.out.clear()
+        asks(mut b, .Prompt)
+        assert b.scene.focused() == b.h.look().dialog_id()
+        b.give(.Commit { text: "xyz", composed: false })
+        assert b.h.s.windows[0].tab().dialog is .Some(d) && d.value == "xyz"
+        b.run(.FocusAddress)
+        b.give(.Key { key: .Escape, mods: ui.Mods {} })
+        assert b.h.s.windows[0].tab().dialog is .Some(_)
+        b.give(.Key { key: .Enter, mods: ui.Mods {} })
+        assert b.h.out.contains(.Send { tab: b.h.s.windows[0].active, message: .Answer { id: 5, yes: true, text: "xyz" } })
+    }
+}
+
+test "neither key stops a download" {
+    let s = sample(1)
+    let id = s.windows[0].id
+    s.files.push(shell.File { id: 1, window: id, name: "a.zip", site: "a.test", step: .Coming })
+    let b = Bench.of(move s, 1000.0, 700.0)
+    for key in [ui.KeyIn.Enter, ui.KeyIn.Escape] {
+        b.run(.Quit)
+        assert b.h.s.leaving is .Some(_)
+        b.give(.Key { key, mods: ui.Mods {} })
+        assert b.h.s.leaving is .None && !b.h.out.contains(.Quit)
+    }
+}

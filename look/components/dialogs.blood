@@ -1,0 +1,77 @@
+/// Questions in front of a page. They lie inside the window, below its own buttons, and name who asks, so that nobody takes a page's words for the browser's or the system's.
+namespace look
+
+fn dialogs(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown) {
+    let t = w.tab()
+    if s.leaving is .Some(a) && a.window == w.id {
+        in_front(mut v, l) { mut v =>
+            head(mut v, l, .Download, l.ink.warning, l.say(.FilesComing))
+            paragraph(mut v, l, "text", l.say(.FilesComingText), l.letters.body, l.ink.text)
+            // Something would be lost, so both keys mean staying.
+            let stay = l.run(.AnswerLeaving { yes: false })
+            v.row("answers", ui.Box { gap: l.size.gap, justify: .End }) { mut v =>
+                word_button(mut v, l, "leave", l.say(.StopAndLeave), .Danger, l.ink.raised, l.run(.AnswerLeaving { yes: true }))
+                word_button(mut v, l, "stay", l.say(.StayHere), .Filled, l.ink.raised, stay.clone())
+            }
+            for key in [ui.KeyIn.Enter, ui.KeyIn.Escape] { v.key(key, ui.Mods {}, stay.clone()) }
+        }
+        return
+    }
+    let .Some(d) = t.dialog else { return }
+    let site = end_of(shell.short_site(t.url), NAME_MOST)
+    in_front(mut v, l) { mut v =>
+        if d.kind is .Leave {
+            head(mut v, l, .Warning, l.ink.warning, l.say(.LeavePage))
+            paragraph(mut v, l, "text", l.lang.fill(.LeavePageText, site), l.letters.body, l.ink.text)
+            answers(mut v, l, .Some((l.say(.Stay), l.run(.AnswerDialog { yes: false }))), (l.say(.Leave), l.run(.AnswerDialog { yes: true })))
+            return
+        }
+        head(mut v, l, .Globe, l.ink.dim, if site.is_empty() { l.say(.PageSays) } else { l.lang.fill(.SiteSays, site) })
+        if !d.text.is_empty() {
+            v.scroll("words", ui.Box { h: .Hug, max_h: l.size.card }) { mut v => for i in 0..d.text.split("\n").len() { dialog_line(mut v, l, i, d.text.split("\n")[i]) } }
+        }
+        if d.kind is .Prompt {
+            let window = w.id
+            v.row("answer", ui.Box { h: .Fixed(l.size.address), align: .Center, style: v.style(ui.Style { bg: .Some(l.ink.field.color()), border: .Some(l.ink.line.color()), border_w: l.size.edge, radius: l.radius.button, pad: ui.Insets.xy(l.size.gap_small, 0.0) }) }) { mut v =>
+                field(mut v, l, "text", l.say(.YourAnswer), shown.dialog, l.letters.body) { move change => .Dialog { window, change } }
+            }
+        }
+        let no: Option<(str, Msg)> = if d.kind is .Alert { .None } else { .Some((l.say(.Cancel), l.run(.AnswerDialog { yes: false }))) }
+        answers(mut v, l, no, (l.say(.Accept), l.run(.AnswerDialog { yes: true })))
+        if t.dialogs >= shell.MANY_DIALOGS {
+            v.row("enough", ui.Box { h: .Hug, justify: .Center }) { mut v => word_button(mut v, l, "mute", l.say(.NoMoreDialogs), .Danger, l.ink.raised, l.run(.MuteDialogs)) }
+        }
+    }
+}
+
+/// A card over the page, which lies behind a veil until there is an answer.
+priv fn in_front(mut v: ui.View<Msg>, l: Look, body: |mut ui.View<Msg>| -> ()) {
+    let z = l.size
+    v.rect("veil", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(l.ink.frame.faded(z.off).color()) }) })
+    v.decorative()
+    v.col("dialog", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.all(z.gap_huge) }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(z.card + z.gap_huge * 2.0), h: .Hug, gap: z.gap_large, style: v.style(ui.Style { pad: ui.Insets.all(z.card_pad), ..card_style(l) }) }) { mut v => body(mut v) }
+    }
+}
+
+priv fn head(mut v: ui.View<Msg>, l: Look, which: Icon, ink: Ink, title: str) {
+    v.row("head", ui.Box { gap: l.size.gap, align: .Center }) { mut v =>
+        icon(mut v, "icon", which, l.size.icon, l.size.stroke, ink)
+        line_of(mut v, "title", title, l.letters.body, ui.FACE_SEMIBOLD, l.ink.text, .Fill)
+    }
+}
+
+/// An empty line keeps its height.
+priv fn dialog_line(mut v: ui.View<Msg>, l: Look, i: u64, text: str) {
+    v.row_ix(i, ui.Box { h: .Hug }) { mut v => paragraph(mut v, l, "text", if text.is_empty() { " " } else { text }, l.letters.body, l.ink.text) }
+}
+
+/// The buttons, with their keys: Enter is the one that goes on, and Escape the one that doesn't.
+priv fn answers(mut v: ui.View<Msg>, l: Look, move no: Option<(str, Msg)>, move yes: (str, Msg)) {
+    v.row("answers", ui.Box { gap: l.size.gap, justify: .End }) { mut v =>
+        if no is .Some(n) { word_button(mut v, l, "no", n.0, .Outlined, l.ink.raised, n.1.clone()) }
+        word_button(mut v, l, "yes", yes.0, .Filled, l.ink.raised, yes.1.clone())
+    }
+    v.key(.Enter, ui.Mods {}, yes.1.clone())
+    v.key(.Escape, ui.Mods {}, if no is .Some(n) { n.1.clone() } else { yes.1.clone() })
+}

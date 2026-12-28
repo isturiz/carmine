@@ -3,7 +3,7 @@ namespace look
 
 pub fn Msg.window(m: Msg) -> shell.WindowId {
     match m {
-        .Do { window, .. } | .Address { window, .. } | .Find { window, .. } | .Page { window, .. } | .MenuAt { window, .. } | .Hold { window, .. } | .Drag { window, .. } | .Mark { window, .. } | .PickMarked { window } | .Grab { window } | .Follow { window } | .Changed { window, .. } => window
+        .Do { window, .. } | .Address { window, .. } | .Find { window, .. } | .Dialog { window, .. } | .Page { window, .. } | .MenuAt { window, .. } | .Hold { window, .. } | .Drag { window, .. } | .Mark { window, .. } | .PickMarked { window } | .Grab { window } | .Follow { window } | .Changed { window, .. } => window
     }
 }
 
@@ -20,6 +20,11 @@ pub fn Shown.hear(mut shown: Shown, l: Look, s: shell.State, w: shell.Window, ms
             let before = shown.find.value.clone()
             let _ = shown.find.apply_change(change)
             if shown.find.value == before { .None } else { .Some(.TypeFind { text: shown.find.value.clone() }) }
+        }
+        .Dialog { change, .. } => {
+            let before = shown.dialog.value.clone()
+            let _ = shown.dialog.apply_change(change)
+            if shown.dialog.value == before { .None } else { .Some(.TypeDialog { text: shown.dialog.value.clone() }) }
         }
         .Page { event, .. } => if event is .Down { .. } && !(w.focus is .Page) { .Some(.FocusPage) } else { .None }
         .MenuAt { x, y, menu, .. } => {
@@ -61,11 +66,15 @@ pub fn Shown.follow(mut shown: Shown, l: Look, w: shell.Window) -> Option<ui.Id>
     if shown.address.value != text { shown.address.set(text) }
     let find = if t.find is .Some(f) { f.text.clone() } else { "" }
     if shown.find.value != find { shown.find.set(find) }
+    let answer = if t.dialog is .Some(d) { d.value.clone() } else { "" }
+    if shown.dialog.value != answer { shown.dialog.set(answer) }
     if shown.focus_turn == w.focus_turn { return .None }
     shown.focus_turn = w.focus_turn
     match w.focus {
         .Address => { shown.address.select_all(); .Some(l.address_id()) }
         .Find => { shown.find.select_all(); .Some(l.find_id()) }
+        // Without a field, the keys go to the window, where the buttons of the question have theirs.
+        .Dialog => if t.dialog is .Some(d) && d.kind is .Prompt { shown.dialog.select_all(); .Some(l.dialog_id()) } else { .Some(ui.Id.none()) }
         .Page => .Some(if t.content is .Site { l.page_id() } else { ui.Id.none() })
     }
 }

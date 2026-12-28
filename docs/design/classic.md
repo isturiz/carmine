@@ -44,6 +44,7 @@ These are the same in every style:
 
 Type is the system's: 13 for text, 13.5 in the address bar, 11 for notes, 17 for titles, 24 for headings.
 - **Files**: cards of 340 points in the lower right corner of the page, the newest at the bottom, four at most. Each has the file's name, shortened in the middle so that its ending stays in sight. First it asks, naming the site that sends the file and the size. Then a bar shows how much has come, and in the end where the file is. The cards stay when the tab changes, and the page around them can be used.
+- **Questions**: a card of 404 points at the top of the page, 32 below the toolbar, over a veil in the colour of the frame. It never covers the tabs, the toolbar or the address bar, which all go on working. A page's question names its site in the title. Enter is the filled button and Escape the other one, except where something would be lost: there both keys stay. A tab that waits for an answer behind others shows a warning sign in place of its icon.
 
 ## Colours
 
@@ -57,7 +58,7 @@ Weak fills, such as the one under the mouse, are worked out over the colour belo
 
 ## Pictures
 
-`pictures/` holds a selection. All of them, 74, come from
+`pictures/` holds a selection. All of them, 80, come from
 
 ```sh
 blood run app.gallery.main FOLDER [PART OF A NAME]

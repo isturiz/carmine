@@ -1,0 +1,201 @@
+namespace shell
+
+priv fn ask(id: u64, kind: ipc.Question) -> ipc.FromPage { .Ask { id, kind, text: "Really?\n\u{202E}Yes", value: "me" } }
+priv fn dialog_of(s: State) -> Option<Dialog> { s.windows[0].tab().dialog.clone() }
+priv fn given(out: Vec<Effect>) -> Vec<(u64, bool, str)> {
+    let all: Vec<(u64, bool, str)> = []
+    for e in out { if e is .Send { message: .Answer { id, yes, text }, .. } { all.push((id, yes, text.clone())) } }
+    all
+}
+
+test "a script's question waits in its tab and gets one answer" {
+    for (kind, yes, sent) in [(ipc.Question.Alert, false, (7u64, true, "")), (.Confirm, true, (7, true, "")), (.Confirm, false, (7, false, "")), (.Prompt, true, (7, true, "you")), (.Prompt, false, (7, false, ""))] {
+        let (s, id) = page_at("https://a.test/")
+        let window = s.windows[0].id
+        assert hear(mut s, id, ask(7, kind)).is_empty()
+        assert dialog_of(s) is .Some(d) && d.text == "Really?\nYes" && d.value == "me" && s.windows[0].focus is .Dialog
+        let out: Vec<Effect> = []
+        s.run(window, .TypeDialog { text: "you" }, mut out)
+        s.run(window, .AnswerDialog { yes }, mut out)
+        s.run(window, .AnswerDialog { yes: true }, mut out)
+        assert given(out) == [sent.clone()] && dialog_of(s) is .None && s.windows[0].focus is .Page
+    }
+}
+
+test "a question holds up nothing but its page" {
+    let (s, id) = page_at("https://a.test/")
+    let window = s.windows[0].id
+    let out: Vec<Effect> = []
+    s.run(window, .NewTab, mut out)
+    let _ = hear(mut s, id, ask(1, .Confirm))
+    // The tab in front stays there, and so does the cursor in the address bar.
+    assert s.windows[0].active != id && s.windows[0].focus is .Address && !s.has_question(s.windows[0])
+    s.run(window, .PickTab { tab: id }, mut out)
+    assert s.windows[0].focus is .Dialog && s.has_question(s.windows[0])
+    // Another address can be typed, and going there ends the question.
+    s.run(window, .Open { url: "https://b.test/" }, mut out)
+    let _ = arrive_at(mut s, id)
+    assert dialog_of(s) is .None && s.windows[0].focus is .Page && s.windows[0].tab().url == "https://b.test/"
+    // The tab closes, question or not.
+    let _ = hear(mut s, id, ask(2, .Alert))
+    s.run(window, .CloseThisTab, mut out)
+    assert s.place(id) is .None
+}
+
+test "whoever has had enough gets no more dialogs from that page" {
+    let (s, id) = page_at("https://a.test/")
+    let window = s.windows[0].id
+    let out: Vec<Effect> = []
+    let _ = hear(mut s, id, ask(1, .Alert))
+    // A second one at the same time is against the rules and gets a no.
+    assert given(hear(mut s, id, ask(2, .Confirm))) == [(2, false, "")]
+    s.run(window, .AnswerDialog { yes: true }, mut out)
+    let _ = hear(mut s, id, ask(3, .Confirm))
+    assert s.windows[0].tab().dialogs == MANY_DIALOGS
+    out.clear()
+    s.run(window, .MuteDialogs, mut out)
+    assert given(out) == [(3, false, "")]
+    for n in 4..100u64 { assert given(hear(mut s, id, ask(n, .Prompt))) == [(n, false, "")] }
+    // The next document begins anew.
+    s.run(window, .Open { url: "https://a.test/2" }, mut out)
+    let _ = arrive_at(mut s, id)
+    let _ = hear(mut s, id, ask(5, .Alert))
+    assert dialog_of(s) is .Some(_)
+}
+
+/// The number of the question whether the page minds.
+priv fn minds(out: Vec<Effect>) -> Option<u64> {
+    for e in out { if e is .Send { message: .MayLeave { id }, .. } { return .Some(id) } }
+    .None
+}
+
+test "a page with changes in it is asked before it's left, and once" {
+    for command in [Command.CloseThisTab, .CloseWindow, .Quit, .Reload, .Open { url: "https://b.test/" }] {
+        for (page_minds, person_goes) in [(false, true), (true, true), (true, false)] {
+            let (s, id) = page_at("https://a.test/")
+            let window = s.windows[0].id
+            let other = s.open_window(false)
+            let out = hear(mut s, id, .Guards { on: true })
+            s.run(window, command.clone(), mut out)
+            let .Some(n) = minds(out) else { assert false; return }
+            assert out.len() == 1 && s.place(id) is .Some(_)
+            // An answer to something else changes nothing.
+            assert hear(mut s, id, .Leaves { id: n + 1, minds: false }).is_empty()
+            out = hear(mut s, id, .Leaves { id: n, minds: page_minds })
+            if page_minds {
+                assert out.is_empty() && dialog_of(s) is .Some(d) && d.kind is .Leave && s.windows[0].focus is .Dialog
+                s.run(window, .AnswerDialog { yes: person_goes }, mut out)
+            }
+            let has_gone = s.place(id) is .None || out.any({ e => e is .Load { .. } | .Quit })
+            assert has_gone == person_goes && dialog_of(s) is .None
+            // It isn't asked again on the way out, but it is the next time when someone has stayed.
+            assert (minds(out) is .None)
+            if !person_goes { out.clear(); s.run(window, command.clone(), mut out); assert minds(out) is .Some(_) }
+            assert s.window_at(other) is .Some(_)
+        }
+    }
+}
+
+test "who tries again leaves, whatever the page says" {
+    let (s, id) = page_at("https://a.test/")
+    let window = s.windows[0].id
+    let _ = s.open_window(false)
+    let out = hear(mut s, id, .Guards { on: true })
+    s.run(window, .CloseThisTab, mut out)
+    s.run(window, .CloseThisTab, mut out)
+    assert s.place(id) is .None
+    // A page that never says that it wants to be asked isn't.
+    let (plain, there) = page_at("https://a.test/")
+    let _ = plain.open_window(false)
+    let first = plain.windows[0].id
+    plain.run(first, .CloseThisTab, mut out)
+    assert plain.place(there) is .None
+}
+
+test "a script gets another tab only when someone allows it, and asks once" {
+    let (s, id) = page_at("https://a.test/")
+    let window = s.windows[0].id
+    let out = hear(mut s, id, link("https://ad.test/", .Front, false))
+    assert out.is_empty() && s.windows[0].tab().prompt is .Some(.OpenTab { site, .. }) && site == "a.test"
+    s.run(window, .Answer { yes: false }, mut out)
+    let _ = hear(mut s, id, link("https://ad.test/2", .Front, false))
+    assert out.is_empty() && s.windows[0].tab().prompt is .None && s.windows[0].tabs.len() == 1
+    let (t, there) = page_at("https://a.test/")
+    let first = t.windows[0].id
+    let _ = hear(mut t, there, link("https://b.test/", .Front, false))
+    t.run(first, .Answer { yes: true }, mut out)
+    assert t.windows[0].tabs.len() == 2 && t.windows[0].tab().address() == "https://b.test/"
+}
+
+/// A window with a page and a file that is coming.
+priv fn downloading(private: bool) -> (State, u64) {
+    let (s, load) = with_file(private)
+    let out: Vec<Effect> = []
+    s.run(s.windows[0].id, .KeepFile { id: load }, mut out)
+    (s, load)
+}
+
+test "nobody loses a download by quitting without being asked" {
+    for command in [Command.Quit, .CloseWindow, .CloseThisTab] {
+        let (s, load) = downloading(false)
+        let window = s.windows[0].id
+        let out: Vec<Effect> = []
+        s.run(window, command.clone(), mut out)
+        assert s.leaving is .Some(_) && s.windows.len() == 1 && out.is_empty() && s.windows[0].focus is .Dialog
+        s.run(window, .AnswerLeaving { yes: false }, mut out)
+        assert s.leaving is .None && s.windows[0].focus is .Page && out.is_empty()
+        s.run(window, command.clone(), mut out)
+        s.run(window, .AnswerLeaving { yes: true }, mut out)
+        assert if command is .Quit { out == [Effect.Quit] } else { s.windows.is_empty() && out.contains(.DropFile { id: load }) }
+    }
+    // The same command again is an answer too.
+    let (s, _) = downloading(false)
+    let window = s.windows[0].id
+    let out: Vec<Effect> = []
+    s.run(window, .Quit, mut out)
+    s.run(window, .Quit, mut out)
+    assert out == [Effect.Quit]
+}
+
+test "only downloads that would be lost are worth a question" {
+    let out: Vec<Effect> = []
+    // Another window goes on with it.
+    let (s, _) = downloading(false)
+    let window = s.windows[0].id
+    let _ = s.open_window(false)
+    s.run(window, .CloseWindow, mut out)
+    assert s.windows.len() == 1 && s.leaving is .None
+    // A private one ends with its window.
+    let (p, _) = downloading(true)
+    let private = p.windows[0].id
+    let _ = p.open_window(false)
+    p.run(private, .CloseWindow, mut out)
+    assert p.leaving is .Some(_) && p.windows.len() == 2
+    // When it's done in the meantime, the question goes by itself, and nobody is thrown out.
+    let (d, load) = downloading(false)
+    let last = d.windows[0].id
+    d.run(last, .Quit, mut out)
+    out.clear()
+    d.file_news(load, .Kept { path: "/d/x.zip" }, mut out)
+    assert d.leaving is .None && !out.contains(.Quit) && d.windows[0].focus is .Page
+}
+
+test "kept files are listed, the newest first, and none of private windows" {
+    let (s, load) = downloading(false)
+    let window = s.windows[0].id
+    let out: Vec<Effect> = []
+    s.now = 50
+    s.file_news(load, .Progress { received: 9, total: .Some(9) }, mut out)
+    s.file_news(load, .Kept { path: "/d/x.zip" }, mut out)
+    assert s.kept_files == [KeptFile { name: "x.zip", site: "cdn.test", path: "/d/x.zip", size: 9, at: 50 }] && out == [Effect.Save { what: .Files }]
+    s.run(window, .ShowKept { path: "/etc/passwd" }, mut out)
+    assert out.len() == 1
+    s.run(window, .ShowKept { path: "/d/x.zip" }, mut out)
+    assert out[1] == .ShowFile { path: "/d/x.zip" }
+    s.run(window, .RemoveKept { path: "/d/x.zip" }, mut out)
+    assert s.kept_files.is_empty()
+    let (p, secret) = downloading(true)
+    out.clear()
+    p.file_news(secret, .Kept { path: "/d/y.zip" }, mut out)
+    assert p.kept_files.is_empty() && out.is_empty()
+}

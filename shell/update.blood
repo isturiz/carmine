@@ -16,12 +16,12 @@ pub fn State.run(mut s: State, window: WindowId, move command: Command, mut out:
         .NewPrivateWindow => { let _ = s.open_window(true) }
         .CloseThisTab => s.close_tab(s.windows[w].active, mut out)
         .CloseTab { tab } => s.close_tab(tab, mut out)
-        .CloseOtherTabs { tab } => s.close_where(w, mut out) { _, id => id != tab }
+        .CloseOtherTabs { tab } => s.close_where(w, .CloseOtherTabs { tab }, mut out) { _, id => id != tab }
         .CloseTabsAfter { tab } => {
             let .Some((_, from)) = s.place(tab) else { return }
-            s.close_where(w, mut out) { at, _ => at > from }
+            s.close_where(w, .CloseTabsAfter { tab }, mut out) { at, _ => at > from }
         }
-        .CloseWindow => s.close_window(w, mut out)
+        .CloseWindow => if !s.holds_any(w, .CloseWindow, mut out) && !s.minds_files(w, .CloseWindow) { s.close_window(w, mut out) }
         .ReopenTab => s.reopen(w, mut out)
         .DuplicateTab { tab } => s.duplicate(tab, mut out)
         .PickTab { tab } => s.pick(tab, mut out)
@@ -120,12 +120,30 @@ pub fn State.run(mut s: State, window: WindowId, move command: Command, mut out:
         .TogglePanel { panel } => { s.windows[w].panel = if s.windows[w].panel == panel { .None } else { panel } }
         .ToggleBookmarksBar => { s.settings.bookmarks_bar = !s.settings.bookmarks_bar; out.push(.Save { what: .Settings }) }
         .OpenSettings => s.open_settings(w, mut out)
+        .ShowKept { path } => if s.kept_files.any({ f => f.path == path }) { out.push(.ShowFile { path }) }
+        .RemoveKept { path } => { s.kept_files.retain { f => f.path != path }; out.push(.Save { what: .Files }) }
+        .AnswerDialog { yes } => s.answer_dialog(w, t, yes, mut out)
+        .TypeDialog { text } => if s.windows[w].tabs[t].dialog is .Some(d) { s.windows[w].tabs[t].dialog = .Some(Dialog { value: clean_lines(text, MAX_DIALOG), ..d.clone() }) }
+        .MuteDialogs => { s.windows[w].tabs[t].is_muted = true; s.answer_dialog(w, t, false, mut out) }
+        .AnswerLeaving { yes } => s.answer_leaving(yes, mut out)
         .KeepFile { id } => s.keep_file(id, mut out)
         .DropFile { id } => s.drop_file(id, mut out)
         .ShowFile { id } => if s.files.find_index({ f => f.id == id }) is .Some(at) && s.files[at].step is .Kept { path } { out.push(.ShowFile { path: path.clone() }) }
         .Answer { yes } => {
             let asked = std.mem.take(mut s.windows[w].tabs[t].prompt)
-            if yes && asked is .Some(.OpenElsewhere { url, .. }) { out.push(.OpenElsewhere { url: url.clone() }) }
+            s.focus(w, .Page)
+            if !yes { return }
+            match asked {
+                .Some(.OpenElsewhere { url, .. }) => out.push(.OpenElsewhere { url: url.clone() })
+                .Some(.OpenTab { request, .. }) => {
+                    if s.windows[w].tabs.len() >= MAX_TABS { return }
+                    let at = s.add_child(w, t)
+                    s.start(w, at, request.clone(), .Next, true, mut out)
+                    s.pick(s.windows[w].tabs[at].id, mut out)
+                    s.focus(w, .Page)
+                }
+                .None => ()
+            }
         }
 
         .SetStyle { name } => { s.settings.style = name; out.push(.Save { what: .Settings }) }
@@ -135,12 +153,17 @@ pub fn State.run(mut s: State, window: WindowId, move command: Command, mut out:
         .ForgetAll => {
             s.visited.clear()
             s.closed.clear()
+            s.kept_files.clear()
+            out.push(.Save { what: .Files })
             out.push(.Save { what: .History })
             out.push(.ForgetSites)
         }
 
         .Fullscreen => out.push(.Fullscreen { window })
-        .Quit => out.push(.Quit)
+        .Quit => {
+            for i in 0..s.windows.len() { if s.holds_any(i, .Quit, mut out) { return } }
+            if !s.minds_files(w, .Quit) { out.push(.Quit) }
+        }
     }
 }
 
@@ -149,7 +172,8 @@ priv fn Window.around(w: Window, at: u64) -> TabId { w.tabs[at % w.tabs.len()].i
 
 /// Moves the focus, also when it is there already: a click may have taken it away.
 fn State.focus(mut s: State, w: u64, to: Focus) {
-    s.windows[w].focus = to
+    // What wants an answer gets the keys that were meant for the page.
+    s.windows[w].focus = if to is .Page && s.has_question(s.windows[w]) { .Dialog } else { to }
     s.windows[w].focus_turn += 1
     if to != .Address { s.windows[w].suggestions.clear(); s.windows[w].picked = .None }
 }
@@ -207,6 +231,8 @@ priv fn State.move_tab(mut s: State, w: u64, tab: TabId, to: u64) {
 /// Closes a tab. The next one from the same page comes to the front, or that page, or whatever is beside it. A window without tabs closes.
 fn State.close_tab(mut s: State, tab: TabId, mut out: Vec<Effect>) {
     let .Some((w, t)) = s.place(tab) else { return }
+    let window = s.windows[w].id
+    if s.holds(w, t, .Run { window, command: .CloseTab { tab } }, mut out) || s.windows[w].tabs.len() == 1 && s.minds_files(w, .CloseTab { tab }) { return }
     if s.windows[w].tabs.len() == 1 { s.close_window(w, mut out); return }
     if s.windows[w].active == tab {
         let next = s.after(w, t)
@@ -237,10 +263,12 @@ priv fn State.drop_tab(mut s: State, w: u64, t: u64, mut out: Vec<Effect>) {
 }
 
 /// Closes the tabs for which `which` says so, given their place and number, and keeps at least one.
-priv fn State.close_where(mut s: State, w: u64, mut out: Vec<Effect>, which: |u64, TabId| -> bool) {
+priv fn State.close_where(mut s: State, w: u64, command: Command, mut out: Vec<Effect>, which: |u64, TabId| -> bool) {
     let gone: Vec<TabId> = []
     for i in 0..s.windows[w].tabs.len() { if which(i, s.windows[w].tabs[i].id) { gone.push(s.windows[w].tabs[i].id) } }
     if gone.len() >= s.windows[w].tabs.len() { return }
+    let window = s.windows[w].id
+    for id in gone { if s.place(id) is .Some((_, t)) && s.holds(w, t, .Run { window, command: command.clone() }, mut out) { return } }
     if gone.contains(s.windows[w].active) {
         if s.windows[w].tabs.find_index({ t => !gone.contains(t.id) }) is .Some(stays) { s.pick(s.windows[w].tabs[stays].id, mut out) }
     }
@@ -251,6 +279,7 @@ priv fn State.close_window(mut s: State, w: u64, mut out: Vec<Effect>) {
     if !s.windows[w].private { out.push(.Save { what: .Session }) }
     while !s.windows[w].tabs.is_empty() { s.drop_tab(w, s.windows[w].tabs.len() - 1, mut out) }
     let id = s.windows[w].id
+    if s.leaving is .Some(l) && l.window == id { s.leaving = .None }
     let _ = s.windows.try_remove(w)
     s.leave_files(id, mut out)
 }
@@ -302,6 +331,7 @@ priv fn State.go(mut s: State, w: u64, t: u64, url: str, place: Place, mut out: 
 }
 
 fn State.start(mut s: State, w: u64, t: u64, move request: Request, place: Place, ours: bool, mut out: Vec<Effect>) {
+    if s.holds(w, t, .Start { request: request.clone(), place, ours }, mut out) { return }
     s.cancel(w, t, mut out)
     s.windows[w].tabs[t].typed = .None
     s.windows[w].tabs[t].prompt = .None
@@ -341,6 +371,8 @@ fn State.arrive(mut s: State, w: u64, t: u64, url: str, place: Place) {
     s.windows[w].tabs[t].busy = false
     s.windows[w].tabs[t].document = 0
     s.windows[w].tabs[t].returns_to = .None
+    s.windows[w].tabs[t].asked_for_tab = false
+    s.forget_dialogs(w, t)
     let n = s.windows[w].tabs[t].stops.len()
     match place {
         .At { at } if at < n => {

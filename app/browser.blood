@@ -10,6 +10,8 @@ priv const ROOM: Extent = Extent { w: 3840, h: 2400 }
 priv const SAVE_MS: u64 = 2000
 /// How long what was saved may wait until the store settles, in milliseconds.
 priv const SETTLE_MS: u64 = 300_000
+/// How long a page may take to say whether it minds being left, in milliseconds.
+priv const LEAVE_MS: u64 = 1000
 /// How long after the last sign of life the window keeps asking its pages often, in milliseconds.
 priv const LIVELY_MS: u64 = 600
 
@@ -103,6 +105,8 @@ pub struct Browser {
     private_icons: Map<str, SiteIcon>
     ticks: u64 = 0
     lively_until: u64 = 0
+    /// Pages that were asked whether they mind being left, and until when.
+    asked: Vec<(shell.TabId, u64, u64)> = []
     unsaved_history: bool = false
     unsaved_session: bool = false
     saved_at: u64 = 0
@@ -135,6 +139,7 @@ pub fn Browser.start() -> Browser needs { Store, Desk } {
     state.settings = kept.settings.clone()
     state.bookmarks = kept.bookmarks.clone()
     state.visited = kept.visited.clone()
+    state.kept_files = kept.files.clone()
     let b = Browser { state, icons: Map.new(), private_icons: Map.new(), lang: look.Lang.of(Desk.language()), dark: Desk.is_dark(), ticks: Desk.ticks() }
     if b.state.settings.start is .LastTabs { b.state.restore(kept.session, mut b.effects) }
     b.match_views()
@@ -212,7 +217,8 @@ priv fn Browser.to_page(mut b: Browser, at: u64, w: u64, event: ipc.Input) {
     }
     b.lively_until = b.ticks + LIVELY_MS
     let t = b.state.windows[w].tab()
-    if t.content is .Site { b.effects.push(.Send { tab: t.id, message: .Input { event: event.clone() } }) }
+    // A page behind a question hears of nothing until there is an answer.
+    if t.content is .Site && !b.state.has_question(b.state.windows[w]) { b.effects.push(.Send { tab: t.id, message: .Input { event: event.clone() } }) }
 }
 
 /// One round of work between two frames: hears what has arrived, carries out what the state asks for, and says what the screen has to do. It never waits.
@@ -240,6 +246,9 @@ pub fn Browser.work(mut b: Browser) -> Vec<Need> needs { Pages, Loader, Store, D
     let loaded: Vec<(u64, Loaded)> = []
     Loader.poll(mut loaded)
     for (id, what) in move loaded { b.take(id, move what) }
+    for (tab, id, until) in b.asked { if b.ticks >= until { b.state.leaves(tab, id, false, mut b.effects) } }
+    let now_ticks = b.ticks
+    b.asked.retain { a => now_ticks < a.2 }
     b.carry_out(mut needs_list)
     b.match_views()
     b.tell_sizes()
@@ -274,7 +283,7 @@ priv fn Browser.run(mut b: Browser, id: shell.WindowId, move command: shell.Comm
 /// How long the window may sleep before it asks again, in milliseconds.
 pub fn Browser.patience(b: Browser) -> u64 {
     if b.changed { return 0 }
-    if b.ticks < b.lively_until || b.jobs.any({ j => !(j.reason is .File { .. }) }) || b.held.any({ h => h.coming is .Some(_) }) { return 4 }
+    if b.ticks < b.lively_until || !b.asked.is_empty() || b.jobs.any({ j => !(j.reason is .File { .. }) }) || b.held.any({ h => h.coming is .Some(_) }) { return 4 }
     if b.held.is_empty() && b.jobs.is_empty() { 1000 } else { 50 }
 }
 
@@ -373,9 +382,9 @@ priv fn Browser.take(mut b: Browser, id: u64, move what: Loaded) needs { Pages, 
             Pages.send(page, .Fetched { id: part, reply })
         }
         .File { file } => match move what {
-            .FileKept { path } => b.state.file_news(file, .Kept { path })
-            .FileNotWritten => b.state.file_news(file, .NotWritten)
-            _ => b.state.file_news(file, .Broken)
+            .FileKept { path } => b.state.file_news(file, .Kept { path }, mut b.effects)
+            .FileNotWritten => b.state.file_news(file, .NotWritten, mut b.effects)
+            _ => b.state.file_news(file, .Broken, mut b.effects)
         }
     }
 }
@@ -390,7 +399,7 @@ priv fn Browser.file_goes_on(mut b: Browser, at: u64, what: Loaded) {
             let _ = b.state.arrived(tab, load, .File { url: url.clone(), name: name.clone(), total }, mut b.effects)
             if b.state.files.len() <= before && !b.effects.any({ e => e == .DropFile { id: load } }) { b.effects.push(.DropFile { id: load }) }
         }
-        .File { file } => if what is .FileProgress { received, total } { b.state.file_news(file, .Progress { received, total }) }
+        .File { file } => if what is .FileProgress { received, total } { b.state.file_news(file, .Progress { received, total }, mut b.effects) }
         .Part { .. } => ()
     }
 }
@@ -488,7 +497,11 @@ priv fn Browser.carry_out(mut b: Browser, mut out: Vec<Need>) needs { Pages, Loa
                 Loader.start(id, Wanted { url: request.url.clone(), purpose: .Page, method: request.method.clone(), body: request.body.clone(), content_type: request.content_type.clone(), page, private: request.private, reuse: request.reuse, by_user: request.by_user })
             }
             .CancelLoad { tab, load } => b.end_jobs() { r => r == .Page { tab, load } }
-            .Send { tab, message } => if b.held_by(tab) is .Some(at) && b.newest(at) is .Some(page) { Pages.send(page, message.clone()) }
+            .Send { tab, message } => {
+                // Without an answer in time, the page is left anyway.
+                if message is .MayLeave { id } { b.asked.push((tab, id, b.ticks + LEAVE_MS)) }
+                if b.held_by(tab) is .Some(at) && b.newest(at) is .Some(page) { Pages.send(page, message.clone()) }
+            }
             .Fetch { tab, id, url, method, headers, body, purpose } => {
                 let .Some((w, t)) = b.state.place(tab) else { continue }
                 let .Some(at) = b.held_by(tab) else { continue }
@@ -509,9 +522,11 @@ priv fn Browser.carry_out(mut b: Browser, mut out: Vec<Need>) needs { Pages, Loa
                 .Bookmarks => Store.save_bookmarks(b.state.bookmarks)
                 .History => b.unsaved_history = true
                 .Session => b.unsaved_session = true
+                .Files => Store.save_files(b.state.kept_files)
             }
             .ForgetSites => { Loader.forget_all(); b.icons.clear(); b.private_icons.clear() }
-            .Fullscreen { .. } | .Quit => ()
+            .Quit => b.quitting = true
+            .Fullscreen { .. } => ()
         }
     }
     if b.had_private && !b.state.windows.any({ w => w.private }) { b.had_private = false; b.private_icons.clear(); Loader.forget_private() }

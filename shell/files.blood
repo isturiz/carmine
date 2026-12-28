@@ -32,6 +32,12 @@ pub enum FileStep {
     NotWritten
 }
 
+/// A file that was kept, for the list of them.
+@derive(Eq, Show)
+pub struct KeptFile { pub name: str, pub site: str, pub path: str, pub size: u64, pub at: u64 }
+
+pub const MAX_KEPT_FILES: u64 = 1000
+
 /// What is new about a file.
 @derive(Eq, Show)
 pub enum FileNews { Progress { received: u64, total: Option<u64> }, Kept { path: str }, Broken, NotWritten }
@@ -50,14 +56,25 @@ fn State.file_came(mut s: State, w: u64, t: u64, id: u64, url: str, name: str, t
     if s.windows[w].tabs[t].stops.is_empty() && s.windows[w].tabs[t].opener is .Some(_) && s.windows[w].tabs.len() > 1 { s.close_tab(tab, mut out) }
 }
 
-pub fn State.file_news(mut s: State, id: u64, news: FileNews) {
+pub fn State.file_news(mut s: State, id: u64, news: FileNews, mut out: Vec<Effect>) {
     let .Some(at) = s.files.find_index({ f => f.id == id }) else { return }
     match news {
         .Progress { received, total } => { s.files[at].received = received; s.files[at].total = total }
-        .Kept { path } => s.files[at].step = .Kept { path: path.clone() }
+        .Kept { path } => {
+            s.files[at].step = .Kept { path: path.clone() }
+            if !s.files[at].private {
+                s.kept_files.retain { f => f.path != path }
+                let f = s.files[at]
+                s.kept_files.insert(0, KeptFile { name: f.name.clone(), site: f.site.clone(), path: path.clone(), size: f.received, at: s.now }) ?? ()
+                s.kept_files.truncate(MAX_KEPT_FILES)
+                out.push(.Save { what: .Files })
+            }
+        }
         .Broken => s.files[at].step = .Broken
         .NotWritten => s.files[at].step = .NotWritten
     }
+    // There is nothing left to ask about.
+    if s.leaving is .Some(_) && !s.files.any({ f => f.step is .Coming }) { s.answer_leaving(false, mut out) }
 }
 
 fn State.keep_file(mut s: State, id: u64, mut out: Vec<Effect>) {
@@ -74,9 +91,9 @@ fn State.drop_file(mut s: State, id: u64, mut out: Vec<Effect>) {
     let _ = s.files.try_remove(at)
 }
 
-/// A window has closed. Its questions are answered with no, private files end with it, and another window shows the rest.
+/// A window has closed. Its questions are answered with no, private files end with it, and another window shows the rest, if there is one.
 fn State.leave_files(mut s: State, window: WindowId, mut out: Vec<Effect>) {
-    for f in s.files { if f.window == window && f.is_open() && (f.step is .Asked || f.private) { out.push(.DropFile { id: f.id }) } }
+    for f in s.files { if f.window == window && f.is_open() && (f.step is .Asked || f.private || s.windows.is_empty()) { out.push(.DropFile { id: f.id }) } }
     let next = if s.windows.is_empty() { Option<WindowId>.None } else { Option.Some(s.windows[0].id) }
     s.files.retain { f => f.window != window || f.step is .Coming && !f.private && next is .Some(_) }
     if next is .Some(to) { for i in 0..s.files.len() { if s.files[i].window == window { s.files[i].window = to } } }

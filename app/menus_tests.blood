@@ -1,7 +1,7 @@
 namespace app
 
 priv fn lines(b: mac.MenuBar) -> Vec<mac.MenuLine> {
-    let out = [b.settings.clone()]
+    let out = [b.settings.clone(), b.quit.clone()]
     for m in [b.file.clone(), b.edit.clone(), b.view.clone(), b.more[0].clone(), b.more[1].clone()] { for l in m.lines { if l.number != 0 { out.push(l.clone()) } } }
     out
 }
@@ -37,5 +37,5 @@ test "no two lines have the same shortcut" {
         seen.push(chord)
     }
     // The ones that macOS has by itself: hide, minimize, quit.
-    for taken in ["h", "m", "q"] { assert !seen.any({ c => c.0 == taken }) }
+    for taken in ["h", "m"] { assert !seen.any({ c => c.0 == taken }) }
 }

@@ -338,3 +338,47 @@ test "what is chosen in the menus goes to the window in front" {
         assert b.state.windows.len() == 1 && b.views.len() == 1
     }
 }
+
+test "a page behind a question hears nothing, and another tab goes on" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        act(mut b, .Open { url: "https://a.test/" })
+        let _ = settle(mut b)
+        let asking = page(b)
+        let window = b.state.windows[0].id
+        let cmds: ui.Cmds<look.Msg> = ui.Cmds.new()
+        Pages.Log.say(asking, .Ask { id: 3, kind: .Confirm, text: "Sure?", value: "" })
+        let _ = settle(mut b)
+        let before = Pages.Log.sent().len()
+        b.on(.Page { window, event: .Insert { text: "x" } }, mut cmds)
+        let _ = settle(mut b)
+        assert Pages.Log.sent().len() == before
+        act(mut b, .OpenInTab { url: "https://b.test/", behind: false })
+        let _ = settle(mut b)
+        b.on(.Page { window, event: .Insert { text: "y" } }, mut cmds)
+        let _ = settle(mut b)
+        assert Pages.Log.sent().any({ m => m.0 != asking && m.1 is .Input { event: .Insert { .. } } })
+        act(mut b, .PickTabAt { place: 1 })
+        act(mut b, .AnswerDialog { yes: true })
+        let _ = settle(mut b)
+        assert Pages.Log.sent().any({ m => m.0 == asking && m.1 == .Answer { id: 3, yes: true, text: "" } })
+    }
+}
+
+test "a page that doesn't say whether it minds is left after a second" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        act(mut b, .Open { url: "https://a.test/" })
+        act(mut b, .NewTab)
+        act(mut b, .PickTabAt { place: 1 })
+        let _ = settle(mut b)
+        Pages.Log.say(page(b), .Guards { on: true })
+        let _ = settle(mut b)
+        act(mut b, .CloseThisTab)
+        let _ = settle(mut b)
+        assert b.state.windows[0].tabs.len() == 2
+        // `Desk.Fixed` counts one millisecond for each round.
+        for _ in 0..1000 { let _ = b.work() }
+        assert b.state.windows[0].tabs.len() == 1 && b.asked.is_empty()
+    }
+}
