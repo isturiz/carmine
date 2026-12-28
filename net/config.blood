@@ -20,6 +20,8 @@ pub struct Config {
     pub limits: Limits = Limits {}
     /// Names with fixed addresses, asked before the system. A name may come more than once. For tests and the command line.
     pub hosts: Vec<(str, str)> = []
+    /// Addresses, with or without a port, that count as closer or farther than they are. For tests, where a server on this computer has to stand for one on the internet.
+    pub address_spaces: Vec<(str, AddressSpace)> = []
     /// Authorities to trust besides the system's, as DER. For tests with a server of their own.
     pub roots: Vec<Vec<u8>> = []
     pub system_roots: bool = true
@@ -33,6 +35,8 @@ pub struct Limits {
     /// Connections to one origin at a time with HTTP/1.1, which is what browsers agreed on. HTTP/2 needs one.
     pub per_host: u64 = 6
     pub connections: u64 = 200
+    /// How long a looked-up address holds. The system doesn't tell how long it really does.
+    pub name_ms: u64 = 60000
     /// For the address, the connection and the encryption together.
     pub connect_ms: u64 = 20000
     /// From the request to the head of the answer.

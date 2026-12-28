@@ -205,6 +205,26 @@ test "nothing is sent to a server with a bad certificate" {
     }
 }
 
+test "a near server that proves its name may be linked to" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let now = std.sys.Clock.wall()
+        let s = serve_secure(true, [forge(Forged {}, now), forge(test_middle(), now)])?
+        defer end_secure(move s)
+        let far = serve([page_line("/", "Content-Type: text/html\r\n", "far")])?
+        defer end_server(move far)
+        let l = Loader.start(Config { address_spaces: [("127.0.0.1:${far.port}", .Public), ("127.0.0.1:${s.port}", .Local)], ..secure_config(now) })?
+        defer Loader.close(move l)
+        let page = "http://a.test:${far.port}/"
+        assert said(load_one(l, Request.page(page, .None))) == "far"
+        // A company's own pages behind a login elsewhere, which comes back with a form.
+        let form = Request { method: "POST", body: [1, 2, 3], ..Request.page("https://example.test:${s.port}/in", .Some(Origin.parse(page))) }
+        assert said(load_one(l, form)) == "answer to /in"
+        // The page itself still gets nothing from there.
+        assert load_one(l, Request.resource("https://example.test:${s.port}/a", .Fetch, page)).result == .Err(.Blocked { why: .LocalNetwork })
+        assert std.sync.Shared.with_mutex(s.log, { g => g.requests.len() }) == 1
+    }
+}
+
 test "a server whose TLS 1.2 is the unsafe kind" {
     // macOS's own `openssl` doesn't know the extended master secret.
     provide { std.sys.Host, std.sys.Threads.Live } {

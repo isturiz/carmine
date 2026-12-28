@@ -210,7 +210,7 @@ priv fn run_loader(move a: EngineArgs) needs { std.sys.Net, std.sys.Poll, std.sy
     let EngineArgs { poll, config, key, commands, lookups, events, queued, memory } = a
     let roots = std.sync.Shared.new(trusted_roots(config))
     let e = Engine {
-        cache: Cache.open(key, config.cache_folder, config.cache), config, key, poll, conns: Vec.new_linear(), names: std.SecureMap.with_key(key), permissions: std.SecureMap.with_key(key), old_servers: std.SecureMap.with_key(key), shunned: std.SecureMap.with_key(key)
+        cache: Cache.open(key, config.cache_folder, config.cache), config, key, poll, conns: Vec.new_linear(), names: std.SecureMap.with_key(key), permissions: std.SecureMap.with_key(key), old_servers: std.SecureMap.with_key(key), shunned: std.SecureMap.with_key(key), page_spaces: std.SecureMap.with_key(key)
         memory, lookups, events, queued
     }
     provide { Tls.Blood(roots) } { run_engine(move e, commands) }

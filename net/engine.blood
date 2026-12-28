@@ -16,6 +16,8 @@ priv struct Engine {
     priv shunned: std.SecureMap<str, u64>
     priv cache: Cache
     priv permissions: std.SecureMap<str, Permission>
+    /// Where the last page of each origin came from.
+    priv page_spaces: std.SecureMap<str, AddressSpace>
     /// Cookies and hosts, which the browser's thread looks at too.
     priv memory: std.sync.Shared<std.sync.Mutex<Memory>>
     /// Names to look up, for the threads that do. It ends them when it goes.
@@ -46,8 +48,6 @@ priv struct Group {
 /// The addresses of a host. While they are being looked up, `until` is 0.
 priv struct Named { priv addresses: Vec<str>, priv until: u64 }
 
-/// How long a looked-up address holds. The system doesn't tell how long it really does.
-priv const NAME_NS: u64 = 60000000000
 /// After this long without a connection, the next address joins the race (RFC 8305, section 5).
 priv const RACE_NS: u64 = 250000000
 /// How often a connection that breaks off at the start is tried again, and the first pause before the same address.
@@ -181,21 +181,21 @@ priv fn dispatch(mut e: Engine, key: str) needs { Tls, std.sys.Net, std.sys.Poll
         // Until the first connection tells whether the server speaks HTTP/2, more of them would be a waste.
         let enough = match e.groups[g].http2 { .Some(false) => e.config.limits.per_host, _ => 1 }
         if open >= enough || coming >= e.groups[g].waiting.len() || e.now < e.groups[g].rests_until { return }
-        if !open_conn(mut e, key, e.loads[l].url.clone()) { return }
+        if !open_conn(mut e, key, e.loads[l].url.clone(), e.loads[l].reach) { return }
     }
 }
 
 /// Opens a connection that a page of `site` will need in a moment, unless there is one.
-priv fn open_early(mut e: Engine, site: str, origin: str) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+priv fn open_early(mut e: Engine, site: str, origin: str, reach: AddressSpace) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let .Some(url) = parse_url(origin) else { return }
     if !(may_load(url, .Script, .Some(Origin.parse(site))) is .Go) { return }
-    let key = group_key(site, url)
+    let key = group_key(site, url, reach)
     for i in 0..e.conns.len_linear() { if !(e.conns[i].stage is .Free) && e.conns[i].group == key { return } }
-    let _ = open_conn(mut e, key, url)
+    let _ = open_conn(mut e, key, url, reach)
 }
 
-/// Connections are shared by the loads of one tab's site to one origin.
-priv fn group_key(site: str, url: std.url.Url) -> str { "$site ${url.scheme}://${url.host}:${port_of(url)}" }
+/// Connections are shared by the loads of one tab's site to one origin. Those of pages that may reach more are apart, so that nobody gets to a private address over the connection of another.
+priv fn group_key(site: str, url: std.url.Url, reach: AddressSpace) -> str { "$reach $site ${url.scheme}://${url.host}:${port_of(url)}" }
 
 /// Whether a connection can work for one more load now.
 priv fn can_take(c: Conn, safe: bool, now: u64) -> bool {
@@ -208,7 +208,7 @@ priv fn can_take(c: Conn, safe: bool, now: u64) -> bool {
 // Connections.
 
 /// Opens a connection to the server of an address, for a group. `false` when there are too many already.
-priv fn open_conn(mut e: Engine, key: str, url: std.url.Url) -> bool needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+priv fn open_conn(mut e: Engine, key: str, url: std.url.Url, reach: AddressSpace) -> bool needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let used: u64 = 0
     let slot = e.conns.len_linear()
     let idle: Option<u64> = .None
@@ -231,6 +231,7 @@ priv fn open_conn(mut e: Engine, key: str, url: std.url.Url) -> bool needs { Tls
     e.conns[slot].host = url.host.clone()
     e.conns[slot].secure = url.scheme == "https"
     e.conns[slot].port = port_of(url)
+    e.conns[slot].reach = reach
     e.conns[slot].deadline = e.now + e.config.limits.connect_ms * MS
     e.conns[slot].last_used = e.now
     e.conns[slot].began = e.now
@@ -290,7 +291,7 @@ priv fn find_address(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Po
 
 priv fn on_named(mut e: Engine, host: str, found: Result<Vec<str>, NameFault>) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     match found {
-        .Ok(a) => e.names.insert(host.clone(), Named { addresses: a.clone(), until: e.now + NAME_NS })
+        .Ok(a) => e.names.insert(host.clone(), Named { addresses: a.clone(), until: e.now + e.config.limits.name_ms * MS })
         .Err(_) => { let _ = e.names.remove(host) }
     }
     for i in 0..e.conns.len_linear() {
@@ -305,7 +306,12 @@ priv fn on_named(mut e: Engine, host: str, found: Result<Vec<str>, NameFault>) n
 /// Starts to connect to the first of the addresses.
 priv fn dial(mut e: Engine, i: u64, addresses: Vec<str>) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let port = e.conns[i].port
-    let known: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(addresses, port) ?? []
+    let known = socket_addresses(addresses, port)
+    // What is out of reach isn't even tried. A name may give public and private addresses at the same time, or other ones than a moment ago.
+    let reach = e.conns[i].reach
+    let found = known.len()
+    known.retain({ a => space_of(e.config, a) <= reach })
+    if known.is_empty() && found > 0 { e.conns[i].stage = .Dialling; return conn_failed(mut e, i, .Blocked { why: .LocalNetwork }) }
     // The first to try is the last in the list.
     let order = dial_order(known)
     e.conns[i].left = [a for a in order if is_shunned(e, a.text())]
@@ -314,6 +320,13 @@ priv fn dial(mut e: Engine, i: u64, addresses: Vec<str>) needs { Tls, std.sys.Ne
     e.conns[i].stepped = e.now
     if known.is_empty() { return conn_failed(mut e, i, .Name { host: e.conns[i].host.clone(), fault: .NotFound }) }
     dial_next(mut e, i)
+}
+
+/// Those that can be read. One odd address among them doesn't spoil the others.
+priv fn socket_addresses(addresses: Vec<str>, port: u16) -> Vec<std.sys.SocketAddr> {
+    let out: Vec<std.sys.SocketAddr> = []
+    for a in addresses { if (try std.sys.SocketAddr.parse_ip(a, port)) is .Ok(s) { out.push(s) } }
+    out
 }
 
 priv fn is_shunned(e: Engine, address: str) -> bool { if e.shunned.get_view_str(address) is .Some(until) { until > e.now } else { false } }
@@ -325,10 +338,10 @@ priv fn shun(mut e: Engine, address: str) {
 }
 
 /// Whether the host has an address where no connection has broken off lately.
-priv fn has_fresh_address(e: Engine, host: str, port: u16) -> bool {
+priv fn has_fresh_address(e: Engine, host: str, port: u16, reach: AddressSpace) -> bool {
     let known = [h.1.clone() for h in e.config.hosts if h.0 == host]
     if known.is_empty() && e.names.get_view_str(host) is .Some(n) { known = n.addresses.clone() }
-    (std.sys.SocketAddr.from_dns(known, port) ?? []).any({ a => !is_shunned(e, a.text()) })
+    socket_addresses(known, port).any({ a => !is_shunned(e, a.text()) && space_of(e.config, a) <= reach })
 }
 
 /// Adds the next address to the race. When none is left and none is running, the connection has failed.

@@ -1,0 +1,92 @@
+/// How close to this computer an address is, and what a page may reach (Local Network Access, https://wicg.github.io/local-network-access/).
+///
+/// A router, a printer or a program on this computer often trusts whoever can reach it, and a page from the internet runs where they can be reached. So a page may only use addresses that are as public as the one it came from. Nothing else is even connected to, since the time that takes would tell a page what there is.
+///
+/// Other browsers ask the person. Until the window can, the answer is no.
+namespace net
+
+/// In this order: what is more private is greater.
+@derive(Copy, Eq, Ord, Show)
+pub enum AddressSpace {
+    /// The same server for everyone.
+    Public
+    /// Something else in every network: a router, a printer, the servers of a company.
+    Local
+    /// This computer.
+    Loopback
+}
+
+/// The space of an address (section 2.1).
+pub fn AddressSpace.of(ip: std.sys.IpAddr) -> AddressSpace {
+    match ip {
+        .V4(a) => space_of_v4(a.octets())
+        .V6(a) => space_of_v6(a.octets())
+    }
+}
+
+priv fn space_of_v4(b: [u8; 4]) -> AddressSpace {
+    let (x, y) = (b[0], b[1])
+    // 0.0.0.0 leads to this computer on macOS and Linux.
+    if x == 127 || b == [0, 0, 0, 0] || (x == 198 && (y & 0xfe) == 18) { return .Loopback }
+    if x == 0 || x == 10 || (x == 100 && (y & 0xc0) == 64) || (x == 172 && (y & 0xf0) == 16) || (x == 192 && y == 168) || (x == 169 && y == 254) { return .Local }
+    // Groups and what is reserved, which the draft leaves out. No web server has such an address.
+    if x >= 224 { .Local } else { .Public }
+}
+
+priv fn space_of_v6(b: [u8; 16]) -> AddressSpace {
+    let zeros: u64 = 0
+    while zeros < 16 && b[zeros] == 0 { zeros += 1 }
+    if zeros == 16 || (zeros == 15 && b[15] == 1) { return .Loopback }
+    let last: [u8; 4] = [b[12], b[13], b[14], b[15]]
+    // IPv4 inside IPv6: mapped, the old compatible form, and what a translator turns back into IPv4 (RFC 6052).
+    if (zeros == 10 && b[10] == 0xff && b[11] == 0xff) || zeros >= 12 { return space_of_v4(last) }
+    if b[0] == 0 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b {
+        // 64:ff9b:1::/48 is for a network's own use (RFC 8215).
+        return if std.bytes.eq(b[4..12], [0, 0, 0, 0, 0, 0, 0, 0]) { space_of_v4(last) } else { .Local }
+    }
+    // A tunnel to an IPv4 address (6to4, RFC 3056).
+    if b[0] == 0x20 && b[1] == 0x02 { return space_of_v4([b[2], b[3], b[4], b[5]]) }
+    let documentation = (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8) || (b[0] == 0x3f && b[1] == 0xff && (b[2] & 0xf0) == 0)
+    if (b[0] & 0xfe) == 0xfc || (b[0] == 0xfe && b[1] >= 0x80) || b[0] == 0xff || documentation { return .Local }
+    .Public
+}
+
+/// The space of an address that a connection may go to.
+priv fn space_of(config: Config, a: std.sys.SocketAddr) -> AddressSpace {
+    let whole = a.text()
+    let bare = a.with_port(0).text()
+    for o in config.address_spaces { if o.0 == whole || (try { std.sys.SocketAddr.parse_ip(o.0, 0)?.text() == bare } catch { std.Malformed { .. } => false }) { return o.1 } }
+    AddressSpace.of(a.ip())
+}
+
+/// The space of an address that was written down with an answer, or `None` for one that can't be read.
+priv fn space_of_text(config: Config, address: str) -> Option<AddressSpace> {
+    try { .Some(space_of(config, std.sys.SocketAddr.parse(address)?)) } catch { std.Malformed { .. } => .None }
+}
+
+/// The most private addresses that a load may go to from where it is now.
+priv fn reach_of(e: Engine, l: Load) -> AddressSpace {
+    let asker = if l.request.origin is .Some(o) { space_of_pages(e, o) } else { AddressSpace.Loopback }
+    if !(l.request.purpose is .Page) || l.request.top is .Some {
+        let tab = if l.request.top is .Some(t) { space_of_pages(e, t) } else { AddressSpace.Loopback }
+        return std.num.min(asker, tab)
+    }
+    // A tab goes there, and nobody can read along. But a page, or a server that sends the tab on, can still have a router do something, or show what is inside under a name of its own (DNS rebinding).
+    // With `https`, the certificate proves that the server is who the address says: a company's own pages behind a login.
+    if l.url.scheme == "https" { return .Loopback }
+    // Programs on this computer get the result of a login this way (RFC 8252, section 7.3). It's no name that anyone could point elsewhere.
+    if is_loopback(l.url.host) && (l.method == "GET" || l.method == "HEAD") { return .Loopback }
+    std.num.min(asker, l.through)
+}
+
+/// Where the last page of an origin came from. A page of which nothing is known counts as one from the internet.
+priv fn space_of_pages(e: Engine, o: Origin) -> AddressSpace { if o is .Opaque { .Public } else { e.page_spaces.get_cloned_str(o.text()) ?? .Public } }
+
+/// Remembers where a page came from, for all that it asks for later.
+priv fn note_page(mut e: Engine, l: u64) {
+    if !(e.loads[l].request.purpose is .Page) || e.loads[l].address.is_empty() { return }
+    let o = Origin.of(e.loads[l].url)
+    if o is .Opaque { return }
+    if e.page_spaces.len() >= 5000 { e.page_spaces.clear() }
+    e.page_spaces.insert(o.text(), space_of_text(e.config, e.loads[l].address) ?? .Public)
+}
