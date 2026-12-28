@@ -47,6 +47,20 @@ impl Measure for Monospace {
         out.push(text.Break { at: at.to_u32(), must: true })
         out
     }
+    /// `break-all` lets them end after every character, `keep-all` only after spaces.
+    fn breaks_by(mut m: Monospace, words: str, rules: Vec<text.BreakRules>) -> Vec<text.Break> {
+        let usual = m.breaks(words)
+        let out: Vec<text.Break> = []
+        let k: u64 = 0
+        for at in 1..=words.len() {
+            while k < rules.len() && rules[k].to.to_u64() < at { k += 1 }
+            let found = usual.find_index({ b => b.at.to_u64() == at })
+            let kept = k < rules.len() && rules[k].words == .KeepAll && words.byte(at - 1) != 32 && at < words.len()
+            if kept { continue }
+            if found is .Some(i) { out.push(usual[i]) } else if k < rules.len() && rules[k].words == .BreakAll && words.is_char_boundary(at) { out.push(text.Break { at: at.to_u32(), must: false }) }
+        }
+        out
+    }
     fn levels(mut m: Monospace, words: str, rtl: bool) -> Vec<Level> {
         m.calls += 1
         levels_of(words, rtl)
@@ -360,7 +374,7 @@ fn declare(mut st: css.Computed, css_text: str) {
             "text-align" => st.text.text_align = match v { "end" => css.TextAlign.End, "left" => css.TextAlign.Left, "right" => css.TextAlign.Right, "center" => css.TextAlign.Center, "justify" => css.TextAlign.Justify, _ => css.TextAlign.Start }
             "white-space" => st.text.white_space = match v { "nowrap" => css.WhiteSpace.NoWrap, "pre" => css.WhiteSpace.Pre, "pre-wrap" => css.WhiteSpace.PreWrap, "pre-line" => css.WhiteSpace.PreLine, "break-spaces" => css.WhiteSpace.BreakSpaces, _ => css.WhiteSpace.Normal }
             "overflow-wrap" => { st.text.break_words = v != "normal"; st.text.break_anywhere = v == "anywhere" }
-            "word-break" => st.text.break_all = v == "break-all"
+            "word-break" => { st.text.break_all = v == "break-all"; st.text.keep_all = v == "keep-all" }
             "direction" => st.text.direction = if v == "rtl" { css.Direction.Rtl } else { css.Direction.Ltr }
             "list-style" => st.text.marker = match v { "none" => css.Marker.None, "decimal" => css.Marker.Decimal, _ => css.Marker.Disc }
             "list-style-position" => st.text.marker_inside = v == "inside"

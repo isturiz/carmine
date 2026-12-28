@@ -9,6 +9,11 @@ pub trait Measure {
     fn shape(mut m: Self, all: str, from: u64, to: u64, q: text.Query, size: f32, spacing: text.Spacing, rtl: bool) -> Vec<text.Run> from {}
     /// Where lines may end.
     fn breaks(mut m: Self, words: str) -> Vec<text.Break> from {}
+    /// The same where `word-break` or `line-break` say something else.
+    fn breaks_by(mut m: Self, words: str, rules: Vec<text.BreakRules>) -> Vec<text.Break> from {} {
+        let _ = rules
+        m.breaks(words)
+    }
     /// The bidirectional levels of a paragraph (UAX #9) as spans that cover its text, or nothing when all of it runs from left to right.
     fn levels(mut m: Self, words: str, rtl: bool) -> Vec<Level> from {}
 }
@@ -24,6 +29,10 @@ impl Measure for text.Fonts {
     fn breaks(mut m: text.Fonts, words: str) -> Vec<text.Break> {
         let _ = m
         text.breaks(words)
+    }
+    fn breaks_by(mut m: text.Fonts, words: str, rules: Vec<text.BreakRules>) -> Vec<text.Break> {
+        let _ = m
+        text.breaks(words, rules)
     }
     fn levels(mut m: text.Fonts, words: str, rtl: bool) -> Vec<Level> {
         let _ = m
@@ -119,8 +128,10 @@ fn Layout.measure<M: Measure>(mut l: Layout, mut g: Gen, doc: dom.Document, styl
             p.shaped.push(move runs)
         }
         for i in 1..p.x.len() { p.x[i] += p.x[i - 1] }
-        let stops = m.breaks(p.text)
-        p.allow(g, styles, stops)
+        let rules = p.break_rules(g, styles)
+        let stops = if rules.is_empty() { m.breaks(p.text) } else { m.breaks_by(p.text, rules) }
+        p.allow(stops)
+        if rules.any({ r => r.words == .KeepAll }) { p.usual = [b.at for b in m.breaks(p.text) if b.at.to_u64() < p.text.len()] }
         if spots.try_pop() is .Some(k) {
             g.boxes[b.to_u64()].paragraph = k
             l.paragraphs[k.to_u64()] = move p

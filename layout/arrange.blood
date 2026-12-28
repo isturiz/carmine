@@ -171,7 +171,8 @@ fn Gen.arrange_items(mut g: Gen, doc: dom.Document, styles: css.Styles, b: u32, 
         made.push(k)
     }
     if ordered {
-        let keyed = [(if g.boxes[k.to_u64()].part == .Anonymous { 0 } else { g.style(styles, k).order }, k) for k in made]
+        // Absolutely positioned children keep their place, as if they said 0 (CSS Flexbox 1, 5.4).
+        let keyed = [(if g.boxes[k.to_u64()].part == .Anonymous || g.boxes[k.to_u64()].is_out() { 0 } else { g.style(styles, k).order }, k) for k in made]
         keyed.sort_by({ a, c => a.0.cmp(c.0) })
         made.clear()
         for k in keyed { made.push(k.1) }

@@ -336,3 +336,31 @@ test "a field shows its value on one line" {
     let p = page("<input id=a value='some words that are longer than the field' style='width:100px'>")
     assert p.words("a") == "some words that are longer than the field@0,0"
 }
+
+test "spaces that aren't U+0020 hang at the end of a line" {
+    // css-text/white-space/trailing-ideographic-space-001.html, trailing-ogham-001.html
+    let p = page("<div id=a style='float:left'>ab\u{3000}<br>ab</div><div id=b style='float:left'>ab\u{1680} <br>ab</div><div id=c style='float:left;white-space:break-spaces'>ab\u{3000}<br>ab</div>")
+    assert p.fragment("a").rect.w == 20.0
+    assert p.words("a") == "ab\u{3000}@0,0 | ab@0,20"
+    assert p.fragment("b").rect.w == 20.0
+    assert p.words("b") == "ab@20,0 | ab@20,20"
+    assert p.fragment("c").rect.w == 30.0
+}
+
+test "a checkbox stands on the baseline with its border box" {
+    let p = page("x<input id=a type=checkbox style='margin:3px 3px 3px 4px;width:13px;height:13px'><input id=b type=radio style='margin:3px 3px 0 5px;width:13px;height:13px'>")
+    assert p.fragment("a").rect.y == p.fragment("b").rect.y
+    assert p.fragment("a").rect.bottom() == 16.0
+}
+
+test "positioned children of a flexbox are painted in their own order" {
+    // css-flexbox/flexbox-paint-ordering-003.html
+    let p = page("<div style='display:flex'><i id=a style='position:absolute;order:10'></i><i id=b style='position:absolute;order:5'></i><i id=c style='order:-1'></i></div>")
+    assert p.fragment("c").order < p.fragment("a").order && p.fragment("a").order < p.fragment("b").order
+}
+
+test "keep-all gives way when a word has a line for itself and still doesn't fit" {
+    // css-text/overflow-wrap/overflow-wrap-normal-keep-all-001.html, word-break-keep-all-000.html
+    let p = page("<div id=a style='word-break:keep-all;width:40px'>abc de-fg</div>")
+    assert p.words("a") == "abc@0,0 | de-@0,20 | fg@0,40"
+}
