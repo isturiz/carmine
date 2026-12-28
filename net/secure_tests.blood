@@ -219,13 +219,15 @@ test "a server whose TLS 1.2 is the unsafe kind" {
 /// Stands between a client and a server, and passes bytes on in pieces of any size.
 priv struct Relay { priv port: u16, priv log: std.sync.Shared<std.sync.Mutex<Seen>>, priv thread: std.sys.Thread<()> }
 
-/// `drops` is how many connections it breaks off first, once the client has said something.
+/// `drops` is how many connections it breaks off first, once the client has said something. With pieces of 0 bytes it never looks at its socket: the system takes the connections, and nobody says a word.
 priv struct RelayArgs { priv listener: std.os.Fd, priv to: u16, priv piece: u64, priv drops: u64, priv log: std.sync.Shared<std.sync.Mutex<Seen>> }
 
 priv struct Pair { priv client: std.os.Fd, priv server: std.os.Fd }
 
-priv fn relay(to: u16, piece: u64, drops: u64) -> Relay needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } {
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+priv fn relay(to: u16, piece: u64, drops: u64) -> Relay needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } { relay_at(std.sys.SocketAddr.localhost(0), to, piece, drops)? }
+
+priv fn relay_at(address: std.sys.SocketAddr, to: u16, piece: u64, drops: u64) -> Relay needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 64 })?
     let port = std.sys.Net.local_port(listener) ?? 0
     std.sys.Net.set_nonblocking(listener, true) ?? ()
     let log = std.sync.Shared.new_mutex(Seen { requests: [], connections: 0, most: 0, stop: false })
@@ -253,7 +255,7 @@ priv fn run_relay(move a: RelayArgs) needs { std.sys.Net, std.sys.Clock } {
     let RelayArgs { listener, to, piece, drops, log } = a
     let pairs: Vec<Pair> = Vec.new_linear()
     while !std.sync.Shared.with_mutex(log, { l => l.stop }) {
-        if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(client) {
+        if piece > 0 && (try std.sys.Net.accept_nonblocking(listener)) is .Ok(client) {
             std.sync.Shared.with_mutex(log, { mut l => l.connections += 1 })
             let hello = std.bytes.Bytes.new()
             if drops > 0 {
@@ -310,20 +312,49 @@ test "a handshake whose bytes arrive one by one" {
     }
 }
 
-test "a connection that breaks off at the start gets one more try" {
+test "a connection that breaks off at the start is tried again" {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let now = std.sys.Clock.wall()
         let s = serve_secure(true, [forge(Forged {}, now), forge(test_middle(), now)])?
         defer end_secure(move s)
-        for (drops, answer, connections) in [(1u64, "answer to /a", 2u64), (2, "Error.Secure { host: example.test, fault: SecureFault.Closed }", 2)] {
+        // A host with one address only. The pauses in between grow, and after three more tries it's over.
+        for (drops, answer, connections, pauses) in [(1u64, "answer to /a", 2u64, 250u64), (3, "answer to /a", 4, 1750), (4, "Error.Secure { host: example.test, fault: SecureFault.Closed }", 4, 1750)] {
             let r = relay(s.port, 65536, drops)?
             defer end_relay(move r)
             let l = Loader.start(secure_config(now))?
             defer Loader.close(move l)
+            let begun = std.sys.Clock.now()
             assert said(load_one(l, Request.page("https://example.test:${r.port}/a", .None))) == answer
+            assert std.sys.Clock.now() - begun >= pauses * MS
             assert std.sync.Shared.with_mutex(r.log, { g => g.connections }) == connections
             // It starts afresh for the next one.
             assert said(load_one(l, Request.page("https://example.test:${r.port}/a", .None))) == "answer to /a"
+        }
+    }
+}
+
+test "another address of the host takes over from one that breaks off or says nothing" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let now = std.sys.Clock.wall()
+        let s = serve_secure(true, [forge(Forged {}, now), forge(test_middle(), now)])?
+        defer end_secure(move s)
+        for silent in [false, true] {
+            // The same port on both addresses of this machine: a bad one first, and behind the other the server.
+            let bad = relay(s.port, if silent { 0 } else { 65536 }, 99)?
+            defer end_relay(move bad)
+            let port = bad.port
+            let good = relay_at(std.sys.SocketAddr.from_dns(["::1"], port)?[0], s.port, 65536, 0)?
+            defer end_relay(move good)
+            let hosts: Vec<(str, str)> = [("example.test", "127.0.0.1"), ("example.test", "::1")]
+            let limits = Limits { start_ms: 200, per_host: 1, ..secure_config(now).limits }
+            let l = Loader.start(Config { hosts, limits, ..secure_config(now) })?
+            defer Loader.close(move l)
+            assert said(load_one(l, Request.page("https://example.test:$port/a", .None))) == "answer to /a"
+            // The server says goodbye after this one. The next connection doesn't start with the bad address again.
+            assert said(load_one(l, Request.page("https://example.test:$port/away", .None))) == "answer to /away"
+            assert said(load_one(l, Request.page("https://example.test:$port/b", .None))) == "answer to /b"
+            assert std.sync.Shared.with_mutex(bad.log, { g => g.connections }) == (if silent { 0 } else { 1 })
+            assert std.sync.Shared.with_mutex(good.log, { g => g.connections }) == 2
         }
     }
 }

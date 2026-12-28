@@ -12,6 +12,8 @@ priv struct Engine {
     priv names: std.SecureMap<str, Named>
     /// Servers that refused TLS 1.3, by host and port, so that not every connection to them begins with a refusal.
     priv old_servers: std.SecureMap<str, bool>
+    /// Addresses where the start of a connection has just broken off, and until when they come last.
+    priv shunned: std.SecureMap<str, u64>
     priv cache: Cache
     priv permissions: std.SecureMap<str, Permission>
     /// Cookies and hosts, which the browser's thread looks at too.
@@ -35,8 +37,10 @@ priv struct Group {
     priv http2: Option<bool> = .None
     /// It said that it wants HTTP/1.1 after all.
     priv only_http1: bool = false
-    /// The last connection broke off before it was ready, and nobody has been told yet.
-    priv stumbled: bool = false
+    /// How many connections in a row broke off before they were ready. Nobody has been told yet.
+    priv stumbles: u32 = 0
+    /// No new connection before this.
+    priv rests_until: u64 = 0
 }
 
 /// The addresses of a host. While they are being looked up, `until` is 0.
@@ -46,6 +50,11 @@ priv struct Named { priv addresses: Vec<str>, priv until: u64 }
 priv const NAME_NS: u64 = 60000000000
 /// After this long without a connection, the next address joins the race (RFC 8305, section 5).
 priv const RACE_NS: u64 = 250000000
+/// How often a connection that breaks off at the start is tried again, and the first pause before the same address.
+priv const TRIES: u32 = 3
+priv const PAUSE_NS: u64 = 250000000
+/// How long an address where that happened comes last.
+priv const SHUN_NS: u64 = 300000000000
 priv const MS: u64 = 1000000
 
 /// What the browser's thread, and the threads that look up names, ask of the engine.
@@ -159,8 +168,8 @@ priv fn dispatch(mut e: Engine, key: str) needs { Tls, std.sys.Net, std.sys.Poll
         let coming: u64 = 0
         for i in 0..e.conns.len_linear() {
             if e.conns[i].stage is .Free || e.conns[i].group != key { continue }
-            // What takes no more requests stands in nobody's way.
-            if e.conns[i].speaks_h2 && (e.conns[i].closing || e.conns[i].h2.draining()) { continue }
+            // What takes no more requests, or may never be ready, stands in nobody's way.
+            if e.conns[i].slow || e.conns[i].speaks_h2 && (e.conns[i].closing || e.conns[i].h2.draining()) { continue }
             open += 1
             if !(e.conns[i].stage is .Ready) { coming += 1 } else if free is .None && can_take(e.conns[i], safe, e.now) { free = .Some(i) }
         }
@@ -171,7 +180,7 @@ priv fn dispatch(mut e: Engine, key: str) needs { Tls, std.sys.Net, std.sys.Poll
         }
         // Until the first connection tells whether the server speaks HTTP/2, more of them would be a waste.
         let enough = match e.groups[g].http2 { .Some(false) => e.config.limits.per_host, _ => 1 }
-        if open >= enough || coming >= e.groups[g].waiting.len() { return }
+        if open >= enough || coming >= e.groups[g].waiting.len() || e.now < e.groups[g].rests_until { return }
         if !open_conn(mut e, key, e.loads[l].url.clone()) { return }
     }
 }
@@ -263,7 +272,8 @@ priv fn drop_dials(move dials: Vec<Dial>) needs { std.sys.Net } {
 priv fn find_address(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let host = e.conns[i].host.clone()
     let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
-    for h in e.config.hosts { if h.0 == host { return dial(mut e, i, [h.1.clone()]) } }
+    let fixed = [h.1.clone() for h in e.config.hosts if h.0 == host]
+    if !fixed.is_empty() { return dial(mut e, i, fixed) }
     if is_ip(host) { return dial(mut e, i, [bare]) }
     // Never asked of a server, who could send them elsewhere (Let 'localhost' be localhost).
     if is_loopback(host) { return dial(mut e, i, ["127.0.0.1", "::1"]) }
@@ -294,10 +304,28 @@ priv fn on_named(mut e: Engine, host: str, found: Result<Vec<str>, NameFault>) n
 priv fn dial(mut e: Engine, i: u64, addresses: Vec<str>) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let port = e.conns[i].port
     let known: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(addresses, port) ?? []
-    e.conns[i].left = dial_order(known)
+    // The first to try is the last in the list.
+    let order = dial_order(known)
+    e.conns[i].left = [a for a in order if is_shunned(e, a.text())]
+    for a in order { if !is_shunned(e, a.text()) { e.conns[i].left.push(a) } }
     e.conns[i].stage = .Dialling
     if known.is_empty() { return conn_failed(mut e, i, .Name { host: e.conns[i].host.clone(), fault: .NotFound }) }
     dial_next(mut e, i)
+}
+
+priv fn is_shunned(e: Engine, address: str) -> bool { if e.shunned.get_view_str(address) is .Some(until) { until > e.now } else { false } }
+
+priv fn shun(mut e: Engine, address: str) {
+    if address.is_empty() { return }
+    if e.shunned.len() >= 1000 { e.shunned.clear() }
+    e.shunned.insert(address.clone(), e.now + SHUN_NS)
+}
+
+/// Whether the host has an address where no connection has broken off lately.
+priv fn has_fresh_address(e: Engine, host: str, port: u16) -> bool {
+    let known = [h.1.clone() for h in e.config.hosts if h.0 == host]
+    if known.is_empty() && e.names.get_view_str(host) is .Some(n) { known = n.addresses.clone() }
+    (std.sys.SocketAddr.from_dns(known, port) ?? []).any({ a => !is_shunned(e, a.text()) })
 }
 
 /// Adds the next address to the race. When none is left and none is running, the connection has failed.
@@ -317,7 +345,7 @@ priv fn dial_next(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll,
                 let attempt = e.conns[i].attempts % LINE
                 let token = token_of(e.conns[i].gen, i, attempt)
                 let ok = try std.sys.Poll.register(mut e.poll, fd.borrow().raw_fd(), token, std.sys.Interest.of(.Writable))
-                e.conns[i].dials.push_linear(Dial { fd, attempt })
+                e.conns[i].dials.push_linear(Dial { fd, attempt, address: address.text() })
                 if ok is .Ok { e.conns[i].next_dial = e.now + RACE_NS; return }
             }
             .Err(err) => e.conns[i].last_fault = connect_fault(err.kind)
@@ -331,7 +359,7 @@ priv fn on_dial(mut e: Engine, i: u64, attempt: u32) needs { Tls, std.sys.Net, s
     while at < e.conns[i].dials.len_linear() && e.conns[i].dials[at].attempt != attempt { at += 1 }
     if at == e.conns[i].dials.len_linear() { return }
     let .Ok(d) = (try e.conns[i].dials.swap_remove(at)) else { return }
-    let Dial { fd, .. } = move d
+    let Dial { fd, address, .. } = move d
     std.sys.Poll.deregister(mut e.poll, fd.borrow().raw_fd()) ?? ()
     if (try std.sys.Net.connect_finish(fd)) is .Err(err) {
         std.sys.Net.close(move fd) ?? ()
@@ -343,6 +371,8 @@ priv fn on_dial(mut e: Engine, i: u64, attempt: u32) needs { Tls, std.sys.Net, s
         close_dial(mut e.poll, move other)
     }
     e.conns[i].left.clear()
+    e.conns[i].address = address
+    e.conns[i].answered = e.now
     if e.conns[i].secure {
         let g = group_index(mut e, e.conns[i].group)
         let offer: Vec<str> = if e.groups[g].only_http1 { ["http/1.1"] } else { ["h2", "http/1.1"] }
@@ -384,6 +414,9 @@ priv fn secure_step(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Pol
 /// A connection is open and can work.
 priv fn conn_ready(mut e: Engine, i: u64, http2: bool) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     e.conns[i].stage = .Ready
+    // Slow or not, it got there.
+    e.conns[i].slow = false
+    let _ = e.shunned.remove(e.conns[i].address)
     // The first bytes may have come with the end of the handshake.
     e.conns[i].unread = true
     e.conns[i].last_used = e.now
@@ -404,7 +437,8 @@ priv fn conn_ready(mut e: Engine, i: u64, http2: bool) needs { Tls, std.sys.Net,
     let key = e.conns[i].group.clone()
     let g = group_index(mut e, key)
     e.groups[g].http2 = .Some(http2)
-    e.groups[g].stumbled = false
+    e.groups[g].stumbles = 0
+    e.groups[g].rests_until = 0
     flush(mut e, i)
     dispatch(mut e, key)
 }

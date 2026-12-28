@@ -20,7 +20,7 @@ priv enum Stage {
 }
 
 /// An address that is being tried. Several race when the first one is slow.
-priv struct Dial { priv fd: std.os.Fd, priv attempt: u32 }
+priv struct Dial { priv fd: std.os.Fd, priv attempt: u32, priv address: str }
 
 priv struct Conn {
     /// Goes up when the place is taken again, so that a late event of the old connection isn't taken for one of the new.
@@ -39,6 +39,11 @@ priv struct Conn {
     priv left: Vec<std.sys.SocketAddr> = []
     priv next_dial: u64 = 0
     priv last_fault: ConnectFault = .Other
+    /// The address that answered, and when.
+    priv address: str = ""
+    priv answered: u64 = 0
+    /// Its encryption takes so long that another address was given a chance.
+    priv slow: bool = false
     priv line: Line
     /// What the poller knows about the line's socket.
     priv watched: Option<(i32, std.sys.Interest)> = .None

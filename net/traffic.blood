@@ -371,11 +371,15 @@ priv fn conn_failed(mut e: Engine, i: u64, error: Error) needs { Tls, std.sys.Ne
     let key = e.conns[i].group.clone()
     let was_open = e.conns[i].stage is .Ready
     let server = server_name(e.conns[i])
+    let (host, port) = (e.conns[i].host.clone(), e.conns[i].port)
     let version = e.conns[i].version
+    let stumble = !was_open && is_stumble(error)
+    if stumble { shun(mut e, e.conns[i].address.clone()) }
     free_conn(mut e, i)
     for id in ids { fail_load(mut e, id, error) }
     let others = false
-    for c in 0..e.conns.len_linear() { if e.conns[c].stage is .Ready && e.conns[c].group == key { others = true } }
+    // Where one stumbles, another that is still on its way may get there.
+    for c in 0..e.conns.len_linear() { if e.conns[c].group == key && (e.conns[c].stage is .Ready || stumble && !(e.conns[c].stage is .Free)) { others = true } }
     if !was_open && !others {
         let g = group_index(mut e, key)
         if error is .Secure { fault: .OldVersion, .. } && version is .Newest {
@@ -385,9 +389,13 @@ priv fn conn_failed(mut e: Engine, i: u64, error: Error) needs { Tls, std.sys.Ne
             return dispatch(mut e, key)
         }
         if version is .Older && !is_stumble(error) { let _ = e.old_servers.remove(server) }
-        // Once in a while a server or something on the way breaks off the start of a connection, and the next one works.
-        if is_stumble(error) && !e.groups[g].stumbled { e.groups[g].stumbled = true; return dispatch(mut e, key) }
-        e.groups[g].stumbled = false
+        // Some servers, or something on the way, break off the start of a connection for a while. Another address of the host can be tried at once, the same one after a moment.
+        if stumble && e.groups[g].stumbles < TRIES && !e.groups[g].waiting.is_empty() {
+            if !has_fresh_address(e, host, port) { e.groups[g].rests_until = e.now + (PAUSE_NS << e.groups[g].stumbles.to_u64()) }
+            e.groups[g].stumbles += 1
+            return dispatch(mut e, key)
+        }
+        e.groups[g].stumbles = 0
         let waiting = std.mem.take(mut e.groups[g].waiting)
         for id in waiting { fail_load(mut e, id, error) }
     }
@@ -438,6 +446,15 @@ priv fn timers(mut e: Engine) -> Option<u64> needs { Tls, std.sys.Net, std.sys.P
                     if e.now >= e.conns[i].next_dial { dial_next(mut e, i); next = 0; continue }
                     next = std.num.min(next, e.conns[i].next_dial)
                 }
+                if e.conns[i].stage is .Securing && e.conns[i].answered != 0 {
+                    let patience = e.conns[i].answered + e.config.limits.start_ms * MS
+                    if e.now < patience { next = std.num.min(next, patience) } else {
+                        // Asked once only.
+                        e.conns[i].answered = 0
+                        shun(mut e, e.conns[i].address.clone())
+                        if has_fresh_address(e, e.conns[i].host, e.conns[i].port) { e.conns[i].slow = true; dispatch(mut e, e.conns[i].group.clone()); next = 0 }
+                    }
+                }
                 next = std.num.min(next, e.conns[i].deadline)
             }
             .Ready => {
@@ -468,6 +485,12 @@ priv fn timers(mut e: Engine) -> Option<u64> needs { Tls, std.sys.Net, std.sys.P
         fail_load(mut e, id, error)
         next = 0
     }
+    let rested: Vec<str> = []
+    for g in 0..e.groups.len() {
+        if e.groups[g].rests_until == 0 { continue }
+        if e.now < e.groups[g].rests_until { next = std.num.min(next, e.groups[g].rests_until) } else { e.groups[g].rests_until = 0; rested.push(e.groups[g].key.clone()) }
+    }
+    for key in rested { dispatch(mut e, key); next = 0 }
     // Groups that nobody uses any more.
     let used: Vec<str> = []
     for i in 0..e.conns.len_linear() { if !(e.conns[i].stage is .Free) { used.push(e.conns[i].group.clone()) } }
