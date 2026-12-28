@@ -77,15 +77,17 @@ test "the shape of a picture is that of its content, one from the style that of 
     assert p.at("b") == "0 140 140 70"
 }
 
+priv fn corner_of(c: Covered) -> base.Point { base.Point { x: c.right, y: c.bottom } }
+
 test "transformed boxes reach as far as they are painted, empty ones nowhere" {
     // css-overflow/scrollable-overflow-transform-001.html, overflow-empty-child-box.html
     let p = page("<div id=a style='overflow:auto;width:100px;height:100px'><div style='position:relative;left:500px;top:300px;width:0;height:0'></div></div>")
     assert p.fragment("a").scroll is .Some(s) && s.w == 100.0 && s.h == 100.0
     let r = base.Rect { x: 10.0, y: 10.0, w: 50.0, h: 50.0 }
-    let end = base.Point { x: 60.0, y: 60.0 }
-    assert moved_end(css.Transform { e: css.Length { px: 200.0 }, f: css.Length { percent: 100.0 } }, css.Computed {}, r, end) == base.Point { x: 260.0, y: 110.0 }
+    let end = Covered { left: 10.0, right: 60.0, bottom: 60.0 }
+    assert corner_of(moved_cover(css.Transform { e: css.Length { px: 200.0 }, f: css.Length { percent: 100.0 } }, css.Computed {}, r, end)) == base.Point { x: 260.0, y: 110.0 }
     // Twice as large around its middle.
-    assert moved_end(css.Transform { a: 2.0, d: 2.0 }, css.Computed {}, r, end) == base.Point { x: 85.0, y: 85.0 }
+    assert corner_of(moved_cover(css.Transform { a: 2.0, d: 2.0 }, css.Computed {}, r, end)) == base.Point { x: 85.0, y: 85.0 }
 }
 
 test "preserved white space makes a line" {
@@ -244,4 +246,55 @@ test "an absolutely positioned box behind the clamp shows if what holds it does"
     let p = page("<div style='line-clamp:1;position:relative'>x<br>y<div id=a style='position:absolute;width:5px;height:5px'></div><div style='position:relative'>z<div id=b style='position:absolute;top:0'></div></div></div>")
     assert p.at("a") == "0 40 5 5"
     assert p.at("b") == ""
+}
+
+test "text from right to left makes a container scroll to the left" {
+    // css-overflow/scrollable-overflow-padding.html
+    let p = page("<div id=a style='direction:rtl;overflow:auto;width:100px;height:100px;padding:10px 5px'><div style='width:200px;height:10px;margin-left:50px'></div></div>")
+    assert p.fragment("a").scroll == .Some(base.Size { w: 260.0, h: 120.0 })
+    assert p.fragment("a").scroll_left == 150.0
+}
+
+test "what is above a scroll container or before its start can't be scrolled to" {
+    // css-overflow/scrollable-overflow-transform-009.html, for boxes that are positioned
+    let p = page("<div id=a style='overflow:auto;position:relative;width:100px;height:100px'><div style='position:absolute;left:300px;top:-300px;width:50px;height:50px'></div><div style='position:absolute;left:-300px;top:300px;width:50px;height:50px'></div></div>")
+    assert p.fragment("a").scroll == .Some(base.Size { w: 100.0, h: 100.0 })
+}
+
+test "sides that leave less than nothing: the end gives way, and margins share it up and down" {
+    // css-position/position-absolute-with-negative-sized-imcb.html
+    let p = page("<div style='position:relative;width:20px;height:20px'><div id=a style='position:absolute;margin:auto;width:18px;height:18px;inset:8px'></div><div id=b style='position:absolute;margin:auto;width:18px;height:18px;inset:12px'></div></div><div style='position:relative;width:20px;height:20px;direction:rtl'><div id=c style='position:absolute;margin:auto;width:18px;height:18px;inset:12px'></div></div>")
+    assert p.at("a") == "8 1 18 18"
+    assert p.at("b") == "12 3 18 18"
+    assert p.at("c") == "-10 23 18 18"
+}
+
+test "controls fill the space between two sides" {
+    // css-position/position-absolute-semi-replaced-stretch-button.html
+    let p = page("<div style='position:relative;width:150px;height:100px'><button id=a style='position:absolute;inset:3px'>x</button></div>")
+    assert p.at("a") == "3 3 144 94"
+}
+
+test "a box centred in the flow has room up to the nearer side, twice" {
+    // css-position/position-absolute-center-001.html
+    let p = page("<div style='position:relative;width:100px'><div style='display:flex;justify-content:center;width:40px;height:20px'><div id=a style='position:absolute'>xxx xxx xxx</div></div></div>")
+    assert p.fragment("a").rect.w == 40.0
+}
+
+test "an empty inline box holds absolutely positioned ones" {
+    // css-position/nested-inline-abspos-child.html
+    let p = page("<div style='padding:10px'><span><span style='position:relative'> <div id=a style='position:absolute;top:0;left:0;width:100px;height:100px'></div></span></span></div>")
+    assert p.at("a") == "10 10 100 100"
+}
+
+test "tables without text in their first row have no baseline" {
+    // css-position/position-relative-table-td-left.html
+    let p = page("<span id=a>x</span><div style='display:inline-block'><table style='border-spacing:0'><tr><td style='padding:0;height:50px'></td></tr><tr><td style='padding:0;height:50px'></td></tr></table></div>")
+    assert p.at("a") == "0 84 10 20"
+}
+
+test "percentages move table parts by the height that the box around them asked for" {
+    // css-position/position-relative-011.html, position-relative-013.html
+    let p = page("<table style='border-spacing:0'><tr style='height:10px'><td id=a style='padding:0;position:relative;top:100%'><div style='height:100px'></div></td></tr></table>")
+    assert p.at("a") == "0 10 0 100"
 }

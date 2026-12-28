@@ -156,8 +156,9 @@ fn Baselines.note(mut b: Baselines, at: f32) {
     b.last = .Some(at)
 }
 
-/// Notes the baselines of a piece at `y`.
+/// Notes the baselines of a piece at `y`. Those of a table without lines have no last one, and don't count here.
 fn Baselines.join(mut b: Baselines, g: Frag, y: f32) {
+    if g.last_baseline.is_none() { return }
     if g.baseline is .Some(at) && b.first.is_none() { b.first = .Some(y + at) }
     if g.last_baseline is .Some(at) { b.last = .Some(y + at) }
 }

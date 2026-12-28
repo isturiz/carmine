@@ -113,7 +113,9 @@ fn Finish.emit(mut t: Finish, e: Env, o: Out, start: Pending) {
         let at = p
         if x.place == .Relative && !(g.piece is .Text { .. }) && x.kind != .Text {
             let up = e.box(x.parent)
-            let by = relative_shift(e.style(g.box), up.kind != .Text && e.style(x.parent).text.direction == .Rtl, p.cb_w, p.cb_h)
+            // Percentages of table parts count from the height that the box around them has in its style.
+            let cb_h = if is_table_part(x.kind) { set_height(e.style(x.parent), e.frame(x.parent, 0.0), .None) } else { p.cb_h }
+            let by = relative_shift(e.style(g.box), up.kind != .Text && e.style(x.parent).text.direction == .Rtl, p.cb_w, cb_h)
             at.x += by.x
             at.y += by.y
             at.root_x += by.x
@@ -243,10 +245,21 @@ fn Finish.containing(t: Finish, e: Env, b: u32) -> Option<(u32, base.Rect)> {
     let r = f.rect
     let inner = base.Rect { x: r.x + f.border.left, y: r.y + f.border.top, w: at_least(r.w - across(f.border), 0.0), h: at_least(r.h - along(f.border), 0.0) }
     if s.last != s.first {
-        // An inline box in several pieces: from the start of the first to the end of the last.
+        // An inline box in several pieces: from the start of its first line to the end of its last one. Text in two directions makes several pieces in a line.
         let last = t.fragments[s.last.to_u64()]
-        inner.w = at_least(last.rect.right() - last.border.right - inner.x, 0.0)
-        inner.h = at_least(last.rect.bottom() - last.border.bottom - inner.y, 0.0)
+        let (x0, x1, y0, y1) = (inner.x, last.rect.right() - last.border.right, inner.y, last.rect.bottom() - last.border.bottom)
+        let rtl = e.style(up).text.direction == .Rtl
+        if rtl {
+            x0 = last.rect.x + last.border.left
+            x1 = r.right() - f.border.right
+        }
+        for i in s.first..=std.num.min(s.last, s.first + 5000) {
+            let g = t.fragments[i.to_u64()]
+            if t.boxes[i.to_u64()] != up { continue }
+            if rtl && g.rect.y == r.y { x1 = x1.max(g.rect.right() - g.border.right) } else if !rtl && g.rect.y == r.y { x0 = x0.min(g.rect.x + g.border.left) }
+            if rtl && g.rect.y == last.rect.y { x0 = x0.min(g.rect.x + g.border.left) } else if !rtl && g.rect.y == last.rect.y { x1 = x1.max(g.rect.right() - g.border.right) }
+        }
+        inner = base.Rect { x: x0, y: y0, w: at_least(x1 - x0, 0.0), h: at_least(y1 - y0, 0.0) }
     }
     .Some((s.first, inner))
 }
@@ -270,19 +283,25 @@ fn Axis.room(a: Axis) -> f32 {
         match a.edge {
             .Start => a.from + a.size - a.at
             .End => a.at + a.length - a.from
-            .Center => a.size
+            // As far to both sides as the nearer edge allows.
+            .Center => 2.0 * (a.at + a.length / 2.0 - a.from).min(a.from + a.size - a.at - a.length / 2.0)
         }
     } else { a.size - (a.lo ?? 0.0) - (a.hi ?? 0.0) }
     at_least(rest - m, 0.0)
 }
 
-/// Where a border box of `size` starts. `back` is for text from right to left, where the other side gives way.
-fn Axis.start(a: Axis, size: f32, back: bool) -> f32 {
+/// Two sides that leave less than nothing between them: the weaker one gives way, which is the second, or the first if `back` (CSS Positioned Layout 3, 4.1).
+fn Axis.even(a: Axis, back: bool) -> Axis {
+    if a.lo is .Some(lo) && a.hi is .Some(hi) && lo + hi > a.size { if back { Axis { lo: .Some(a.size - hi), ..a } } else { Axis { hi: .Some(a.size - lo), ..a } } } else { a }
+}
+
+/// Where a border box of `size` starts. `back` is for text from right to left, where the other side gives way. Up and down, automatic margins share what's missing too.
+fn Axis.start(a: Axis, size: f32, back: bool, upright: bool) -> f32 {
     let (before, after) = (a.before ?? 0.0, a.after ?? 0.0)
     if a.lo is .Some(lo) {
         if a.hi is .Some(hi) {
             let free = a.size - lo - hi - size - before - after
-            if a.before.is_none() && a.after.is_none() { return a.from + lo + (if free > 0.0 { snap(free / 2.0) } else if back { free } else { 0.0 }) }
+            if a.before.is_none() && a.after.is_none() { return a.from + lo + (if free > 0.0 || upright { snap(free / 2.0) } else if back { free } else { 0.0 }) }
             if a.before.is_none() { return a.from + lo + free }
             if back && !(a.after.is_none()) { return a.from + a.size - hi - after - size }
         }
@@ -315,87 +334,32 @@ fn Finish.position(mut t: Finish, e: Env, mut o: Out, a: Absent) {
     let f = frame_of(st, cb.w)
     let across = Axis { from: cb.x, size: cb.w, lo: side(st.inset[3], cb.w), hi: side(st.inset[1], cb.w), before: side(st.margin[3], cb.w), after: side(st.margin[1], cb.w), at: a.rect.x, length: a.rect.w, edge: a.across }
     let along = Axis { from: cb.y, size: cb.h, lo: side(st.inset[0], cb.h), hi: side(st.inset[2], cb.h), before: side(st.margin[0], cb.w), after: side(st.margin[2], cb.w), at: a.rect.y, length: a.rect.h, edge: a.along }
+    let rtl = e.style(x.parent).text.direction == .Rtl
+    across = across.even(rtl)
+    along = along.even(false)
     let base_h: Option<f32> = .Some(cb.h)
     let space = Space { base_w: cb.w, base_h, room: across.room() + (across.before ?? 0.0) + (across.after ?? 0.0), fit: true }
-    if x.kind != .Replaced {
-        let fills = !x.shrinks()
+    // Controls fill the space between two sides like other boxes, but pictures and tables don't.
+    let fills = x.kind != .Table && (x.kind != .Replaced || x.control is .Range | .Meter)
+    if x.kind != .Replaced || fills {
         // With both sides given, `auto` fills the space between them.
         if st.height == .Auto && along.lo.is_some() && along.hi.is_some() && fills && !(st.aspect_ratio.is_some() && !(st.width == .Auto && !(across.lo.is_some() && across.hi.is_some()))) {
             space.set_h = .Some(clamp_height(st, f, along.room(), base_h))
+            // `max-height: fit-content` and the like need the content's height first.
+            if is_keyword(st.max_height) || is_keyword(st.min_height) {
+                let own = o.frag(layout(e, mut o, a.box, Space { set_h: .None, ..space })).natural
+                space.set_h = .Some(settled_height(st, f, space.set_h, own, base_h))
+            }
         }
+        let given = st.width == .Auto && across.lo.is_some() && across.hi.is_some()
         let w = if st.width == .Auto && across.lo.is_some() && across.hi.is_some() && fills && !(st.aspect_ratio.is_some() && (space.set_h.is_some() || !(st.height == .Auto))) { clamp_width(e, mut o, a.box, across.room(), cb.w, across.room(), f.across()) } else { used_width(e, mut o, a.box, space) }
-        space.set_w = .Some(w)
+        if x.kind != .Replaced || given { space.set_w = .Some(w) }
     }
     let frag = layout(e, mut o, a.box, space)
     let g = o.frag(frag)
-    let rtl = e.style(x.parent).text.direction == .Rtl
-    let (left, top) = (across.start(g.w, rtl), along.start(g.h, false))
+    let (left, top) = (across.start(g.w, rtl, false), along.start(g.h, false, true))
     t.emit(e, o, Pending { frag, x: left, y: top, parent, root_x: left, root_y: top, cb_w: cb.w, cb_h: base_h })
 }
-
-/// Finds out how far the content of every scroll container and of the page reaches (CSS Overflow 3, 2.2).
-fn Finish.measure_overflow(mut t: Finish, e: Env, o: Out) {
-    let count = t.fragments.len()
-    // The right and bottom end of each fragment with what isn't clipped inside of it.
-    let ends: Vec<base.Point> = [base.Point { x: f.rect.right(), y: f.rect.bottom() } for f in t.fragments]
-    let i = count
-    while i > 1 {
-        i -= 1
-        let g = o.frag(t.pieces[i])
-        let x = e.box(g.box)
-        let f = t.fragments[i]
-        let own = f.rect
-        let edge = base.Point { x: own.right() - f.border.right, y: own.bottom() - f.border.bottom }
-        if x.scrolls && !(g.piece is .Text { .. } | .Dots { .. } | .Hyphen { .. }) {
-            let (left, top) = (own.x + f.border.left, own.y + f.border.top)
-            // `ends` begins with the border box, whose right and bottom border don't scroll.
-            let w = (if ends[i].x > own.right() { ends[i].x } else { edge.x }) - left
-            let h = (if ends[i].y > own.bottom() { ends[i].y } else { edge.y }) - top
-            w = w.max(o.reach_across(e, g) - f.border.left)
-            h = h.max(g.natural - along(f.border))
-            t.fragments[i].scroll = .Some(base.Size { w: at_least(w, 0.0), h: at_least(h, 0.0) })
-            ends[i] = base.Point { x: own.right(), y: own.bottom() }
-        } else if clips(e.style(g.box)) && x.kind != .Text {
-            ends[i] = base.Point { x: own.right(), y: own.bottom() }
-        }
-        // Fixed boxes don't scroll, so they don't make the page larger. Neither do boxes without a surface.
-        if (x.place == .Fixed && t.parents[i] == 0) || own.is_empty() && ends[i].x <= own.right() && ends[i].y <= own.bottom() { continue }
-        if e.style(g.box).transform is .Some(m) && x.kind != .Text && x.kind != .Inline { ends[i] = moved_end(m, e.style(g.box), own, ends[i]) }
-        let up = t.parents[i].to_u64()
-        ends[up].x = ends[up].x.max(ends[i].x)
-        ends[up].y = ends[up].y.max(ends[i].y)
-    }
-    t.reach_right = ends[0].x
-    t.reach_bottom = ends[0].y
-}
-
-/// Where the right and bottom end of a box and its content is after its transform.
-priv fn moved_end(m: css.Transform, st: css.Computed, r: base.Rect, end: base.Point) -> base.Point {
-    let (ox, oy) = (r.x + px(st.origin_x, r.w), r.y + px(st.origin_y, r.h))
-    let (e, f) = (px(m.e, r.w), px(m.f, r.h))
-    let (right, bottom) = (-FAR, -FAR)
-    for (x, y) in [(r.x, r.y), (end.x, r.y), (r.x, end.y), (end.x, end.y)] {
-        let (dx, dy) = (x - ox, y - oy)
-        right = right.max(snap(m.a * dx + m.c * dy + e + ox))
-        bottom = bottom.max(snap(m.b * dx + m.d * dy + f + oy))
-    }
-    base.Point { x: right, y: bottom }
-}
-
-/// How far to the right the flow in a scroll container reaches, with the padding there.
-fn Out.reach_across(o: Out, e: Env, g: Frag) -> f32 {
-    let most: f32 = 0.0
-    for i in g.first..g.first + g.count {
-        let l = o.links[i.to_u64()]
-        if !(l.how is .Inside) { continue }
-        let c = o.frag(l.frag)
-        let m = if c.piece is .Box { margin(e.style(c.box), 1, g.w) } else { 0.0 }
-        most = most.max(l.x + c.w + m)
-    }
-    most + g.padding.right
-}
-
-priv fn clips(st: css.Computed) -> bool { st.overflow_x == .Clip && st.overflow_y == .Clip }
 
 /// Collects what moves sticky boxes.
 fn Finish.stick(t: Finish, e: Env) -> Vec<Sticky> {

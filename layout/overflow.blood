@@ -1,0 +1,82 @@
+/// Scrollable overflow: how large the content of the page and of every scroll container is.
+namespace layout
+
+/// Finds out how far the content of every scroll container and of the page reaches (CSS Overflow 3, 2.2). Text from right to left makes a container scroll to the left.
+fn Finish.measure_overflow(mut t: Finish, e: Env, o: Out) {
+    let count = t.fragments.len()
+    // What each fragment covers with everything in it that isn't clipped, as its corners.
+    let ends: Vec<Covered> = [Covered { left: f.rect.x, right: f.rect.right(), bottom: f.rect.bottom() } for f in t.fragments]
+    // The scroll container around each fragment. The first one is the page.
+    let around = Vec.filled<u32>(count, 0)
+    for i in 1..count {
+        let up = t.parents[i].to_u64()
+        around[i] = if t.scrolls(e, o, up) { up.to_u32() } else { around[up] }
+    }
+    let i = count
+    while i > 1 {
+        i -= 1
+        let g = o.frag(t.pieces[i])
+        let x = e.box(g.box)
+        let f = t.fragments[i]
+        let own = f.rect
+        let bare = Covered { left: own.x, right: own.right(), bottom: own.bottom() }
+        if t.scrolls(e, o, i) {
+            let rtl = e.style(g.box).text.direction == .Rtl
+            let (left, right) = (own.x + f.border.left, own.right() - f.border.right)
+            // The reach begins with the border box, whose own borders don't scroll.
+            let side = if rtl { right - (if ends[i].left < own.x { ends[i].left } else { left }) } else { (if ends[i].right > own.right() { ends[i].right } else { right }) - left }
+            let h = (if ends[i].bottom > own.bottom() { ends[i].bottom } else { own.bottom() - f.border.bottom }) - own.y - f.border.top
+            side = side.max(o.reach_across(e, g, rtl) - (if rtl { f.border.right } else { f.border.left }))
+            h = h.max(g.natural - along(f.border))
+            t.fragments[i].scroll = .Some(base.Size { w: at_least(side, 0.0), h: at_least(h, 0.0) })
+            if rtl { t.fragments[i].scroll_left = at_least(side - (right - left), 0.0) }
+            ends[i] = bare
+        } else if clips(e.style(g.box)) && x.kind != .Text { ends[i] = bare }
+        // Fixed boxes don't scroll, so they don't make the page larger. Neither do boxes without a surface.
+        if (x.place == .Fixed && t.parents[i] == 0) || own.is_empty() && ends[i].right <= own.right() && ends[i].bottom <= own.bottom() && ends[i].left >= own.x { continue }
+        if e.style(g.box).transform is .Some(m) && x.kind != .Text && x.kind != .Inline { ends[i] = moved_cover(m, e.style(g.box), own, ends[i]) }
+        // Nobody can scroll to what is above the container, or before the side where it starts.
+        let c = t.fragments[around[i].to_u64()]
+        let back = around[i] != 0 && e.style(t.boxes[around[i].to_u64()]).text.direction == .Rtl
+        if ends[i].bottom <= c.rect.y + c.border.top || (if back { ends[i].left >= c.rect.right() - c.border.right } else { ends[i].right <= c.rect.x + c.border.left }) { continue }
+        let up = t.parents[i].to_u64()
+        ends[up] = Covered { left: ends[up].left.min(ends[i].left), right: ends[up].right.max(ends[i].right), bottom: ends[up].bottom.max(ends[i].bottom) }
+    }
+    t.reach_right = ends[0].right
+    t.reach_bottom = ends[0].bottom
+}
+
+/// Whether a fragment is that of a scroll container.
+fn Finish.scrolls(t: Finish, e: Env, o: Out, i: u64) -> bool { e.box(t.boxes[i]).scrolls && !(o.frag(t.pieces[i]).piece is .Text { .. } | .Dots { .. } | .Hyphen { .. }) }
+
+/// How far a box reaches with its content.
+@derive(Copy)
+struct Covered { left: f32, right: f32, bottom: f32 }
+
+/// Where a box and its content are after its transform.
+priv fn moved_cover(m: css.Transform, st: css.Computed, r: base.Rect, end: Covered) -> Covered {
+    let (ox, oy) = (r.x + px(st.origin_x, r.w), r.y + px(st.origin_y, r.h))
+    let (e, f) = (px(m.e, r.w), px(m.f, r.h))
+    let out = Covered { left: FAR, right: -FAR, bottom: -FAR }
+    for (x, y) in [(end.left, r.y), (end.right, r.y), (end.left, end.bottom), (end.right, end.bottom)] {
+        let (dx, dy) = (x - ox, y - oy)
+        let to = snap(m.a * dx + m.c * dy + e + ox)
+        out = Covered { left: out.left.min(to), right: out.right.max(to), bottom: out.bottom.max(snap(m.b * dx + m.d * dy + f + oy)) }
+    }
+    out
+}
+
+/// How far the flow in a scroll container reaches from its left side, or from its right one if `back`, with the padding at the end.
+fn Out.reach_across(o: Out, e: Env, g: Frag, back: bool) -> f32 {
+    let most: f32 = 0.0
+    for i in g.first..g.first + g.count {
+        let l = o.links[i.to_u64()]
+        if !(l.how is .Inside) || l.hidden { continue }
+        let c = o.frag(l.frag)
+        let m = if c.piece is .Box | .Replaced { .. } { margin(e.style(c.box), if back { 3 } else { 1 }, g.w) } else { 0.0 }
+        most = most.max(if back { g.w - l.x + m } else { l.x + c.w + m })
+    }
+    most + (if back { g.padding.left } else { g.padding.right })
+}
+
+priv fn clips(st: css.Computed) -> bool { st.overflow_x == .Clip && st.overflow_y == .Clip }

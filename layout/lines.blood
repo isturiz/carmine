@@ -124,15 +124,17 @@ fn Lines.advance(mut l: Lines, p: Paragraph, end: Spot) {
 priv fn flow_between(e: Env, mut o: Out, mut f: Flow, p: Paragraph, mut l: Lines, to: u32, mut top: Option<f32>, mut lines: Baselines) {
     let cb = l.cb
     let count = p.items.len().to_u32()
+    let open: Vec<u32> = []
     for i in l.spot.item..to {
         let it = p.items[i.to_u64()]
         let y: Option<f32> = if top.is_some() { .Some(f.y + f.strut.sum()) } else { .None }
         if it.kind == .Float && i >= l.floated { let _ = flow_float(e, mut o, mut f, it.box, cb, y) }
         if it.kind == .Out { o.stack.push(absent_link(e, f, l.b, it.box, cb, y, l.first)) }
-        // Empty inline boxes have a place, which scripts and links to an anchor ask for.
-        if it.kind == .Open && i + 1 < count && p.items[(i + 1).to_u64()].kind == .Close {
-            let font = e.font(it.box)
-            let frag = o.add(Frag { box: it.box, w: 0.0, h: font.ascent + font.descent })
+        // Inline boxes without a line have a place, which scripts, links to an anchor and absolutely positioned boxes inside ask for.
+        if it.kind == .Open { open.push(it.box) }
+        if it.kind == .Close && open.try_pop() is .Some(b) {
+            let font = e.font(b)
+            let frag = o.add(Frag { box: b, w: 0.0, h: font.ascent + font.descent })
             o.stack.push(Link { frag, x: cb.x, y: y ?? SAME })
         }
     }
