@@ -1,0 +1,111 @@
+namespace page
+
+/// What lies over the last picture, and nothing else: the pixels that differ from the page as the engine draws it, as their first column, first row, width and height.
+priv fn Desk.over(mut d: Desk) -> (u64, u64, u64, u64) needs { Heard } {
+    let (w, _, is) = Heard.picture()
+    let should = d.drawn_anew()
+    let (left, top, right, bottom) = (99_999u64, 99_999u64, 0u64, 0u64)
+    for i in 0..is.len() / 4 {
+        if is[i * 4] == should[i * 4] && is[i * 4 + 1] == should[i * 4 + 1] && is[i * 4 + 2] == should[i * 4 + 2] { continue }
+        let (x, y) = (i % w.to_u64(), i / w.to_u64())
+        left = std.num.min(left, x)
+        top = std.num.min(top, y)
+        right = std.num.max(right, x + 1)
+        bottom = std.num.max(bottom, y + 1)
+    }
+    if right == 0 { (0, 0, 0, 0) } else { (left, top, right - left, bottom - top) }
+}
+
+priv fn Desk.click(mut d: Desk, x: f32, y: f32) needs { Wire } {
+    d.hears(.Down { x, y, button: 0, clicks: 1, keys: ipc.Keys {} })
+    d.hears(.Up { x, y, button: 0, keys: ipc.Keys {} })
+    d.pass(20)
+}
+
+priv fn Desk.types(mut d: Desk, text: str) needs { Wire } {
+    for c in text.chars() {
+        let sign = std.text.from_scalar(c)
+        d.hears(.KeyDown { key: sign.clone(), text: sign, keys: ipc.Keys {}, repeat: false })
+    }
+    d.pass(20)
+}
+
+priv const FIELD: str = "<body style='margin:0;font:20px sans-serif'><input id=i style='position:absolute;left:20px;top:10px;width:200px;height:30px;border:0;padding:0 5px;font:20px sans-serif'>"
+
+test "the caret stands in the field that has the keys, blinks, and goes on with what is typed" {
+    provide { Wire.Kept } {
+        let d = sit_down(FIELD)?
+        assert d.over() == (0, 0, 0, 0)
+        d.click(100.0, 25.0)
+        let (x, y, w, h) = d.over()
+        assert x == 25 && y >= 10 && y + h <= 40 && w == 1 && h >= 18
+        d.types("mm")
+        let after = d.over()
+        assert after.0 > x + 20 && after.0 < x + 50 && after.2 == 1 && after.1 == y
+        // It stays for a while after a key, and goes without a trace.
+        d.pass(650)
+        assert d.over() == (0, 0, 0, 0)
+        d.pass(530)
+        assert d.over() == after
+        // The address bar has the keys now.
+        d.hears(.Focus { on: false })
+        d.s.is_stale = true
+        d.pass(20)
+        assert d.over() == (0, 0, 0, 0)
+        d.leave()
+    }
+}
+
+test "a text that is longer than its field goes along with the caret" {
+    provide { Wire.Kept } {
+        let d = sit_down(FIELD)?
+        d.click(100.0, 25.0)
+        d.types("a long text that has no place in there")
+        assert d.value("document.getElementById('i').scrollLeft > 50") == "true"
+        let (x, _, w, _) = d.over()
+        assert w == 1 && x > 200 && x <= 230
+        // The end of the text is what shows: the same words alone in the field look the same there.
+        let end = Heard.picture().2
+        d.hears(.KeyDown { key: "Home", text: "", keys: ipc.Keys {}, repeat: false })
+        d.pass(20)
+        assert d.value("document.getElementById('i').scrollLeft") == "0" && d.over().0 == 25 && Heard.picture().2 != end
+        d.leave()
+    }
+}
+
+test "what is selected in a field is marked" {
+    provide { Wire.Kept } {
+        let d = sit_down(FIELD)?
+        d.click(100.0, 25.0)
+        d.types("mmmm")
+        let end = d.over().0
+        d.hears(.KeyDown { key: "a", text: "a", keys: ipc.Keys { command: true }, repeat: false })
+        d.pass(20)
+        let (x, _, w, _) = d.over()
+        assert x == 25 && x + w >= end - 1 && x + w <= end + 1
+        d.leave()
+    }
+}
+
+test "the caret in an area for text is in the row of its letter" {
+    provide { Wire.Kept } {
+        let d = sit_down("<body style='margin:0'><textarea id=t style='position:absolute;left:20px;top:10px;width:200px;height:90px;border:0;padding:0;font:20px/30px sans-serif'></textarea><p id=e contenteditable style='position:absolute;left:20px;top:150px;margin:0;font:20px sans-serif'>edit")?
+        d.click(100.0, 25.0)
+        let first = d.over()
+        d.types("mm")
+        d.hears(.KeyDown { key: "Enter", text: "\n", keys: ipc.Keys {}, repeat: false })
+        d.types("m")
+        let second = d.over()
+        assert first.0 == 20 && second.1 == first.1 + 30 && second.0 > 30 && second.0 < 45
+        // More rows than fit: the last one is in sight.
+        for _ in 0..5 { d.hears(.KeyDown { key: "Enter", text: "\n", keys: ipc.Keys {}, repeat: false }) }
+        d.pass(30)
+        let last = d.over()
+        assert last.1 >= 60 && last.1 + last.3 <= 101 && d.value("document.getElementById('t').scrollTop > 50") == "true"
+        // The same in text that can be edited without being a field.
+        d.click(25.0, 160.0)
+        let (x, y, w, _) = d.over()
+        assert x >= 20 && x < 60 && y >= 148 && y < 180 && w == 1
+        d.leave()
+    }
+}

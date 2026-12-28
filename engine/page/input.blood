@@ -45,7 +45,10 @@ priv fn button_mask(button: u8) -> u16 { match button { 0 => 1, 1 => 4, 2 => 2, 
 fn State.input(mut s: State, mut p: web.Page, event: ipc.Input) needs { Wire } {
     let zoom = s.view.zoom
     // A selection and the text of a field aren't in the document, so nothing but this says that they may have changed.
-    if !(event is .Wheel { .. } | .Leave | .Focus { .. } | .Move { .. }) || event is .Move { .. } && s.mouse.held != 0 { s.is_stale = true }
+    if !(event is .Wheel { .. } | .Leave | .Focus { .. } | .Move { .. }) || event is .Move { .. } && s.mouse.held != 0 {
+        s.is_stale = true
+        s.caret.since = std.perf.now_ns()
+    }
     match event {
         .Move { x, y } => {
             let at = base.Point { x: x / zoom, y: y / zoom }
@@ -117,7 +120,8 @@ fn State.input(mut s: State, mut p: web.Page, event: ipc.Input) needs { Wire } {
             if p.open_heap(doc) is .Some(heap) { web.user_text(mut p.runtimes[heap.ix], text); p.close_heap(heap) }
         }
         // The engine has no text that an input method is still working on. It gets it when it is complete.
-        .Marked { .. } | .Focus { .. } => ()
+        .Focus { on } => s.caret.has_keys = on
+        .Marked { .. } => ()
     }
     p.host.enter(p.top)
 }

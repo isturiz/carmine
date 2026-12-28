@@ -45,6 +45,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     let asked = std.sys.Clock.now()
                     while b.answers.is_empty() && std.sys.Clock.now() - asked < 5_000_000_000 { let _ = app.turn(mut b, mut r, mut pixels); std.sys.Clock.sleep(std.time.millis(2)) }
                     std.sys.Stdio.write_out("    ${if b.answers.is_empty() { "no answer" } else { b.answers[0] }}\n")?
+                    // What it changed belongs in the picture.
+                    let answered = std.sys.Clock.now()
+                    while std.sys.Clock.now() - answered < AFTER * 1_000_000 { let _ = app.turn(mut b, mut r, mut pixels); std.sys.Clock.sleep(std.time.millis(2)) }
                 }
                 if steps > 0 { std.sys.Stdio.write_out("    scrolling ${app.measure_scrolling(mut b, mut r, mut pixels, steps)}\n")? }
                 for line in std.mem.take(mut b.console) { std.sys.Stdio.write_out("    console $line\n")? }

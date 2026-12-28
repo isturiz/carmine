@@ -80,16 +80,32 @@ priv fn State.has_news(mut s: State, mut p: web.Page) -> bool {
 
 /// Sends a picture when there is something new to see and a slot for it.
 fn State.draw(mut s: State, mut p: web.Page) needs { Wire } {
-    if !s.has_news(mut p) || !s.can_draw() || !(p.host.view.phase is .Interactive | .Complete | .Loading) { return }
+    let has_news = s.has_news(mut p)
+    if !has_news && s.caret.now(std.perf.now_ns()) == s.caret.shown || !s.can_draw() || !(p.host.view.phase is .Interactive | .Complete | .Loading) { return }
     if s.is_held_back(p, std.perf.now_ns()) { return }
     let .Some(slot) = s.slots.free() else { return }
     s.drawn_at = std.perf.now_ns()
-    if !s.renew(mut p) { return }
+    let is_new = false
+    if has_news {
+        is_new = s.renew(mut p)
+        s.place_caret(mut p)
+    }
+    let over = s.caret.now(s.drawn_at)
+    if over != s.caret.shown {
+        for o in [over, s.caret.shown] { if o is .Some(x) { s.slots.lack(paint.Rows { from: x.y, to: x.y + x.h }, s.kept.picture.h) } }
+        s.caret.shown = over
+        is_new = true
+    }
+    if !is_new { return }
     let (w, h) = (s.kept.picture.w, s.kept.picture.h)
     let rows = s.slots.missing[slot.to_u64()]
     let line = w.to_u64() * 4
     if w != s.view.w || h != s.view.h || rows.from >= rows.to || rows.to > h { return }
-    if !Wire.put(slot, w, h, rows.from, s.kept.picture.px.view_of()[rows.from.to_u64() * line..rows.to.to_u64() * line]) { return }
+    // The picture is kept without the caret, so that what moves doesn't take it along.
+    let below: Vec<u8> = if over is .Some(o) { lay_over(mut s.kept.picture, o) } else { [] }
+    let is_there = Wire.put(slot, w, h, rows.from, s.kept.picture.px.view_of()[rows.from.to_u64() * line..rows.to.to_u64() * line])
+    if over is .Some(o) { take_away(mut s.kept.picture, o, below) }
+    if !is_there { return }
     s.slots.missing[slot.to_u64()] = paint.Rows {}
     s.slots.busy[slot.to_u64()] = true
     Wire.send(.Frame { slot, w, h })

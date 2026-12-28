@@ -1,0 +1,181 @@
+/// The caret, and what is selected in a field. The engine draws neither, so they are laid over its picture.
+namespace page
+
+/// Whole pixels of the picture, and the colour that is laid over them.
+@derive(Copy, Eq, Show)
+struct Overlay { x: u32, y: u32, w: u32, h: u32, color: base.Color, blinks: bool }
+
+struct Caret {
+    /// Where it is, and what the last picture showed of it.
+    place: Option<Overlay> = .None
+    shown: Option<Overlay> = .None
+    /// The field that was scrolled for it last, and where it was in there.
+    kept: Option<(base.NodeId, f32)> = .None
+    /// It blinks from this time on. While someone types it stays.
+    since: u64 = 0
+    /// The page has the keyboard, and not the address bar.
+    has_keys: bool = true
+}
+
+/// How long it is there, and then isn't.
+priv const BLINK_NS: u64 = 530_000_000
+
+/// What is to be seen of it at a time.
+fn Caret.now(c: Caret, now: u64) -> Option<Overlay> {
+    if c.place is .Some(o) && (!o.blinks || now.saturating_sub(c.since) / BLINK_NS % 2 == 0) { .Some(o) } else { .None }
+}
+
+/// When it comes or goes next.
+fn Caret.next_turn(c: Caret, now: u64) -> Option<u64> {
+    if c.place is .Some(o) && o.blinks { .Some(c.since + (now.saturating_sub(c.since) / BLINK_NS + 1) * BLINK_NS) } else { .None }
+}
+
+/// Looks where it is now.
+fn State.place_caret(mut s: State, mut p: web.Page) {
+    let place: Option<Overlay> = if s.caret.has_keys { s.find_caret(mut p) } else { .None }
+    if place != s.caret.place { s.caret.since = std.perf.now_ns() }
+    s.caret.place = place
+}
+
+/// Values of `type` without a line of text to write in. Any other is one (HTML, "The input element").
+priv const NOT_WRITTEN: [str; 15] = ["hidden", "date", "month", "week", "time", "datetime-local", "range", "color", "checkbox", "radio", "file", "submit", "image", "reset", "button"]
+
+priv fn State.find_caret(mut s: State, mut p: web.Page) -> Option<Overlay> {
+    p.host.enter(p.top)
+    let node = p.host.html_api.focused.lookup(p.top) ?? { return .None }
+    if node.is_none() || node.ix >= p.host.view.tree.of_node.len() || p.host.view.tree.of_node[node.ix] >= p.host.view.tree.boxes.len() { return .None }
+    let is_area = p.host.doc.is_element(node, base.atom.TEXTAREA)
+    if !is_area && !p.host.doc.is_element(node, base.atom.INPUT) {
+        return if web.ElementContentEditable_is_content_editable(p.host.doc, node) { s.in_text(mut p) } else { .None }
+    }
+    let kind = std.text.lower((p.host.doc.attr(node, base.atom.TYPE) ?? "").to_owned())
+    let is_secret = kind == "password"
+    if !is_area && NOT_WRITTEN[0..].any({ k => k == kind }) { return .None }
+    if p.host.doc.has_attr(node, base.atom.READONLY) || p.host.doc.has_attr(node, base.atom.DISABLED) { return .None }
+    let (value, from, to) = field_text(mut p, node, is_area)?
+    p.host.enter(p.top)
+    let r = web.bounding_rect(mut p.host, node)
+    let box = p.host.view.tree.boxes[p.host.view.tree.of_node[node.ix]]
+    let style = p.host.view.styles.pool[box.style]
+    let ts = p.host.view.styles.texts[style.text].clone()
+    if !(ts.visibility is .Visible) { return .None }
+    let area = base.Rect {
+        x: r.x + box.border.l + box.padding.l, y: r.y + box.border.t + box.padding.t
+        w: std.f32.max(r.w - box.border.l - box.border.r - box.padding.l - box.padding.r, 1.0), h: std.f32.max(r.h - box.border.t - box.border.b - box.padding.t - box.padding.b, 1.0)
+    }
+    // Fonts are measured without the zoom of the element.
+    let zoom = std.f32.max(ts.zoom, 0.01)
+    let line = paint.editor_size(mut p.host.db, ts, "x", FAR, false).h * zoom
+    let high = std.f32.min(std.f32.min(line, ts.size * zoom * 1.3), r.h)
+    let (left, top, right) = (0.0f32, 0.0f32, 0.0f32)
+    if is_area {
+        let wraps = (p.host.doc.attr(node, base.atom.WRAP) ?? "") != "off"
+        let wide = area.w / zoom
+        top = paint.editor_size(mut p.host.db, ts, value[0..to], wide, wraps).h * zoom - line
+        let row = paint.editor_place(mut p.host.db, ts, value, wide, wraps, 0.0 - FAR, (top + line / 2.0) / zoom)
+        left = paint.editor_size(mut p.host.db, ts, value[std.num.min(row, to)..to], FAR, false).w * zoom
+        right = left
+    } else {
+        let text = if is_secret { "•".repeat(letters(value)) } else { value.clone() }
+        let sign = "•".len()
+        let (a, b) = if is_secret { (letters(value[0..from]) * sign, letters(value[0..to]) * sign) } else { (from, to) }
+        let whole = paint.editor_size(mut p.host.db, ts, text, FAR, false).w * zoom
+        let shift: f32 = if whole >= area.w { 0.0 } else if ts.align is .Center { (area.w - whole) / 2.0 } else if ts.align is .Right || ts.direction is .Rtl { area.w - whole } else { 0.0 }
+        left = shift + paint.editor_size(mut p.host.db, ts, text[0..a], FAR, false).w * zoom
+        right = shift + paint.editor_size(mut p.host.db, ts, text[0..b], FAR, false).w * zoom
+        top = (area.h - high) / 2.0
+    }
+    if is_area { top += (line - high) / 2.0 }
+    let scroll = base.Point { x: box.scroll_x, y: box.scroll_y }
+    s.keep_in_sight(mut p, node, is_area, right, top, high, area, scroll)
+    let x0 = std.f32.max(area.x + left - scroll.x, area.x)
+    let x1 = std.f32.min(area.x + right - scroll.x, area.x + area.w)
+    let y = area.y + top - scroll.y
+    if y + high <= area.y || y >= area.y + area.h || x1 < area.x { return .None }
+    // Lines that are selected in a larger field stay unmarked, and the caret is at their end.
+    if from != to && !is_area { return s.overlay(base.Rect { x: x0, y, w: x1 - x0, h: high }, base.Color { r: 56, g: 132, b: 255, a: 90 }, false) }
+    s.overlay(base.Rect { x: x1, y, w: 0.0, h: high }, ts.fill ?? ts.color, true)
+}
+
+priv fn letters(text: str) -> u64 { let n = 0u64; for _ in text.chars() { n += 1 }; n }
+
+/// Longer than any line.
+priv const FAR: f32 = 1.0e7
+
+/// The text of a field and the bytes between which it is selected.
+priv fn field_text(mut p: web.Page, node: base.NodeId, is_area: bool) -> Option<(str, u64, u64)> {
+    let .Some(heap) = p.open_heap(p.top) else { return .None }
+    let rt: view js.Runtime = p.runtimes[heap.ix]
+    let value = if is_area { web.HTMLTextAreaElement_value(rt, node) } else { web.HTMLInputElement_value(rt, node) }
+    // Some kinds don't tell scripts where their caret is. It is at the end then.
+    let from: Option<u32> = if is_area { .Some(web.HTMLTextAreaElement_selection_start(rt, node)) } else { web.HTMLInputElement_selection_start(rt, node) }
+    let to: Option<u32> = if is_area { .Some(web.HTMLTextAreaElement_selection_end(rt, node)) } else { web.HTMLInputElement_selection_end(rt, node) }
+    let last = value.len()
+    let a = if from is .Some(at) { std.num.min(web.unit_to_byte(value, at), last) } else { last }
+    let b = if to is .Some(at) { std.num.min(web.unit_to_byte(value, at), last) } else { last }
+    p.close_heap(heap)
+    .Some((value, std.num.min(a, b), b))
+}
+
+/// Scrolls a field so far that the caret is in sight.
+priv fn State.keep_in_sight(mut s: State, mut p: web.Page, node: base.NodeId, is_area: bool, x: f32, y: f32, h: f32, area: base.Rect, scroll: base.Point) {
+    let at = if is_area { scroll.y } else { scroll.x }
+    let (start, end, room) = if is_area { (y, y + h, area.h) } else { (x, x + 1.0, area.w) }
+    let to = if start < at { start } else if end > at + room { end - room } else { return }
+    // Only when it has moved: someone may look at another part of the text.
+    if s.caret.kept == .Some((node, start)) { return }
+    s.caret.kept = .Some((node, start))
+    if p.open_heap(p.top) is .Some(heap) {
+        if is_area { web.Element_set_scroll_top(mut p.runtimes[heap.ix], node, to.to_f64()) } else { web.Element_set_scroll_left(mut p.runtimes[heap.ix], node, to.to_f64()) }
+        p.close_heap(heap)
+    }
+}
+
+/// The caret in text that isn't in a field but can be edited: at the letter before it, or at the one after it.
+priv fn State.in_text(s: State, mut p: web.Page) -> Option<Overlay> {
+    let said = text_from(mut p, "(() => { const s = getSelection(); if (!s.rangeCount || !s.isCollapsed) return ''; const n = s.focusNode, o = s.focusOffset, r = document.createRange();
+        const place = (b, x) => b && b.height ? [x, b.top, b.height, getComputedStyle(n.nodeType == 1 ? n : n.parentElement).color.match(/\\d+/g).slice(0, 3)].join() : '';
+        if (n.nodeType == 3 && o > 0) { r.setStart(n, o - 1); r.setEnd(n, o); const b = [...r.getClientRects()].pop(); if (b) return place(b, b.right) }
+        if (n.nodeType == 3 && n.length) { r.setStart(n, 0); r.setEnd(n, 1); const b = r.getClientRects()[0]; return place(b, b ? b.left : 0) }
+        const e = n.nodeType == 1 ? n.childNodes[Math.min(o, n.childNodes.length - 1)] || n : n.parentElement; const b = (e.nodeType == 1 ? e : e.parentElement).getBoundingClientRect(); return place({ top: b.top, height: Math.min(b.height, 24) }, b.left) })()")
+    let v: Vec<f32> = []
+    for part in said.split(",") { v.push((std.num.parse_f64(part) ?? 0.0).to_f32()) }
+    if v.len() != 6 { return .None }
+    s.overlay(base.Rect { x: v[0], y: v[1], w: 0.0, h: v[2] }, base.Color { r: v[3].to_u8(), g: v[4].to_u8(), b: v[5].to_u8(), a: 255 }, true)
+}
+
+/// From points of the page in the window to pixels of the picture. `None` when nothing of it is in sight.
+priv fn State.overlay(s: State, r: base.Rect, color: base.Color, blinks: bool) -> Option<Overlay> {
+    let d = s.view.density()
+    let (w, h) = (s.view.w.to_f32(), s.view.h.to_f32())
+    let x0 = std.f32.clamp((r.x * d).round(), 0.0, w)
+    let y0 = std.f32.clamp((r.y * d).round(), 0.0, h)
+    let x1 = std.f32.clamp(std.f32.max((r.right() * d).round(), x0 + if blinks { std.f32.max(d.round(), 1.0) } else { 0.0 }), 0.0, w)
+    let y1 = std.f32.clamp((r.bottom() * d).round(), 0.0, h)
+    if x1 <= x0 || y1 <= y0 { return .None }
+    .Some(Overlay { x: x0.to_u32(), y: y0.to_u32(), w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32(), color, blinks })
+}
+
+/// Lays it over a picture and gives what was there.
+fn lay_over(mut b: raster.Bitmap, o: Overlay) -> Vec<u8> {
+    let below: Vec<u8> = []
+    if o.x + o.w > b.w || o.y + o.h > b.h { return below }
+    let a = o.color.a.to_u32()
+    for y in o.y..o.y + o.h {
+        for x in o.x..o.x + o.w {
+            let at = (y.to_u64() * b.w.to_u64() + x.to_u64()) * 4
+            let over: [u32; 4] = [o.color.r.to_u32(), o.color.g.to_u32(), o.color.b.to_u32(), 255]
+            for i in 0..4u64 {
+                below.push(b.px[at + i])
+                b.px[at + i] = ((over[i] * a + b.px[at + i].to_u32() * (255 - a) + 127) / 255).to_u8()
+            }
+        }
+    }
+    below
+}
+
+fn take_away(mut b: raster.Bitmap, o: Overlay, below: Vec<u8>) {
+    let line = o.w.to_u64() * 4
+    if below.len() != line * o.h.to_u64() { return }
+    for y in 0..o.h.to_u64() { b.px.copy_from_slice(((o.y.to_u64() + y) * b.w.to_u64() + o.x.to_u64()) * 4, below, y * line, line) }
+}

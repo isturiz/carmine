@@ -1,0 +1,18 @@
+diff --git a/pkg/paint/controls.blood b/pkg/paint/controls.blood
+index 2010d5e..aac11be 100644
+--- a/pkg/paint/controls.blood
++++ b/pkg/paint/controls.blood
+@@ -286,6 +286,13 @@ priv fn paint_control(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, nam
+     }
+     if !label.is_empty() && !area.is_empty() {
+         clip_rect(mut p,snap(area,v.scale))
++        // A field shows the part of its text that it is scrolled to.
++        if textarea || input && !button && !file && !picker {
++            let (x,y) = (v.tree.boxes[b].scroll_x,v.tree.boxes[b].scroll_y)
++            area.x -= x
++            area.y -= y
++            if textarea { area.h += y }
++        }
+         if textarea {
+             draw_editor(mut p,mut db,ts,label,area,color,!is_word(attr(d,n,"wrap"),"off"))
+         } else {
