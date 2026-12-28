@@ -7,10 +7,28 @@ struct Aside {
     params: js.Slab<ParamsData>
     walks: js.Slab<Walk>
     decoders: js.Slab<DecoderData>
+    /// `TreeWalker` and `NodeIterator`, and which places are of the second kind: they follow when nodes go.
+    walkers: js.Slab<Walker>
+    iterators: Vec<u32>
+    /// Ranges, and which places are of `Range`, whose ends move with the tree.
+    ranges: js.Slab<RangeData>
+    live: Vec<u32>
+    selection: SelectionData
 }
 
 /// What an object that was reached keeps alive.
-fn Aside.trace(a: Aside, class: u32, slot: u64, mut t: js.Tracer) {
+fn World.trace_aside(mut w: World, class: u32, slot: u64, mut t: js.Tracer) {
+    match class {
+        I_TREE_WALKER | I_NODE_ITERATOR => {
+            t.value(w.aside.walkers.items[slot].filter)
+            for n in [w.aside.walkers.items[slot].root, w.aside.walkers.items[slot].at] { if !n.is_none() { w.mark_tree(n, mut t) } }
+        }
+        I_RANGE | I_STATIC_RANGE => { let r = w.aside.ranges.items[slot]; w.mark_tree(r.start.node, mut t); w.mark_tree(r.end.node, mut t) }
+        _ => w.aside.trace(class, slot, mut t),
+    }
+}
+
+priv fn Aside.trace(a: Aside, class: u32, slot: u64, mut t: js.Tracer) {
     // An address and its parameters go together.
     let other: u32 = match class {
         I_URL => a.urls.items[slot].params_object,
@@ -28,6 +46,10 @@ fn Aside.forget(mut a: Aside, class: u32, slot: u64) {
         I_URL_SEARCH_PARAMS => a.params.drop_at(slot.to_u32()),
         CLASS_WALK => a.walks.drop_at(slot.to_u32()),
         I_TEXT_DECODER => a.decoders.drop_at(slot.to_u32()),
+        I_TREE_WALKER => a.walkers.drop_at(slot.to_u32()),
+        I_NODE_ITERATOR => { a.iterators.retain({ s => s != slot.to_u32() }); a.walkers.drop_at(slot.to_u32()) }
+        I_RANGE => { a.live.retain({ s => s != slot.to_u32() }); a.ranges.drop_at(slot.to_u32()) }
+        I_STATIC_RANGE => a.ranges.drop_at(slot.to_u32()),
         _ => {}
     }
 }

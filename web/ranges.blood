@@ -1,0 +1,472 @@
+/// `Range`, `StaticRange` and `AbstractRange`, DOM section 5. An `Attr` can't hold an end, since attributes aren't nodes here. A `Range` lives: changes of the tree move its ends, through the functions at the end of this file, which `tree.blood` and `text.blood` call.
+namespace web
+
+/// "Boundary point": a node and a place in it, between children or UTF-16 units.
+@derive(Copy, Eq)
+struct Point { node: dom.NodeId, at: u64 }
+
+@derive(Copy)
+struct RangeData { start: Point, end: Point }
+
+impl std.Default for RangeData { fn default() -> RangeData { RangeData { start: Point { node: dom.NONE, at: 0 }, end: Point { node: dom.NONE, at: 0 } } } }
+
+// Places in the tree
+
+/// "Index": how many siblings come before.
+fn World.index_of(w: World, id: dom.NodeId) -> u64 {
+    let n: u64 = 0
+    let at = w.doc.node(id).prev
+    while !at.is_none() { n += 1; at = w.doc.node(at).prev }
+    n
+}
+
+/// "Length" of a node.
+fn World.length_of(w: World, id: dom.NodeId) -> u64 {
+    match w.doc.node(id).kind {
+        .Doctype => 0,
+        .Text | .Comment | .Instruction => units_in(w.doc.node(id).text),
+        _ => w.children_of(id).len(),
+    }
+}
+
+/// The child of `outer` that is `inner` or contains it.
+fn World.child_with(w: World, outer: dom.NodeId, inner: dom.NodeId) -> dom.NodeId {
+    let at = inner
+    while !at.is_none() && w.doc.node(at).parent != outer { at = w.doc.node(at).parent }
+    at
+}
+
+/// The child at a place, or `dom.NONE`.
+fn World.child_at(w: World, id: dom.NodeId, i: u64) -> dom.NodeId {
+    let at = w.doc.node(id).first
+    let left = i
+    while left > 0 && !at.is_none() { at = w.doc.node(at).next; left -= 1 }
+    at
+}
+
+/// Whether `a` is before `b` (-1), the same (0) or after it (1). Both are in one tree.
+fn World.order(w: World, a: Point, b: Point) -> i32 {
+    if a.node == b.node { return if a.at < b.at { -1 } else if a.at == b.at { 0 } else { 1 } }
+    if w.contains(a.node, b.node) { return if w.index_of(w.child_with(a.node, b.node)) < a.at { 1 } else { -1 } }
+    if w.contains(b.node, a.node) { return if w.index_of(w.child_with(b.node, a.node)) < b.at { -1 } else { 1 } }
+    if w.is_before(a.node, b.node) { -1 } else { 1 }
+}
+
+/// "Contained": the whole node lies in the range.
+priv fn World.holds(w: World, r: RangeData, id: dom.NodeId) -> bool {
+    w.doc.tree_root(id) == w.doc.tree_root(r.start.node) && w.order(Point { node: id, at: 0 }, r.start) > 0 && w.order(Point { node: id, at: w.length_of(id) }, r.end) < 0
+}
+
+fn is_text_like(k: dom.Kind) -> bool { k is .Text | .Comment | .Instruction }
+
+/// The point right before or after a node.
+priv fn beside(mut vm: js.Vm, id: dom.NodeId, after: bool) -> Point fails { js.Throw } {
+    let (parent, i) = world(vm) { w => if id.is_none() { (id, 0u64) } else { (w.doc.node(id).parent, w.index_of(id)) } }
+    if parent.is_none() { fail dom_error(mut vm, "InvalidNodeTypeError", "The node has no parent") }
+    Point { node: parent, at: if after { i + 1 } else { i } }
+}
+
+/// A point that a script gives.
+fn point_of(mut vm: js.Vm, node: js.Value, at: js.Value) -> Point fails { js.Throw } {
+    let id = node_of(vm, node)
+    let i = at.as_f64().to_u64()
+    let (is_doctype, len) = world(vm) { w => (id.is_none() || w.doc.node(id).kind == .Doctype, if id.is_none() { 0 } else { w.length_of(id) }) }
+    if is_doctype { fail dom_error(mut vm, "InvalidNodeTypeError", "This kind of node can't hold the end of a range") }
+    if i > len { fail dom_error(mut vm, "IndexSizeError", "There is no child or character at offset $i") }
+    Point { node: id, at: i }
+}
+
+fn new_range(mut vm: js.Vm, start: Point, end: Point) -> js.Value {
+    let s = world(vm) { w =>
+        let s = w.aside.ranges.put(RangeData { start, end })
+        w.aside.live.push(s)
+        s
+    }
+    new_thing(mut vm, I_RANGE, s.to_u64())
+}
+
+fn range_at(vm: js.Vm, slot: u64) -> RangeData { world(vm) { w => w.aside.ranges.items[slot] } }
+
+fn set_range(vm: js.Vm, slot: u64, start: Point, end: Point) { world(vm) { w => w.aside.ranges.items[slot] = RangeData { start, end } } }
+
+/// "Set the start or end": the other end comes along when it would be on the wrong side.
+fn set_end_of(vm: js.Vm, slot: u64, p: Point, is_start: bool) {
+    world(vm) { w =>
+        let r = w.aside.ranges.items[slot]
+        let far = w.doc.tree_root(r.start.node) != w.doc.tree_root(p.node)
+        if is_start {
+            r.start = p
+            if far || w.order(p, r.end) > 0 { r.end = p }
+        } else {
+            r.end = p
+            if far || w.order(p, r.start) < 0 { r.start = p }
+        }
+        w.aside.ranges.items[slot] = r
+    }
+}
+
+fn impl_ranges(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let slot = me & 0xffff_ffff
+    match op {
+        DOCUMENT_CREATE_RANGE => { let p = Point { node: node_in(me), at: 0 }; new_range(mut vm, p, p) }
+        NEW_RANGE => {
+            let proto = proto_for(mut vm, a.target, I_RANGE)?
+            let p = Point { node: dom.DOCUMENT, at: 0 }
+            let v = new_range(mut vm, p, p)
+            vm.heap.set_proto(v.handle(), proto)
+            v
+        }
+        NEW_STATIC_RANGE => {
+            let proto = proto_for(mut vm, a.target, I_STATIC_RANGE)?
+            let given = read_dict(mut vm, vm.arg(a, 0), D_STATIC_RANGE_INIT)?
+            let p = Point { node: node_of(vm, given[STATIC_RANGE_INIT_START_CONTAINER]), at: given[STATIC_RANGE_INIT_START_OFFSET].as_f64().to_u64() }
+            let q = Point { node: node_of(vm, given[STATIC_RANGE_INIT_END_CONTAINER]), at: given[STATIC_RANGE_INIT_END_OFFSET].as_f64().to_u64() }
+            let is_wrong = world(vm) { w => p.node.is_none() || q.node.is_none() || w.doc.node(p.node).kind == .Doctype || w.doc.node(q.node).kind == .Doctype }
+            if is_wrong { fail dom_error(mut vm, "InvalidNodeTypeError", "This kind of node can't hold the end of a range") }
+            let s = world(vm) { w => w.aside.ranges.put(RangeData { start: p, end: q }) }
+            vm.new_host_object(proto, I_STATIC_RANGE, s.to_u64(), false)
+        }
+        NODE_RANGE_START_CONTAINER => wrap(mut vm, range_at(vm, slot).start.node),
+        NODE_RANGE_END_CONTAINER => wrap(mut vm, range_at(vm, slot).end.node),
+        ABSTRACT_RANGE_START_OFFSET => js.Value.from_u64(range_at(vm, slot).start.at),
+        ABSTRACT_RANGE_END_OFFSET => js.Value.from_u64(range_at(vm, slot).end.at),
+        ABSTRACT_RANGE_COLLAPSED => { let r = range_at(vm, slot); js.Value.bool(r.start == r.end) }
+        RANGE_COMMON_ANCESTOR_CONTAINER => { let r = range_at(vm, slot); let n = world(vm) { w => w.common_of(r) }; wrap(mut vm, n) }
+        RANGE_SET_START => { let p = point_of(mut vm, vm.arg(a, 0), vm.arg(a, 1))?; set_end_of(vm, slot, p, true); js.UNDEFINED }
+        RANGE_SET_END => { let p = point_of(mut vm, vm.arg(a, 0), vm.arg(a, 1))?; set_end_of(vm, slot, p, false); js.UNDEFINED }
+        RANGE_SET_START_BEFORE | RANGE_SET_START_AFTER => { let p = beside(mut vm, node_of(vm, vm.arg(a, 0)), op == RANGE_SET_START_AFTER)?; set_end_of(vm, slot, p, true); js.UNDEFINED }
+        RANGE_SET_END_BEFORE | RANGE_SET_END_AFTER => { let p = beside(mut vm, node_of(vm, vm.arg(a, 0)), op == RANGE_SET_END_AFTER)?; set_end_of(vm, slot, p, false); js.UNDEFINED }
+        RANGE_COLLAPSE => { let r = range_at(vm, slot); let p = if vm.arg(a, 0) == js.TRUE { r.start } else { r.end }; set_range(vm, slot, p, p); js.UNDEFINED }
+        RANGE_SELECT_NODE => { let p = beside(mut vm, node_of(vm, vm.arg(a, 0)), false)?; set_range(vm, slot, p, Point { node: p.node, at: p.at + 1 }); js.UNDEFINED }
+        RANGE_SELECT_NODE_CONTENTS => {
+            let p = point_of(mut vm, vm.arg(a, 0), js.ZERO)?
+            let len = world(vm) { w => w.length_of(p.node) }
+            set_range(vm, slot, p, Point { node: p.node, at: len })
+            js.UNDEFINED
+        }
+        RANGE_COMPARE_BOUNDARY_POINTS => {
+            let how = vm.arg(a, 0).as_f64().to_u64()
+            if how > 3 { fail dom_error(mut vm, "NotSupportedError", "The comparison method provided must be one of START_TO_START, START_TO_END, END_TO_END or END_TO_START") }
+            let r = range_at(vm, slot)
+            let Option.Some(h) = vm.host_of(vm.arg(a, 1)) else { return js.UNDEFINED }
+            let s = range_at(vm, h.slot)
+            let (p, q) = match how { 0 => (r.start, s.start), 1 => (r.end, s.start), 2 => (r.end, s.end), _ => (r.start, s.end) }
+            let order: Option<i32> = world(vm) { w => if w.doc.tree_root(p.node) != w.doc.tree_root(q.node) { .None } else { .Some(w.order(p, q)) } }
+            let Option.Some(o) = order else { fail dom_error(mut vm, "WrongDocumentError", "The two ranges are in different trees") }
+            js.Value.int(o)
+        }
+        RANGE_DELETE_CONTENTS => { delete_range(mut vm, slot)?; js.UNDEFINED }
+        RANGE_EXTRACT_CONTENTS => { let n = copy_range(mut vm, slot, true)?; wrap(mut vm, n) }
+        RANGE_CLONE_CONTENTS => { let n = copy_range(mut vm, slot, false)?; wrap(mut vm, n) }
+        RANGE_INSERT_NODE => { insert_into(mut vm, slot, node_of(vm, vm.arg(a, 0)))?; js.UNDEFINED }
+        RANGE_SURROUND_CONTENTS => { surround(mut vm, slot, node_of(vm, vm.arg(a, 0)))?; js.UNDEFINED }
+        RANGE_CLONE_RANGE => { let r = range_at(vm, slot); new_range(mut vm, r.start, r.end) }
+        RANGE_DETACH => js.UNDEFINED,
+        RANGE_IS_POINT_IN_RANGE => {
+            let r = range_at(vm, slot)
+            let id = node_of(vm, vm.arg(a, 0))
+            if (world(vm) { w => id.is_none() || w.doc.tree_root(id) != w.doc.tree_root(r.start.node) }) { return js.FALSE }
+            let p = point_of(mut vm, vm.arg(a, 0), vm.arg(a, 1))?
+            js.Value.bool(world(vm) { w => w.order(p, r.start) >= 0 && w.order(p, r.end) <= 0 })
+        }
+        RANGE_COMPARE_POINT => {
+            let r = range_at(vm, slot)
+            let id = node_of(vm, vm.arg(a, 0))
+            if (world(vm) { w => id.is_none() || w.doc.tree_root(id) != w.doc.tree_root(r.start.node) }) { fail dom_error(mut vm, "WrongDocumentError", "The node is in another tree than the range") }
+            let p = point_of(mut vm, vm.arg(a, 0), vm.arg(a, 1))?
+            js.Value.int(world(vm) { w => if w.order(p, r.start) < 0 { -1 } else if w.order(p, r.end) > 0 { 1 } else { 0 } })
+        }
+        RANGE_INTERSECTS_NODE => {
+            let r = range_at(vm, slot)
+            let id = node_of(vm, vm.arg(a, 0))
+            js.Value.bool(world(vm) { w =>
+                if id.is_none() || w.doc.tree_root(id) != w.doc.tree_root(r.start.node) { return false }
+                let up = w.doc.node(id).parent
+                if up.is_none() { return true }
+                let i = w.index_of(id)
+                w.order(Point { node: up, at: i }, r.end) < 0 && w.order(Point { node: up, at: i + 1 }, r.start) > 0
+            })
+        }
+        RANGE_TO_STRING => { let r = range_at(vm, slot); let s = world(vm) { w => w.text_in(r) }; vm.string(s) }
+        _ => js.UNDEFINED,
+    }
+}
+
+priv fn World.common_of(w: World, r: RangeData) -> dom.NodeId {
+    let at = r.start.node
+    while !w.contains(at, r.end.node) { at = w.doc.node(at).parent }
+    at
+}
+
+/// Units `from` to `to` of a text.
+fn units_of(text: str, from: u64, to: u64) -> str { text[byte_at(text, from)..byte_at(text, to)].clone() }
+
+/// What `toString` gives: the text in the range.
+fn World.text_in(w: World, r: RangeData) -> str {
+    let out = ""
+    let last = r.end.node
+    if r.start.node == last && w.doc.node(last).kind == .Text { return units_of(w.doc.node(last).text, r.start.at, r.end.at) }
+    if w.doc.node(r.start.node).kind == .Text { out.push(units_of(w.doc.node(r.start.node).text, r.start.at, w.length_of(r.start.node))) }
+    let root = w.doc.tree_root(r.start.node)
+    // From the first node behind the start, as long as nodes begin before the end.
+    let inner = w.child_at(r.start.node, r.start.at)
+    let at = if is_text_like(w.doc.node(r.start.node).kind) || inner.is_none() { w.doc.following_outside(r.start.node, root) } else { inner }
+    while !at.is_none() && !(at == last && w.doc.node(last).kind == .Text) {
+        if w.order(Point { node: at, at: 0 }, r.end) >= 0 { break }
+        if w.doc.node(at).kind == .Text { out.push(w.doc.node(at).text) }
+        at = w.doc.following(at, root)
+    }
+    if w.doc.node(last).kind == .Text { out.push(units_of(w.doc.node(last).text, 0, r.end.at)) }
+    out
+}
+
+/// Where a range is once its contents are gone.
+priv fn World.point_left(w: World, r: RangeData) -> Point {
+    if w.contains(r.start.node, r.end.node) { return r.start }
+    let at = r.start.node
+    while true {
+        let up = w.doc.node(at).parent
+        if up.is_none() || w.contains(up, r.end.node) { return Point { node: up, at: w.index_of(at) + 1 } }
+        at = up
+    }
+    r.start
+}
+
+/// `deleteContents`
+fn delete_range(mut vm: js.Vm, slot: u64) needs { js.Host, Page } fails { js.Throw } {
+    let r = range_at(vm, slot)
+    if r.start == r.end { return }
+    let (from, to) = world(vm) { w => (w.doc.node(r.start.node).kind, w.doc.node(r.end.node).kind) }
+    if r.start.node == r.end.node && is_text_like(from) { return replace_data(mut vm, r.start.node, r.start.at, r.end.at - r.start.at, "")? }
+    let (gone, left, len) = world(vm) { w => (w.held_whole(r), w.point_left(r), w.length_of(r.start.node)) }
+    if is_text_like(from) { replace_data(mut vm, r.start.node, r.start.at, len - r.start.at, "")? }
+    for n in gone { remove(mut vm, n) }
+    if is_text_like(to) { replace_data(mut vm, r.end.node, 0, r.end.at, "")? }
+    set_range(vm, slot, left, left)
+}
+
+/// The nodes that lie in the range and whose parents don't.
+priv fn World.held_whole(w: World, r: RangeData) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    let top = w.common_of(r)
+    let at = top
+    while !at.is_none() {
+        if w.holds(r, at) { out.push(at); at = w.doc.following_outside(at, top) } else { at = w.doc.following(at, top) }
+    }
+    out
+}
+
+/// `extractContents`, and `cloneContents` when nothing `moves`. Without recursion, since trees can be deep: the nodes that lie partly in the range form one line down to each end.
+fn copy_range(mut vm: js.Vm, slot: u64, moves: bool) -> dom.NodeId needs { js.Host, Page } fails { js.Throw } {
+    let r = range_at(vm, slot)
+    let out = world(vm) { w => w.doc.create_fragment() }
+    if r.start == r.end { return out }
+    let from = world(vm) { w => w.doc.node(r.start.node).kind }
+    if r.start.node == r.end.node && is_text_like(from) {
+        copy_text(mut vm, r.start.node, r.start.at, r.end.at, out, moves)?
+        return out
+    }
+    // The children of the common ancestor that contain an end, unless it is that end itself, and what lies between them.
+    let (first, last, inside, left) = world(vm) { w =>
+        let top = w.common_of(r)
+        let first = if r.start.node == top { dom.NONE } else { w.child_with(top, r.start.node) }
+        let last = if r.end.node == top { dom.NONE } else { w.child_with(top, r.end.node) }
+        let at = if first.is_none() { w.child_at(top, r.start.at) } else { w.doc.node(first).next }
+        let stop = if last.is_none() { w.child_at(top, r.end.at) } else { last }
+        (first, last, w.row(at, stop), w.point_left(r))
+    }
+    if (world(vm) { w => inside.any({ n => w.doc.node(n).kind == .Doctype }) }) { fail hierarchy_error(mut vm, "A doctype can't be taken out of its document") }
+    // Down to the start: at each level everything behind the way down belongs to the range.
+    let (to, at) = (out, first)
+    while !at.is_none() {
+        if at == r.start.node && is_text_like(from) {
+            let len = world(vm) { w => w.length_of(at) }
+            copy_text(mut vm, at, r.start.at, len, to, moves)?
+            break
+        }
+        let (copy, down, rest) = world(vm) { w =>
+            let copy = w.duplicate(at, false)
+            w.doc.insert(to, copy)
+            let down = if at == r.start.node { dom.NONE } else { w.child_with(at, r.start.node) }
+            (copy, down, w.row(if down.is_none() { w.child_at(at, r.start.at) } else { w.doc.node(down).next }, dom.NONE))
+        }
+        // The rest goes behind what the next levels put into the copy.
+        if !down.is_none() {
+            let holder = world(vm) { w => let h = w.doc.create_fragment(); w.doc.insert(copy, h); h }
+            for n in rest { carry(mut vm, n, copy, moves) }
+            to = holder
+        } else { for n in rest { carry(mut vm, n, copy, moves) } }
+        at = down
+    }
+    world(vm) { w => w.unpack(out) }
+    for n in inside { carry(mut vm, n, out, moves) }
+    // Down to the end: at each level everything before the way down belongs to it.
+    to = out
+    at = last
+    while !at.is_none() {
+        if at == r.end.node && is_text_like(world(vm) { w => w.doc.node(at).kind }) {
+            copy_text(mut vm, at, 0, r.end.at, to, moves)?
+            break
+        }
+        let (copy, down, rest) = world(vm) { w =>
+            let copy = w.duplicate(at, false)
+            w.doc.insert(to, copy)
+            let down = if at == r.end.node { dom.NONE } else { w.child_with(at, r.end.node) }
+            (copy, down, w.row(w.doc.node(at).first, if down.is_none() { w.child_at(at, r.end.at) } else { down }))
+        }
+        for n in rest { carry(mut vm, n, copy, moves) }
+        to = copy
+        at = down
+    }
+    if moves { set_range(vm, slot, left, left) }
+    out
+}
+
+/// Siblings from `at` up to `stop`, without it.
+priv fn World.row(w: World, from: dom.NodeId, stop: dom.NodeId) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    let at = from
+    while !at.is_none() && at != stop { out.push(at); at = w.doc.node(at).next }
+    out
+}
+
+/// Fragments that stood for a place among children give way to what they hold.
+priv fn World.unpack(mut w: World, root: dom.NodeId) {
+    let at = w.doc.following(root, root)
+    while !at.is_none() {
+        if w.doc.node(at).kind != .Fragment { at = w.doc.following(at, root); continue }
+        let (parent, kids) = (w.doc.node(at).parent, w.children_of(at))
+        for k in kids { w.doc.insert(parent, k, at) }
+        let next = if kids.is_empty() { w.doc.following_outside(at, root) } else { kids[0] }
+        w.doc.detach(at)
+        at = next
+    }
+}
+
+/// Puts a node, or a copy of all of it, at the end of `to`.
+priv fn carry(mut vm: js.Vm, id: dom.NodeId, to: dom.NodeId, moves: bool) needs { js.Host, Page } {
+    if moves { insert_unchecked(mut vm, to, id, dom.NONE); return }
+    world(vm) { w => let c = w.duplicate(id, true); w.doc.insert(to, c) }
+}
+
+/// Puts a copy of a text node with units `from` to `to` at the end of `into`, and takes them out of the original if it `moves`.
+priv fn copy_text(mut vm: js.Vm, id: dom.NodeId, from: u64, to: u64, into: dom.NodeId, moves: bool) needs { js.Host, Page } fails { js.Throw } {
+    world(vm) { w =>
+        let c = w.duplicate(id, false)
+        w.doc.nodes[c.at()].text = units_of(w.doc.node(id).text, from, to)
+        w.doc.insert(into, c)
+    }
+    if moves { replace_data(mut vm, id, from, to - from, "")? }
+}
+
+/// `insertNode`
+fn insert_into(mut vm: js.Vm, slot: u64, node: dom.NodeId) needs { js.Host, Page } fails { js.Throw } {
+    let r = range_at(vm, slot)
+    let s = r.start.node
+    let (kind, up, child) = world(vm) { w => (w.doc.node(s).kind, w.doc.node(s).parent, w.child_at(s, r.start.at)) }
+    if kind is .Instruction | .Comment || kind == .Text && up.is_none() || s == node { fail hierarchy_error(mut vm, "The node can't be put at the start of the range") }
+    let before = if kind == .Text { s } else { child }
+    let parent = if kind == .Text { up } else { s }
+    check_insert(mut vm, parent, node, before, false)?
+    if kind == .Text { before = split_text(mut vm, s, r.start.at)? }
+    if node == before { before = world(vm) { w => w.doc.node(before).next } }
+    let has_parent = world(vm) { w => !w.doc.node(node).parent.is_none() }
+    if has_parent { remove(mut vm, node) }
+    let at = world(vm) { w => (if before.is_none() { w.length_of(parent) } else { w.index_of(before) }) + (if w.doc.node(node).kind == .Fragment { w.length_of(node) } else { 1 }) }
+    insert(mut vm, parent, node, before)?
+    let now = range_at(vm, slot)
+    if now.start == now.end { set_range(vm, slot, now.start, Point { node: parent, at }) }
+}
+
+/// `surroundContents`
+fn surround(mut vm: js.Vm, slot: u64, node: dom.NodeId) needs { js.Host, Page } fails { js.Throw } {
+    if node.is_none() { fail hierarchy_error(mut vm, "An attribute can't surround anything") }
+    let r = range_at(vm, slot)
+    let (cuts, kind) = world(vm) { w =>
+        // A node other than text that has one end inside and one outside.
+        let top = w.common_of(r)
+        let cuts = false
+        for id in [r.start.node, r.end.node] { if (if w.doc.node(id).kind == .Text { w.doc.node(id).parent } else { id }) != top { cuts = true } }
+        (cuts, w.doc.node(node).kind)
+    }
+    if cuts && r.start.node != r.end.node { fail dom_error(mut vm, "InvalidStateError", "The range has only a part of a node that isn't text") }
+    if kind is .Document | .Doctype | .Fragment { fail dom_error(mut vm, "InvalidNodeTypeError", "This kind of node can't surround anything") }
+    let inside = copy_range(mut vm, slot, true)?
+    if (world(vm) { w => !w.doc.node(node).first.is_none() }) { replace_all(mut vm, node, dom.NONE) }
+    insert_into(mut vm, slot, node)?
+    insert(mut vm, node, inside, dom.NONE)?
+    let p = beside(mut vm, node, false)?
+    set_range(vm, slot, p, Point { node: p.node, at: p.at + 1 })
+}
+
+/// "Split" a text node. Gives the new one, which has what came behind.
+fn split_text(mut vm: js.Vm, id: dom.NodeId, at: u64) -> dom.NodeId needs { js.Host, Page } fails { js.Throw } {
+    let old = world(vm) { w => w.doc.node(id).text.clone() }
+    let len = units_in(old)
+    if at > len { fail dom_error(mut vm, "IndexSizeError", "The offset $at is larger than the node's length ($len)") }
+    let (n, parent, next) = world(vm) { w => (w.doc.create_text(units_of(old, at, len)), w.doc.node(id).parent, w.doc.node(id).next) }
+    if !parent.is_none() {
+        insert_unchecked(mut vm, parent, n, next)
+        world(vm) { w =>
+            let i = w.index_of(id) + 1
+            w.each_point { p => if p.node == id && p.at > at { Point { node: n, at: p.at - at } } else if p.node == parent && p.at == i { Point { node: parent, at: i + 1 } } else { p } }
+        }
+    }
+    replace_data(mut vm, id, at, len - at, "")?
+    n
+}
+
+/// `normalize` found `rest` right behind the text node `id`: that takes in their text, `whole`, and the ends of ranges in them.
+fn join_texts(mut vm: js.Vm, id: dom.NodeId, rest: Vec<dom.NodeId>, whole: str) needs { js.Host, Page } {
+    world(vm) { w =>
+        if w.aside.live.is_empty() { return }
+        let len = w.length_of(id)
+        for n in rest {
+            let (parent, i) = (w.doc.node(n).parent, w.index_of(n))
+            w.each_point { p => if p.node == n { Point { node: id, at: p.at + len } } else if p.node == parent && p.at == i { Point { node: id, at: len } } else { p } }
+            len += w.length_of(n)
+        }
+    }
+    swap_text(mut vm, id, whole)
+}
+
+// What keeps ranges alive
+
+/// Gives every end of every live range a chance to move.
+priv fn World.each_point(mut w: World, f: |Point| -> Point) {
+    for s in w.aside.live.clone() {
+        let i = s.to_u64()
+        let r = w.aside.ranges.items[i]
+        w.aside.ranges.items[i] = RangeData { start: f(r.start), end: f(r.end) }
+    }
+}
+
+/// `node` is about to leave its parent. Ends inside of it go to where it was, those behind it move up.
+fn World.before_leaving(mut w: World, node: dom.NodeId) {
+    if !w.aside.iterators.is_empty() { w.step_out(node) }
+    if w.aside.live.is_empty() { return }
+    let parent = w.doc.node(node).parent
+    if parent.is_none() { return }
+    let i = w.index_of(node)
+    for s in w.aside.live.clone() {
+        let r = w.aside.ranges.items[s.to_u64()]
+        w.aside.ranges.items[s.to_u64()] = RangeData { start: w.point_without(r.start, node, parent, i), end: w.point_without(r.end, node, parent, i) }
+    }
+}
+
+priv fn World.point_without(w: World, p: Point, node: dom.NodeId, parent: dom.NodeId, i: u64) -> Point {
+    if w.contains(node, p.node) { Point { node: parent, at: i } } else if p.node == parent && p.at > i { Point { node: parent, at: p.at - 1 } } else { p }
+}
+
+/// `count` nodes have come into `parent` before `before`. Ends behind that place move down.
+fn World.after_coming(mut w: World, parent: dom.NodeId, before: dom.NodeId, count: u64) {
+    if w.aside.live.is_empty() || before.is_none() { return }
+    let i = w.index_of(before) - count
+    w.each_point { p => if p.node == parent && p.at > i { Point { node: parent, at: p.at + count } } else { p } }
+}
+
+/// `count` units of a text from `at` on give way to `len` others.
+fn World.text_changes(mut w: World, node: dom.NodeId, at: u64, count: u64, len: u64) {
+    if w.aside.live.is_empty() { return }
+    w.each_point { p => if p.node != node || p.at <= at { p } else if p.at <= at + count { Point { node, at } } else { Point { node, at: p.at + len - count } } }
+}

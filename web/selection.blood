@@ -1,0 +1,146 @@
+/// `Selection`, Selection API section 3: what is selected on the page, as one `Range` and the way it was made. A script that puts a range in keeps hold of it, and changes to it change the selection.
+///
+/// Missing: `modify` and `getComposedRanges`, the events `selectstart` and `selectionchange`, and any tie to what the user selects.
+namespace web
+
+@derive(Copy, std.Default)
+struct SelectionData {
+    /// The object of the selection, and that of its range, or 0.
+    object: u32
+    range: u32
+    /// The place of that range.
+    slot: u32
+    /// It was made from its end to its start.
+    is_backwards: bool
+}
+
+/// What the collector must not take: the document always has its selection.
+fn World.trace_selection(w: World, mut t: js.Tracer) { for o in [w.aside.selection.object, w.aside.selection.range] { if o != 0 { t.value(js.Value.obj(o)) } } }
+
+/// The ends of what is selected, unless it's nothing or no longer on the page.
+fn World.selected(w: World) -> Option<RangeData> {
+    if w.aside.selection.range == 0 { return .None }
+    let r = w.aside.ranges.items[w.aside.selection.slot.to_u64()]
+    if w.doc.outer_root(r.start.node) != dom.DOCUMENT { return .None }
+    .Some(r)
+}
+
+priv fn select_range(mut vm: js.Vm, p: Point, q: Point, is_backwards: bool) {
+    let v = new_range(mut vm, p, q)
+    hold(vm, v, is_backwards)
+}
+
+priv fn hold(vm: js.Vm, range: js.Value, is_backwards: bool) {
+    let Option.Some(h) = vm.host_of(range) else { return }
+    world(vm) { w => w.aside.selection.range = range.handle(); w.aside.selection.slot = h.slot.to_u32(); w.aside.selection.is_backwards = is_backwards }
+}
+
+priv fn let_go(vm: js.Vm) { world(vm) { w => w.aside.selection.range = 0 } }
+
+/// Whether a node is on the page, where alone something can be selected.
+priv fn is_on_page(vm: js.Vm, id: dom.NodeId) -> bool { world(vm) { w => !id.is_none() && w.doc.outer_root(id) == dom.DOCUMENT } }
+
+fn impl_selection(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    match op {
+        DOCUMENT_GET_SELECTION | WINDOW_GET_SELECTION => {
+            if op == DOCUMENT_GET_SELECTION && node_in(me) != dom.DOCUMENT { return js.NULL }
+            let old = world(vm) { w => w.aside.selection.object }
+            if old != 0 { return js.Value.obj(old) }
+            let v = new_thing(mut vm, I_SELECTION, 0)
+            world(vm) { w => w.aside.selection.object = v.handle() }
+            v
+        }
+        SELECTION_ANCHOR_NODE | SELECTION_FOCUS_NODE => {
+            let p = end_of(vm, op == SELECTION_ANCHOR_NODE)
+            if p is .Some(x) { wrap(mut vm, x.node) } else { js.NULL }
+        }
+        SELECTION_ANCHOR_OFFSET | SELECTION_FOCUS_OFFSET => js.Value.from_u64(if end_of(vm, op == SELECTION_ANCHOR_OFFSET) is .Some(x) { x.at } else { 0 }),
+        SELECTION_IS_COLLAPSED => js.Value.bool(if (world(vm) { w => w.selected() }) is .Some(r) { r.start == r.end } else { true }),
+        SELECTION_RANGE_COUNT => js.Value.int(if (world(vm) { w => w.selected() }).is_some() { 1 } else { 0 }),
+        SELECTION_TYPE => vm.string(if (world(vm) { w => w.selected() }) is .Some(r) { if r.start == r.end { "Caret" } else { "Range" } } else { "None" }),
+        SELECTION_DIRECTION => {
+            let (r, back) = world(vm) { w => (w.selected(), w.aside.selection.is_backwards) }
+            vm.string(if r is .Some(x) && x.start != x.end { if back { "backward" } else { "forward" } } else { "none" })
+        }
+        SELECTION_GET_RANGE_AT => {
+            if vm.arg(a, 0).as_f64() != 0.0 || (world(vm) { w => w.selected() }).is_none() { fail dom_error(mut vm, "IndexSizeError", "There is no range at this index") }
+            js.Value.obj(world(vm) { w => w.aside.selection.range })
+        }
+        SELECTION_ADD_RANGE => {
+            let v = vm.arg(a, 0)
+            let Option.Some(h) = vm.host_of(v) else { return js.UNDEFINED }
+            if (world(vm) { w => w.selected() }).is_none() && is_on_page(vm, range_at(vm, h.slot).start.node) { hold(vm, v, false) }
+            js.UNDEFINED
+        }
+        SELECTION_REMOVE_RANGE => {
+            let held = world(vm) { w => w.aside.selection.range }
+            if held == 0 || vm.arg(a, 0) != js.Value.obj(held) { fail dom_error(mut vm, "NotFoundError", "The range isn't the one that is selected") }
+            let_go(vm)
+            js.UNDEFINED
+        }
+        SELECTION_REMOVE_ALL_RANGES | SELECTION_EMPTY => { let_go(vm); js.UNDEFINED }
+        SELECTION_COLLAPSE | SELECTION_SET_POSITION => {
+            if vm.arg(a, 0).is_nullish() { let_go(vm); return js.UNDEFINED }
+            let p = point_of(mut vm, vm.arg(a, 0), vm.arg(a, 1))?
+            if is_on_page(vm, p.node) { select_range(mut vm, p, p, false) }
+            js.UNDEFINED
+        }
+        SELECTION_COLLAPSE_TO_START | SELECTION_COLLAPSE_TO_END => {
+            let Option.Some(r) = (world(vm) { w => w.selected() }) else { fail dom_error(mut vm, "InvalidStateError", "Nothing is selected") }
+            let p = if op == SELECTION_COLLAPSE_TO_START { r.start } else { r.end }
+            select_range(mut vm, p, p, false)
+            js.UNDEFINED
+        }
+        SELECTION_EXTEND => {
+            if !is_on_page(vm, node_of(vm, vm.arg(a, 0))) { return js.UNDEFINED }
+            let Option.Some(from) = end_of(vm, true) else { fail dom_error(mut vm, "InvalidStateError", "Nothing is selected") }
+            let to = point_of(mut vm, vm.arg(a, 0), vm.arg(a, 1))?
+            select_between(mut vm, from, to)
+            js.UNDEFINED
+        }
+        SELECTION_SET_BASE_AND_EXTENT => {
+            let (p, q) = (point_of(mut vm, vm.arg(a, 0), vm.arg(a, 1))?, point_of(mut vm, vm.arg(a, 2), vm.arg(a, 3))?)
+            if is_on_page(vm, p.node) && is_on_page(vm, q.node) { select_between(mut vm, p, q) }
+            js.UNDEFINED
+        }
+        SELECTION_SELECT_ALL_CHILDREN => {
+            let p = point_of(mut vm, vm.arg(a, 0), js.ZERO)?
+            let count = world(vm) { w => w.children_of(p.node).len() }
+            if is_on_page(vm, p.node) { select_range(mut vm, p, Point { node: p.node, at: count }, false) }
+            js.UNDEFINED
+        }
+        SELECTION_DELETE_FROM_DOCUMENT => {
+            if (world(vm) { w => w.selected() }).is_some() { let s = world(vm) { w => w.aside.selection.slot.to_u64() }; delete_range(mut vm, s)? }
+            js.UNDEFINED
+        }
+        SELECTION_CONTAINS_NODE => {
+            let id = node_of(vm, vm.arg(a, 0))
+            let part = vm.arg(a, 1) == js.TRUE
+            js.Value.bool(world(vm) { w =>
+                let Option.Some(r) = w.selected() else { return false }
+                if id.is_none() || w.doc.tree_root(id) != w.doc.tree_root(r.start.node) { return false }
+                let up = w.doc.node(id).parent
+                if up.is_none() { return part }
+                let i = w.index_of(id)
+                let (p, q) = (Point { node: up, at: i }, Point { node: up, at: i + 1 })
+                if part { w.order(p, r.end) < 0 && w.order(q, r.start) > 0 } else { w.order(p, r.start) >= 0 && w.order(q, r.end) <= 0 }
+            })
+        }
+        SELECTION_TO_STRING => { let s = world(vm) { w => if w.selected() is .Some(r) { w.text_in(r) } else { "" } }; vm.string(s) }
+        _ => js.UNDEFINED,
+    }
+}
+
+/// Where the selection was begun, its anchor, or where it ends, its focus.
+priv fn end_of(vm: js.Vm, is_anchor: bool) -> Option<Point> {
+    world(vm) { w =>
+        let Option.Some(r) = w.selected() else { return .None }
+        .Some(if is_anchor == w.aside.selection.is_backwards { r.end } else { r.start })
+    }
+}
+
+/// From one point to another, whichever comes first.
+priv fn select_between(mut vm: js.Vm, from: Point, to: Point) {
+    let order = world(vm) { w => if w.doc.tree_root(from.node) == w.doc.tree_root(to.node) { w.order(from, to) } else { 2 } }
+    if order == 2 { select_range(mut vm, to, to, false) } else if order > 0 { select_range(mut vm, to, from, true) } else { select_range(mut vm, from, to, false) }
+}

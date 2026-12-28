@@ -93,6 +93,7 @@ fn insert_unchecked(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId, before:
         }
         let prev = if before.is_none() { w.doc.node(parent).last } else { w.doc.node(before).prev }
         for n in nodes { w.doc.insert(parent, n, before) }
+        w.after_coming(parent, before, nodes.len())
         if w.is_watched() { w.record_tree(parent, nodes, [], prev, before) }
         nodes
     }
@@ -108,6 +109,7 @@ priv fn World.leave(mut w: World, node: dom.NodeId) {
     let (parent, prev, next) = (n.parent, n.prev, n.next)
     if parent.is_none() { return }
     if w.is_watched() { w.follow_removed(parent, node) }
+    w.before_leaving(node)
     w.doc.detach(node)
     if w.is_watched() { w.record_tree(parent, [], [node], prev, next) }
 }
@@ -121,12 +123,12 @@ fn remove(mut vm: js.Vm, node: dom.NodeId) needs { js.Host, Page } {
 /// "Replace": `node` takes the place of `child`.
 fn replace(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId, child: dom.NodeId) needs { js.Host, Page } fails { js.Throw } {
     check_insert(mut vm, parent, node, child, true)?
-    if node == child { return }
     let added: Vec<dom.NodeId> = world(vm) { w =>
         let next = w.doc.node(child).next
         if next == node { next = w.doc.node(node).next }
         let prev = w.doc.node(child).prev
         if w.is_watched() { w.follow_removed(parent, child) }
+        w.before_leaving(child)
         w.doc.detach(child)
         let nodes: Vec<dom.NodeId> = [node]
         if w.doc.node(node).kind == .Fragment {
@@ -134,6 +136,7 @@ fn replace(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId, child: dom.NodeI
             if w.is_watched() && !nodes.is_empty() { w.record_tree(node, [], nodes, dom.NONE, dom.NONE) }
         } else { w.leave(node) }
         for n in nodes { w.doc.insert(parent, n, next) }
+        w.after_coming(parent, next, nodes.len())
         if w.is_watched() { w.record_tree(parent, nodes, [child], prev, next) }
         nodes
     }
@@ -155,6 +158,7 @@ fn replace_all(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId) needs { js.H
         }
         for r in removed {
             if w.is_watched() { w.follow_removed(parent, r) }
+            w.before_leaving(r)
             w.doc.detach(r)
         }
         for n in added { w.doc.insert(parent, n) }
@@ -196,6 +200,12 @@ fn World.text_below(w: World, id: dom.NodeId) -> str {
 
 /// The text of a text node, comment or instruction is another one.
 fn change_text(mut vm: js.Vm, node: dom.NodeId, text: str) needs { js.Host, Page } {
+    world(vm) { w => if !w.aside.live.is_empty() { let old = w.length_of(node); w.text_changes(node, 0, old, units_in(text)) } }
+    swap_text(mut vm, node, text)
+}
+
+/// The same for whoever has told the ranges what changes.
+fn swap_text(mut vm: js.Vm, node: dom.NodeId, text: str) needs { js.Host, Page } {
     world(vm) { w =>
         if w.is_watched() {
             let old = w.doc.node(node).text.clone()

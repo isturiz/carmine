@@ -29,7 +29,8 @@ fn replace_data(mut vm: js.Vm, id: dom.NodeId, at: u64, count: u64, with: str) n
     if at > len { fail dom_error(mut vm, "IndexSizeError", "The offset $at is greater than the node's length ($len)") }
     let from = byte_at(old, at)
     let to = byte_at(old, std.num.min(at + count, len))
-    change_text(mut vm, id, "${old[0..from]}$with${old[to..old.len()]}")
+    world(vm) { w => w.text_changes(id, at, std.num.min(count, len - at), units_in(with)) }
+    swap_text(mut vm, id, "${old[0..from]}$with${old[to..old.len()]}")
 }
 
 fn impl_text(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
@@ -49,23 +50,13 @@ fn impl_text(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js
         CHARACTER_DATA_APPEND_DATA => {
             let s = text_of(mut vm, vm.arg(a, 0))
             let old = world(vm) { w => w.doc.node(id).text.clone() }
-            change_text(mut vm, id, "$old$s")
+            swap_text(mut vm, id, "$old$s")
             js.UNDEFINED
         }
         CHARACTER_DATA_INSERT_DATA => { let s = text_of(mut vm, vm.arg(a, 1)); replace_data(mut vm, id, vm.arg(a, 0).as_f64().to_u64(), 0, s)?; js.UNDEFINED }
         CHARACTER_DATA_DELETE_DATA => { replace_data(mut vm, id, vm.arg(a, 0).as_f64().to_u64(), vm.arg(a, 1).as_f64().to_u64(), "")?; js.UNDEFINED }
         CHARACTER_DATA_REPLACE_DATA => { let s = text_of(mut vm, vm.arg(a, 2)); replace_data(mut vm, id, vm.arg(a, 0).as_f64().to_u64(), vm.arg(a, 1).as_f64().to_u64(), s)?; js.UNDEFINED }
-        TEXT_SPLIT_TEXT => {
-            let at = vm.arg(a, 0).as_f64().to_u64()
-            let old = world(vm) { w => w.doc.node(id).text.clone() }
-            let len = units_in(old)
-            if at > len { fail dom_error(mut vm, "IndexSizeError", "The offset $at is larger than the node's length ($len)") }
-            let from = byte_at(old, at)
-            let (n, parent, next) = world(vm) { w => (w.doc.create_text(old[from..old.len()]), w.doc.node(id).parent, w.doc.node(id).next) }
-            if !parent.is_none() { insert_unchecked(mut vm, parent, n, next) }
-            change_text(mut vm, id, old[0..from].clone())
-            wrap(mut vm, n)
-        }
+        TEXT_SPLIT_TEXT => { let n = split_text(mut vm, id, vm.arg(a, 0).as_f64().to_u64())?; wrap(mut vm, n) }
         TEXT_WHOLE_TEXT => {
             let s = world(vm) { w =>
                 let first = id

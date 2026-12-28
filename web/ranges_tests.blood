@@ -1,0 +1,113 @@
+namespace web
+
+const LETTERS: str = "<body><p id=a>one<b id=b>two</b>three</p><p id=c>four</p><!--five-->"
+
+/// The elements by their ids, and a function that shows a range as `node:offset-node:offset`, with a text for a text node.
+const SHOW: str = "var [a, b, c] = ['a', 'b', 'c'].map(x => document.getElementById(x)); function show(r) { const n = x => x.nodeType === 3 ? x.data : x.id || x.nodeName; return n(r.startContainer) + ':' + r.startOffset + '-' + n(r.endContainer) + ':' + r.endOffset }"
+
+test "ends of a range" {
+    let s = page_of_html(LETTERS)
+    let _ = eval(mut s, "$SHOW; var r = document.createRange()")
+    assert eval(mut s, "show(r) + r.collapsed + (r instanceof AbstractRange)") == "#document:0-#document:0truetrue"
+    assert eval(mut s, "r.setStart(a.firstChild, 1); r.setEnd(b, 1); show(r) + ' ' + r + ' ' + r.commonAncestorContainer.id") == "one:1-b:1 netwo a"
+    // An end on the wrong side of the other takes it along.
+    assert eval(mut s, "r.setEnd(a.firstChild, 0); show(r)") == "one:0-one:0"
+    assert eval(mut s, "r.selectNode(b); show(r) + ' '+ r.isPointInRange(b, 0) + r.comparePoint(c, 0) + r.intersectsNode(a) + r.intersectsNode(c)") == "a:1-a:2 true1truefalse"
+    assert eval(mut s, "r.setStart(a, 9)").starts_with("!Uncaught IndexSizeError")
+    assert eval(mut s, "r.setStartBefore(document)").starts_with("!Uncaught InvalidNodeTypeError")
+    assert eval(mut s, "let q = r.cloneRange(); q.collapse(true); [r.compareBoundaryPoints(Range.START_TO_START, q), r.compareBoundaryPoints(Range.END_TO_END, q), q.collapsed].join()") == "0,1,true"
+}
+
+test "contents go, come out and are copied" {
+    let s = page_of_html(LETTERS)
+    let _ = eval(mut s, "$SHOW; var r = document.createRange(); r.setStart(a.firstChild, 1); r.setEnd(c.firstChild, 2); var box = document.createElement('div')")
+    assert eval(mut s, "box.append(r.cloneContents()); box.innerHTML + ' ' + a.outerHTML") == "<p id=\"a\">ne<b id=\"b\">two</b>three</p><p id=\"c\">fo</p> <p id=\"a\">one<b id=\"b\">two</b>three</p>"
+    assert eval(mut s, "box.innerHTML = ''; var kept = document.getElementById('b'); box.append(r.extractContents()); box.innerHTML + ' ' + document.body.innerHTML + ' ' + show(r) + (box.querySelector('b') === kept)")
+        == "<p id=\"a\">ne<b id=\"b\">two</b>three</p><p id=\"c\">fo</p> <p id=\"a\">o</p><p id=\"c\">ur</p><!--five--> BODY:1-BODY:1true"
+    assert eval(mut s, "r.insertNode(document.createElement('hr')); r.collapsed + document.body.innerHTML") == "false<p id=\"a\">o</p><hr><p id=\"c\">ur</p><!--five-->"
+    assert eval(mut s, "r.selectNodeContents(document.getElementsByTagName('p')[1]); r.surroundContents(document.createElement('i')); r.setStart(document.body, 0); r.deleteContents(); document.body.innerHTML") == "<p id=\"c\"></p><!--five-->"
+}
+
+test "a range follows the tree" {
+    let s = page_of_html(LETTERS)
+    let _ = eval(mut s, "$SHOW; var r = document.createRange(); r.setStart(b.firstChild, 2); r.setEnd(a, 3)")
+    assert eval(mut s, "a.prepend('zero'); show(r)") == "two:2-a:4"
+    assert eval(mut s, "b.firstChild.insertData(0, '\u{1f600}'); show(r)") == "\u{1f600}two:4-a:4"
+    assert eval(mut s, "b.firstChild.splitText(3); show(r) + b.childNodes.length") == "wo:1-a:42"
+    assert eval(mut s, "b.normalize(); show(r)") == "\u{1f600}two:4-a:4"
+    assert eval(mut s, "b.remove(); show(r)") == "a:2-a:3"
+    assert eval(mut s, "a.textContent = ''; show(r)") == "a:0-a:0"
+}
+
+test "walking with filters" {
+    let s = page_of_html(LETTERS)
+    let _ = eval(mut s, SHOW)
+    assert eval(mut s, "let w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), out = ''; while (w.nextNode()) out += w.currentNode.data; while (w.previousNode()) out += w.currentNode.data[0]; out") == "onetwothreefourtto"
+    assert eval(mut s, "let i = document.createNodeIterator(document.body, NodeFilter.SHOW_ELEMENT, { acceptNode: n => n.id === 'a' ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT }); [i.nextNode().nodeName, i.nextNode().id, i.nextNode().id, i.nextNode(), i.previousNode().id].join()") == "BODY,b,c,,c"
+    // What the iterator stands on goes away.
+    assert eval(mut s, "i = document.createNodeIterator(document.body, NodeFilter.SHOW_ELEMENT); i.nextNode(); i.nextNode(); i.nextNode(); a.remove(); i.referenceNode.nodeName + i.nextNode().id") == "BODYc"
+    assert eval(mut s, "document.createTreeWalker(document.body, -1, () => { throw new Error('mine') }).nextNode()").starts_with("!Uncaught Error: mine")
+}
+
+test "what is selected" {
+    let s = page_of_html(LETTERS)
+    let _ = eval(mut s, "$SHOW; var sel = getSelection()")
+    assert eval(mut s, "[sel === document.getSelection(), sel.rangeCount, sel.type, sel.anchorNode, sel.isCollapsed].join()") == "true,0,None,,true"
+    assert eval(mut s, "sel.setBaseAndExtent(c.firstChild, 2, a.firstChild, 1); [sel, sel.direction, sel.anchorOffset, sel.focusNode.data, sel.type].join()") == "netwothreefo,backward,2,one,Range"
+    assert eval(mut s, "sel.extend(c, 1); show(sel.getRangeAt(0)) + sel.direction") == "four:2-c:1forward"
+    // The range is the very one that was given, and it lives.
+    assert eval(mut s, "sel.removeAllRanges(); let r = document.createRange(); r.selectNode(b); sel.addRange(r); r.setEnd(a, 3); (sel.getRangeAt(0) === r) + sel + sel.containsNode(b) + sel.containsNode(a) + sel.containsNode(a, true)") == "truetwothreetruefalsetrue"
+    assert eval(mut s, "sel.deleteFromDocument(); a.innerHTML + sel.type") == "oneCaret"
+    assert eval(mut s, "a.remove(); show(sel.getRangeAt(0))") == "BODY:0-BODY:0"
+    assert eval(mut s, "sel.getRangeAt(1)").starts_with("!Uncaught IndexSizeError")
+    provide { Page.Test, js.Host.Web } { s.vm.collect() }
+    assert eval(mut s, "sel.rangeCount + show(getSelection().getRangeAt(0))") == "1BODY:0-BODY:0"
+}
+
+/// Changes a tree at random while ranges and iterators stand in it, and checks after each step that every range is one: its ends are in one tree, exist, and are in order.
+const SOUP: str = r#"
+var seed = SEED, bad = '';
+function pick(n) { seed = (seed * 48271) % 2147483647; return seed % n }
+const home = document.body.appendChild(document.createElement('u')), nodes = [home];
+for (let i = 0; i < 12; i++) { const n = pick(3) ? document.createElement('i') : document.createTextNode('abcdef'.slice(pick(6))); const p = nodes[pick(nodes.length)]; (p.nodeType === 1 ? p : home).appendChild(n); nodes.push(n) }
+const ranges = [], len = n => n.data === undefined ? n.childNodes.length : n.data.length, root = n => { while (n.parentNode) n = n.parentNode; return n };
+for (let i = 0; i < 6; i++) { const r = document.createRange(); r.setStart(home, 0); ranges.push(r) }
+const walk = document.createNodeIterator(home);
+for (let step = 0; step < 60 && !bad; step++) {
+    const n = nodes[pick(nodes.length)], m = nodes[pick(nodes.length)], r = ranges[pick(6)];
+    try {
+        switch (pick(12)) {
+            case 0: n.appendChild(m); break;
+            case 1: if (n !== home) n.remove(); break;
+            case 2: n.insertBefore(m, n.firstChild); break;
+            case 3: if (n.data) nodes.push(n.splitText(pick(n.length + 1))); break;
+            case 4: if (n.data !== undefined) n.replaceData(pick(n.length + 1), pick(3), 'xyz'.slice(pick(4))); break;
+            case 5: home.normalize(); break;
+            case 6: r.setStart(n, pick(len(n) + 1)); break;
+            case 7: r.setEnd(n, pick(len(n) + 1)); break;
+            case 8: { const t = r.toString(), c = r.cloneContents().textContent, x = r.extractContents().textContent; if (t !== c || c !== x) bad = 'text ' + t + '|' + c + '|' + x; if (!r.collapsed) bad = 'not collapsed'; break }
+            case 9: r.insertNode(m); break;
+            case 10: r.deleteContents(); break;
+            case 11: walk.nextNode(); break;
+        }
+    } catch (e) { if (!(e instanceof DOMException)) bad = String(e) }
+    for (const x of ranges) {
+        const a = x.startContainer, b = x.endContainer;
+        if (root(a) !== root(b) || x.startOffset > len(a) || x.endOffset > len(b)) bad = 'ends';
+        else { const y = document.createRange(); y.setStart(a, x.startOffset); y.setEnd(b, x.endOffset); if (y.startContainer !== a || y.startOffset !== x.startOffset) bad = 'order' }
+    }
+    if (!home.contains(walk.referenceNode)) bad = 'iterator';
+}
+bad
+"#
+
+test "ranges stay ranges whatever happens to the tree" (seed: u64) {
+    let s = page_of_html("<body>")
+    s.vm.stress = seed % 4 == 0
+    assert eval(mut s, SOUP.replace("SEED", "${seed % 100000 + 1}")) == ""
+}
+
+test "a very deep tree comes out whole" {
+    let s = page_of_html("<body>")
+    assert eval(mut s, "let e = document.body; for (let i = 0; i < 20000; i++) e = e.appendChild(document.createElement('i')); e.append('deep', 'er'); let r = document.createRange(); r.setStart(e.firstChild, 2); r.setEnd(document.body, 1); let x = r.extractContents(); x.textContent + e.textContent") == "eperde"
+}

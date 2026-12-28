@@ -1,0 +1,229 @@
+/// `TreeWalker` and `NodeIterator`, DOM section 6.
+namespace web
+
+/// Either of the two: where it stands in the tree below `root`, and what it shows. `at` is `currentNode` or `referenceNode`.
+@derive(Copy)
+struct Walker { root: dom.NodeId, at: dom.NodeId, what: u32, filter: js.Value, before: bool, is_active: bool }
+
+impl std.Default for Walker { fn default() -> Walker { Walker { root: dom.NONE, at: dom.NONE, what: 0, filter: js.NULL, before: false, is_active: false } } }
+
+/// What a filter can say. Scripts know these numbers from `NodeFilter` (`I_NODE_FILTER`), which has nothing else.
+priv const ACCEPT: u32 = 1
+priv const REJECT: u32 = 2
+priv const SKIP: u32 = 3
+
+fn impl_traversal(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let slot = me & 0xffff_ffff
+    match op {
+        DOCUMENT_CREATE_TREE_WALKER | DOCUMENT_CREATE_NODE_ITERATOR => {
+            let root = node_of(vm, vm.arg(a, 0))
+            // The default is written as 0xFFFFFFFF in the IDL.
+            let (what, filter) = (if vm.arg(a, 1).is_number() { vm.arg(a, 1).as_f64().to_u32() } else { 0xffff_ffffu32 }, vm.arg(a, 2))
+            let iterates = op == DOCUMENT_CREATE_NODE_ITERATOR
+            let s = world(vm) { w =>
+                let s = w.aside.walkers.put(Walker { root, at: root, what, filter, before: true, is_active: false })
+                if iterates { w.aside.iterators.push(s) }
+                s
+            }
+            new_thing(mut vm, if iterates { I_NODE_ITERATOR } else { I_TREE_WALKER }, s.to_u64())
+        }
+        TREE_WALKER_ROOT | NODE_ITERATOR_ROOT => wrap(mut vm, walker(vm, slot).root),
+        TREE_WALKER_WHAT_TO_SHOW | NODE_ITERATOR_WHAT_TO_SHOW => js.Value.from_u32(walker(vm, slot).what),
+        TREE_WALKER_FILTER | NODE_ITERATOR_FILTER => walker(vm, slot).filter,
+        TREE_WALKER_CURRENT_NODE | NODE_ITERATOR_REFERENCE_NODE => wrap(mut vm, walker(vm, slot).at),
+        SET_TREE_WALKER_CURRENT_NODE => { let n = node_of(vm, vm.arg(a, 0)); world(vm) { w => w.aside.walkers.items[slot].at = n }; js.UNDEFINED }
+        NODE_ITERATOR_POINTER_BEFORE_REFERENCE_NODE => js.Value.bool(walker(vm, slot).before),
+        NODE_ITERATOR_DETACH => js.UNDEFINED,
+        NODE_ITERATOR_NEXT_NODE => iterate(mut vm, slot, true)?,
+        NODE_ITERATOR_PREVIOUS_NODE => iterate(mut vm, slot, false)?,
+        TREE_WALKER_PARENT_NODE => {
+            let x = walker(vm, slot)
+            let at = x.at
+            while !at.is_none() && at != x.root {
+                at = world_parent(vm, at)
+                if !at.is_none() && verdict(mut vm, slot, at)? == ACCEPT { return go_to(mut vm, slot, at) }
+            }
+            js.NULL
+        }
+        TREE_WALKER_FIRST_CHILD => walk_children(mut vm, slot, true)?,
+        TREE_WALKER_LAST_CHILD => walk_children(mut vm, slot, false)?,
+        TREE_WALKER_NEXT_SIBLING => walk_siblings(mut vm, slot, true)?,
+        TREE_WALKER_PREVIOUS_SIBLING => walk_siblings(mut vm, slot, false)?,
+        TREE_WALKER_PREVIOUS_NODE => {
+            let x = walker(vm, slot)
+            let at = x.at
+            while at != x.root {
+                let next = near(vm, at).prev
+                while !next.is_none() {
+                    at = next
+                    let v = verdict(mut vm, slot, at)?
+                    while v != REJECT && !near(vm, at).last.is_none() {
+                        at = near(vm, at).last
+                        v = verdict(mut vm, slot, at)?
+                    }
+                    if v == ACCEPT { return go_to(mut vm, slot, at) }
+                    next = near(vm, at).prev
+                }
+                let up = near(vm, at).parent
+                if at == x.root || up.is_none() { return js.NULL }
+                at = up
+                if verdict(mut vm, slot, at)? == ACCEPT { return go_to(mut vm, slot, at) }
+            }
+            js.NULL
+        }
+        TREE_WALKER_NEXT_NODE => {
+            let x = walker(vm, slot)
+            let at = x.at
+            let v = ACCEPT
+            while true {
+                while v != REJECT && !near(vm, at).first.is_none() {
+                    at = near(vm, at).first
+                    v = verdict(mut vm, slot, at)?
+                    if v == ACCEPT { return go_to(mut vm, slot, at) }
+                }
+                let up = at
+                while true {
+                    if up.is_none() || up == x.root { return js.NULL }
+                    let n = near(vm, up)
+                    if !n.next.is_none() { at = n.next; break }
+                    up = n.parent
+                }
+                v = verdict(mut vm, slot, at)?
+                if v == ACCEPT { return go_to(mut vm, slot, at) }
+            }
+            js.NULL
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+priv fn walker(vm: js.Vm, slot: u64) -> Walker { world(vm) { w => w.aside.walkers.items[slot] } }
+
+/// The nodes around a node.
+@derive(Copy)
+struct Near { parent: dom.NodeId, prev: dom.NodeId, next: dom.NodeId, first: dom.NodeId, last: dom.NodeId }
+
+priv fn Near.inside(n: Near, forward: bool) -> dom.NodeId { if forward { n.first } else { n.last } }
+priv fn Near.beside(n: Near, forward: bool) -> dom.NodeId { if forward { n.next } else { n.prev } }
+
+fn near(vm: js.Vm, id: dom.NodeId) -> Near { world(vm) { w => let n = w.doc.node(id); Near { parent: n.parent, prev: n.prev, next: n.next, first: n.first, last: n.last } } }
+
+priv fn go_to(mut vm: js.Vm, slot: u64, at: dom.NodeId) -> js.Value {
+    world(vm) { w => w.aside.walkers.items[slot].at = at }
+    wrap(mut vm, at)
+}
+
+/// "Filter": what is shown and what the script's filter says.
+priv fn verdict(mut vm: js.Vm, slot: u64, id: dom.NodeId) -> u32 needs { js.Host, Page } fails { js.Throw } {
+    let x = walker(vm, slot)
+    if x.is_active { fail dom_error(mut vm, "InvalidStateError", "The filter runs already") }
+    let kind: u32 = match (world(vm) { w => w.doc.node(id).kind }) { .Element => 0, .Text => 2, .Instruction => 6, .Comment => 7, .Document => 8, .Doctype => 9, .Fragment => 10 }
+    if (x.what >> kind & 1) == 0 { return SKIP }
+    if x.filter.is_nullish() { return ACCEPT }
+    let node = wrap(mut vm, id)
+    world(vm) { w => w.aside.walkers.items[slot].is_active = true }
+    let r = try ask_filter(mut vm, x.filter, node)
+    world(vm) { w => w.aside.walkers.items[slot].is_active = false }
+    r?
+}
+
+priv fn ask_filter(mut vm: js.Vm, filter: js.Value, node: js.Value) -> u32 needs { js.Host } fails { js.Throw } {
+    let v = if vm.is_callable(filter) { vm.call(filter, js.UNDEFINED, [node])? } else {
+        let k = vm.heap.key("acceptNode")
+        let f = vm.get(filter, k)?
+        if !vm.is_callable(f) { fail vm.type_error("The filter has no function acceptNode") }
+        vm.call(f, filter, [node])?
+    }
+    let x = vm.to_number(v)?
+    if !x.is_finite() || x < 0.0 { 0 } else { std.f64.trunc(x).to_u64().to_u32() & 0xffff }
+}
+
+/// "Traverse children"
+priv fn walk_children(mut vm: js.Vm, slot: u64, forward: bool) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let x = walker(vm, slot)
+    let at = near(vm, x.at).inside(forward)
+    while !at.is_none() {
+        let v = verdict(mut vm, slot, at)?
+        if v == ACCEPT { return go_to(mut vm, slot, at) }
+        if v == SKIP && !near(vm, at).inside(forward).is_none() { at = near(vm, at).inside(forward); continue }
+        while true {
+            let n = near(vm, at)
+            if !n.beside(forward).is_none() { at = n.beside(forward); break }
+            if n.parent.is_none() || n.parent == x.root || n.parent == x.at { return js.NULL }
+            at = n.parent
+        }
+    }
+    js.NULL
+}
+
+/// "Traverse siblings"
+priv fn walk_siblings(mut vm: js.Vm, slot: u64, forward: bool) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let x = walker(vm, slot)
+    let at = x.at
+    if at == x.root { return js.NULL }
+    while true {
+        let n = near(vm, at)
+        let next = n.beside(forward)
+        while !next.is_none() {
+            at = next
+            let v = verdict(mut vm, slot, at)?
+            if v == ACCEPT { return go_to(mut vm, slot, at) }
+            let m = near(vm, at)
+            next = m.inside(forward)
+            if v == REJECT || next.is_none() { next = m.beside(forward) }
+        }
+        at = near(vm, at).parent
+        if at.is_none() || at == x.root { return js.NULL }
+        if verdict(mut vm, slot, at)? == ACCEPT { return js.NULL }
+    }
+    js.NULL
+}
+
+/// "Traverse", for a `NodeIterator`.
+priv fn iterate(mut vm: js.Vm, slot: u64, forward: bool) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let x = walker(vm, slot)
+    let at = x.at
+    let before = x.before
+    while true {
+        if before == forward { before = !forward } else {
+            let next = world(vm) { w => if forward { w.doc.following(at, x.root) } else { w.preceding(at, x.root) } }
+            if next.is_none() { return js.NULL }
+            at = next
+        }
+        if verdict(mut vm, slot, at)? == ACCEPT { break }
+    }
+    world(vm) { w => w.aside.walkers.items[slot].before = before }
+    go_to(mut vm, slot, at)
+}
+
+/// The node before `id` in tree order, inside `root`.
+fn World.preceding(w: World, id: dom.NodeId, root: dom.NodeId) -> dom.NodeId {
+    if id == root { return dom.NONE }
+    let n = w.doc.node(id)
+    if n.prev.is_none() { return n.parent }
+    w.last_inside(n.prev)
+}
+
+/// The last node of the tree below `id`, or `id` itself.
+priv fn World.last_inside(w: World, id: dom.NodeId) -> dom.NodeId {
+    let at = id
+    while !w.doc.node(at).last.is_none() { at = w.doc.node(at).last }
+    at
+}
+
+/// "NodeIterator pre-removing steps": the ones that stand in the tree below `node`, which goes away, step out of it.
+fn World.step_out(mut w: World, node: dom.NodeId) {
+    for s in w.aside.iterators.clone() {
+        let i = s.to_u64()
+        let (root, at, before) = (w.aside.walkers.items[i].root, w.aside.walkers.items[i].at, w.aside.walkers.items[i].before)
+        if !w.contains(node, at) || w.contains(node, root) { continue }
+        if before {
+            let next = w.doc.following_outside(node, root)
+            if !next.is_none() { w.aside.walkers.items[i].at = next; continue }
+            w.aside.walkers.items[i].before = false
+        }
+        let n = w.doc.node(node)
+        let to = if n.prev.is_none() { n.parent } else { w.last_inside(n.prev) }
+        w.aside.walkers.items[i].at = to
+    }
+}

@@ -131,6 +131,7 @@ fn trace_roots(data: u64, mut t: js.Tracer) {
         for o in w.makers { if o != 0 { t.value(js.Value.obj(o)) } }
         // An observer with news hears of it, even if nothing else knows it.
         for o in w.observers.items { if !o.records.is_empty() { t.value(o.object) } }
+        w.trace_selection(mut t)
         w.mark_tree(dom.DOCUMENT, mut t)
         w.mark_listeners(WINDOW_KEY, mut t)
         t.value(w.event_now)
@@ -184,7 +185,7 @@ priv fn World.trace(mut w: World, class: u32, slot: u64, mut t: js.Tracer) {
             w.trace_record(r, mut t)
             for k in [slot << 1u64, slot << 1u64 | 1] { if w.record_lists.get_cloned(k) is .Some(o) { t.value(js.Value.obj(o)) } }
         }
-        _ => w.aside.trace(class, slot, mut t),
+        _ => w.trace_aside(class, slot, mut t),
     }
 }
 
