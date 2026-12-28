@@ -1,16 +1,16 @@
 # Why CSS tests fail
 
-The tests of WPT's `css/` folders that need no scripts, at 66e15b9a, against `main` at e1402f9 on 27 December 2026: 13,865 ran, 8,774 passed. 590 more pass as soon as the runner can ask `text` for exact glyphs, without the thickness that macOS adds. The numbers below are of the 4,501 failures that are left then.
+The tests of WPT's `css/` folders that need no scripts, at 66e15b9a, against `main` at e1402f9 on 27 December 2026, with glyphs drawn exactly (`Fonts.draw_exactly`): 13,865 ran, 9,364 passed. The numbers below are of the 4,501 failures.
 
 Each failing test counts once, for the first cause that fits it, so a fixed cause can uncover another one. "Of" says how many tests use the feature at all: where many of them pass, the feature works and a detail is wrong. Causes were found by what `css` refuses, by the features that go with failure, and by looking at samples of the pictures. Those marked * were also measured, by changing the code and counting.
 
-| HTML tests | Ran | Pass | With exact glyphs |
-|---|---|---|---|
-| `css-flexbox` | 1,050 | 71.9% | 72.5% |
-| `css-grid` | 1,921 | 32.4% | 35.1% |
-| `css-grid` without `grid-lanes` | 911 | 56.1% | 61.8% |
-| `css-backgrounds` | 478 | 68.4% | 69.7% |
-| `CSS2` (its 5,621 XHTML tests: 78.2% and 85.4%) | 335 | 77.0% | 77.6% |
+| HTML tests | Ran | Pass |
+|---|---|---|
+| `css-flexbox` | 1,050 | 72.5% |
+| `css-grid` | 1,921 | 35.1% |
+| `css-grid` without `grid-lanes` | 911 | 61.8% |
+| `css-backgrounds` | 478 | 69.7% |
+| `CSS2` (its 5,621 XHTML tests: 85.4%) | 335 | 77.6% |
 
 ## css
 
@@ -57,8 +57,7 @@ Each failing test counts once, for the first cause that fits it, so a fixed caus
 
 | Tests | Of | Cause | For example |
 |---|---|---|---|
-| 590 * | | the runner needs a switch for exact glyphs | `CSS2/text/white-space-processing-046.xht` |
-| 136 | 136 | edges of Ahem between two pixels, off by at most 64 of 255, for example at 16px. To decide: a rule of ours, or whole pixels in the exact mode | `CSS2/fonts/font-family-applies-to-001.xht` |
+| 136 | 136 | edges of Ahem between two pixels, off by at most 64 of 255, for example at 16px. To decide: leave it, or draw such edges on whole pixels when glyphs are exact | `CSS2/fonts/font-family-applies-to-001.xht` |
 | 101 | 344 | `line-break` (which `css` refuses), `word-break` and `overflow-wrap` | `css-text/overflow-wrap/overflow-wrap-min-content-size-002.html` |
 | 61 | 64 | control characters must be visible | `css-text/white-space/control-chars-081.html` |
 | 43 | 79 | `hyphens`, `hyphenate-character` | `css-text/hyphens/hyphens-vs-float-clearance-001.html` |

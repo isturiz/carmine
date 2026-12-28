@@ -225,10 +225,11 @@ fn add_system_font(mut fonts: text.Fonts, path: str) -> bool needs { std.sys.Fs 
     } catch { std.sys.IoError { .. } | text.FontError.Unsupported | text.FontError.Malformed | text.FontError.TooLarge => false }
 }
 
-/// The fonts every page starts with: the system's, and Ahem, which WPT's own runner installs. `None` when one is missing, since most results would be wrong without it.
+/// The fonts every page starts with: the system's, and Ahem, which WPT's own runner installs. Letters are drawn without the thickness that macOS adds, because many tests compare Ahem's squares with boxes. `None` when one is missing, since most results would be wrong without it.
 pub fn first_fonts(root: str) -> Option<text.Fonts> needs { std.sys.Fs } {
     let fonts = text.Fonts.new()
     for s in text.system_fonts() { if s.at_start && !add_system_font(mut fonts, s.path) { return .None } }
     if !add_system_font(mut fonts, "$root/fonts/Ahem.ttf") { return .None }
+    fonts.draw_exactly(true)
     .Some(fonts)
 }
