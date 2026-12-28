@@ -1,0 +1,187 @@
+/// Iteration, 7.4, with a short cut for arrays, and the enumeration of `for`-`in`.
+namespace js
+
+// Kinds of built-in iterators, in `Iter.kind`.
+/// `a`: the object, `at`: the next index, `flags`: IT_KEYS, IT_VALUES or IT_ENTRIES.
+pub const IT_ARRAY: u8 = 1
+pub const IT_MAP: u8 = 2
+pub const IT_SET: u8 = 3
+pub const IT_STRING: u8 = 4
+pub const IT_REGEXP_STRING: u8 = 5
+/// A sync iterator dressed as an async one: `a`: iterator, `b`: its `next`.
+pub const IT_ASYNC_FROM_SYNC: u8 = 6
+/// `a`: iterator, `b`: its `next`, `c`: function, `at`: a count.
+pub const IT_HELPER: u8 = 7
+pub const IT_WRAP: u8 = 8
+/// `for`-`in`: `a`: an array of the keys that are left, `b`: the object.
+pub const IT_FORIN: u8 = 9
+
+pub const IT_KEYS: u8 = 0
+pub const IT_VALUES: u8 = 1
+pub const IT_ENTRIES: u8 = 2
+
+/// GetIterator for sync iteration, 7.4.3: the iterator and its `next`.
+pub fn Vm.open_iterator(mut vm: Vm, v: Value) -> (Value, Value) needs { Host } fails { Throw } {
+    if v.is_nullish() { fail vm.type_error("${vm.show_value(v)} is not iterable") }
+    let f = vm.get_value(v, Key.symbol(SYM_ITERATOR))?
+    if !vm.is_callable(f) { fail vm.type_error("${vm.show_value(v)} is not iterable") }
+    vm.iterator_from(v, f)?
+}
+
+/// GetIteratorFromMethod, 7.4.4.
+pub fn Vm.iterator_from(mut vm: Vm, v: Value, f: Value) -> (Value, Value) needs { Host } fails { Throw } {
+    let it = vm.call(f, v, [])?
+    if !it.is_object() { fail vm.type_error("Result of the Symbol.iterator method is not an object") }
+    let next = vm.get_atom(it, A_NEXT)?
+    (it, next)
+}
+
+/// GetIterator for async iteration.
+pub fn Vm.open_async_iterator(mut vm: Vm, v: Value) -> (Value, Value) needs { Host } fails { Throw } {
+    let f = vm.get_method(v, Key.symbol(SYM_ASYNC_ITERATOR))?
+    if !f.is_undefined() {
+        let it = vm.call(f, v, [])?
+        if !it.is_object() { fail vm.type_error("Result of the Symbol.asyncIterator method is not an object") }
+        let next = vm.get_atom(it, A_NEXT)?
+        return (it, next)
+    }
+    let (it, next) = vm.open_iterator(v)?
+    let w = vm.new_iter(vm.proto(I_ASYNC_FROM_SYNC_ITERATOR_PROTO), Iter { kind: IT_ASYNC_FROM_SYNC, flags: 0, at: 0, a: it, b: next, c: UNDEFINED, d: UNDEFINED })
+    let n = vm.get_atom(w, A_NEXT)?
+    (w, n)
+}
+
+/// Whether `next` is the one of array iterators and `it` such an iterator over something plain, so that nobody can tell if it isn't called.
+@inline
+priv fn Vm.array_step(mut vm: Vm, it: Value, next: Value) -> Option<Value> {
+    if !it.is_object() || next != vm.intrinsic(I_ARRAY_ITERATOR_NEXT) { return .None }
+    let r = vm.heap.objs[it.handle().to_u64()]
+    if r.class != C_ITER { return .None }
+    let d = r.data.to_u64()
+    let x = vm.heap.iters.items[d]
+    if x.kind != IT_ARRAY || x.flags != IT_VALUES || !x.a.is_object() { return .None }
+    let o = vm.heap.objs[x.a.handle().to_u64()]
+    if o.class != C_ARRAY { return .None }
+    if x.at >= o.aux.to_u64() {
+        vm.heap.iters.items[d].a = UNDEFINED
+        return .Some(EMPTY)
+    }
+    if x.at >= o.elen.to_u64() { return .None }
+    let v = vm.heap.mem[o.elems.to_u64() + x.at]
+    if v.is_empty() { return .None }
+    vm.heap.iters.items[d].at = x.at + 1
+    .Some(v)
+}
+
+/// The next value of an iterator, or empty when it is done.
+pub fn Vm.iter_step(mut vm: Vm, it: Value, next: Value) -> Value needs { Host } fails { Throw } {
+    if vm.array_step(it, next) is .Some(v) { return v }
+    let r = vm.call(next, it, [])?
+    if !r.is_object() { fail vm.type_error("Iterator result ${vm.show_value(r)} is not an object") }
+    // What generators and built-in iterators return has a known shape.
+    if vm.heap.objs[r.handle().to_u64()].shape == vm.shape(SH_RESULT) { return if vm.to_bool(vm.heap.slot(r.handle(), 1)) { EMPTY } else { vm.heap.slot(r.handle(), 0) } }
+    if vm.to_bool(vm.get_value(r, Key.atom(A_DONE))?) { return EMPTY }
+    let v = vm.get_value(r, Key.atom(A_VALUE))?
+    vm.heap.keep(v)
+    v
+}
+
+/// IteratorClose after normal completion, 7.4.11.
+pub fn Vm.close_iterator(mut vm: Vm, it: Value) needs { Host } fails { Throw } {
+    let f = vm.get_method(it, Key.atom(A_RETURN))?
+    if f.is_undefined() { return }
+    let r = vm.call(f, it, [])?
+    if !r.is_object() { fail vm.type_error("${vm.show_value(r)} is not an object") }
+}
+
+/// IteratorClose while an exception is on its way, which wins over anything that happens here.
+pub fn Vm.close_quietly(mut vm: Vm, it: Value) needs { Host } {
+    let old = vm.thrown
+    vm.heap.keep(old)
+    let _ = try vm.close_for_error(it)
+    if !vm.stopped { vm.thrown = old }
+}
+
+priv fn Vm.close_for_error(mut vm: Vm, it: Value) needs { Host } fails { Throw } {
+    let f = vm.get_method(it, Key.atom(A_RETURN))?
+    if !f.is_undefined() { let _ = vm.call(f, it, [])? }
+}
+
+/// Everything that iterating `v` gives.
+pub fn Vm.list_from(mut vm: Vm, v: Value) -> Vec<Value> needs { Host } fails { Throw } {
+    let (it, next) = vm.open_iterator(v)?
+    let out: Vec<Value> = []
+    while true {
+        let x = vm.iter_step(it, next)?
+        if x.is_empty() { break }
+        vm.heap.keep(x)
+        out.push(x)
+    }
+    out
+}
+
+/// `[...v]` for the rest of an array literal or argument list.
+pub fn Vm.spread_into(mut vm: Vm, to: u32, v: Value) needs { Host } fails { Throw } {
+    let (it, next) = vm.open_iterator(v)?
+    while true {
+        let x = vm.iter_step(it, next)?
+        if x.is_empty() { break }
+        vm.array_push(to, x)
+    }
+}
+
+// for-in, 14.7.5.9.
+
+/// Starts an enumeration: the enumerable string keys of `v` and its prototypes, those of an outer object hiding the same ones further in.
+pub fn Vm.forin_open(mut vm: Vm, v: Value) -> Value needs { Host } fails { Throw } {
+    let keys = vm.new_array([])
+    vm.heap.keep(Value.obj(keys))
+    let start: Value = UNDEFINED
+    if !v.is_nullish() {
+        let o = vm.to_object(v)?
+        start = Value.obj(o)
+        let seen = IdMap.new(vm.seed)
+        let at = start
+        let first = true
+        while at.is_object() {
+            let list = vm.own_keys(at.handle())?
+            let next = vm.proto_of(at.handle())?
+            // Most prototypes have nothing enumerable, so names are only compared when something is.
+            for k in list {
+                if k.is_symbol() { continue }
+                if !first { if seen.find(k.bits) is .Some(_) { continue } }
+                let .Some(d) = vm.own_property(at.handle(), k)? else { continue }
+                if next.is_object() || !first { seen.insert(k.bits, 1) }
+                if (d.attrs & ENUMERABLE) != 0 { vm.array_push(keys, vm.heap.key_value(k)) }
+            }
+            first = false
+            at = next
+        }
+    }
+    vm.new_iter(0, Iter { kind: IT_FORIN, flags: 0, at: 0, a: Value.obj(keys), b: start, c: UNDEFINED, d: UNDEFINED })
+}
+
+/// The next key that is still there, or empty.
+pub fn Vm.forin_step(mut vm: Vm, st: Value) -> Value needs { Host } fails { Throw } {
+    let d = vm.heap.objs[st.handle().to_u64()].data.to_u64()
+    while true {
+        let x = vm.heap.iters.items[d]
+        let keys = x.a.handle()
+        if x.at >= vm.heap.objs[keys.to_u64()].aux.to_u64() { return EMPTY }
+        vm.heap.iters.items[d].at = x.at + 1
+        let (k, _) = vm.heap.find_elem(keys, x.at.to_u32())
+        if vm.still_there(x.b.handle(), vm.heap.key_of(k.handle()))? { return k }
+    }
+    EMPTY
+}
+
+priv fn Vm.still_there(mut vm: Vm, start: u32, k: Key) -> bool needs { Host } fails { Throw } {
+    let r = vm.heap.objs[start.to_u64()]
+    if (r.flags & OF_EXOTIC) == 0 && !k.is_index() && vm.heap.find_own(start, k.id()).ok { return true }
+    let o = Value.obj(start)
+    while o.is_object() {
+        if vm.own_property(o.handle(), k)? is .Some(d) { return (d.attrs & ENUMERABLE) != 0 }
+        o = vm.proto_of(o.handle())?
+    }
+    false
+}

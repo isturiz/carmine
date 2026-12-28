@@ -1,0 +1,228 @@
+/// Running source text: scripts, `eval` and `Function`.
+namespace js
+
+/// Compiles a script. Returns the number of its code.
+pub fn Vm.compile(mut vm: Vm, source: u32, url: str, first_line: u32, host_id: u64) -> u32 fails { Throw } {
+    let units = vm.heap.units(source)
+    let script = vm.add_script(source, units, url, first_line, host_id)
+    let p = Parser.new(move units, ParseOptions { seed: vm.seed })
+    if !(try p.script()).is_ok() { fail vm.parse_error(p, script) }
+    vm.compile_tree(move p, script, true, 0)?
+}
+
+/// The SyntaxError for a script that can't be parsed. Its stack begins with the place.
+pub fn Vm.parse_error(mut vm: Vm, p: Parser, script: u32) -> Throw {
+    let at = if p.fault == NO_POS { p.tok.start } else { p.fault }
+    let (line, column) = vm.scripts[script.to_u64()].locate(at)
+    let e = vm.new_error(ERR_SYNTAX, p.message)
+    let place = vm.heap.str_from("${vm.scripts[script.to_u64()].url}:$line:$column\nSyntaxError: ${p.message}")
+    vm.heap.put(e.handle(), Key.atom(A_STACK), Value.str(place), HIDDEN)
+    vm.throw(e)
+}
+
+pub fn Vm.compile_tree(mut vm: Vm, move p: Parser, script: u32, wants_result: bool, module: u32) -> u32 fails { Throw } {
+    let Parser { tree, .. } = move p
+    let c = Compiler.new(move tree)
+    c.wants_result = wants_result
+    let r = try c.program()
+    if !r.is_ok() { fail vm.range_error(c.message) }
+    vm.link(move c, script, module)
+}
+
+/// Runs a script in the current realm. Gives the value of its last expression.
+pub fn Vm.evaluate(mut vm: Vm, source: u32, url: str) -> Value needs { Host } fails { Throw } {
+    let code = vm.compile(source, url, 1, 0)?
+    vm.run_code(code)?
+}
+
+/// Runs the code of a script.
+pub fn Vm.run_code(mut vm: Vm, code: u32) -> Value needs { Host } fails { Throw } {
+    let f = vm.new_closure(code, 0)
+    let v = vm.call(Value.obj(f), Value.obj(vm.realms[vm.realm.to_u64()].global), [])?
+    v
+}
+
+/// Indirect `eval`, and `eval` called from outside, 19.2.1.
+pub fn Vm.indirect_eval(mut vm: Vm, v: Value) -> Value needs { Host } fails { Throw } {
+    if !v.is_string() { return v }
+    let none = EvalRecord { scopes: [], ctx: NO_CONTEXT, strict: false }
+    vm.eval_with(v.handle(), none, 0, 0, 0)?
+}
+
+/// `eval(...)` that can see the variables around it.
+pub fn Vm.direct_eval(mut vm: Vm, v: Value, code: u32, record: u32, env: u32) -> Value needs { Host } fails { Throw } {
+    if !v.is_string() { return v }
+    // The record is lent out while the code runs, which may need it again only after that.
+    let r = vm.codes[code.to_u64()].evals[record.to_u64()].clone()
+    let home = vm.current_home()
+    vm.eval_with(v.handle(), r, env, home, vm.codes[code.to_u64()].script)?
+}
+
+priv fn Vm.eval_with(mut vm: Vm, source: u32, r: EvalRecord, env: u32, home: u32, outer_script: u32) -> Value needs { Host } fails { Throw } {
+    let units = vm.heap.units(source)
+    let host_id = if outer_script.to_u64() < vm.scripts.len() { vm.scripts[outer_script.to_u64()].host_id } else { 0 }
+    let script = vm.add_script(source, units, "<anonymous>", 1, host_id)
+    let p = Parser.new(move units, ParseOptions { strict: r.strict, seed: vm.seed })
+    // The global scope, then those around the call from the outside in.
+    let _ = p.push_scope(S_SCRIPT)
+    let i = r.scopes.len()
+    while i > 0 {
+        i -= 1
+        let s = p.push_scope(S_OUTER)
+        p.tree.scopes[s.to_u64()].outer_kind = r.scopes[i].kind
+        p.tree.scopes[s.to_u64()].arrow = r.scopes[i].arrow
+        p.tree.scopes[s.to_u64()].strict = r.scopes[i].strict
+        for x in r.scopes[i].vars {
+            let name = p.tree.names.intern(vm.heap.units(x.name))
+            let v = p.add_var(s, name, x.kind, 0)
+            p.tree.vars[v.to_u64()].captured = true
+            p.tree.vars[v.to_u64()].at = x.at
+            p.tree.vars[v.to_u64()].detail = x.detail
+        }
+    }
+    p.ctx = Context { super_prop: r.ctx.super_prop, super_call: r.ctx.super_call, new_target: r.ctx.new_target, no_arguments: r.ctx.no_arguments, ..NO_CONTEXT }
+    if !(try p.eval_code()).is_ok() { fail vm.parse_error(p, script) }
+    let code = vm.compile_tree(move p, script, true, if outer_script == 0 { 0 } else { vm.current_module() })?
+    let f = vm.new_closure(code, env)
+    vm.set_home(Value.obj(f), home)
+    vm.call(Value.obj(f), UNDEFINED, [])?
+}
+
+/// CreateDynamicFunction, 20.2.1.1.1.
+pub fn Vm.dynamic_function(mut vm: Vm, a: Args, head: str, fallback: u32) -> Value needs { Host } fails { Throw } {
+    let params = StrBuf.new()
+    let body: u32 = A_EMPTY
+    if a.n > 0 {
+        for i in 0..a.n - 1 {
+            if i > 0 { params.push(',') }
+            let s = vm.to_str(vm.arg(a, i))?
+            vm.heap.flatten(s)
+            vm.heap.append_str(mut params, s)
+        }
+        body = vm.to_str(vm.arg(a, a.n - 1))?
+        vm.heap.flatten(body)
+    }
+    // Parameters and body have to be right on their own, not only together.
+    for part in 0..3u32 {
+        let b = StrBuf.new()
+        b.push_text("($head anonymous(")
+        if part != 1 { b.push_units(widened(params)) }
+        b.push_text("\n) {\n")
+        if part != 0 { vm.heap.append_str(mut b, body) }
+        b.push_text("\n})")
+        let source = vm.heap.finish(b)
+        let units = vm.heap.units(source)
+        let script = vm.add_script(source, units, "<anonymous>", 1, 0)
+        let p = Parser.new(move units, ParseOptions { seed: vm.seed })
+        if !(try p.script()).is_ok() { fail vm.parse_error(p, script) }
+        if part < 2 {
+            let _ = vm.scripts.try_pop()
+            continue
+        }
+        let code = vm.compile_tree(move p, script, true, 0)?
+        let f = vm.run_code(code)?
+        let target = a.target
+        if target.is_object() && target != Value.obj(a.callee) {
+            let proto = vm.proto_for(target, fallback)?
+            vm.heap.set_proto(f.handle(), proto)
+        }
+        return f
+    }
+    UNDEFINED
+}
+
+pub fn widened(b: StrBuf) -> Vec<u16> {
+    if b.is_wide { return b.wide.clone() }
+    let out: Vec<u16> = []
+    for c in b.narrow { out.push(c.to_u16()) }
+    out
+}
+
+/// GlobalDeclarationInstantiation, 16.1.7. The values of functions are in registers.
+pub fn Vm.declare_globals(mut vm: Vm, code: u32, record: u64, base: u64) needs { Host } fails { Throw } {
+    let r = vm.realm.to_u64()
+    let g = vm.realms[r].global
+    let lets = vm.codes[code.to_u64()].declared[record].lets.clone()
+    let consts = vm.codes[code.to_u64()].declared[record].consts.clone()
+    let vars = vm.codes[code.to_u64()].declared[record].vars.clone()
+    let funcs = vm.codes[code.to_u64()].declared[record].funcs.clone()
+    let soft = vm.codes[code.to_u64()].declared[record].soft.clone()
+    let funcs_at = vm.codes[code.to_u64()].declared[record].funcs_at.to_u64()
+    for list in [lets.view_of(), consts.view_of()] {
+        for n in list {
+            let taken = vm.realms[r].names.find(n.to_u64()) is .Some(_) || vm.realms[r].var_names.find(n.to_u64()) is .Some(_)
+            if !taken { if vm.own_property(g, vm.heap.key_of(n))? is .Some(d) { taken = (d.attrs & CONFIGURABLE) == 0 } }
+            if taken { fail vm.syntax_error("Identifier '${vm.heap.text(n)}' has already been declared") }
+        }
+    }
+    for list in [vars.view_of(), funcs.view_of()] { for n in list { if vm.realms[r].names.find(n.to_u64()) is .Some(_) { fail vm.syntax_error("Identifier '${vm.heap.text(n)}' has already been declared") } } }
+    for n in funcs { if !vm.can_declare_function(g, vm.heap.key_of(n))? { fail vm.type_error("Identifier '${vm.heap.text(n)}' has already been declared") } }
+    for n in vars { if !vm.can_declare_var(g, vm.heap.key_of(n))? { fail vm.type_error("Cannot define global variable '${vm.heap.text(n)}', object is not extensible") } }
+    for n in soft {
+        if vm.realms[r].names.find(n.to_u64()) is .Some(_) { continue }
+        let k = vm.heap.key_of(n)
+        if vm.can_declare_function(g, k)? && !vm.has_own(g, k)? { vm.declare_var(g, k, 0)? }
+    }
+    for i in 0..lets.len() + consts.len() {
+        let is_const = i >= lets.len()
+        let n = if is_const { consts[i - lets.len()] } else { lets[i] }
+        vm.realms[r].names.insert(n.to_u64(), vm.lexicals.len().to_u32())
+        vm.lexicals.push(LexCell { value: EMPTY, is_const })
+        vm.heap.new_epoch()
+    }
+    for i in 0..funcs.len() { vm.declare_function(g, vm.heap.key_of(funcs[i]), vm.stack[base + funcs_at + i], 0)? }
+    for n in vars { vm.declare_var(g, vm.heap.key_of(n), 0)? }
+}
+
+/// CanDeclareGlobalFunction, 9.1.1.4.16.
+priv fn Vm.can_declare_function(mut vm: Vm, g: u32, k: Key) -> bool needs { Host } fails { Throw } {
+    let .Some(d) = vm.own_property(g, k)? else { return vm.is_extensible(g)? }
+    (d.attrs & CONFIGURABLE) != 0 || !d.is_accessor() && (d.attrs & (WRITABLE | ENUMERABLE)) == WRITABLE | ENUMERABLE
+}
+
+priv fn Vm.can_declare_var(mut vm: Vm, g: u32, k: Key) -> bool needs { Host } fails { Throw } { vm.has_own(g, k)? || vm.is_extensible(g)? }
+
+priv fn Vm.declare_var(mut vm: Vm, g: u32, k: Key, deletable: u8) needs { Host } fails { Throw } {
+    if !vm.has_own(g, k)? && vm.is_extensible(g)? { vm.define_or_throw(g, k, Desc.data(UNDEFINED, WRITABLE | ENUMERABLE | deletable))? }
+    vm.realms[vm.realm.to_u64()].var_names.insert(vm.key_atom(k), 1)
+}
+
+priv fn Vm.key_atom(mut vm: Vm, k: Key) -> u64 { if k.is_index() { vm.heap.intern(vm.heap.index_str(k.as_index())).to_u64() } else { k.bits } }
+
+priv fn Vm.declare_function(mut vm: Vm, g: u32, k: Key, f: Value, deletable: u8) needs { Host } fails { Throw } {
+    let full = if vm.own_property(g, k)? is .Some(d) { (d.attrs & CONFIGURABLE) != 0 } else { true }
+    vm.define_or_throw(g, k, if full { Desc.data(f, WRITABLE | ENUMERABLE | deletable) } else { Desc { has: HAS_VALUE, value: f, ..NO_DESC } })?
+    vm.set(Value.obj(g), k, f)?
+    vm.realms[vm.realm.to_u64()].var_names.insert(vm.key_atom(k), 1)
+}
+
+/// EvalDeclarationInstantiation of sloppy code, 19.2.1.3. `to` holds the variables of the surrounding function; undefined means the global object.
+pub fn Vm.declare_eval_vars(mut vm: Vm, code: u32, to: Value, base: u64) needs { Host } fails { Throw } {
+    let r = vm.realm.to_u64()
+    let vars = vm.codes[code.to_u64()].declared[0].vars.clone()
+    let funcs = vm.codes[code.to_u64()].declared[0].funcs.clone()
+    let soft = vm.codes[code.to_u64()].declared[0].soft.clone()
+    let funcs_at = vm.codes[code.to_u64()].declared[0].funcs_at.to_u64()
+    if to.is_object() {
+        let o = to.handle()
+        for i in 0..funcs.len() { if funcs[i] != 0 { vm.heap.put(o, vm.heap.key_of(funcs[i]), vm.stack[base + funcs_at + i], PLAIN) } }
+        for list in [vars.view_of(), soft.view_of()] {
+            for n in list {
+                let k = vm.heap.key_of(n)
+                if !vm.has_own(o, k)? { vm.heap.put(o, k, UNDEFINED, PLAIN) }
+            }
+        }
+        return
+    }
+    let g = vm.realms[r].global
+    for list in [vars.view_of(), funcs.view_of()] { for n in list { if n != 0 && vm.realms[r].names.find(n.to_u64()) is .Some(_) { fail vm.syntax_error("Identifier '${vm.heap.text(n)}' has already been declared") } } }
+    for n in funcs { if n != 0 && !vm.can_declare_function(g, vm.heap.key_of(n))? { fail vm.type_error("Identifier '${vm.heap.text(n)}' has already been declared") } }
+    for n in vars { if !vm.can_declare_var(g, vm.heap.key_of(n))? { fail vm.type_error("Cannot define global variable '${vm.heap.text(n)}', object is not extensible") } }
+    for n in soft {
+        if vm.realms[r].names.find(n.to_u64()) is .Some(_) { continue }
+        let k = vm.heap.key_of(n)
+        if vm.can_declare_function(g, k)? && !vm.has_own(g, k)? { vm.declare_var(g, k, CONFIGURABLE)? }
+    }
+    for i in 0..funcs.len() { if funcs[i] != 0 { vm.declare_function(g, vm.heap.key_of(funcs[i]), vm.stack[base + funcs_at + i], CONFIGURABLE)? } }
+    for n in vars { vm.declare_var(g, vm.heap.key_of(n), CONFIGURABLE)? }
+}

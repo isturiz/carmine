@@ -1,0 +1,133 @@
+/// JavaScript values in 64 bits.
+///
+/// A double is stored as it is. Everything else lives in the space of negative quiet NaNs, which arithmetic never produces once `Value.num` has made every NaN the same: the top 16 bits are the tag, the low 32 bits a handle or a small payload.
+namespace js
+
+@derive(Copy, Eq)
+pub struct Value { pub bits: u64 }
+
+pub const TAG_SHIFT: u64 = 48
+pub const TAG_INT: u64 = 0xFFF9
+pub const TAG_SPECIAL: u64 = 0xFFFA
+pub const TAG_STRING: u64 = 0xFFFB
+pub const TAG_SYMBOL: u64 = 0xFFFC
+pub const TAG_BIGINT: u64 = 0xFFFD
+pub const TAG_OBJECT: u64 = 0xFFFE
+/// Values that a script never sees: scopes in registers, accessor pairs in property slots.
+pub const TAG_CELL: u64 = 0xFFFF
+
+priv const INT_BITS: u64 = 0xFFF9_0000_0000_0000
+priv const NAN_BITS: u64 = 0x7FF8_0000_0000_0000
+priv const FIRST_TAGGED: u64 = 0xFFF9_0000_0000_0000
+
+pub const UNDEFINED: Value = Value { bits: 0xFFFA_0000_0000_0000 }
+pub const NULL: Value = Value { bits: 0xFFFA_0000_0000_0001 }
+pub const FALSE: Value = Value { bits: 0xFFFA_0000_0000_0002 }
+pub const TRUE: Value = Value { bits: 0xFFFA_0000_0000_0003 }
+/// A hole in an array, a `let` before its declaration, a slot that isn't made yet. Never visible to a script.
+pub const EMPTY: Value = Value { bits: 0xFFFA_0000_0000_0004 }
+pub const NAN: Value = Value { bits: NAN_BITS }
+pub const ZERO: Value = Value { bits: INT_BITS }
+
+@inline
+pub fn Value.int(x: i32) -> Value { Value { bits: INT_BITS | x.to_u32().to_u64() } }
+
+/// A number. Integers of 32 bits are always stored as integers, so equal numbers have equal bits, except for 0 and -0.
+@inline
+pub fn Value.num(x: f64) -> Value {
+    let i = x.to_i32()
+    if i.to_f64() == x && (i != 0 || std.f64.to_bits(x) == 0) { return Value.int(i) }
+    if x != x { return NAN }
+    Value { bits: std.f64.to_bits(x) }
+}
+
+@inline
+pub fn Value.from_u32(x: u32) -> Value { if x < 0x8000_0000 { Value.int(x.to_i32()) } else { Value { bits: std.f64.to_bits(x.to_f64()) } } }
+
+pub fn Value.from_u64(x: u64) -> Value { if x < 0x8000_0000 { Value.int(x.to_i32()) } else { Value.num(x.to_f64()) } }
+
+@inline
+pub fn Value.bool(b: bool) -> Value { if b { TRUE } else { FALSE } }
+@inline
+pub fn Value.str(h: u32) -> Value { Value { bits: (TAG_STRING << TAG_SHIFT) | h.to_u64() } }
+@inline
+pub fn Value.sym(h: u32) -> Value { Value { bits: (TAG_SYMBOL << TAG_SHIFT) | h.to_u64() } }
+@inline
+pub fn Value.big(h: u32) -> Value { Value { bits: (TAG_BIGINT << TAG_SHIFT) | h.to_u64() } }
+@inline
+pub fn Value.obj(h: u32) -> Value { Value { bits: (TAG_OBJECT << TAG_SHIFT) | h.to_u64() } }
+@inline
+pub fn Value.cell(h: u32) -> Value { Value { bits: (TAG_CELL << TAG_SHIFT) | h.to_u64() } }
+/// A getter and setter pair in a property slot. Bit 32 sets it apart from a scope.
+@inline
+pub fn Value.accessor(h: u32) -> Value { Value { bits: (TAG_CELL << TAG_SHIFT) | 0x1_0000_0000 | h.to_u64() } }
+@inline
+pub fn Value.is_accessor(v: Value) -> bool { (v.bits >> 32u64) == 0xFFFF_0001 }
+/// `null` for handle 0.
+pub fn Value.obj_or_null(h: u32) -> Value { if h == 0 { NULL } else { Value.obj(h) } }
+
+@inline
+pub fn Value.tag(v: Value) -> u64 { v.bits >> TAG_SHIFT }
+/// The handle of a string, symbol, BigInt, object or cell.
+@inline
+pub fn Value.handle(v: Value) -> u32 { v.bits.to_u32() }
+
+@inline
+pub fn Value.is_int(v: Value) -> bool { (v.bits >> TAG_SHIFT) == TAG_INT }
+@inline
+pub fn Value.is_double(v: Value) -> bool { v.bits < FIRST_TAGGED }
+@inline
+pub fn Value.is_number(v: Value) -> bool { (v.bits >> TAG_SHIFT) <= TAG_INT }
+@inline
+pub fn Value.is_string(v: Value) -> bool { (v.bits >> TAG_SHIFT) == TAG_STRING }
+@inline
+pub fn Value.is_symbol(v: Value) -> bool { (v.bits >> TAG_SHIFT) == TAG_SYMBOL }
+@inline
+pub fn Value.is_bigint(v: Value) -> bool { (v.bits >> TAG_SHIFT) == TAG_BIGINT }
+@inline
+pub fn Value.is_object(v: Value) -> bool { (v.bits >> TAG_SHIFT) == TAG_OBJECT }
+@inline
+pub fn Value.is_undefined(v: Value) -> bool { v.bits == UNDEFINED.bits }
+@inline
+pub fn Value.is_null(v: Value) -> bool { v.bits == NULL.bits }
+@inline
+pub fn Value.is_nullish(v: Value) -> bool { v.bits == UNDEFINED.bits || v.bits == NULL.bits }
+@inline
+pub fn Value.is_bool(v: Value) -> bool { v.bits == TRUE.bits || v.bits == FALSE.bits }
+@inline
+pub fn Value.is_empty(v: Value) -> bool { v.bits == EMPTY.bits }
+/// True for a value that the collector has to know about.
+@inline
+pub fn Value.is_heap(v: Value) -> bool { (v.bits >> TAG_SHIFT) >= TAG_STRING }
+
+/// The integer of a value for which `is_int` holds.
+@inline
+pub fn Value.as_int(v: Value) -> i32 { v.bits.to_u32().to_i32() }
+/// The number of a value for which `is_number` holds.
+@inline
+pub fn Value.as_f64(v: Value) -> f64 { if v.is_int() { v.as_int().to_f64() } else { std.f64.from_bits(v.bits) } }
+
+/// ToInt32 of a number, 7.1.6.
+@inline
+pub fn f64_to_i32(x: f64) -> i32 {
+    let i = x.to_i32()
+    if i.to_f64() == x { return i }
+    f64_to_i32_slow(x)
+}
+
+/// The low 32 bits of a double's integer part, taken from its mantissa.
+@inline(never)
+priv fn f64_to_i32_slow(x: f64) -> i32 {
+    let bits = std.f64.to_bits(x)
+    let e = ((bits >> 52u64) & 0x7FF).to_i64() - 1075
+    let m = (bits & 0xF_FFFF_FFFF_FFFF) | 0x10_0000_0000_0000
+    if e >= 32 || e <= -53 { return 0 }
+    let low = if e >= 0 { ((m & 0xFFFF_FFFF) << e.to_u64()).to_u32() } else { (m >> (0 - e).to_u64()).to_u32() }
+    let r = low.to_i32()
+    if (bits >> 63u64) == 1 { wrapping_neg(r) } else { r }
+}
+
+@overflow(wrap)
+priv fn wrapping_neg(x: i32) -> i32 { 0 - x }
+
+impl std.Default for Value { fn default() -> Value { UNDEFINED } }

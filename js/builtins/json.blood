@@ -1,0 +1,447 @@
+/// JSON, 25.5.
+namespace js
+
+pub fn Vm.init_json(mut vm: Vm) {
+    let j = vm.new_object()
+    vm.put_named(vm.realms[vm.realm.to_u64()].global, "JSON", Value.obj(j), HIDDEN)
+    vm.define_rows(j, G_JSON, [("isRawJSON", 2, 1), ("parse", 0, 2), ("rawJSON", 3, 1), ("stringify", 1, 3)])
+    vm.put_tag(j, "JSON")
+}
+
+pub fn Vm.json_fn(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Throw } {
+    let x = vm.arg(a, 0)
+    match id {
+        0 => {
+            let s = vm.to_str(x)?
+            let v = vm.parse_json(s)?
+            let f = vm.arg(a, 1)
+            if !vm.is_callable(f) { return v }
+            let root = vm.new_object()
+            vm.heap.put(root, Key.atom(A_EMPTY), v, PLAIN)
+            vm.revive(Value.obj(root), Key.atom(A_EMPTY), f, 0)?
+        }
+        1 => vm.stringify(x, vm.arg(a, 1), vm.arg(a, 2))?,
+        2 => Value.bool(x.is_object() && vm.heap.class_of(x.handle()) == C_RAW_JSON),
+        _ => {
+            let s = vm.to_str(x)?
+            vm.heap.flatten(s)
+            let n = vm.heap.str_len(s)
+            let bad = n == 0
+            if !bad {
+                let f = vm.heap.unit(s, 0)
+                let l = vm.heap.unit(s, n - 1)
+                bad = f == 9 || f == 10 || f == 13 || f == 32 || l == 9 || l == 10 || l == 13 || l == 32 || f == '{' || f == '['
+            }
+            if bad { fail vm.syntax_error("Invalid value for JSON.rawJSON") }
+            let _ = vm.parse_json(s)?
+            let p = vm.heap.records.put([])
+            let o = vm.new_classed(C_RAW_JSON, 0, p)
+            vm.heap.put(o, Key.atom(A_RAW_JSON), Value.str(s), PLAIN)
+            vm.close_object(o, 2)
+            Value.obj(o)
+        }
+    }
+}
+
+/// Text being parsed. It is copied, because making strings moves the originals.
+struct JsonReader { text: Vec<u16>, at: u64, depth: u32 }
+
+priv const MAX_JSON_DEPTH: u32 = 2000
+
+priv fn Vm.json_error(mut vm: Vm, r: JsonReader) -> Throw {
+    if r.at >= r.text.len() { return vm.syntax_error(if r.text.len() == 0 { "Unexpected end of JSON input" } else { "Unexpected end of JSON input" }) }
+    let c = std.utf16.utf16_to_utf8_lossy(r.text[r.at..r.at + 1])
+    vm.syntax_error("Unexpected token '$c' in JSON at position ${r.at}")
+}
+
+priv fn JsonReader.space(mut r: JsonReader) {
+    while r.at < r.text.len() {
+        let c = r.text[r.at]
+        if c != 32 && c != 10 && c != 13 && c != 9 { break }
+        r.at += 1
+    }
+}
+
+pub fn Vm.parse_json(mut vm: Vm, s: u32) -> Value fails { Throw } {
+    let r = JsonReader { text: vm.heap.units(s), at: 0, depth: 0 }
+    let v = vm.json_value(mut r)?
+    r.space()
+    if r.at < r.text.len() { fail vm.json_error(r) }
+    v
+}
+
+priv fn Vm.json_value(mut vm: Vm, mut r: JsonReader) -> Value fails { Throw } {
+    r.space()
+    if r.at >= r.text.len() { fail vm.json_error(r) }
+    let c = r.text[r.at]
+    match c {
+        '{' => {
+            r.at += 1
+            r.depth += 1
+            if r.depth > MAX_JSON_DEPTH { fail vm.range_error("Maximum call stack size exceeded") }
+            let o = vm.new_object()
+            r.space()
+            if r.at < r.text.len() && r.text[r.at] == '}' {
+                r.at += 1
+                r.depth -= 1
+                return Value.obj(o)
+            }
+            while true {
+                r.space()
+                if r.at >= r.text.len() || r.text[r.at] != '"' { fail vm.json_error(r) }
+                let k = vm.heap.key_of(vm.json_string(mut r)?)
+                r.space()
+                if r.at >= r.text.len() || r.text[r.at] != ':' { fail vm.json_error(r) }
+                r.at += 1
+                let v = vm.json_value(mut r)?
+                vm.heap.put(o, k, v, PLAIN)
+                r.space()
+                if r.at >= r.text.len() { fail vm.json_error(r) }
+                r.at += 1
+                if r.text[r.at - 1] == ',' { continue }
+                if r.text[r.at - 1] == '}' { break }
+                r.at -= 1
+                fail vm.json_error(r)
+            }
+            r.depth -= 1
+            Value.obj(o)
+        }
+        '[' => {
+            r.at += 1
+            r.depth += 1
+            if r.depth > MAX_JSON_DEPTH { fail vm.range_error("Maximum call stack size exceeded") }
+            let o = vm.new_array([])
+            r.space()
+            if r.at < r.text.len() && r.text[r.at] == ']' {
+                r.at += 1
+                r.depth -= 1
+                return Value.obj(o)
+            }
+            while true {
+                let v = vm.json_value(mut r)?
+                vm.array_push(o, v)
+                r.space()
+                if r.at >= r.text.len() { fail vm.json_error(r) }
+                r.at += 1
+                if r.text[r.at - 1] == ',' { continue }
+                if r.text[r.at - 1] == ']' { break }
+                r.at -= 1
+                fail vm.json_error(r)
+            }
+            r.depth -= 1
+            Value.obj(o)
+        }
+        '"' => Value.str(vm.json_string(mut r)?),
+        't' => vm.json_word(mut r, "true", TRUE)?,
+        'f' => vm.json_word(mut r, "false", FALSE)?,
+        'n' => vm.json_word(mut r, "null", NULL)?,
+        _ => vm.json_number(mut r)?,
+    }
+}
+
+priv fn Vm.json_word(mut vm: Vm, mut r: JsonReader, word: str, v: Value) -> Value fails { Throw } {
+    for b in std.bytes.of_str(word) {
+        if r.at >= r.text.len() || r.text[r.at] != b.to_u16() { fail vm.json_error(r) }
+        r.at += 1
+    }
+    v
+}
+
+priv fn Vm.json_number(mut vm: Vm, mut r: JsonReader) -> Value fails { Throw } {
+    let start = r.at
+    let n = r.text.len()
+    let negative = r.text[r.at] == '-'
+    if negative { r.at += 1 }
+    if r.at >= n || r.text[r.at] < '0' || r.text[r.at] > '9' { fail vm.json_error(r) }
+    let whole: u64 = 0
+    let first = r.at
+    if r.text[r.at] == '0' { r.at += 1 } else {
+        while r.at < n && r.text[r.at] >= '0' && r.text[r.at] <= '9' {
+            if r.at - first < 15 { whole = whole * 10 + (r.text[r.at] - '0').to_u64() }
+            r.at += 1
+        }
+    }
+    let simple = r.at - first <= 15
+    if r.at < n && r.text[r.at] == '.' {
+        simple = false
+        r.at += 1
+        if r.at >= n || r.text[r.at] < '0' || r.text[r.at] > '9' { fail vm.json_error(r) }
+        while r.at < n && r.text[r.at] >= '0' && r.text[r.at] <= '9' { r.at += 1 }
+    }
+    if r.at < n && (r.text[r.at] | 32) == 'e' {
+        simple = false
+        r.at += 1
+        if r.at < n && (r.text[r.at] == '+' || r.text[r.at] == '-') { r.at += 1 }
+        if r.at >= n || r.text[r.at] < '0' || r.text[r.at] > '9' { fail vm.json_error(r) }
+        while r.at < n && r.text[r.at] >= '0' && r.text[r.at] <= '9' { r.at += 1 }
+    }
+    if simple { return Value.num(if negative { -(whole.to_f64()) } else { whole.to_f64() }) }
+    let t: Vec<u8> = []
+    for i in start..r.at { t.push(r.text[i].to_u8()) }
+    Value.num(std.num.parse_f64_bytes(t) ?? std.f64.NAN)
+}
+
+/// A string from its quote on.
+priv fn Vm.json_string(mut vm: Vm, mut r: JsonReader) -> u32 fails { Throw } {
+    r.at += 1
+    let start = r.at
+    let n = r.text.len()
+    while r.at < n && r.text[r.at] != '"' && r.text[r.at] != '\\' && r.text[r.at] >= 32 { r.at += 1 }
+    if r.at < n && r.text[r.at] == '"' {
+        r.at += 1
+        return vm.heap.str_from_units(r.text[start..r.at - 1])
+    }
+    let b = StrBuf.new()
+    b.push_units(r.text[start..r.at])
+    while true {
+        if r.at >= n {
+            fail vm.syntax_error("Unterminated string in JSON at position ${r.at}")
+        }
+        let c = r.text[r.at]
+        if c < 32 { fail vm.syntax_error("Bad control character in string literal in JSON at position ${r.at}") }
+        r.at += 1
+        if c == '"' { break }
+        if c != '\\' {
+            b.push(c)
+            continue
+        }
+        if r.at >= n { fail vm.json_error(r) }
+        let e = r.text[r.at]
+        r.at += 1
+        match e {
+            '"' | '\\' | '/' => b.push(e),
+            'b' => b.push(8),
+            'f' => b.push(12),
+            'n' => b.push(10),
+            'r' => b.push(13),
+            't' => b.push(9),
+            'u' => {
+                let .Some(v) = read_hex(r.text, r.at, 4) else { fail vm.syntax_error("Bad Unicode escape in JSON at position ${r.at}") }
+                b.push(v.to_u16())
+                r.at += 4
+            }
+            _ => {
+                r.at -= 1
+                fail vm.syntax_error("Bad escaped character in JSON at position ${r.at}")
+            }
+        }
+    }
+    vm.heap.finish(b)
+}
+
+/// InternalizeJSONProperty, 25.5.1.1.
+priv fn Vm.revive(mut vm: Vm, holder: Value, k: Key, f: Value, depth: u32) -> Value needs { Host } fails { Throw } {
+    if depth > MAX_JSON_DEPTH { fail vm.range_error("Maximum call stack size exceeded") }
+    let v = vm.get(holder, k)?
+    let source = UNDEFINED
+    if v.is_object() {
+        let o = v.handle()
+        if vm.is_array(v)? {
+            let n = vm.length_of(o)?
+            for i in 0..n { vm.revive_one(v, vm.index_key(i), f, depth)? }
+        } else { for i in vm.own_keys(o)? {
+            if i.is_symbol() { continue }
+            if vm.own_property(o, i)? is .Some(d) { if (d.attrs & ENUMERABLE) != 0 { vm.revive_one(v, i, f, depth)? } }
+        } }
+    } else { source = Value.str(vm.json_source(v)?) }
+    let context = vm.new_object()
+    if !source.is_undefined() { vm.heap.put(context, Key.atom(A_SOURCE), source, PLAIN) }
+    vm.call(f, holder, [vm.heap.key_value(k), v, Value.obj(context)])?
+}
+
+/// The text a primitive value has in JSON, for the reviver's context.
+priv fn Vm.json_source(mut vm: Vm, v: Value) -> u32 needs { Host } fails { Throw } {
+    if v.is_string() {
+        let b = StrBuf.new()
+        vm.quote(mut b, v.handle())
+        return vm.heap.finish(b)
+    }
+    vm.to_str(v)?
+}
+
+priv fn Vm.revive_one(mut vm: Vm, holder: Value, k: Key, f: Value, depth: u32) needs { Host } fails { Throw } {
+    let x = vm.revive(holder, k, f, depth + 1)?
+    if x.is_undefined() { let _ = vm.delete(holder.handle(), k)? } else { let _ = vm.create(holder.handle(), k, x)? }
+}
+
+/// State of a JSON.stringify.
+struct JsonWriter {
+    out: StrBuf
+    replacer: Value
+    /// The keys to write, if they were given as an array.
+    only: Vec<Key>
+    filtered: bool
+    gap: Vec<u16>
+    indent: Vec<u16>
+    stack: Vec<u32>
+}
+
+priv fn Vm.stringify(mut vm: Vm, v: Value, replacer: Value, space: Value) -> Value needs { Host } fails { Throw } {
+    let w = JsonWriter { out: StrBuf.new(), replacer: UNDEFINED, only: [], filtered: false, gap: [], indent: [], stack: [] }
+    if vm.is_callable(replacer) { w.replacer = replacer } else if replacer.is_object() && vm.is_array(replacer)? {
+        w.filtered = true
+        let n = vm.length_of(replacer.handle())?
+        for i in 0..n {
+            let e = vm.get(replacer, vm.index_key(i))?
+            let is_name = e.is_string() || e.is_number()
+            if e.is_object() { is_name = vm.heap.class_of(e.handle()) == C_STRING || vm.heap.class_of(e.handle()) == C_NUMBER }
+            if !is_name { continue }
+            let k = vm.heap.key_of(vm.to_str(e)?)
+            let known = false
+            for x in w.only { if x == k { known = true } }
+            if !known { w.only.push(k) }
+        }
+    }
+    let sp = space
+    if sp.is_object() { if vm.heap.class_of(sp.handle()) == C_NUMBER { sp = Value.num(vm.to_number(sp)?) } else if vm.heap.class_of(sp.handle()) == C_STRING { sp = Value.str(vm.to_str(sp)?) } }
+    if sp.is_number() { for _ in 0..std.f64.clamp(vm.to_integer(sp)?, 0.0, 10.0).to_u64() { w.gap.push(32) } } else if sp.is_string() {
+        w.gap = vm.heap.units(sp.handle())
+        w.gap.truncate(10)
+    }
+    let holder = UNDEFINED
+    if !w.replacer.is_undefined() {
+        let o = vm.new_object()
+        vm.heap.put(o, Key.atom(A_EMPTY), v, PLAIN)
+        holder = Value.obj(o)
+    }
+    if !vm.write_json(mut w, holder, Key.atom(A_EMPTY), v)? { return UNDEFINED }
+    if w.out.len() > MAX_STRING { fail vm.range_error("Invalid string length") }
+    Value.str(vm.heap.finish(w.out))
+}
+
+/// SerializeJSONProperty, 25.5.2.2. False if there is nothing to write.
+priv fn Vm.write_json(mut vm: Vm, mut w: JsonWriter, holder: Value, k: Key, value: Value) -> bool needs { Host } fails { Throw } {
+    let v = value
+    if v.is_object() || v.is_bigint() {
+        let f = vm.get(v, Key.atom(A_TO_JSON))?
+        if vm.is_callable(f) { v = vm.call(f, v, [vm.heap.key_value(k)])? }
+    }
+    if !w.replacer.is_undefined() { v = vm.call(w.replacer, holder, [vm.heap.key_value(k), v])? }
+    if v.is_object() {
+        match vm.heap.class_of(v.handle()) {
+            C_NUMBER => v = Value.num(vm.to_number(v)?),
+            C_STRING => v = Value.str(vm.to_str(v)?),
+            C_BOOLEAN | C_BIGINT => v = vm.heap.inner(v.handle()),
+            C_RAW_JSON => {
+                let s = vm.heap.slot(v.handle(), 0).handle()
+                vm.heap.flatten(s)
+                vm.heap.append_str(mut w.out, s)
+                return true
+            }
+            _ => {}
+        }
+    }
+    match v.tag() {
+        TAG_SPECIAL => {
+            if v == UNDEFINED { return false }
+            w.out.push_text(if v == NULL { "null" } else if v == TRUE { "true" } else { "false" })
+        }
+        TAG_STRING => vm.quote(mut w.out, v.handle()),
+        TAG_SYMBOL => return false,
+        TAG_BIGINT => fail vm.type_error("Do not know how to serialize a BigInt"),
+        TAG_OBJECT => {
+            if vm.is_callable(v) { return false }
+            vm.write_object(mut w, v)?
+        }
+        _ => {
+            let x = v.as_f64()
+            if v.is_int() {
+                let s: str = ""
+                std.text.push_i64(mut s, v.as_int().to_i64())
+                w.out.push_text(s)
+            } else { w.out.push_text(if std.f64.is_finite(x) { number_text(x) } else { "null" }) }
+        }
+    }
+    if w.out.len() > MAX_STRING { fail vm.range_error("Invalid string length") }
+    true
+}
+
+priv fn JsonWriter.line(mut w: JsonWriter) {
+    if w.gap.len() == 0 { return }
+    w.out.push(10)
+    w.out.push_units(w.indent)
+}
+
+priv fn Vm.write_object(mut vm: Vm, mut w: JsonWriter, v: Value) needs { Host } fails { Throw } {
+    let o = v.handle()
+    if w.stack.contains(o) { fail vm.type_error("Converting circular structure to JSON") }
+    if w.stack.len() > MAX_JSON_DEPTH.to_u64() { fail vm.range_error("Maximum call stack size exceeded") }
+    vm.heap.keep(v)
+    let mark = vm.heap.scoped.len()
+    w.stack.push(o)
+    let depth = w.indent.len()
+    w.indent.append_copy(w.gap)
+    if vm.is_array(v)? {
+        let n = vm.length_of(o)?
+        w.out.push('[')
+        for i in 0..n {
+            vm.heap.scoped.truncate(mark)
+            if i > 0 { w.out.push(',') }
+            w.line()
+            let k = vm.index_key(i)
+            let x = vm.get(v, k)?
+            if !vm.write_json(mut w, v, k, x)? { w.out.push_text("null") }
+        }
+        w.indent.truncate(depth)
+        if n > 0 { w.line() }
+        w.out.push(']')
+    } else {
+        w.out.push('{')
+        let any = false
+        let keys = if w.filtered { w.only.clone() } else { vm.own_keys(o)? }
+        for k in keys {
+            if k.is_symbol() { continue }
+            vm.heap.scoped.truncate(mark)
+            if !w.filtered { if vm.own_property(o, k)? is .Some(d) { if (d.attrs & ENUMERABLE) == 0 { continue } } else { continue } }
+            let x = vm.get(v, k)?
+            // Whether there is a value is only known once it is written, so the name may have to go again.
+            let before = w.out.len()
+            if any { w.out.push(',') }
+            w.line()
+            vm.quote(mut w.out, vm.heap.key_value(k).handle())
+            w.out.push(':')
+            if w.gap.len() > 0 { w.out.push(32) }
+            if vm.write_json(mut w, v, k, x)? { any = true } else if w.out.is_wide { w.out.wide.truncate(before) } else { w.out.narrow.truncate(before) }
+        }
+        w.indent.truncate(depth)
+        if any { w.line() }
+        w.out.push('}')
+    }
+    w.stack.truncate(w.stack.len() - 1)
+}
+
+/// QuoteJSONString, 25.5.2.3.
+pub fn Vm.quote(mut vm: Vm, mut b: StrBuf, s: u32) {
+    vm.heap.flatten(s)
+    let n = vm.heap.str_len(s)
+    b.push('"')
+    for i in 0..n {
+        let u = vm.heap.unit(s, i)
+        if u >= 32 && u != '"' && u != '\\' && (u < 0xD800 || u >= 0xE000) {
+            b.push(u)
+            continue
+        }
+        match u {
+            '"' | '\\' => {
+                b.push('\\')
+                b.push(u)
+            }
+            8 => b.push_text("\\b"),
+            12 => b.push_text("\\f"),
+            10 => b.push_text("\\n"),
+            13 => b.push_text("\\r"),
+            9 => b.push_text("\\t"),
+            _ => {
+                let pair = u >= 0xD800 && u < 0xDC00 && i + 1 < n && vm.heap.unit(s, i + 1) >= 0xDC00 && vm.heap.unit(s, i + 1) < 0xE000 || u >= 0xDC00 && i > 0 && vm.heap.unit(s, i - 1) >= 0xD800 && vm.heap.unit(s, i - 1) < 0xDC00
+                if pair { b.push(u) } else {
+                    b.push_text("\\u")
+                    for j in 0..4u16 {
+                        let d = (u >> (12 - j * 4)) & 15
+                        b.push(if d < 10 { 48 + d } else { 87 + d })
+                    }
+                }
+            }
+        }
+    }
+    b.push('"')
+}

@@ -1,0 +1,88 @@
+/// Function, 20.2.
+namespace js
+
+pub const HAS_INSTANCE_ID: u32 = 6
+
+pub fn Vm.init_function(mut vm: Vm, fp: u32) {
+    vm.define_rows(fp, G_FUNCTION, [("apply", 2, 2), ("bind", 3, 1), ("call", 4, 1), ("toString", 5, 0)])
+    let h = vm.heap.str_from("[Symbol.hasInstance]")
+    let f = vm.new_native(Native { group: G_FUNCTION, id: HAS_INSTANCE_ID, realm: 0, a: UNDEFINED, b: UNDEFINED, c: UNDEFINED }, h, 1, 0)
+    vm.heap.put(fp, Key.symbol(SYM_HAS_INSTANCE), Value.obj(f), 0)
+    let t = vm.new_native(Native { group: G_FUNCTION, id: 7, realm: 0, a: UNDEFINED, b: UNDEFINED, c: UNDEFINED }, A_EMPTY, 0, 0)
+    vm.close_object(t, 2)
+    vm.set_intrinsic(I_THROW_TYPE_ERROR, Value.obj(t))
+    vm.heap.put_accessor(fp, Key.atom(A_CALLER), Value.obj(t), Value.obj(t), CONFIGURABLE)
+    vm.heap.put_accessor(fp, Key.atom(A_ARGUMENTS), Value.obj(t), Value.obj(t), CONFIGURABLE)
+    let c = vm.global_constructor(G_FUNCTION, 1, "Function", 1, fp)
+    vm.set_intrinsic(I_FUNCTION, Value.obj(c))
+}
+
+pub fn Vm.function_fn(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Throw } {
+    let f = vm.this(a)
+    match id {
+        0 => UNDEFINED,
+        1 => vm.dynamic_function(a, "function", I_FUNCTION_PROTO)?,
+        2 => {
+            if !vm.is_callable(f) { fail vm.type_error("Function.prototype.apply was called on ${vm.show_value(f)}, which is ${vm.show_typeof(f)} and not a function") }
+            let args = if vm.arg(a, 1).is_nullish() { [] } else { vm.list_from_array_like(vm.arg(a, 1))? }
+            vm.call(f, vm.arg(a, 0), args)?
+        }
+        3 => vm.bind(f, a)?,
+        4 => {
+            if !vm.is_callable(f) { fail vm.type_error("Function.prototype.call was called on ${vm.show_value(f)}, which is ${vm.show_typeof(f)} and not a function") }
+            vm.call(f, vm.arg(a, 0), vm.args_from(a, 1))?
+        }
+        5 => Value.str(vm.function_source(f)?),
+        6 => Value.bool(vm.ordinary_instance(vm.arg(a, 0), f)?),
+        _ => fail vm.type_error("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"),
+    }
+}
+
+/// CreateListFromArrayLike, 7.3.19.
+pub fn Vm.list_from_array_like(mut vm: Vm, v: Value) -> Vec<Value> needs { Host } fails { Throw } {
+    if !v.is_object() { fail vm.type_error("CreateListFromArrayLike called on non-object") }
+    let n = vm.length_of(v.handle())?
+    if n > 10_000_000 { fail vm.range_error("Invalid array length") }
+    let out: Vec<Value> = []
+    for i in 0..n { out.push(vm.get(v, vm.index_key(i))?) }
+    out
+}
+
+priv fn Vm.bind(mut vm: Vm, f: Value, a: Args) -> Value needs { Host } fails { Throw } {
+    if !vm.is_callable(f) { fail vm.type_error("Bind must be called on a function") }
+    let p = vm.proto_of(f.handle())?
+    let s = vm.heap.root_shape(if p.is_object() { p.handle() } else { 0 })
+    let o = vm.heap.new_obj(s, C_BOUND, OF_CALLABLE | (vm.heap.objs[f.handle().to_u64()].flags & OF_CONSTRUCTOR))
+    let args = vm.args_from(a, 1)
+    let given = args.len()
+    let d = vm.heap.bounds.put(Bound { target: f.handle(), this_val: vm.arg(a, 0), args: move args })
+    vm.heap.objs[o.to_u64()].data = d
+    let len: f64 = 0.0
+    if vm.has_own(f.handle(), Key.atom(A_LENGTH))? {
+        let l = vm.get(f, Key.atom(A_LENGTH))?
+        if l.is_number() {
+            let x = l.as_f64()
+            len = if x == std.f64.INFINITY { x } else if x == std.f64.NEG_INFINITY || x != x { 0.0 } else { std.f64.max(std.f64.trunc(x) - given.to_f64(), 0.0) }
+        }
+    }
+    let name = vm.get(f, Key.atom(A_NAME))?
+    vm.heap.add_prop(o, A_LENGTH, CONFIGURABLE, Value.num(len))
+    let prefix = vm.heap.str_from("bound ")
+    let full = vm.heap.concat(prefix, if name.is_string() { name.handle() } else { A_EMPTY })
+    vm.heap.add_prop(o, A_NAME, CONFIGURABLE, Value.str(if full == 0 { prefix } else { full }))
+    Value.obj(o)
+}
+
+/// Function.prototype.toString, 20.2.3.5.
+priv fn Vm.function_source(mut vm: Vm, f: Value) -> u32 fails { Throw } {
+    if !vm.is_callable(f) { fail vm.type_error("Function.prototype.toString requires that 'this' be a Function") }
+    let r = vm.heap.objs[f.handle().to_u64()]
+    if r.class == C_FUNCTION {
+        let c = vm.heap.closures.items[r.data.to_u64()].code.to_u64()
+        let s = vm.scripts[vm.codes[c].script.to_u64()].source
+        return vm.heap.substring(s, vm.codes[c].start.to_u64(), vm.codes[c].end.to_u64())
+    }
+    let name = if r.class == C_NATIVE { vm.function_name(f.handle()) } else { "" }
+    let plain = name.len() == 0 || is_id_start(std.text.decode_char(name, 0).c) || name.starts_with("get ") || name.starts_with("set ") || name.starts_with("[")
+    vm.heap.str_from("function ${if plain { name } else { "" }}() { [native code] }")
+}

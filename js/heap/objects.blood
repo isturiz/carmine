@@ -1,0 +1,281 @@
+/// Own properties and elements, without exotic behaviour and without calling anything.
+namespace js
+
+/// The most elements a dense array has, and the widest gap that is filled with holes.
+priv const MAX_DENSE: u64 = 0x0800_0000
+priv const MAX_GAP: u64 = 1024
+
+@inline
+pub fn Heap.slot(h: Heap, o: u32, i: u32) -> Value { h.mem[h.objs[o.to_u64()].slots.to_u64() + i.to_u64()] }
+
+@inline
+pub fn Heap.set_slot(mut h: Heap, o: u32, i: u32, v: Value) {
+    let at = h.objs[o.to_u64()].slots.to_u64() + i.to_u64()
+    h.mem[at] = v
+}
+
+@inline
+pub fn Heap.proto_of(h: Heap, o: u32) -> u32 { h.shapes[h.objs[o.to_u64()].shape.to_u64()].proto }
+
+@inline
+pub fn Heap.class_of(h: Heap, o: u32) -> u8 { h.objs[o.to_u64()].class }
+
+@inline
+pub fn Heap.has_flag(h: Heap, o: u32, f: u32) -> bool { (h.objs[o.to_u64()].flags & f) != 0 }
+
+pub fn Heap.set_flag(mut h: Heap, o: u32, f: u32) { h.objs[o.to_u64()].flags |= f }
+
+pub fn Heap.is_dict(h: Heap, o: u32) -> bool { (h.shapes[h.objs[o.to_u64()].shape.to_u64()].flags & SHAPE_DICT) != 0 }
+
+/// Whether properties can be added. Exotic objects have their own answer.
+pub fn Heap.is_open(h: Heap, o: u32) -> bool { (h.shapes[h.objs[o.to_u64()].shape.to_u64()].flags & SHAPE_CLOSED) == 0 }
+
+/// Call this before the set of properties, an attribute or the prototype of `o` changes.
+@inline
+pub fn Heap.touch(mut h: Heap, o: u32) { if (h.objs[o.to_u64()].flags & OF_IS_PROTO) != 0 { h.new_epoch() } }
+
+@overflow(wrap)
+pub fn Heap.new_epoch(mut h: Heap) { h.epoch += 1 }
+
+@inline
+pub fn Heap.find_own(mut h: Heap, o: u32, id: u32) -> Found { h.find_prop(h.objs[o.to_u64()].shape, id) }
+
+/// Moves to `shape`, making room for its slots.
+pub fn Heap.set_shape(mut h: Heap, o: u32, shape: u32) {
+    let i = o.to_u64()
+    let r = h.objs[i]
+    let n = h.shapes[shape.to_u64()].count.to_u64()
+    if n > seg_cap(r.scap) {
+        let k = seg_class(std.num.max(n, 4))
+        let s = h.grow_seg(r.slots, r.scap, seg_cap(r.scap), k)
+        h.objs[i].slots = s
+        h.objs[i].scap = k
+    }
+    h.objs[i].shape = shape
+}
+
+/// Adds a property that isn't there yet.
+pub fn Heap.add_prop(mut h: Heap, o: u32, id: u32, attrs: u8, v: Value) {
+    h.touch(o)
+    let old = h.objs[o.to_u64()].shape
+    let at = h.shapes[old.to_u64()].count
+    let shape = h.shape_with(old, id, attrs)
+    h.set_shape(o, shape)
+    h.set_slot(o, at, v)
+}
+
+/// Defines a data property, whether or not it is there. It is for objects the engine makes itself.
+pub fn Heap.put(mut h: Heap, o: u32, k: Key, v: Value, attrs: u8) {
+    if k.is_index() {
+        h.put_elem(o, k.as_index(), v, attrs)
+        return
+    }
+    let f = h.find_own(o, k.id())
+    if !f.ok {
+        h.add_prop(o, k.id(), attrs, v)
+        return
+    }
+    if f.attrs != attrs { h.change_attrs(o, f.slot, attrs) }
+    h.set_slot(o, f.slot, v)
+}
+
+pub fn Heap.put_accessor(mut h: Heap, o: u32, k: Key, get: Value, set: Value, attrs: u8) {
+    let c = h.new_accessor(get, set)
+    h.put(o, k, c, (attrs & ~WRITABLE) | ACCESSOR)
+}
+
+pub fn Heap.change_attrs(mut h: Heap, o: u32, slot: u32, attrs: u8) {
+    h.touch(o)
+    let s = h.shape_with_attrs(h.objs[o.to_u64()].shape, slot, attrs)
+    h.objs[o.to_u64()].shape = s
+}
+
+pub fn Heap.set_proto(mut h: Heap, o: u32, proto: u32) {
+    h.touch(o)
+    // An object that isn't a prototype itself may be on the way from another one.
+    let s = h.shape_with_proto(h.objs[o.to_u64()].shape, proto)
+    h.objs[o.to_u64()].shape = s
+    if proto != 0 && h.objs[proto.to_u64()].elen > 0 { h.proto_elems = true }
+}
+
+/// Removes the property in `slot`.
+pub fn Heap.remove_prop(mut h: Heap, o: u32, slot: u32) {
+    h.touch(o)
+    let s = h.dict_shape(h.objs[o.to_u64()].shape)
+    h.objs[o.to_u64()].shape = s
+    h.dict_remove(s, slot)
+    h.set_slot(o, slot, EMPTY)
+    h.squeeze_dict(o)
+}
+
+/// Closes the gaps of a dictionary that is mostly deleted properties.
+priv fn Heap.squeeze_dict(mut h: Heap, o: u32) {
+    let s = h.objs[o.to_u64()].shape
+    let t = h.shapes[s.to_u64()].table.to_u64()
+    let n = h.tables[t].props.len()
+    if n < 32 || h.tables[t].live() * 2 > n { return }
+    let props: Vec<Prop> = []
+    let at: u32 = 0
+    for i in 0..n {
+        let p = h.tables[t].props[i]
+        if p.id == 0 { continue }
+        let v = h.slot(o, i.to_u32())
+        h.set_slot(o, at, v)
+        at += 1
+        props.push(p)
+    }
+    for i in at..n.to_u32() { h.set_slot(o, i, EMPTY) }
+    h.shapes[s.to_u64()].count = at
+    h.tables[t].reset(move props)
+}
+
+/// Sets the size of the dense part to at least `n`, filled with holes.
+pub fn Heap.reserve_elems(mut h: Heap, o: u32, n: u64) {
+    let r = h.objs[o.to_u64()]
+    if n <= seg_cap(r.ecap) { return }
+    let k = seg_class(n)
+    let s = h.grow_seg(r.elems, r.ecap, r.elen.to_u64(), k)
+    h.objs[o.to_u64()].elems = s
+    h.objs[o.to_u64()].ecap = k
+}
+
+/// Element `i`, or `EMPTY`. `attrs` tells what may be done with it.
+pub fn Heap.find_elem(h: Heap, o: u32, i: u32) -> (Value, u8) {
+    let r = h.objs[o.to_u64()]
+    if (r.flags & OF_SPARSE) != 0 {
+        let s = r.elems.to_u64()
+        if h.sparse.items[s].map.find(i.to_u64()) is .Some(at) {
+            let e = h.sparse.items[s].items[at.to_u64()]
+            return (e.value, e.attrs)
+        }
+        return (EMPTY, 0)
+    }
+    if i >= r.elen { return (EMPTY, 0) }
+    let attrs = if (r.flags & (OF_SEALED_ELEMS | OF_FROZEN_ELEMS)) == 0 { PLAIN } else if (r.flags & OF_FROZEN_ELEMS) != 0 { ENUMERABLE } else { WRITABLE | ENUMERABLE }
+    (h.mem[r.elems.to_u64() + i.to_u64()], attrs)
+}
+
+/// Defines element `i`, dense if it can be.
+pub fn Heap.put_elem(mut h: Heap, o: u32, i: u32, v: Value, attrs: u8) {
+    let r = h.objs[o.to_u64()]
+    if (r.flags & OF_IS_PROTO) != 0 {
+        h.proto_elems = true
+        h.new_epoch()
+    }
+    if (r.flags & (OF_SPARSE | OF_SEALED_ELEMS | OF_FROZEN_ELEMS)) == 0 && attrs == PLAIN {
+        if i < r.elen {
+            h.mem[r.elems.to_u64() + i.to_u64()] = v
+            return
+        }
+        let gap = (i - r.elen).to_u64()
+        if gap <= MAX_GAP + r.elen.to_u64() && i.to_u64() < MAX_DENSE {
+            let want = i.to_u64() + 1
+            if want > seg_cap(r.ecap) { h.reserve_elems(o, want) }
+            let at = h.objs[o.to_u64()].elems.to_u64()
+            for j in r.elen.to_u64()..i.to_u64() { h.mem[at + j] = EMPTY }
+            h.mem[at + i.to_u64()] = v
+            h.objs[o.to_u64()].elen = i + 1
+            return
+        }
+    }
+    h.make_sparse(o)
+    let s = h.objs[o.to_u64()].elems.to_u64()
+    if h.sparse.items[s].map.find(i.to_u64()) is .Some(at) {
+        h.sparse.items[s].items[at.to_u64()] = SparseItem { index: i, attrs, value: v }
+        return
+    }
+    let at = h.sparse.items[s].items.len().to_u32()
+    h.sparse.items[s].items.push(SparseItem { index: i, attrs, value: v })
+    h.sparse.items[s].map.insert(i.to_u64(), at)
+    h.debt += 48
+}
+
+/// Gives every element attributes of its own.
+pub fn Heap.make_sparse(mut h: Heap, o: u32) {
+    let r = h.objs[o.to_u64()]
+    if (r.flags & OF_SPARSE) != 0 { return }
+    let s = Sparse { map: IdMap.new(h.seed), items: [] }
+    let attrs = if (r.flags & (OF_SEALED_ELEMS | OF_FROZEN_ELEMS)) == 0 { PLAIN } else if (r.flags & OF_FROZEN_ELEMS) != 0 { ENUMERABLE } else { WRITABLE | ENUMERABLE }
+    for i in 0..r.elen {
+        let v = h.mem[r.elems.to_u64() + i.to_u64()]
+        if v.is_empty() { continue }
+        s.map.insert(i.to_u64(), s.items.len().to_u32())
+        s.items.push(SparseItem { index: i, attrs, value: v })
+    }
+    h.debt += r.elen.to_u64() * 48
+    let id = h.sparse.put(move s)
+    h.free_seg(r.elems, r.ecap)
+    h.objs[o.to_u64()].elems = id
+    h.objs[o.to_u64()].elen = 0
+    h.objs[o.to_u64()].ecap = 0
+    h.objs[o.to_u64()].flags = (r.flags | OF_SPARSE) & ~(OF_SEALED_ELEMS | OF_FROZEN_ELEMS)
+}
+
+pub fn Heap.remove_elem(mut h: Heap, o: u32, i: u32) {
+    let r = h.objs[o.to_u64()]
+    if (r.flags & OF_IS_PROTO) != 0 { h.new_epoch() }
+    if (r.flags & OF_SPARSE) == 0 {
+        if i >= r.elen { return }
+        h.mem[r.elems.to_u64() + i.to_u64()] = EMPTY
+        if i + 1 == r.elen {
+            let n = i
+            while n > 0 && h.mem[r.elems.to_u64() + n.to_u64() - 1].is_empty() { n -= 1 }
+            h.objs[o.to_u64()].elen = n
+        }
+        return
+    }
+    let s = r.elems.to_u64()
+    let .Some(at) = h.sparse.items[s].map.find(i.to_u64()) else { return }
+    let _ = h.sparse.items[s].map.remove(i.to_u64())
+    // The last entry takes its place.
+    let last = h.sparse.items[s].items.len() - 1
+    if at.to_u64() != last {
+        let e = h.sparse.items[s].items[last]
+        h.sparse.items[s].items[at.to_u64()] = e
+        h.sparse.items[s].map.insert(e.index.to_u64(), at)
+    }
+    h.sparse.items[s].items.truncate(last)
+}
+
+/// The indices of all elements in ascending order.
+pub fn Heap.elem_indices(h: Heap, o: u32) -> Vec<u32> {
+    let r = h.objs[o.to_u64()]
+    let out: Vec<u32> = []
+    if (r.flags & OF_SPARSE) != 0 {
+        for e in h.sparse.items[r.elems.to_u64()].items { out.push(e.index) }
+        out.sort()
+        return out
+    }
+    for i in 0..r.elen { if !h.mem[r.elems.to_u64() + i.to_u64()].is_empty() { out.push(i) } }
+    out
+}
+
+pub fn PropTable.live(t: PropTable) -> u64 {
+    let n: u64 = 0
+    for p in t.props { if p.id != 0 { n += 1 } }
+    n
+}
+
+/// An ordinary object with these values as elements.
+pub fn Heap.new_elems(mut h: Heap, shape: u32, class: u8, flags: u32, vals: [Value]) -> u32 {
+    let o = h.new_obj(shape, class, flags)
+    let n = vals.len()
+    if n > 0 {
+        let k = seg_class(n)
+        let s = h.new_seg(k)
+        for i in 0..n { h.mem[s.to_u64() + i] = vals[i] }
+        h.objs[o.to_u64()].elems = s
+        h.objs[o.to_u64()].ecap = k
+        h.objs[o.to_u64()].elen = n.to_u32()
+    }
+    h.objs[o.to_u64()].aux = n.to_u32()
+    o
+}
+
+/// The value inside a wrapper object, a Date or a WeakRef.
+pub fn Heap.inner(h: Heap, o: u32) -> Value { Value { bits: (h.objs[o.to_u64()].aux.to_u64() << 32u64) | h.objs[o.to_u64()].data.to_u64() } }
+
+pub fn Heap.set_inner(mut h: Heap, o: u32, v: Value) {
+    h.objs[o.to_u64()].data = v.bits.to_u32()
+    h.objs[o.to_u64()].aux = (v.bits >> 32u64).to_u32()
+}

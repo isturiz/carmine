@@ -1,0 +1,269 @@
+/// Declarations and what names refer to.
+namespace js
+
+/// The variable that a scope declares under a name, or 0.
+pub fn Tree.find_var(t: Tree, scope: u32, name: u32) -> u32 { t.var_map.find((scope.to_u64() << 32u64) | name.to_u64()) ?? 0 }
+
+pub fn Tree.add_var(mut t: Tree, scope: u32, name: u32, kind: u8, pos: u32) -> u32 {
+    let v = t.vars.len().to_u32()
+    t.vars.push(Var { name, kind, scope, pos, captured: false, at: 0, detail: 0, init_end: 0, tdz: false })
+    t.var_map.insert((scope.to_u64() << 32u64) | name.to_u64(), v)
+    t.scopes[scope.to_u64()].vars.push(v)
+    v
+}
+
+pub fn Parser.add_var(mut p: Parser, scope: u32, name: u32, kind: u8, pos: u32) -> u32 { p.tree.add_var(scope, name, kind, pos) }
+
+pub fn Parser.redeclared(mut p: Parser, name: u32, pos: u32) -> SyntaxFault {
+    let s = if name == A_STAR_DEFAULT { "default" } else { p.tree.names.show(name) }
+    p.error(pos.to_u64(), "Identifier '$s' has already been declared")
+}
+
+priv fn is_var_scope(kind: u8) -> bool { kind == S_FUNC || kind == S_BODY || kind == S_SCRIPT || kind == S_MODULE || kind == S_EVAL }
+
+/// `let`, `const`, `class`, imports, and functions in blocks.
+pub fn Parser.declare_lexical(mut p: Parser, name: u32, kind: u8, pos: u32) fails { SyntaxFault } { p.declare_in_block(name, kind, pos, false)? }
+
+/// With `twice`, a function of sloppy code, which may be declared again.
+pub fn Parser.declare_in_block(mut p: Parser, name: u32, kind: u8, pos: u32, twice: bool) fails { SyntaxFault } {
+    let s = p.scope
+    let old = p.tree.find_var(s, name)
+    if old != 0 {
+        let k = p.tree.vars[old.to_u64()].kind
+        // Sloppy code may declare a function twice in a block, B.3.2.4.
+        if kind == D_BLOCK_FUNC && k == D_BLOCK_FUNC && twice && p.tree.vars[old.to_u64()].detail == 1 { return }
+        fail p.redeclared(name, pos)
+    }
+    let up = p.tree.scopes[s.to_u64()].parent
+    if p.tree.scopes[up.to_u64()].kind == S_CATCH && p.tree.find_var(up, name) != 0 { fail p.redeclared(name, pos) }
+    let v = p.add_var(s, name, kind, pos)
+    if twice { p.tree.vars[v.to_u64()].detail = 1 }
+}
+
+/// `var`, and functions at the top of a function or script. They belong to the nearest function.
+pub fn Parser.declare_var(mut p: Parser, name: u32, kind: u8, pos: u32) fails { SyntaxFault } {
+    let s = p.scope
+    while !is_var_scope(p.tree.scopes[s.to_u64()].kind) {
+        let old = p.tree.find_var(s, name)
+        if old == 0 { let _ = p.add_var(s, name, D_VAR_PASSES, pos) } else {
+            let k = p.tree.vars[old.to_u64()].kind
+            if k != D_VAR_PASSES && k != D_CATCH_SIMPLE && k != D_HIDDEN { fail p.redeclared(name, pos) }
+        }
+        s = p.tree.scopes[s.to_u64()].parent
+    }
+    let old = p.tree.find_var(s, name)
+    if old == 0 {
+        let _ = p.add_var(s, name, kind, pos)
+        return
+    }
+    let k = p.tree.vars[old.to_u64()].kind
+    if k != D_VAR && k != D_PARAM && k != D_FUNC || p.tree.scopes[s.to_u64()].kind == S_MODULE && (k == D_FUNC || kind == D_FUNC) { fail p.redeclared(name, pos) }
+    if kind == D_FUNC && k == D_VAR { p.tree.vars[old.to_u64()].kind = D_FUNC }
+}
+
+pub fn Parser.declare_param(mut p: Parser, name: u32, pos: u32) {
+    if p.tree.find_var(p.scope, name) != 0 {
+        p.param_dups.push((p.scope, pos))
+        return
+    }
+    let _ = p.add_var(p.scope, name, D_PARAM, pos)
+}
+
+/// Notes that the names of a pattern have their values from `end` on.
+pub fn Parser.set_init_end(mut p: Parser, target: u32, end: u32) {
+    let names: Vec<u32> = []
+    p.collect_names(target, mut names)
+    for n in names {
+        let v = p.tree.find_var(p.scope, n)
+        if v != 0 { p.tree.vars[v.to_u64()].init_end = end }
+    }
+}
+
+/// The names a pattern binds.
+pub fn Parser.collect_names(p: Parser, n: u32, mut out: Vec<u32>) {
+    let e = p.tree.node(n)
+    match e.kind {
+        N_IDENT => out.push(e.a),
+        N_DEFAULT | N_REST => p.collect_names(e.a, mut out),
+        N_ARRAY_PAT => { for i in e.a..e.a + e.b { p.collect_names(p.tree.item(i), mut out) } }
+        N_OBJECT_PAT => {
+            for i in e.a..e.a + e.b {
+                let x = p.tree.at(i)
+                p.collect_names(if x.kind == N_REST { x.a } else { x.b }, mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Functions in blocks of sloppy code also become variables of the function, unless that would clash with something, B.3.3.1.
+pub fn Parser.settle_block_funcs(mut p: Parser, from: u64, body: u32) {
+    let todo = p.block_funcs[from..p.block_funcs.len()].to_vec()
+    p.block_funcs.truncate(from)
+    for b in todo {
+        let s = p.tree.scopes[b.scope.to_u64()].parent
+        let ok = true
+        while s != body && s != 0 {
+            let v = p.tree.find_var(s, b.name)
+            if v != 0 {
+                let k = p.tree.vars[v.to_u64()].kind
+                if k != D_VAR_PASSES && k != D_CATCH_SIMPLE && k != D_HIDDEN { ok = false }
+            }
+            s = p.tree.scopes[s.to_u64()].parent
+        }
+        if !ok || s == 0 { continue }
+        let v = p.tree.find_var(body, b.name)
+        if v != 0 {
+            let k = p.tree.vars[v.to_u64()].kind
+            if k != D_VAR && k != D_FUNC { continue }
+        }
+        // Parameters keep the name to themselves.
+        let up = p.tree.scopes[body.to_u64()].parent
+        if p.tree.scopes[body.to_u64()].kind == S_BODY && p.tree.find_var(up, b.name) != 0 { continue }
+        if v == 0 {
+            let n = p.add_var(body, b.name, D_VAR, 0)
+            p.tree.vars[n.to_u64()].detail = VD_FROM_BLOCK
+        }
+        let at = p.scope
+        p.scope = body
+        let pos = p.tree.node(b.node).pos
+        let id = p.name_node(N_IDENT, b.name, pos)
+        p.scope = at
+        p.tree.nodes[b.node.to_u64()].c = id
+    }
+}
+
+/// `Var.detail` of a `var` that exists because of a function in a block.
+pub const VD_FROM_BLOCK: u8 = 1
+
+/// Finds the variable for every name that was used, and which variables closures share.
+pub fn Parser.resolve(mut p: Parser) fails { SyntaxFault } {
+    // Parents come before their children, so one pass finds the function of each scope.
+    for s in 1..p.tree.scopes.len() {
+        let k = p.tree.scopes[s].kind
+        let up = p.tree.scopes[s].parent.to_u64()
+        p.tree.scopes[s].func = if k == S_FUNC || k == S_SCRIPT || k == S_MODULE || k == S_EVAL || k == S_OUTER { s.to_u32() } else { p.tree.scopes[up].func }
+    }
+    for s in p.evals {
+        let f = p.tree.scopes[s.to_u64()].func.to_u64()
+        if p.tree.scopes[f].kind != S_SCRIPT { p.make_dynamic(s) }
+    }
+    p.reserve_for_eval()
+    for n in p.refs {
+        let e = p.tree.node(n)
+        let v = p.tree.lookup(e.c, e.a)
+        if v == 0 && p.tree.names.text(e.a).len() > 1 && p.tree.names.text(e.a)[0] == '#' {
+            fail p.error(e.pos.to_u64(), "Private field '${p.tree.names.show(e.a)}' must be declared in an enclosing class")
+        }
+        p.tree.nodes[n.to_u64()].b = v
+        if e.kind == N_IDENT && v != 0 && p.tree.needs_check(n) { p.tree.vars[v.to_u64()].tdz = true }
+    }
+    for i in 0..p.tree.imports.len() {
+        let v = p.tree.find_var(p.scope, p.tree.imports[i].local)
+        p.tree.vars[v.to_u64()].at = i.to_u32()
+    }
+    for e in p.tree.exports {
+        let v = if e.from == 0 { p.tree.find_var(p.scope, e.local) } else { 0 }
+        if v != 0 { p.tree.vars[v.to_u64()].captured = true }
+    }
+    for s in 1..p.tree.scopes.len() {
+        for v in p.tree.scopes[s].vars { if p.tree.vars[v.to_u64()].captured && p.tree.vars[v.to_u64()].kind != D_VAR_PASSES && p.tree.vars[v.to_u64()].kind != D_IMPORT { p.tree.scopes[s].has_env = true } }
+        if p.tree.scopes[s].kind == S_SCRIPT { p.tree.scopes[s].has_env = false }
+    }
+}
+
+/// Whether the variable that an `N_IDENT` names may still be empty there, 9.1.1.1.6.
+pub fn Tree.needs_check(t: Tree, n: u32) -> bool {
+    let e = t.nodes[n.to_u64()]
+    if e.b == 0 || (e.op & NF_BINDING) != 0 { return false }
+    let v = t.vars[e.b.to_u64()]
+    match v.kind {
+        D_LET | D_CONST | D_CLASS | D_CATCH | D_CATCH_SIMPLE | D_PARAM => {}
+        _ => return false,
+    }
+    let s = t.scopes[v.scope.to_u64()]
+    if v.kind == D_PARAM && v.init_end == 0 { return false }
+    e.pos < v.init_end || s.func != t.scopes[e.c.to_u64()].func && v.kind != D_CATCH_SIMPLE && v.kind != D_PARAM || s.kind == S_SWITCH || s.kind == S_OUTER
+}
+
+/// The function that a sloppy direct `eval` in scope `s` adds variables to gets an object to hold them.
+priv fn Parser.make_dynamic(mut p: Parser, s: u32) {
+    let at = s
+    while !is_var_scope(p.tree.scopes[at.to_u64()].kind) { at = p.tree.scopes[at.to_u64()].parent }
+    if p.tree.scopes[at.to_u64()].kind == S_EVAL && p.tree.scopes[at.to_u64()].strict { return }
+    if p.tree.scopes[at.to_u64()].dynamic || p.tree.scopes[at.to_u64()].kind == S_SCRIPT || p.tree.scopes[at.to_u64()].kind == S_EVAL { return }
+    p.tree.scopes[at.to_u64()].dynamic = true
+    let v = p.add_var(at, A_DOT_EVALVARS, D_HIDDEN, 0)
+    p.tree.vars[v.to_u64()].captured = true
+}
+
+/// Everything an `eval` can name has to be on the heap, `this` and `arguments` too.
+priv fn Parser.reserve_for_eval(mut p: Parser) {
+    for s in 1..p.tree.scopes.len() {
+        if !p.tree.scopes[s].has_eval { continue }
+        let k = p.tree.scopes[s].kind
+        if k == S_FUNC && !p.tree.scopes[s].arrow {
+            for a in [A_THIS, A_NEW_TARGET, A_ARGUMENTS, A_DOT_CALLEE] { let _ = p.tree.lookup(s.to_u32(), a) }
+        }
+        if (k == S_SCRIPT || k == S_MODULE) { let _ = p.tree.lookup(s.to_u32(), A_THIS) }
+        for i in 0..p.tree.scopes[s].vars.len() {
+            let v = p.tree.scopes[s].vars[i].to_u64()
+            p.tree.vars[v].captured = true
+        }
+    }
+}
+
+/// The variable that a name means in a scope, or 0 for a global one or one that only running the code can find. Marks it as captured if a function lies between.
+pub fn Tree.lookup(mut t: Tree, from: u32, name: u32) -> u32 {
+    let s = from
+    let func = t.scopes[from.to_u64()].func
+    let is_private = t.names.text(name).len() > 1 && t.names.text(name)[0] == '#'
+    while s != 0 {
+        if is_private && t.scopes[s.to_u64()].kind == S_HERITAGE {
+            s = t.scopes[t.scopes[s.to_u64()].parent.to_u64()].parent
+            continue
+        }
+        let v = t.find_var(s, name)
+        if v != 0 && t.vars[v.to_u64()].kind == D_VAR_PASSES { v = 0 }
+        // What a sloppy `eval` declares with `var` belongs to its surroundings.
+        if v != 0 && t.scopes[s.to_u64()].kind == S_EVAL && !t.scopes[s.to_u64()].strict && (t.vars[v.to_u64()].kind == D_VAR || t.vars[v.to_u64()].kind == D_FUNC) { v = 0 }
+        let k = t.scopes[s.to_u64()].kind
+        if v == 0 && (k == S_FUNC && !t.scopes[s.to_u64()].arrow || k == S_MODULE || k == S_SCRIPT) { v = t.implicit_var(s, name) }
+        if v != 0 {
+            if t.scopes[s.to_u64()].func != func || t.scopes[s.to_u64()].has_eval { t.vars[v.to_u64()].captured = true }
+            return v
+        }
+        s = t.scopes[s.to_u64()].parent
+    }
+    0
+}
+
+/// The variable of the surrounding function that `var name` in a sloppy `eval` means, or 0 if it makes a new one.
+pub fn Tree.outer_var(t: Tree, from: u32, name: u32) -> u32 {
+    let s = from
+    while s != 0 {
+        let v = t.find_var(s, name)
+        if v != 0 {
+            let k = t.vars[v.to_u64()].kind
+            if k == D_VAR || k == D_PARAM || k == D_FUNC || k == D_ARGUMENTS { return v }
+        }
+        let k = t.scopes[s.to_u64()].outer_kind
+        if k == S_FUNC || k == S_BODY || k == S_MODULE { return 0 }
+        s = t.scopes[s.to_u64()].parent
+    }
+    0
+}
+
+/// `this`, `arguments` and what else a function has without declaring it.
+priv fn Tree.implicit_var(mut t: Tree, s: u32, name: u32) -> u32 {
+    let func = t.scopes[s.to_u64()].kind == S_FUNC
+    let kind = match name {
+        A_THIS => D_THIS,
+        A_NEW_TARGET => D_NEW_TARGET,
+        A_DOT_CALLEE => D_HIDDEN,
+        A_ARGUMENTS => D_ARGUMENTS,
+        _ => return 0,
+    }
+    if !func && kind != D_THIS { return 0 }
+    t.add_var(s, name, kind, 0)
+}

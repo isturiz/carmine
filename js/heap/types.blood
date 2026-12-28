@@ -1,0 +1,250 @@
+/// What the objects of each class own besides their properties.
+namespace js
+
+// Classes. The class of an object decides which internal slots and which exotic methods it has.
+pub const C_FREE: u8 = 0
+pub const C_OBJECT: u8 = 1
+pub const C_ARRAY: u8 = 2
+/// A function from a script. `data` is an entry of `closures`.
+pub const C_FUNCTION: u8 = 3
+/// A built-in function or one of the embedder's. `data` is an entry of `natives`.
+pub const C_NATIVE: u8 = 4
+pub const C_BOUND: u8 = 5
+/// `data` is the target and `aux` the handler; both are 0 once revoked.
+pub const C_PROXY: u8 = 6
+pub const C_ERROR: u8 = 7
+/// Wrapper objects keep their value in `data` and `aux`.
+pub const C_BOOLEAN: u8 = 8
+pub const C_NUMBER: u8 = 9
+pub const C_STRING: u8 = 10
+pub const C_SYMBOL: u8 = 11
+pub const C_BIGINT: u8 = 12
+pub const C_DATE: u8 = 13
+pub const C_REGEXP: u8 = 14
+pub const C_MAP: u8 = 15
+pub const C_SET: u8 = 16
+pub const C_WEAK_MAP: u8 = 17
+pub const C_WEAK_SET: u8 = 18
+pub const C_WEAK_REF: u8 = 19
+pub const C_FINALIZATION: u8 = 20
+pub const C_PROMISE: u8 = 21
+pub const C_GENERATOR: u8 = 22
+pub const C_ASYNC_GENERATOR: u8 = 23
+/// Iterators made by built-ins. `data` is an entry of `iters`.
+pub const C_ITER: u8 = 24
+/// Arguments whose elements are the parameters, 10.4.4. `data` is an entry of `mapped`.
+pub const C_MAPPED_ARGUMENTS: u8 = 25
+pub const C_ARGUMENTS: u8 = 26
+pub const C_ARRAY_BUFFER: u8 = 27
+pub const C_TYPED_ARRAY: u8 = 28
+pub const C_DATA_VIEW: u8 = 29
+/// `data` is the number of the module.
+pub const C_NAMESPACE: u8 = 30
+/// An object of the embedder's. `data` is an entry of `hosts`.
+pub const C_HOST: u8 = 31
+pub const C_GLOBAL: u8 = 32
+pub const C_INTL: u8 = 33
+pub const C_TEMPORAL: u8 = 34
+pub const C_RAW_JSON: u8 = 35
+pub const C_DISPOSABLE_STACK: u8 = 36
+pub const C_ASYNC_DISPOSABLE_STACK: u8 = 37
+
+// Flags of objects.
+/// A prototype of something: changes to its properties make every remembered prototype lookup invalid.
+pub const OF_IS_PROTO: u32 = 1
+/// Its elements are kept in `sparse[elems]`, each with attributes of its own.
+pub const OF_SPARSE: u32 = 2
+/// Its dense elements can't be deleted (sealed), or neither deleted nor changed (frozen).
+pub const OF_SEALED_ELEMS: u32 = 4
+pub const OF_FROZEN_ELEMS: u32 = 8
+/// Property lookup doesn't follow the ordinary rules, or only for some keys.
+pub const OF_EXOTIC: u32 = 16
+pub const OF_CALLABLE: u32 = 32
+pub const OF_CONSTRUCTOR: u32 = 64
+/// The `length` of an array is read-only.
+pub const OF_FIXED_LENGTH: u32 = 128
+/// `typeof` says "undefined", Annex B.3.6.
+pub const OF_HTMLDDA: u32 = 256
+/// A class constructor, which can't be called without `new`.
+pub const OF_CLASS: u32 = 512
+/// `prototype` of this function isn't made yet.
+pub const OF_LAZY: u32 = 1024
+/// Its prototype can't be changed, 10.4.7.
+pub const OF_FIXED_PROTO: u32 = 2048
+/// It holds the variables that a sloppy `eval` made.
+pub const OF_EVAL_VARS: u32 = 4096
+
+@derive(Copy, std.Default)
+pub struct Closure {
+    /// The code, an entry of `Vm.codes`.
+    pub code: u32
+    pub env: u32
+    pub realm: u32
+    /// [[HomeObject]], or 0.
+    pub home: u32
+    /// The function that defines a class's fields on a new object, or 0.
+    pub fields: u32
+}
+
+/// The state of a built-in function.
+@derive(Copy, std.Default)
+pub struct Native {
+    /// Which file implements it (`G_*`), and which function there.
+    pub group: u8
+    pub id: u32
+    pub realm: u32
+    /// What the function closes over, such as the promise of a resolving function.
+    pub a: Value
+    pub b: Value
+    pub c: Value
+}
+
+@derive(std.Default)
+pub struct Bound { pub target: u32, pub this_val: Value, pub args: Vec<Value> }
+
+/// The state of a built-in iterator. What the fields mean depends on `kind`.
+@derive(Copy, std.Default)
+pub struct Iter {
+    pub kind: u8
+    pub flags: u8
+    pub at: u64
+    pub a: Value
+    pub b: Value
+    pub c: Value
+    pub d: Value
+}
+
+/// An object of the embedder's.
+@derive(Copy, std.Default)
+pub struct HostData {
+    /// The embedder's own number for the kind of object.
+    pub class: u32
+    /// A handle of the embedder's.
+    pub slot: u64
+}
+
+/// Array elements that aren't dense, or have attributes.
+@derive(std.Default)
+pub struct Sparse {
+    pub map: IdMap
+    /// Entries in no particular order. A deleted one holds `EMPTY`.
+    pub items: Vec<SparseItem>
+}
+
+@derive(Copy, std.Default)
+pub struct SparseItem { pub index: u32, pub attrs: u8, pub value: Value }
+
+/// The entries of a Map or a Set, in the order they were added.
+@derive(std.Default)
+pub struct MapData {
+    /// A deleted entry has the key `EMPTY`.
+    pub keys: Vec<Value>
+    /// Empty for a Set.
+    pub vals: Vec<Value>
+    priv table: Vec<u32>
+    pub live: u64
+    /// Iterators that are under way. Their positions change when deleted entries are squeezed out.
+    pub cursors: Vec<u32>
+}
+
+@derive(std.Default)
+pub struct WeakData {
+    /// Entry number by `Value.bits` of the key.
+    pub map: IdMap
+    pub keys: Vec<Value>
+    pub vals: Vec<Value>
+    pub free: Vec<u32>
+}
+
+@derive(Copy, std.Default)
+pub struct FinCell { pub target: Value, pub held: Value, pub token: Value }
+
+@derive(std.Default)
+pub struct FinData { pub cleanup: Value, pub cells: Vec<FinCell>, pub ready: Vec<Value>, pub queued: bool }
+
+pub const P_PENDING: u8 = 0
+pub const P_FULFILLED: u8 = 1
+pub const P_REJECTED: u8 = 2
+
+/// What to do once a promise is settled.
+@derive(Copy, std.Default)
+pub struct Reaction {
+    /// `R_*`.
+    pub kind: u8
+    /// The promise that `then` gave, or the object to resume.
+    pub target: Value
+    pub resolve: Value
+    pub reject: Value
+    pub on_ok: Value
+    pub on_fail: Value
+}
+
+/// Calls the handlers and settles `target`.
+pub const R_THEN: u8 = 0
+/// Resumes an async function or generator.
+pub const R_AWAIT: u8 = 1
+/// Goes on with an async generator that was asked to return after it had ended.
+pub const R_AWAIT_RETURN: u8 = 2
+
+@derive(std.Default)
+pub struct PromiseData { pub state: u8, pub handled: bool, pub value: Value, pub reactions: Vec<Reaction> }
+
+pub const CO_START: u8 = 0
+pub const CO_SUSPENDED: u8 = 1
+pub const CO_RUNNING: u8 = 2
+pub const CO_DONE: u8 = 3
+/// An async generator that awaits the value of a `return` it got while it wasn't running.
+pub const CO_AWAITING_RETURN: u8 = 4
+
+@derive(Copy, std.Default)
+pub struct GenRequest { pub mode: u8, pub value: Value, pub promise: Value, pub resolve: Value, pub reject: Value }
+
+/// A parked frame: a generator, or an async function that waits.
+@derive(std.Default)
+pub struct Coroutine {
+    pub state: u8
+    pub frame: Frame
+    pub regs: Vec<Value>
+    /// The promise of an async function.
+    pub promise: Value
+    /// Requests an async generator hasn't answered yet.
+    pub queue: std.VecDeque<GenRequest>
+}
+
+@derive(std.Default)
+pub struct Buffer {
+    pub bytes: Vec<u8>
+    pub detached: bool
+    pub shared: bool
+    pub resizable: bool
+    pub immutable: bool
+    pub max_len: u64
+}
+
+/// A typed array or a DataView.
+@derive(Copy, std.Default)
+pub struct ViewData {
+    pub buffer: u32
+    pub offset: u64
+    /// Number of elements; of bytes in a DataView.
+    pub length: u64
+    /// It grows with its buffer.
+    pub tracks: bool
+    /// `T_*`.
+    pub kind: u8
+}
+
+@derive(std.Default)
+pub struct RegExpData {
+    /// Entry of `Heap.programs`.
+    pub program: u32
+    pub source: u32
+    pub flags: u32
+    pub realm: u32
+    /// The object was made by RegExp itself, not by a subclass.
+    pub plain: bool
+}
+
+/// Parameters that an arguments object shares with its function.
+@derive(std.Default)
+pub struct Mapped { pub env: u32, pub slots: Vec<u32> }

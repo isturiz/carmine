@@ -1,0 +1,209 @@
+/// Number and Boolean, 21.1 and 20.3.
+namespace js
+
+pub fn Vm.init_numbers(mut vm: Vm) {
+    let g = vm.realms[vm.realm.to_u64()].global
+    vm.define_rows(g, G_GLOBAL, [("parseFloat", 4, 1), ("parseInt", 3, 2)])
+    let bp = vm.new_wrapper(C_BOOLEAN, vm.proto(I_OBJECT_PROTO), FALSE)
+    vm.set_intrinsic(I_BOOLEAN_PROTO, Value.obj(bp))
+    let bc = vm.global_constructor(G_NUMBER, 30, "Boolean", 1, bp)
+    vm.set_intrinsic(I_BOOLEAN, Value.obj(bc))
+    vm.define_rows(bp, G_NUMBER, [("toString", 31, 0), ("valueOf", 32, 0)])
+    let p = vm.new_wrapper(C_NUMBER, vm.proto(I_OBJECT_PROTO), ZERO)
+    vm.set_intrinsic(I_NUMBER_PROTO, Value.obj(p))
+    let c = vm.global_constructor(G_NUMBER, 0, "Number", 1, p)
+    vm.set_intrinsic(I_NUMBER, Value.obj(c))
+    vm.define_rows(c, G_NUMBER, [("isFinite", 1, 1), ("isInteger", 2, 1), ("isNaN", 3, 1), ("isSafeInteger", 4, 1)])
+    for (name, v) in [("MAX_SAFE_INTEGER", 9007199254740991.0f64), ("MIN_SAFE_INTEGER", -9007199254740991.0f64), ("MAX_VALUE", std.f64.MAX), ("MIN_VALUE", std.f64.from_bits(1)), ("EPSILON", std.f64.EPSILON), ("POSITIVE_INFINITY", std.f64.INFINITY), ("NEGATIVE_INFINITY", std.f64.NEG_INFINITY), ("NaN", std.f64.NAN)] { vm.put_named(c, name, Value.num(v), 0) }
+    for name in ["parseFloat", "parseInt"] {
+        let k = vm.heap.key(name)
+        let f = vm.heap.slot(g, vm.heap.find_own(g, k.id()).slot)
+        vm.heap.put(c, k, f, HIDDEN)
+    }
+    vm.define_rows(p, G_NUMBER, [("toExponential", 10, 1), ("toFixed", 11, 1), ("toLocaleString", 12, 0), ("toPrecision", 13, 1), ("toString", 14, 1), ("valueOf", 15, 0)])
+}
+
+priv fn Vm.this_number(mut vm: Vm, a: Args, name: str) -> f64 fails { Throw } {
+    let v = vm.this(a)
+    if v.is_number() { return v.as_f64() }
+    if v.is_object() && vm.heap.class_of(v.handle()) == C_NUMBER { return vm.heap.inner(v.handle()).as_f64() }
+    fail vm.type_error("Number.prototype.$name requires that 'this' be a Number")
+}
+
+priv fn is_whole(v: Value) -> bool { v.is_int() || v.is_double() && std.f64.is_finite(v.as_f64()) && std.f64.trunc(v.as_f64()) == v.as_f64() }
+
+pub fn Vm.number_fn(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Throw } {
+    let x = vm.arg(a, 0)
+    match id {
+        0 => {
+            let v = ZERO
+            if a.n > 0 {
+                let n = vm.to_numeric(x)?
+                v = if n.is_bigint() { Value.num(vm.heap.bigs[n.handle().to_u64()].n.to_f64()) } else { n }
+            }
+            if a.target.is_undefined() { return v }
+            Value.obj(vm.new_wrapper(C_NUMBER, vm.proto_for(a.target, I_NUMBER_PROTO)?, v))
+        }
+        1 => Value.bool(x.is_number() && std.f64.is_finite(x.as_f64())),
+        2 => Value.bool(is_whole(x)),
+        3 => Value.bool(x == NAN),
+        4 => Value.bool(is_whole(x) && std.f64.abs(x.as_f64()) <= 9007199254740991.0),
+        10 => {
+            let n = vm.this_number(a, "toExponential")?
+            let d = vm.to_integer(x)?
+            if !std.f64.is_finite(n) { return Value.str(vm.number_to_string(n)) }
+            if d < 0.0 || d > 100.0 { fail vm.range_error("toExponential() argument must be between 0 and 100") }
+            Value.str(vm.heap.str_from_latin1(exponential(n, if x.is_undefined() { -1 } else { d.to_i64() })))
+        }
+        11 => {
+            let n = vm.this_number(a, "toFixed")?
+            let d = vm.to_integer(x)?
+            if d < 0.0 || d > 100.0 { fail vm.range_error("toFixed() digits argument must be between 0 and 100") }
+            if !std.f64.is_finite(n) || std.f64.abs(n) >= 1e21 { return Value.str(vm.number_to_string(n)) }
+            Value.str(vm.heap.str_from_latin1(fixed(n, d.to_u64())))
+        }
+        12 => vm.number_locale_string(Value.num(vm.this_number(a, "toLocaleString")?), x, vm.arg(a, 1))?,
+        13 => {
+            let n = vm.this_number(a, "toPrecision")?
+            if x.is_undefined() { return Value.str(vm.number_to_string(n)) }
+            let d = vm.to_integer(x)?
+            if !std.f64.is_finite(n) { return Value.str(vm.number_to_string(n)) }
+            if d < 1.0 || d > 100.0 { fail vm.range_error("toPrecision() argument must be between 1 and 100") }
+            Value.str(vm.heap.str_from_latin1(precision(n, d.to_i64())))
+        }
+        14 => {
+            let n = vm.this_number(a, "toString")?
+            let r = if x.is_undefined() { 10.0 } else { vm.to_integer(x)? }
+            if r < 2.0 || r > 36.0 { fail vm.range_error("toString() radix must be between 2 and 36") }
+            if r == 10.0 { return Value.str(vm.number_to_string(n)) }
+            Value.str(vm.heap.str_from_latin1(radix_text(n, r.to_u32())))
+        }
+        15 => Value.num(vm.this_number(a, "valueOf")?),
+        30 => {
+            let v = Value.bool(vm.to_bool(x))
+            if a.target.is_undefined() { return v }
+            Value.obj(vm.new_wrapper(C_BOOLEAN, vm.proto_for(a.target, I_BOOLEAN_PROTO)?, v))
+        }
+        _ => {
+            let v = vm.this(a)
+            if v.is_object() && vm.heap.class_of(v.handle()) == C_BOOLEAN { v = vm.heap.inner(v.handle()) }
+            if !v.is_bool() { fail vm.type_error("Boolean.prototype.${if id == 31 { "toString" } else { "valueOf" }} requires that 'this' be a Boolean") }
+            if id == 32 { v } else { Value.str(if v == TRUE { A_TRUE } else { A_FALSE }) }
+        }
+    }
+}
+
+/// The exact decimal digits of |x|, and how many of them are after the point.
+priv fn exact_digits(x: f64) -> (Vec<u8>, u64) {
+    let bits = std.f64.to_bits(std.f64.abs(x))
+    let e = (bits >> 52u64).to_i64()
+    let f = bits & 0xF_FFFF_FFFF_FFFF
+    let m = if e == 0 { f } else { f | 0x10_0000_0000_0000 }
+    let p = (if e == 0 { 1 } else { e }) - 1075
+    let n = std.bigint.BigInt.from_u64(m)
+    if p >= 0 { return (std.bytes.of_str(n.shl(p.to_u64()).to_str()), 0) }
+    // m / 2^k = m * 5^k / 10^k
+    let k = (0 - p).to_u64()
+    (std.bytes.of_str(n.mul(std.bigint.BigInt.from_u64(5).pow(k.to_u32())).to_str()), k)
+}
+
+/// Rounds a string of digits to its first `n`, half up. Returns whether a digit was added in front.
+priv fn round_digits(mut d: Vec<u8>, n: u64) -> bool {
+    if n >= d.len() {
+        while d.len() < n { d.push('0') }
+        return false
+    }
+    let up = d[n] >= '5'
+    d.truncate(n)
+    if !up { return false }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if d[i] < '9' {
+            d[i] += 1
+            return false
+        }
+        d[i] = '0'
+    }
+    d.insert(0, '1') ?? ()
+    true
+}
+
+/// Number.prototype.toFixed for a finite number below 1e21.
+pub fn fixed(x: f64, places: u64) -> str {
+    let (d, after) = exact_digits(x)
+    // At least one digit in front of the point.
+    while d.len() <= after { d.insert(0, '0') ?? () }
+    let whole = d.len() - after
+    if round_digits(mut d, whole + places) { whole += 1 }
+    let out: Vec<u8> = []
+    if x < 0.0 { out.push('-') }
+    out.push_bytes(d[0..whole])
+    if places > 0 {
+        out.push('.')
+        out.push_bytes(d[whole..whole + places])
+    }
+    out.to_str() ?? ""
+}
+
+/// The first `n` digits of |x| rounded, and the exponent of the first one.
+priv fn rounded(x: f64, n: u64) -> (Vec<u8>, i64) {
+    if x == 0.0 { return (Vec.filled<u8>(n, '0'), 0) }
+    let (d, after) = exact_digits(x)
+    let from: u64 = 0
+    while d[from] == '0' { from += 1 }
+    let e = d.len().to_i64() - from.to_i64() - 1 - after.to_i64()
+    let r = d[from..d.len()].to_vec()
+    if round_digits(mut r, n) {
+        r.truncate(n)
+        e += 1
+    }
+    (move r, e)
+}
+
+/// toExponential with `places` digits after the point, or as many as needed for -1.
+pub fn exponential(x: f64, places: i64) -> str {
+    let digits: Vec<u8> = []
+    let e: i64 = 0
+    if places < 0 {
+        if x == 0.0 { digits.push('0') } else {
+            let (d, n) = shortest_digits(x)
+            digits = move d
+            e = n - 1
+        }
+    } else {
+        let (d, n) = rounded(x, places.to_u64() + 1)
+        digits = move d
+        e = n
+    }
+    let out: Vec<u8> = []
+    if x < 0.0 { out.push('-') }
+    out.push(digits[0])
+    if digits.len() > 1 {
+        out.push('.')
+        out.push_bytes(digits[1..digits.len()])
+    }
+    out.push('e')
+    out.push(if e < 0 { '-' } else { '+' })
+    out.push_i64(if e < 0 { 0 - e } else { e })
+    out.to_str() ?? ""
+}
+
+pub fn precision(x: f64, p: i64) -> str {
+    let (d, e) = rounded(x, p.to_u64())
+    if e < -6 || e >= p { return exponential(x, p - 1) }
+    let out: Vec<u8> = []
+    if x < 0.0 { out.push('-') }
+    if e < 0 {
+        out.push_bytes("0.")
+        for _ in e + 1..0 { out.push('0') }
+        out.push_bytes(d)
+    } else {
+        out.push_bytes(d[0..(e + 1).to_u64()])
+        if e + 1 < p {
+            out.push('.')
+            out.push_bytes(d[(e + 1).to_u64()..d.len()])
+        }
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,74 @@
+/// The layer a test runs with: a real clock, UTC, nothing else.
+namespace test262
+
+pub layer js.Host.Plain: js.Host {
+    fn call(mut vm: js.Vm, id: u32, a: js.Args) -> js.Value fails { js.Throw } { provide { js.Host.Plain } { host_call(mut vm, id, a)? } }
+    fn now() -> f64 { std.perf.now_ns().to_f64() / 1000000.0 + 1798329600000.0 }
+    fn utc_offset(_at: f64) -> f64 { 0.0 }
+    fn interrupted() -> bool { false }
+    fn get_own(mut _vm: js.Vm, _object: u32, _key: js.Key) -> Option<js.Value> fails { js.Throw } { .None }
+    fn set_own(mut _vm: js.Vm, _object: u32, _key: js.Key, _value: js.Value) -> bool fails { js.Throw } { false }
+    fn delete_own(mut _vm: js.Vm, _object: u32, _key: js.Key) -> Option<bool> fails { js.Throw } { .None }
+    fn own_keys(mut _vm: js.Vm, _object: u32) -> Vec<js.Key> fails { js.Throw } { [] }
+    fn trace(_class: u32, _slot: u64, mut _t: js.Tracer) {}
+}
+
+/// What the functions of the test host share. `Vm.host_data` is a handle to it.
+pub struct TestHost { pub printed: Vec<str> }
+
+/// Functions of the test host by number.
+fn host_call(mut vm: js.Vm, id: u32, a: js.Args) -> js.Value needs { js.Host } fails { js.Throw } {
+    match id {
+        0 => {
+            // print
+            let s = vm.to_text(vm.arg(a, 0))?
+            std.hot.with_box_mut<TestHost, ()>(vm.host_data) { h => h.printed.push(s.clone()) }
+            js.UNDEFINED
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+/// Adds `print` to the global object.
+pub fn add_host_functions(mut vm: js.Vm) {
+    let g = vm.realms[0].global
+    let name = vm.heap.str_from("print")
+    let f = vm.new_native(js.Native { group: js.G_HOST, id: 0, realm: 0, a: js.UNDEFINED, b: js.UNDEFINED, c: js.UNDEFINED }, name, 1, 0)
+    vm.put_named(g, "print", js.Value.obj(f), js.HIDDEN)
+}
+
+/// Runs a script and its jobs. Prints what it throws.
+pub fn run_source(mut vm: js.Vm, source: str) -> u8 needs { js.Host } {
+    let s = vm.heap.str_from(source)
+    if vm.dump {
+        let c = try vm.compile(s, "script.js", 1, 0)
+        if c.is_ok() { for i in 0..vm.codes.len() {
+            let t = vm.dump_code(i.to_u32())
+            std.hot.with_box_mut<TestHost, ()>(vm.host_data) { h => h.printed.push(t.clone()) }
+        } }
+    }
+    let r = try vm.evaluate(s, "script.js")
+    let code: u8 = 0
+    match r {
+        .Ok(v) => {
+            if !v.is_undefined() {
+                let t = vm.show_value(v)
+                std.hot.with_box_mut<TestHost, ()>(vm.host_data) { h => h.printed.push(t.clone()) }
+            }
+        }
+        .Err(_) => {
+            code = 1
+            let e = vm.thrown
+            let t = if e.is_object() { vm.plain_text(e, js.A_STACK, vm.show_value(e)) } else { vm.show_value(e) }
+            std.hot.with_box_mut<TestHost, ()>(vm.host_data) { h => h.printed.push("Uncaught ${t}") }
+        }
+    }
+    while true {
+        let j = try vm.run_job()
+        match j { .Ok(more) => if !more { break }, .Err(_) => {
+            let t = vm.show_value(vm.thrown)
+            std.hot.with_box_mut<TestHost, ()>(vm.host_data) { h => h.printed.push("Uncaught in a job: ${t}") }
+        } }
+    }
+    code
+}

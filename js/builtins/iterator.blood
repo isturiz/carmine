@@ -1,0 +1,393 @@
+/// Iterator with its helpers, and the iterators of the other built-ins, 27.1.
+namespace js
+
+// What a helper does, in `Iter.flags`.
+priv const H_MAP: u8 = 0
+priv const H_FILTER: u8 = 1
+priv const H_TAKE: u8 = 2
+priv const H_DROP: u8 = 3
+priv const H_FLAT_MAP: u8 = 4
+/// The helper runs right now.
+priv const H_RUNNING: u8 = 64
+/// It was asked for a value at least once.
+priv const H_STARTED: u8 = 32
+priv const H_DONE: u8 = 128
+
+pub fn Vm.init_iterators(mut vm: Vm) {
+    let p = vm.new_object()
+    vm.set_intrinsic(I_ITERATOR_PROTO, Value.obj(p))
+    let c = vm.global_constructor(G_ITERATOR, 0, "Iterator", 0, p)
+    vm.set_intrinsic(I_ITERATOR, Value.obj(c))
+    vm.define_rows(c, G_ITERATOR, [("from", 1, 1)])
+    vm.define_rows(p, G_ITERATOR, [
+        ("@@iterator", 2, 0), ("drop", 10, 1), ("every", 11, 1), ("filter", 12, 1), ("find", 13, 1), ("flatMap", 14, 1), ("forEach", 15, 1), ("map", 16, 1), ("reduce", 17, 1), ("some", 18, 1),
+        ("take", 19, 1), ("toArray", 20, 0),
+    ])
+    // These two are accessors for the sake of old pages, 27.1.4.1.
+    vm.heap.remove_prop(p, vm.heap.find_own(p, A_CONSTRUCTOR).slot)
+    vm.define_rows(p, G_ITERATOR, [("get constructor", 30, 0), ("set constructor", 31, 1), ("get @@toStringTag", 32, 0), ("set @@toStringTag", 33, 1)])
+    let ap = vm.new_object()
+    vm.set_intrinsic(I_ASYNC_ITERATOR_PROTO, Value.obj(ap))
+    vm.define_rows(ap, G_ITERATOR, [("@@asyncIterator", 3, 0)])
+    for (i, tag, id) in [(I_ARRAY_ITERATOR_PROTO, "Array Iterator", 4u32), (I_MAP_ITERATOR_PROTO, "Map Iterator", 5u32), (I_SET_ITERATOR_PROTO, "Set Iterator", 6u32), (I_STRING_ITERATOR_PROTO, "String Iterator", 7u32), (I_REGEXP_STRING_ITERATOR_PROTO, "RegExp String Iterator", 8u32), (I_ITERATOR_HELPER_PROTO, "Iterator Helper", 9u32)] {
+        let o = vm.new_object_of(p)
+        vm.set_intrinsic(i, Value.obj(o))
+        vm.define_rows(o, G_ITERATOR, [("next", id, 0)])
+        if id == 9 { vm.define_rows(o, G_ITERATOR, [("return", 40, 0)]) }
+        vm.put_tag(o, tag)
+    }
+    let an = vm.proto(I_ARRAY_ITERATOR_PROTO)
+    vm.set_intrinsic(I_ARRAY_ITERATOR_NEXT, vm.heap.slot(an, vm.heap.find_own(an, A_NEXT).slot))
+    let w = vm.new_object_of(p)
+    vm.set_intrinsic(I_WRAP_FOR_ITERATOR_PROTO, Value.obj(w))
+    vm.define_rows(w, G_ITERATOR, [("next", 41, 0), ("return", 42, 0)])
+    let s = vm.new_object_of(ap)
+    vm.set_intrinsic(I_ASYNC_FROM_SYNC_ITERATOR_PROTO, Value.obj(s))
+    vm.define_rows(s, G_ITERATOR, [("next", 43, 1), ("return", 44, 1), ("throw", 45, 1)])
+}
+
+/// The entry of `this` as a built-in iterator of a kind.
+priv fn Vm.this_iter(mut vm: Vm, a: Args, kind: u8, name: str) -> u64 fails { Throw } {
+    let v = vm.this(a)
+    if v.is_object() && vm.heap.class_of(v.handle()) == C_ITER {
+        let d = vm.heap.objs[v.handle().to_u64()].data.to_u64()
+        if vm.heap.iters.items[d].kind == kind { return d }
+    }
+    fail vm.type_error("next method called on incompatible receiver ${vm.show_value(v)}, not a $name")
+}
+
+pub fn Vm.iterator_fn(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Throw } {
+    let x = vm.arg(a, 0)
+    match id {
+        0 => {
+            if a.target.is_undefined() || a.target == Value.obj(a.callee) { fail vm.type_error("Abstract class Iterator not directly constructable") }
+            Value.obj(vm.new_object_of(vm.proto_for(a.target, I_ITERATOR_PROTO)?))
+        }
+        1 => {
+            // Iterator.from: strings count as iterable, other primitive values don't.
+            if !x.is_object() && !x.is_string() { fail vm.type_error("${vm.show_value(x)} is not an object") }
+            let (it, next) = vm.flattenable(x)?
+            if vm.ordinary_instance(it, vm.intrinsic(I_ITERATOR))? { return it }
+            vm.new_iter(vm.proto(I_WRAP_FOR_ITERATOR_PROTO), Iter { kind: IT_WRAP, flags: 0, at: 0, a: it, b: next, c: UNDEFINED, d: UNDEFINED })
+        }
+        2 | 3 => vm.this(a),
+        4 => {
+            let d = vm.this_iter(a, IT_ARRAY, "Array Iterator")?
+            vm.array_iterator_next(d)?
+        }
+        5 | 6 => {
+            let d = vm.this_iter(a, if id == 5 { IT_MAP } else { IT_SET }, if id == 5 { "Map Iterator" } else { "Set Iterator" })?
+            vm.map_iterator_next(d)
+        }
+        7 => {
+            let d = vm.this_iter(a, IT_STRING, "String Iterator")?
+            let t = vm.heap.iters.items[d]
+            if t.a.is_undefined() { return vm.iter_result(UNDEFINED, true) }
+            let s = t.a.handle()
+            let n = vm.heap.str_len(s)
+            if t.at >= n {
+                vm.heap.iters.items[d].a = UNDEFINED
+                return vm.iter_result(UNDEFINED, true)
+            }
+            let (_, k) = vm.heap.code_point(s, t.at, n)
+            vm.heap.iters.items[d].at = t.at + k
+            vm.iter_result(Value.str(vm.heap.substring(s, t.at, t.at + k)), false)
+        }
+        8 => {
+            let d = vm.this_iter(a, IT_REGEXP_STRING, "RegExp String Iterator")?
+            vm.regexp_iterator_next(d)?
+        }
+        9 | 40 => vm.helper_step(vm.this_iter(a, IT_HELPER, "Iterator Helper")?, id == 40)?,
+        10 | 12 | 14 | 16 | 19 => vm.make_helper(id, a)?,
+        11 | 13 | 15 | 17 | 18 | 20 => vm.consume(id, a)?,
+        30 => vm.intrinsic(I_ITERATOR),
+        32 => Value.str(vm.heap.str_from("Iterator")),
+        31 | 33 => {
+            // SetterThatIgnoresPrototypeProperties, 27.1.4.1.
+            let t = vm.this(a)
+            if !t.is_object() { fail vm.type_error("${vm.show_value(t)} is not an object") }
+            if t == vm.intrinsic(I_ITERATOR_PROTO) { fail vm.type_error("Cannot assign to this property of Iterator.prototype") }
+            let k = if id == 31 { Key.atom(A_CONSTRUCTOR) } else { Key.symbol(SYM_TO_STRING_TAG) }
+            if vm.has_own(t.handle(), k)? { vm.set(t, k, x)? } else { vm.create_or_throw(t.handle(), k, x)? }
+            UNDEFINED
+        }
+        41 => {
+            let t = vm.heap.iters.items[vm.this_iter(a, IT_WRAP, "Wrap for Valid Iterator")?]
+            vm.call(t.b, t.a, [])?
+        }
+        42 => {
+            let t = vm.heap.iters.items[vm.this_iter(a, IT_WRAP, "Wrap for Valid Iterator")?]
+            let f = vm.get_method(t.a, Key.atom(A_RETURN))?
+            if f.is_undefined() { return vm.iter_result(UNDEFINED, true) }
+            vm.call(f, t.a, [])?
+        }
+        _ => vm.async_from_sync(id, a)?,
+    }
+}
+
+/// GetIteratorFlattenable, 7.4.6.
+priv fn Vm.flattenable(mut vm: Vm, v: Value) -> (Value, Value) needs { Host } fails { Throw } {
+    let f = vm.get_method(v, Key.symbol(SYM_ITERATOR))?
+    let it = if f.is_undefined() { v } else { vm.call(f, v, [])? }
+    if !it.is_object() { fail vm.type_error("${vm.show_value(it)} is not an object") }
+    let next = vm.get(it, Key.atom(A_NEXT))?
+    (it, next)
+}
+
+priv fn Vm.array_iterator_next(mut vm: Vm, d: u64) -> Value needs { Host } fails { Throw } {
+    let t = vm.heap.iters.items[d]
+    if t.a.is_undefined() { return vm.iter_result(UNDEFINED, true) }
+    let o = t.a.handle()
+    let n = if vm.heap.class_of(o) == C_TYPED_ARRAY {
+        if vm.typed_out_of_bounds(o) { fail vm.type_error("Cannot perform %ArrayIteratorPrototype%.next on a detached ArrayBuffer") }
+        vm.typed_len(o)
+    } else { vm.length_of(o)? }
+    if t.at >= n {
+        vm.heap.iters.items[d].a = UNDEFINED
+        return vm.iter_result(UNDEFINED, true)
+    }
+    vm.heap.iters.items[d].at = t.at + 1
+    let i = Value.from_u64(t.at)
+    if t.flags == IT_KEYS { return vm.iter_result(i, false) }
+    let v = vm.get(t.a, vm.index_key(t.at))?
+    if t.flags == IT_VALUES { return vm.iter_result(v, false) }
+    let pair = vm.new_array([i, v])
+    vm.iter_result(Value.obj(pair), false)
+}
+
+/// `this` as an object with a `next`.
+priv fn Vm.this_direct(mut vm: Vm, a: Args) -> Value fails { Throw } {
+    let v = vm.this(a)
+    if !v.is_object() { fail vm.type_error("Iterator.prototype method called on ${vm.show_value(v)}, which is not an object") }
+    v
+}
+
+priv fn Vm.make_helper(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Throw } {
+    let it = vm.this_direct(a)?
+    let r = try vm.helper_argument(id, vm.arg(a, 0))
+    match r {
+        .Err(_) => {
+            vm.close_quietly(it)
+            fail Throw {}
+        }
+        .Ok(count) => {
+            let next = vm.get(it, Key.atom(A_NEXT))?
+            let kind = match id { 10 => H_DROP, 12 => H_FILTER, 14 => H_FLAT_MAP, 16 => H_MAP, _ => H_TAKE }
+            vm.new_iter(vm.proto(I_ITERATOR_HELPER_PROTO), Iter { kind: IT_HELPER, flags: kind, at: 0, a: it, b: next, c: if id == 10 || id == 19 { Value.num(count) } else { vm.arg(a, 0) }, d: UNDEFINED })
+        }
+    }
+}
+
+priv fn Vm.helper_argument(mut vm: Vm, id: u32, v: Value) -> f64 needs { Host } fails { Throw } {
+    if id != 10 && id != 19 {
+        let _ = vm.need_callable(v)?
+        return 0.0
+    }
+    let x = vm.to_number(v)?
+    if x != x { fail vm.range_error("${vm.show_value(v)} must be positive") }
+    let n = vm.to_integer(Value.num(x))?
+    if n < 0.0 { fail vm.range_error("${vm.show_value(v)} must be positive") }
+    n
+}
+
+/// `next` and `return` of a helper, 27.1.2.1.
+priv fn Vm.helper_step(mut vm: Vm, d: u64, closing: bool) -> Value needs { Host } fails { Throw } {
+    let t = vm.heap.iters.items[d]
+    if (t.flags & H_RUNNING) != 0 { fail vm.type_error("Generator is already running") }
+    if (t.flags & H_DONE) != 0 { return vm.iter_result(UNDEFINED, true) }
+    vm.heap.iters.items[d].flags = t.flags | H_RUNNING | H_STARTED
+    if closing {
+        vm.heap.iters.items[d].flags = t.flags | H_DONE
+        // An inner iterator of `flatMap` is closed first.
+        if t.d.is_object() {
+            let inner = vm.get(t.d, Key.index(0))?
+            let r = try vm.close_iterator(inner)
+            if !r.is_ok() {
+                vm.close_quietly(t.a)
+                fail Throw {}
+            }
+        }
+        vm.close_iterator(t.a)?
+        return vm.iter_result(UNDEFINED, true)
+    }
+    let r = try vm.helper_next(d)
+    match r {
+        .Ok(v) => {
+            if v.is_empty() {
+                vm.heap.iters.items[d].flags = t.flags | H_DONE
+                return vm.iter_result(UNDEFINED, true)
+            }
+            vm.heap.iters.items[d].flags = t.flags | H_STARTED
+            vm.iter_result(v, false)
+        }
+        .Err(_) => {
+            vm.heap.iters.items[d].flags = t.flags | H_DONE
+            fail Throw {}
+        }
+    }
+}
+
+/// The next value of a helper, or empty.
+priv fn Vm.helper_next(mut vm: Vm, d: u64) -> Value needs { Host } fails { Throw } {
+    while true {
+        let t = vm.heap.iters.items[d]
+        let kind = t.flags & 7
+        if kind == H_TAKE {
+            let left = t.c.as_f64()
+            if left <= 0.0 {
+                vm.close_iterator(t.a)?
+                return EMPTY
+            }
+            vm.heap.iters.items[d].c = Value.num(left - 1.0)
+            return vm.iter_step(t.a, t.b)?
+        }
+        if kind == H_DROP {
+            let left = t.c.as_f64()
+            if left > 0.0 {
+                vm.heap.iters.items[d].c = Value.num(left - 1.0)
+                if vm.iter_step(t.a, t.b)?.is_empty() { return EMPTY }
+                continue
+            }
+            return vm.iter_step(t.a, t.b)?
+        }
+        if kind == H_FLAT_MAP && t.d.is_object() {
+            let inner = vm.get(t.d, Key.index(0))?
+            let next = vm.get(t.d, Key.index(1))?
+            let r = try vm.iter_step(inner, next)
+            match r {
+                .Ok(v) => {
+                    if !v.is_empty() { return v }
+                    vm.heap.iters.items[d].d = UNDEFINED
+                    continue
+                }
+                .Err(_) => {
+                    vm.close_quietly(t.a)
+                    fail Throw {}
+                }
+            }
+        }
+        let v = vm.iter_step(t.a, t.b)?
+        if v.is_empty() { return EMPTY }
+        vm.heap.iters.items[d].at = t.at + 1
+        let r = try vm.call(t.c, UNDEFINED, [v, Value.from_u64(t.at)])
+        let .Ok(x) = r else {
+            vm.close_quietly(t.a)
+            fail Throw {}
+        }
+        if kind == H_MAP { return x }
+        if kind == H_FILTER {
+            if vm.to_bool(x) { return v }
+            continue
+        }
+        let q = try vm.open_inner(x)
+        let .Ok(pair) = q else {
+            vm.close_quietly(t.a)
+            fail Throw {}
+        }
+        vm.heap.iters.items[d].d = pair
+    }
+    EMPTY
+}
+
+/// The iterator of what `flatMap`'s function gave, with its `next`, in an array.
+priv fn Vm.open_inner(mut vm: Vm, v: Value) -> Value needs { Host } fails { Throw } {
+    if !v.is_object() { fail vm.type_error("${vm.show_value(v)} is not an object") }
+    let (it, next) = vm.flattenable(v)?
+    Value.obj(vm.new_array([it, next]))
+}
+
+/// Helpers that use up the iterator: `every`, `find`, `forEach`, `reduce`, `some`, `toArray`.
+priv fn Vm.consume(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Throw } {
+    let it = vm.this_direct(a)?
+    let f = vm.arg(a, 0)
+    if id != 20 && !vm.is_callable(f) {
+        let e = vm.type_error("${vm.show_value(f)} is not a function")
+        vm.close_quietly(it)
+        fail e
+    }
+    let next = vm.get(it, Key.atom(A_NEXT))?
+    let out: Vec<Value> = []
+    let i: u64 = 0
+    let acc = EMPTY
+    if id == 17 {
+        if a.n > 1 { acc = vm.arg(a, 1) } else {
+            acc = vm.iter_step(it, next)?
+            if acc.is_empty() { fail vm.type_error("Reduce of a done iterator with no initial value") }
+            i = 1
+        }
+    }
+    let mark = vm.heap.scoped.len()
+    while true {
+        if id != 20 { vm.heap.scoped.truncate(mark) }
+        vm.heap.keep(acc)
+        let v = vm.iter_step(it, next)?
+        if v.is_empty() { break }
+        if id == 20 {
+            vm.heap.keep(v)
+            out.push(v)
+            continue
+        }
+        let r = if id == 17 { try vm.call(f, UNDEFINED, [acc, v, Value.from_u64(i)]) } else { try vm.call(f, UNDEFINED, [v, Value.from_u64(i)]) }
+        let .Ok(x) = r else {
+            vm.close_quietly(it)
+            fail Throw {}
+        }
+        i += 1
+        if id == 17 {
+            acc = x
+            continue
+        }
+        let yes = vm.to_bool(x)
+        if id == 11 && !yes || (id == 13 || id == 18) && yes {
+            vm.close_iterator(it)?
+            return if id == 11 { FALSE } else if id == 18 { TRUE } else { v }
+        }
+    }
+    match id {
+        11 => TRUE,
+        17 => acc,
+        18 => FALSE,
+        20 => Value.obj(vm.new_array(out)),
+        _ => UNDEFINED,
+    }
+}
+
+/// `next`, `return` and `throw` of an async iterator around a sync one, 27.1.6.2.
+priv fn Vm.async_from_sync(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Throw } {
+    let t = vm.heap.iters.items[vm.this_iter(a, IT_ASYNC_FROM_SYNC, "Async-from-Sync Iterator")?]
+    let p = vm.new_promise()
+    vm.heap.keep(p)
+    let r = try vm.async_from_sync_step(id, t, a, p)
+    if !r.is_ok() {
+        if vm.stopped { fail Throw {} }
+        vm.reject_promise(p, vm.thrown)
+    }
+    p
+}
+
+priv fn Vm.async_from_sync_step(mut vm: Vm, id: u32, t: Iter, a: Args, p: Value) needs { Host } fails { Throw } {
+    let args = vm.args_from(a, 0)
+    args.truncate(1)
+    let r: Value = UNDEFINED
+    if id == 43 { r = vm.call(t.b, t.a, args)? } else {
+        let f = vm.get_method(t.a, Key.atom(if id == 44 { A_RETURN } else { A_THROW }))?
+        if f.is_undefined() {
+            if id == 44 { return vm.fulfill_promise(p, vm.iter_result(vm.arg(a, 0), true)) }
+            vm.close_iterator(t.a)?
+            fail vm.type_error("The iterator does not provide a 'throw' method")
+        }
+        r = vm.call(f, t.a, args)?
+    }
+    if !r.is_object() { fail vm.type_error("Iterator result ${vm.show_value(r)} is not an object") }
+    let done = vm.to_bool(vm.get(r, Key.atom(A_DONE))?)
+    let v = vm.get(r, Key.atom(A_VALUE))?
+    let q = try vm.promise_of(v)
+    let .Ok(w) = q else {
+        if !done && id != 44 { vm.close_quietly(t.a) }
+        fail Throw {}
+    }
+    let on_ok = vm.new_inner(G_PROMISE, PROMISE_UNWRAP_FN, 1, Value.bool(done), UNDEFINED, UNDEFINED)
+    // A rejected value ends the sync iterator, unless it has ended itself.
+    let on_fail = if done || id == 44 { UNDEFINED } else { vm.new_inner(G_PROMISE, PROMISE_CLOSE_FN, 1, t.a, UNDEFINED, UNDEFINED) }
+    vm.add_reaction(w, Reaction { kind: R_THEN, target: p, resolve: UNDEFINED, reject: UNDEFINED, on_ok, on_fail })
+}

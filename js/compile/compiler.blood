@@ -1,0 +1,464 @@
+/// From the syntax tree to register code.
+///
+/// Every variable that no closure uses has a register; the others lie in a scope on the heap, whose handle is in a register. Temporaries are a stack above the variables. The result refers to names by their number in the tree, and `Vm.link` turns those into strings.
+namespace js
+
+/// A constant before it is linked.
+@derive(Copy, Eq)
+pub struct Konst { pub kind: u8, pub bits: u64 }
+
+pub const K_VALUE: u8 = 0
+/// A string.
+pub const K_NAME: u8 = 1
+pub const K_BIGINT: u8 = 2
+/// A template object, `bits` is where it is in `Tree.lists`. It is made when it is needed first.
+pub const K_TEMPLATE: u8 = 3
+
+/// Instructions from `start` to `end` are covered by the handler at `target`, which finds the thrown value in `reg`.
+@derive(Copy)
+pub struct Handler { pub start: u32, pub end: u32, pub target: u32, pub reg: u32 }
+
+/// The names that a direct `eval` can see from where it is.
+pub struct EvalScope {
+    pub kind: u8
+    pub strict: bool
+    pub arrow: bool
+    pub has_env: bool
+    pub vars: Vec<EvalVar>
+}
+
+@derive(Copy)
+pub struct EvalVar { pub name: u32, pub kind: u8, pub at: u32, pub detail: u8 }
+
+/// A direct `eval`: scopes from the inside out, and what the code may contain.
+pub struct EvalRecord { pub scopes: Vec<EvalScope>, pub ctx: Context, pub strict: bool }
+
+/// Names a script declares, 16.1.7.
+pub struct Declared {
+    pub lets: Vec<u32>
+    pub consts: Vec<u32>
+    pub vars: Vec<u32>
+    /// Names of functions; each value is in the register from `funcs_at` on.
+    pub funcs: Vec<u32>
+    pub funcs_at: u32
+    /// Block functions that become variables only if that causes no conflict.
+    pub soft: Vec<u32>
+}
+
+pub struct Unit {
+    pub name: u32
+    pub ops: Vec<u64>
+    pub consts: Vec<Konst>
+    /// Names of the property sites.
+    pub sites: Vec<u32>
+    pub handlers: Vec<Handler>
+    /// Offset in the code, position in the source.
+    pub places: Vec<(u32, u32)>
+    /// Names for the error about an empty variable, by offset in the code.
+    pub empties: Vec<(u32, u32)>
+    pub children: Vec<u32>
+    pub evals: Vec<EvalRecord>
+    pub declared: Vec<Declared>
+    /// Slots of the parameters that an arguments object shares.
+    pub mapped: Vec<u32>
+    pub regs: u32
+    pub params: u32
+    pub arity: u32
+    pub flags: u32
+    pub kind: u8
+    pub start: u32
+    pub end: u32
+}
+
+// Kinds of errors.
+pub const ERR_ERROR: u32 = 0
+pub const ERR_TYPE: u32 = 1
+pub const ERR_RANGE: u32 = 2
+pub const ERR_SYNTAX: u32 = 3
+pub const ERR_REFERENCE: u32 = 4
+pub const ERR_EVAL: u32 = 5
+pub const ERR_URI: u32 = 6
+
+// Flags of code.
+pub const CF_STRICT: u32 = 1
+pub const CF_ARROW: u32 = 2
+pub const CF_ASYNC: u32 = 4
+pub const CF_GENERATOR: u32 = 8
+/// It needs all arguments, not only as many as it has parameters.
+pub const CF_ALL_ARGS: u32 = 16
+/// `new` works on it.
+pub const CF_CONSTRUCTOR: u32 = 32
+pub const CF_DERIVED: u32 = 64
+pub const CF_CLASS: u32 = 128
+/// Sloppy code that uses `this`, which must be an object then.
+pub const CF_BOX_THIS: u32 = 256
+pub const CF_METHOD: u32 = 512
+
+pub const CT_LOOP: u8 = 0
+pub const CT_SWITCH: u8 = 1
+pub const CT_LABEL: u8 = 2
+pub const CT_FINALLY: u8 = 3
+/// An iterator that has to be closed on the way out.
+pub const CT_ITER: u8 = 4
+pub const CT_ASYNC_ITER: u8 = 5
+
+/// Something that `break`, `continue` or `return` may leave.
+struct Control {
+    kind: u8
+    labels: Vec<u32>
+    breaks: Vec<u64>
+    continues: Vec<u64>
+    /// For a `finally`: the register that says how it was entered. For an iterator: where it is.
+    reg: u32
+    /// For a `finally`: jumps to it, and what to go on with after it, by the number in `reg`.
+    enters: Vec<u64>
+    exits: Vec<Exit>
+}
+
+pub const X_BREAK: u8 = 0
+pub const X_CONTINUE: u8 = 1
+pub const X_RETURN: u8 = 2
+
+@derive(Copy, Eq)
+struct Exit { kind: u8, label: u32 }
+
+/// The function being compiled.
+struct Fn {
+    unit: Unit
+    func: u32
+    next: u32
+    /// Scopes with a register that holds them: scope, register.
+    envs: Vec<(u32, u32)>
+    /// The scope whose code is being compiled.
+    scope: u32
+    controls: Vec<Control>
+    const_ix: IdMap
+    is_async: bool
+    is_generator: bool
+    /// Register for the completion value of a script or an `eval`, or NO_REG.
+    result: u32
+    /// Labels in front of the statement that comes next.
+    labels: Vec<u32>
+    /// It is the constructor of a class.
+    is_ctor: bool
+}
+
+pub struct Compiler {
+    pub tree: Tree
+    pub units: Vec<Unit>
+    fns: Vec<Fn>
+    depth: u32
+    pub message: str
+    /// For each optional chain being compiled, the jumps that leave it.
+    chains: Vec<Vec<u64>>
+    /// An eval or script keeps the value of its last expression.
+    pub wants_result: bool
+}
+
+/// The program is too large or too deep for the machine.
+@derive(Copy)
+pub struct TooLarge { pub at: u32 }
+
+priv const MAX_REGS: u32 = 60000
+priv const MAX_DEPTH: u32 = 3000
+
+pub fn Compiler.new(move tree: Tree) -> Compiler { Compiler { tree: move tree, units: [], fns: [], chains: [], depth: 0, message: "", wants_result: false } }
+
+pub fn new_unit() -> Unit {
+    Unit {
+        name: 0, ops: [], consts: [], sites: [], handlers: [], places: [], empties: [], children: [], evals: [], declared: [], mapped: [], regs: 1, params: 0, arity: 0, flags: 0, kind: 0,
+        start: 0, end: 0,
+    }
+}
+
+@inline
+pub fn Compiler.top(c: Compiler) -> u64 { c.fns.len() - 1 }
+
+// Instructions.
+
+pub fn word(op: u8, x: u32, a: u32, b: u32, cc: u32) -> u64 { op.to_u64() | ((x & 0xFF).to_u64() << 8u64) | ((a & 0xFFFF).to_u64() << 16u64) | ((b & 0xFFFF).to_u64() << 32u64) | ((cc & 0xFFFF).to_u64() << 48u64) }
+
+pub fn Compiler.emit(mut c: Compiler, op: u8, x: u32, a: u32, b: u32, cc: u32) {
+    let t = c.top()
+    c.fns[t].unit.ops.push(word(op, x, a, b, cc))
+}
+
+pub fn Compiler.emit_wide(mut c: Compiler, op: u8, x: u32, a: u32, wide: u32) { c.emit(op, x, a, wide & 0xFFFF, wide >> 16u32) }
+
+pub fn Compiler.here(c: Compiler) -> u64 { c.fns[c.top()].unit.ops.len() }
+
+/// Emits a jump whose target isn't known yet.
+pub fn Compiler.jump(mut c: Compiler, op: u8, a: u32) -> u64 {
+    c.emit(op, 0, a, 0, 0)
+    c.here() - 1
+}
+
+/// Lets the jump at `at` go to `to`.
+pub fn Compiler.patch_to(mut c: Compiler, at: u64, to: u64) {
+    let t = c.top()
+    let d = (to.to_i64() - at.to_i64() - 1).to_i32().to_u32()
+    let w = c.fns[t].unit.ops[at] & 0xFFFF_FFFF
+    c.fns[t].unit.ops[at] = w | (d.to_u64() << 32u64)
+}
+
+pub fn Compiler.patch(mut c: Compiler, at: u64) {
+    let to = c.here()
+    c.patch_to(at, to)
+}
+
+pub fn Compiler.jump_back(mut c: Compiler, to: u64) {
+    let at = c.jump(OP_LOOP, 0)
+    c.patch_to(at, to)
+}
+
+/// Notes which place in the source the next instruction belongs to.
+pub fn Compiler.place(mut c: Compiler, pos: u32) {
+    let at = c.here().to_u32()
+    let t = c.top()
+    let n = c.fns[t].unit.places.len()
+    if n > 0 {
+        if c.fns[t].unit.places[n - 1].1 == pos { return }
+        if c.fns[t].unit.places[n - 1].0 == at {
+            c.fns[t].unit.places[n - 1] = (at, pos)
+            return
+        }
+    }
+    c.fns[t].unit.places.push((at, pos))
+}
+
+// Registers.
+
+pub fn Compiler.reg(mut c: Compiler) -> u32 fails { TooLarge } {
+    let t = c.top()
+    let r = c.fns[t].next
+    if r >= MAX_REGS { fail c.too_large("Too many variables in one function") }
+    c.fns[t].next = r + 1
+    if r + 1 > c.fns[t].unit.regs { c.fns[t].unit.regs = r + 1 }
+    r
+}
+
+/// `n` registers in a row.
+pub fn Compiler.regs(mut c: Compiler, n: u32) -> u32 fails { TooLarge } {
+    let first = c.reg()?
+    for _ in 1..n { let _ = c.reg()? }
+    first
+}
+
+pub fn Compiler.mark(c: Compiler) -> u32 { c.fns[c.top()].next }
+
+/// Gives back all registers from `m` on.
+pub fn Compiler.release(mut c: Compiler, m: u32) {
+    let t = c.top()
+    c.fns[t].next = m
+}
+
+pub fn Compiler.too_large(mut c: Compiler, message: str) -> TooLarge {
+    c.message = message.clone()
+    TooLarge { at: 0 }
+}
+
+pub fn Compiler.enter(mut c: Compiler) fails { TooLarge } {
+    c.depth += 1
+    if c.depth > MAX_DEPTH { fail c.too_large("Maximum nesting depth exceeded") }
+}
+
+pub fn Compiler.leave(mut c: Compiler) { c.depth -= 1 }
+
+// Constants.
+
+pub fn Compiler.konst(mut c: Compiler, k: Konst) -> u32 {
+    let t = c.top()
+    // Kinds go into the bits that no name uses. Doubles get a key of their own.
+    let key = if k.kind == K_VALUE { k.bits } else { 0xFFFF_0002_0000_0000 | (k.kind.to_u64() << 40u64) | k.bits }
+    if c.fns[t].const_ix.find(key) is .Some(i) { return i }
+    let i = c.fns[t].unit.consts.len().to_u32()
+    c.fns[t].unit.consts.push(k)
+    c.fns[t].const_ix.insert(key, i)
+    i
+}
+
+pub fn Compiler.name_const(mut c: Compiler, name: u32) -> u32 { c.konst(Konst { kind: K_NAME, bits: name.to_u64() }) }
+
+pub fn Compiler.load_value(mut c: Compiler, dst: u32, v: Value) {
+    if v.is_int() { c.emit_wide(OP_INT, 0, dst, v.as_int().to_u32()) } else if v.tag() == TAG_SPECIAL { c.emit(OP_SPECIAL, v.handle(), dst, 0, 0) } else {
+        let k = c.konst(Konst { kind: K_VALUE, bits: v.bits })
+        c.emit_wide(OP_CONST, 0, dst, k)
+    }
+}
+
+pub fn Compiler.load_name(mut c: Compiler, dst: u32, name: u32) {
+    let k = c.name_const(name)
+    c.emit_wide(OP_CONST, 0, dst, k)
+}
+
+/// A new property site for a name, given as the upper bits and the lower ones.
+pub fn Compiler.site(mut c: Compiler, name: u32) -> (u32, u32) {
+    let t = c.top()
+    let i = c.fns[t].unit.sites.len().to_u32()
+    c.fns[t].unit.sites.push(name)
+    (i >> 16u32, i & 0xFFFF)
+}
+
+pub fn Compiler.get_name(mut c: Compiler, dst: u32, object: u32, name: u32) {
+    let (x, s) = c.site(name)
+    c.emit(if name == A_LENGTH { OP_GET_LEN } else { OP_GET }, x, dst, object, s)
+}
+
+pub fn Compiler.set_name(mut c: Compiler, object: u32, value: u32, name: u32) {
+    let (x, s) = c.site(name)
+    c.emit(OP_SET, x, object, value, s)
+}
+
+pub fn Compiler.throw_error(mut c: Compiler, kind: u32, message: str) {
+    let units = std.utf16.utf8_to_utf16(message)
+    let name = c.tree.names.intern(units)
+    let k = c.name_const(name)
+    c.emit_wide(OP_THROW_ERROR, kind, 0, k)
+}
+
+/// Protects the code from `start` to here. The next instruction is the handler.
+pub fn Compiler.handle(mut c: Compiler, start: u64, end: u64, reg: u32) {
+    let t = c.top()
+    let target = c.here().to_u32()
+    if start < end { c.fns[t].unit.handlers.push(Handler { start: start.to_u32(), end: end.to_u32(), target, reg }) }
+}
+
+pub fn Compiler.node(c: Compiler, n: u32) -> Node { c.tree.nodes[n.to_u64()] }
+
+// Scopes.
+
+/// Makes the registers and the heap scope for what a scope declares.
+pub fn Compiler.open_scope(mut c: Compiler, s: u32) fails { TooLarge } {
+    let t = c.top()
+    let outer = c.fns[t].scope
+    c.fns[t].scope = s
+    let vars = c.tree.scopes[s.to_u64()].vars.clone()
+    let has_env = c.tree.scopes[s.to_u64()].has_env
+    let lets: Vec<u32> = []
+    let slots: u32 = 0
+    // Variables that start out undefined come first.
+    for v in vars { if c.tree.vars[v.to_u64()].captured && starts_undefined(c.tree.vars[v.to_u64()].kind) {
+        c.tree.vars[v.to_u64()].at = slots
+        slots += 1
+    } }
+    let plain = slots
+    for v in vars {
+        let x = c.tree.vars[v.to_u64()]
+        if x.kind == D_VAR_PASSES || x.kind == D_IMPORT { continue }
+        if x.captured {
+            if !starts_undefined(x.kind) {
+                c.tree.vars[v.to_u64()].at = slots
+                slots += 1
+            }
+        } else if x.kind == D_THIS {
+            // `this` is in register 0, except in the constructor of a derived class, which has none at first.
+            c.tree.vars[v.to_u64()].at = 0
+            if c.fns[t].is_ctor && c.tree.funcs[c.fns[t].func.to_u64()].kind == F_DERIVED {
+                let r = c.reg()?
+                c.tree.vars[v.to_u64()].at = r
+                lets.push(r)
+            }
+        } else if x.kind != D_PARAM || c.tree.scopes[s.to_u64()].kind != S_FUNC || x.tdz {
+            let r = c.reg()?
+            c.tree.vars[v.to_u64()].at = r
+            if x.tdz { lets.push(r) }
+        }
+    }
+    if has_env {
+        let e = c.reg()?
+        let up = c.env_of_parent(outer)
+        c.emit(OP_NEW_ENV, std.num.min(plain, 255), e, up, slots)
+        if plain > 255 {
+            let u = c.reg()?
+            c.load_value(u, UNDEFINED)
+            for i in 255..plain { c.emit(OP_SET_ENV, 0, u, e, i) }
+        }
+        c.fns[t].envs.push((s, e))
+    }
+    for r in lets { c.load_value(r, EMPTY) }
+}
+
+priv fn starts_undefined(kind: u8) -> bool { kind == D_VAR || kind == D_FUNC || kind == D_BLOCK_FUNC || kind == D_ARGUMENTS || kind == D_NEW_TARGET || kind == D_HIDDEN }
+
+/// Leaves a scope. Registers go back with `release`.
+pub fn Compiler.close_scope(mut c: Compiler, s: u32) {
+    let t = c.top()
+    c.fns[t].scope = c.outer_scope(s)
+    let n = c.fns[t].envs.len()
+    if n > 0 && c.fns[t].envs[n - 1].0 == s { c.fns[t].envs.truncate(n - 1) }
+}
+
+priv fn Compiler.outer_scope(c: Compiler, s: u32) -> u32 { c.tree.scopes[s.to_u64()].parent }
+
+/// The register of the innermost scope of this function that exists at run time, or NO_REG for the one it was made in.
+pub fn Compiler.env_of_parent(c: Compiler, _outer: u32) -> u32 {
+    let f = c.top()
+    let n = c.fns[f].envs.len()
+    if n == 0 { NO_REG } else { c.fns[f].envs[n - 1].1 }
+}
+
+/// Where a captured variable is.
+@derive(Copy)
+struct EnvPlace { reg: u32, hops: u32, slot: u32 }
+
+priv fn Compiler.env_place(c: Compiler, v: u32) -> EnvPlace {
+    let x = c.tree.vars[v.to_u64()]
+    let f = c.top()
+    for e in c.fns[f].envs { if e.0 == x.scope { return EnvPlace { reg: e.1, hops: 0, slot: x.at } } }
+    // Count the scopes between this function's own and the variable's.
+    let first = c.tree.funcs_scope(c.fns[f].func, c.fns[f].scope)
+    let s = c.tree.scopes[first.to_u64()].parent
+    let hops: u32 = 0
+    while s != x.scope && s != 0 {
+        if c.tree.scopes[s.to_u64()].has_env { hops += 1 }
+        s = c.tree.scopes[s.to_u64()].parent
+    }
+    EnvPlace { reg: NO_REG, hops, slot: x.at }
+}
+
+/// The outermost scope of the function that contains a scope.
+pub fn Tree.funcs_scope(t: Tree, _func: u32, scope: u32) -> u32 { t.scopes[scope.to_u64()].func }
+
+/// Reads a variable. The result is its own register if it has one, else `dst`.
+pub fn Compiler.read_var(mut c: Compiler, dst: u32, v: u32, check: bool) -> u32 {
+    let x = c.tree.vars[v.to_u64()]
+    if !x.captured && x.kind != D_IMPORT {
+        if check { c.check_empty(x.at, x.name) }
+        return x.at
+    }
+    if x.kind == D_IMPORT {
+        c.note_empty(x.name)
+        c.emit_wide(OP_GET_IMPORT, 0, dst, x.at)
+        return dst
+    }
+    let p = c.env_place(v)
+    let flag: u32 = if check { 1 } else { 0 }
+    if check { c.note_empty(x.name) }
+    if p.reg != NO_REG { c.emit(OP_GET_ENV, flag, dst, p.reg, p.slot) } else { c.emit(OP_GET_OUTER, flag, dst, p.hops, p.slot) }
+    dst
+}
+
+priv fn Compiler.note_empty(mut c: Compiler, name: u32) {
+    let t = c.top()
+    let at = c.here().to_u32()
+    c.fns[t].unit.empties.push((at, name))
+}
+
+pub fn Compiler.check_empty(mut c: Compiler, r: u32, name: u32) {
+    let k = c.name_const(name)
+    c.emit_wide(OP_CHECK, 0, r, k)
+}
+
+/// Writes a variable. With `check` it must have been initialized.
+pub fn Compiler.write_var(mut c: Compiler, v: u32, src: u32, check: bool) {
+    let x = c.tree.vars[v.to_u64()]
+    if !x.captured {
+        if check { c.check_empty(x.at, x.name) }
+        if src != x.at { c.emit(OP_MOVE, 0, x.at, src, 0) }
+        return
+    }
+    let p = c.env_place(v)
+    let flag: u32 = if check { 1 } else { 0 }
+    if check { c.note_empty(x.name) }
+    if p.reg != NO_REG { c.emit(OP_SET_ENV, flag, src, p.reg, p.slot) } else { c.emit(OP_SET_OUTER, flag, src, p.hops, p.slot) }
+}

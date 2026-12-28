@@ -1,0 +1,86 @@
+/// Building the global object and the intrinsics of a realm, 9.3.
+namespace js
+
+/// Makes a realm with all built-in objects. Returns its number. The current realm stays, except for the first one.
+pub fn Vm.new_realm(mut vm: Vm) -> u32 {
+    let r = vm.realms.len().to_u32()
+    let seed = vm.seed
+    vm.realms.push(Realm { global: 0, intrinsics: Vec.filled<Value>(INTRINSICS, UNDEFINED), shapes: Vec.filled<u32>(10, 0), names: IdMap.new(seed), var_names: IdMap.new(seed) })
+    let old = vm.realm
+    vm.realm = r
+    let floor = vm.heap.scoped.len()
+    // Object.prototype and Function.prototype come first; everything else inherits from them.
+    let op = vm.new_object_of(0)
+    vm.heap.set_flag(op, OF_FIXED_PROTO | OF_IS_PROTO)
+    vm.set_intrinsic(I_OBJECT_PROTO, Value.obj(op))
+    let fs = vm.heap.root_shape(op)
+    fs = vm.heap.shape_with(fs, A_LENGTH, CONFIGURABLE)
+    fs = vm.heap.shape_with(fs, A_NAME, CONFIGURABLE)
+    vm.realms[r.to_u64()].shapes[SH_FUNCTION] = fs
+    vm.realms[r.to_u64()].shapes[SH_OBJECT] = vm.heap.root_shape(op)
+    let fp = vm.new_native(Native { group: G_FUNCTION, id: 0, realm: r, a: UNDEFINED, b: UNDEFINED, c: UNDEFINED }, A_EMPTY, 0, 0)
+    vm.set_intrinsic(I_FUNCTION_PROTO, Value.obj(fp))
+    vm.function_shapes(fp)
+    let g = vm.heap.new_obj(vm.shape(SH_OBJECT), C_GLOBAL, OF_IS_PROTO)
+    vm.realms[r.to_u64()].global = g
+    vm.make_shapes()
+    vm.init_object(op)
+    vm.init_function(fp)
+    vm.init_errors()
+    vm.init_symbol()
+    vm.init_iterators()
+    vm.init_array()
+    vm.init_string()
+    vm.init_numbers()
+    vm.init_math()
+    vm.init_bigint()
+    vm.init_json()
+    vm.init_generators()
+    vm.init_promise()
+    vm.init_maps()
+    vm.init_weak()
+    vm.init_reflect()
+    vm.init_buffers()
+    vm.init_typed()
+    vm.init_date()
+    vm.init_regexp()
+    vm.init_global(g)
+    vm.heap.scoped.truncate(floor)
+    if r != 0 { vm.realm = old }
+    r
+}
+
+/// Shapes of functions, whose parent is Function.prototype or a prototype of its kind.
+priv fn Vm.function_shapes(mut vm: Vm, fp: u32) {
+    let r = vm.realm.to_u64()
+    let s = vm.heap.root_shape(fp)
+    s = vm.heap.shape_with(s, A_LENGTH, CONFIGURABLE)
+    s = vm.heap.shape_with(s, A_NAME, CONFIGURABLE)
+    vm.realms[r].shapes[SH_FUNCTION] = s
+    vm.realms[r].shapes[SH_CONSTRUCTOR] = vm.heap.shape_with(s, A_PROTOTYPE, WRITABLE)
+    vm.realms[r].shapes[SH_CLASS] = vm.heap.shape_with(s, A_PROTOTYPE, 0)
+}
+
+priv fn Vm.make_shapes(mut vm: Vm) {
+    let r = vm.realm.to_u64()
+    let op = vm.proto(I_OBJECT_PROTO)
+    let fp = vm.proto(I_FUNCTION_PROTO)
+    let ap = vm.heap.new_obj(vm.shape(SH_OBJECT), C_ARRAY, 0)
+    vm.set_intrinsic(I_ARRAY_PROTO, Value.obj(ap))
+    vm.realms[r].shapes[SH_ARRAY] = vm.heap.root_shape(ap)
+    let s = vm.heap.root_shape(op)
+    s = vm.heap.shape_with(s, A_VALUE, PLAIN)
+    vm.realms[r].shapes[SH_RESULT] = vm.heap.shape_with(s, A_DONE, PLAIN)
+    let pp = vm.new_object()
+    vm.set_intrinsic(I_PROMISE_PROTO, Value.obj(pp))
+    vm.realms[r].shapes[SH_PROMISE] = vm.heap.root_shape(pp)
+    for (sh, i, has_proto) in [(SH_ASYNC, I_ASYNC_FUNCTION_PROTO, false), (SH_GENERATOR, I_GENERATOR_FUNCTION_PROTO, true), (SH_ASYNC_GENERATOR, I_ASYNC_GENERATOR_FUNCTION_PROTO, true)] {
+        let p = vm.new_object_of(fp)
+        vm.set_intrinsic(i, Value.obj(p))
+        let t = vm.heap.root_shape(p)
+        t = vm.heap.shape_with(t, A_LENGTH, CONFIGURABLE)
+        t = vm.heap.shape_with(t, A_NAME, CONFIGURABLE)
+        if has_proto { t = vm.heap.shape_with(t, A_PROTOTYPE, WRITABLE) }
+        vm.realms[r].shapes[sh] = t
+    }
+}

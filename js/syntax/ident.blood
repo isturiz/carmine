@@ -1,0 +1,33 @@
+/// Which characters names are made of, and which names are reserved.
+namespace js
+
+/// IdentifierStart, 12.7.
+pub fn is_id_start(c: u32) -> bool {
+    if c < 0x80 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '$' || c == '_' }
+    if c > 0x10FFFF || (c >= 0xD800 && c < 0xE000) { return false }
+    std.text.is_alphabetic(std.text.Char(c))
+}
+
+/// IdentifierPart, 12.7.
+pub fn is_id_continue(c: u32) -> bool {
+    if c < 0x80 { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '$' || c == '_' || (c >= '0' && c <= '9') }
+    if c == 0x200C || c == 0x200D { return true }
+    if c > 0x10FFFF || (c >= 0xD800 && c < 0xE000) { return false }
+    std.text.is_alphanumeric(std.text.Char(c))
+}
+
+/// ReservedWord, 12.7.2, except `await` and `yield`, which depend on the place.
+pub fn is_reserved(a: u32) -> bool {
+    match a {
+        A_BREAK | A_CASE | A_CATCH | A_CLASS | A_CONST | A_CONTINUE | A_DEBUGGER | A_DEFAULT | A_DELETE | A_DO | A_ELSE | A_ENUM | A_EXPORT | A_EXTENDS | A_FALSE | A_FINALLY | A_FOR | A_FUNCTION | A_IF | A_IMPORT | A_IN | A_INSTANCEOF | A_NEW | A_NULL | A_RETURN | A_SUPER | A_SWITCH | A_THIS | A_THROW | A_TRUE | A_TRY | A_TYPEOF | A_VAR | A_VOID | A_WHILE | A_WITH => true,
+        _ => false,
+    }
+}
+
+/// Names that strict code reserves too.
+pub fn is_strict_reserved(a: u32) -> bool {
+    match a {
+        A_IMPLEMENTS | A_INTERFACE | A_LET | A_PACKAGE | A_PRIVATE | A_PROTECTED | A_PUBLIC | A_STATIC | A_YIELD => true,
+        _ => false,
+    }
+}

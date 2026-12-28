@@ -1,0 +1,323 @@
+/// Calls, literals, templates, and what generators and async functions wait for.
+namespace js
+
+/// Puts arguments into registers that follow each other, or into one array if there is a spread among them. Returns their number, or NO_REG for an array.
+priv fn Compiler.arguments(mut c: Compiler, at: u32, n: u32) -> u32 fails { TooLarge } {
+    let spread = n > 250
+    for i in at..at + n { if c.tree.at(i).kind == N_SPREAD { spread = true } }
+    if spread {
+        let r = c.reg()?
+        c.elements(at, n, r)?
+        return NO_REG
+    }
+    for i in at..at + n {
+        let r = c.reg()?
+        c.expr_to(c.tree.item(i), r)?
+    }
+    n
+}
+
+/// An array of the listed expressions, holes and spreads.
+priv fn Compiler.elements(mut c: Compiler, at: u32, n: u32, dst: u32) fails { TooLarge } {
+    // The first ones, up to a hole or spread, go in at once.
+    let plain: u32 = 0
+    while plain < n && plain < 64 {
+        let k = c.tree.at(at + plain).kind
+        if k == N_SPREAD || k == N_HOLE { break }
+        plain += 1
+    }
+    let m = c.mark()
+    let first = m
+    for i in 0..plain {
+        let r = c.reg()?
+        c.expr_to(c.tree.item(at + i), r)?
+    }
+    c.emit(OP_NEW_ARRAY, 0, dst, first, plain)
+    c.release(m)
+    for i in plain..n {
+        let e = c.tree.at(at + i)
+        if e.kind == N_HOLE { c.emit(OP_ARRAY_PUSH, 1, dst, 0, 0) } else if e.kind == N_SPREAD {
+            let r = c.expr(e.a)?
+            c.place(e.pos)
+            c.emit(OP_ARRAY_SPREAD, 0, dst, r, 0)
+        } else {
+            let r = c.expr(c.tree.item(at + i))?
+            c.emit(OP_ARRAY_PUSH, 0, dst, r, 0)
+        }
+        c.release(m)
+    }
+}
+
+pub fn Compiler.array(mut c: Compiler, e: Node, dst: u32) fails { TooLarge } { c.elements(e.a, e.b, dst)? }
+
+pub fn Compiler.call(mut c: Compiler, n: u32, dst: u32) fails { TooLarge } {
+    let e = c.node(n)
+    if c.node(e.a).kind == N_SUPER { return c.super_call(e, dst)? }
+    let b = c.regs(2)?
+    c.callee(e.a, b)?
+    if (e.op & 127) == 1 { c.leave_chain(b) }
+    let head = c.node(e.a)
+    let argc = c.arguments(e.b, e.c)?
+    c.place(e.pos)
+    if argc == NO_REG { return c.emit(OP_CALL_SPREAD, 0, dst, b, 0) }
+    if head.kind == N_IDENT && head.a == A_EVAL && (head.op & NF_PAREN) == 0 && (e.op & 127) == 0 {
+        let record = c.eval_record(head.c)
+        c.emit(OP_CALL_EVAL, 0, dst, b, argc)
+        return c.emit(OP_NOP, 0, record, c.env_of_parent(0), 0)
+    }
+    c.emit(OP_CALL, 0, dst, b, argc)
+}
+
+/// Puts a function into register `b` and its `this` into `b + 1`.
+priv fn Compiler.callee(mut c: Compiler, n: u32, b: u32) fails { TooLarge } {
+    let e = c.node(n)
+    match e.kind {
+        N_MEMBER | N_INDEX | N_PRIVATE => {
+            if c.node(e.a).kind == N_SUPER {
+                c.read_member(e, 0, b)?
+                return c.expr_to(c.node(e.a).b, b + 1)?
+            }
+            c.expr_to(e.a, b + 1)?
+            if (e.op & 127) == 1 { c.leave_chain(b + 1) }
+            c.read_member(e, b + 1, b)?
+        }
+        N_CHAIN => {
+            c.chains.push([])
+            c.callee(e.a, b)?
+            c.end_chain(b, b + 1)
+        }
+        N_IDENT => {
+            c.load_value(b + 1, UNDEFINED)
+            let o = c.name_object(n)?
+            if o == NO_REG { return c.expr_to(n, b)? }
+            c.place(e.pos)
+            let j = c.jump(OP_JUNDEF, o)
+            c.get_name(b, o, e.a)
+            // Only a `with` object becomes `this`, 9.1.1.2.10.
+            c.emit(OP_WITH_THIS, 0, b + 1, o, 0)
+            let end = c.jump(OP_JUMP, 0)
+            c.patch(j)
+            c.read_ref(Ref { kind: REF_NAME, node: n, object: NO_REG, key: 0 }, b)?
+            c.patch(end)
+        }
+        _ => {
+            c.expr_to(n, b)?
+            c.load_value(b + 1, UNDEFINED)
+        }
+    }
+}
+
+pub fn Compiler.construct(mut c: Compiler, e: Node, dst: u32) fails { TooLarge } {
+    let b = c.regs(2)?
+    c.expr_to(e.a, b)?
+    c.load_value(b + 1, UNDEFINED)
+    let argc = c.arguments(e.b, e.c)?
+    c.place(e.pos)
+    if argc == NO_REG { c.emit(OP_CALL_SPREAD, 1, dst, b, 0) } else { c.emit(OP_NEW, 0, dst, b, argc) }
+}
+
+priv fn Compiler.super_call(mut c: Compiler, e: Node, dst: u32) fails { TooLarge } {
+    let s = c.node(e.a)
+    let this_node = c.node(c.tree.item(s.c))
+    let callee = c.node(c.tree.item(s.c + 1))
+    let target = c.node(c.tree.item(s.c + 2))
+    let b = c.regs(2)?
+    let r = c.read_var(b, callee.b, false)
+    if r != b { c.emit(OP_MOVE, 0, b, r, 0) }
+    let r2 = c.read_var(b + 1, target.b, false)
+    if r2 != b + 1 { c.emit(OP_MOVE, 0, b + 1, r2, 0) }
+    // The parent is looked up before the arguments are evaluated, 13.3.7.1.
+    c.emit(OP_SUPER_OF, 0, b, b, 0)
+    let argc = c.arguments(e.b, e.c)?
+    c.place(e.pos)
+    let made = c.mark()
+    if argc == NO_REG { c.emit(OP_SUPER_CALL, 1, b + 1, b, 0) } else { c.emit(OP_SUPER_CALL, 0, b + 1, b, argc) }
+    let _ = made
+    c.release(b + 2)
+    // `this` may be bound only once.
+    let t = c.reg()?
+    let old = c.read_var(t, this_node.b, false)
+    let j = c.jump(OP_JEMPTY, old)
+    c.throw_error(ERR_REFERENCE, "Super constructor may only be called once")
+    c.patch(j)
+    c.write_var(this_node.b, b + 1, false)
+    let r3 = c.read_var(t, callee.b, false)
+    c.place(e.pos)
+    c.emit(OP_RUN_FIELDS, 0, b + 1, r3, 0)
+    c.emit(OP_MOVE, 0, dst, b + 1, 0)
+}
+
+/// Keeps what a direct `eval` in this scope can see.
+priv fn Compiler.eval_record(mut c: Compiler, scope: u32) -> u32 {
+    let ctx = NO_CONTEXT
+    for x in c.tree.eval_contexts { if x.0 == scope { ctx = x.1 } }
+    let r = EvalRecord { scopes: [], ctx, strict: c.tree.scopes[scope.to_u64()].strict }
+    let s = scope
+    while s != 0 {
+        let k = c.tree.scopes[s.to_u64()].kind
+        if k != S_NONE && k != S_SCRIPT {
+            let x = EvalScope { kind: k, strict: c.tree.scopes[s.to_u64()].strict, arrow: c.tree.scopes[s.to_u64()].arrow, has_env: c.tree.scopes[s.to_u64()].has_env, vars: [] }
+            for v in c.tree.scopes[s.to_u64()].vars {
+                let y = c.tree.vars[v.to_u64()]
+                if y.kind != D_VAR_PASSES && y.name != 0 { x.vars.push(EvalVar { name: y.name, kind: y.kind, at: y.at, detail: y.detail }) }
+            }
+            r.scopes.push(move x)
+        }
+        s = c.tree.scopes[s.to_u64()].parent
+    }
+    let t = c.top()
+    c.fns[t].unit.evals.push(move r)
+    (c.fns[t].unit.evals.len() - 1).to_u32()
+}
+
+// Object literals.
+
+/// The key of a property in a register, converted if it was computed.
+pub fn Compiler.key_to(mut c: Compiler, key: u32, computed: bool, dst: u32) fails { TooLarge } {
+    c.expr_to(key, dst)?
+    if computed {
+        c.place(c.node(key).pos)
+        c.emit(OP_TO_KEY, 0, dst, dst, 0)
+    }
+}
+
+pub fn Compiler.object(mut c: Compiler, e: Node, dst: u32) fails { TooLarge } {
+    c.emit(OP_NEW_OBJECT, 0, dst, 0, e.b)
+    let m = c.mark()
+    for i in e.a..e.a + e.b {
+        c.release(m)
+        let p = c.tree.at(i)
+        if p.kind == N_SPREAD {
+            let r = c.expr(p.a)?
+            c.place(p.pos)
+            c.emit(OP_COPY_PROPS, 0, dst, r, 0)
+            continue
+        }
+        let computed = p.c == 1
+        let key = c.node(p.a)
+        match p.op {
+            PK_PROTO => {
+                let r = c.expr(p.b)?
+                c.emit(OP_SET_PROTO, 0, dst, r, 0)
+            }
+            PK_METHOD | PK_GET | PK_SET => {
+                let k = c.reg()?
+                c.key_to(p.a, computed, k)?
+                let f = c.reg()?
+                c.expr_to(p.b, f)?
+                if computed || key.kind != N_STR { c.emit(OP_SET_NAME, if p.op == PK_GET { 1 } else if p.op == PK_SET { 2 } else { 0 }, f, k, 0) }
+                c.emit(OP_DEF_METHOD, p.op.to_u32() | 8, dst, k, f)
+            }
+            _ => {
+                if !computed && key.kind == N_STR {
+                    let r = if c.is_anonymous(p.b) {
+                        let r = c.reg()?
+                        c.named_to(p.b, r, key.a)?
+                        r
+                    } else { c.expr(p.b)? }
+                    let (x, s) = c.site(key.a)
+                    c.emit(OP_DEF, x, dst, r, s)
+                } else {
+                    let k = c.reg()?
+                    c.key_to(p.a, computed, k)?
+                    let v = c.reg()?
+                    c.keyed_value(p.b, v, k)?
+                    c.emit(OP_DEF_AT, 0, dst, k, v)
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates a value whose name, if it needs one, is the key in register `k`.
+pub fn Compiler.keyed_value(mut c: Compiler, n: u32, dst: u32, k: u32) fails { TooLarge } {
+    if !c.is_anonymous(n) { return c.expr_to(n, dst)? }
+    let e = c.node(n)
+    // A class has to have its name before its static parts run.
+    if e.kind == N_CLASS { return c.class(e.a, dst, 0, k)? }
+    c.expr_to(n, dst)?
+    c.emit(OP_SET_NAME, 0, dst, k, 0)
+}
+
+// Templates.
+
+pub fn Compiler.template(mut c: Compiler, e: Node, dst: u32) fails { TooLarge } {
+    let acc = c.reg()?
+    c.expr_to(c.tree.item(e.a), acc)?
+    for i in e.a + 1..e.a + e.b {
+        let x = c.tree.at(i)
+        if x.kind == N_STR && x.a == A_EMPTY && (i - e.a) % 2 == 0 { continue }
+        let m = c.mark()
+        let r = c.expr(c.tree.item(i))?
+        if x.kind != N_STR || (i - e.a) % 2 == 1 {
+            let t = c.reg()?
+            c.place(x.pos)
+            c.emit(OP_TO_STR, 0, t, r, 0)
+            r = t
+        }
+        c.place(x.pos)
+        c.emit(OP_ADD, 0, acc, acc, r)
+        c.release(m)
+    }
+    c.emit(OP_MOVE, 0, dst, acc, 0)
+}
+
+pub fn Compiler.tagged(mut c: Compiler, e: Node, dst: u32) fails { TooLarge } {
+    let b = c.regs(2)?
+    c.callee(e.a, b)?
+    let t = c.reg()?
+    let strings = c.tree.item(e.b)
+    let i = c.top()
+    // Each place in the source has its own object, so the constant isn't shared.
+    let k = c.fns[i].unit.consts.len().to_u32()
+    c.fns[i].unit.consts.push(Konst { kind: K_TEMPLATE, bits: e.b.to_u64() })
+    c.emit_wide(OP_TEMPLATE, 0, t, k)
+    let from = e.b + 1 + strings * 2
+    for j in 0..strings - 1 {
+        let r = c.reg()?
+        c.expr_to(c.tree.item(from + j), r)?
+    }
+    c.place(e.pos)
+    c.emit(OP_CALL, 0, dst, b, strings)
+}
+
+// Generators.
+
+pub fn Compiler.yield_value(mut c: Compiler, e: Node, dst: u32) fails { TooLarge } {
+    let r = c.regs(2)?
+    if e.a != 0 { c.expr_to(e.a, r)? } else { c.load_value(r, UNDEFINED) }
+    let t = c.top()
+    c.place(e.pos)
+    if c.fns[t].is_async { c.emit(OP_AWAIT, 0, r, r, 0) }
+    c.emit(OP_YIELD, 0, r, r, 0)
+    let j = c.jump(OP_JFALSE, r + 1)
+    if c.fns[t].is_async { c.emit(OP_AWAIT, 0, r, r, 0) }
+    c.leave_function(r)?
+    c.patch(j)
+    c.emit(OP_MOVE, 0, dst, r, 0)
+}
+
+/// `yield*`, 15.5.5.
+pub fn Compiler.delegate(mut c: Compiler, e: Node, dst: u32) fails { TooLarge } {
+    let t = c.top()
+    let is_async = c.fns[t].is_async
+    let it = c.regs(3)?
+    let v = c.regs(3)?
+    c.expr_to(e.a, v)?
+    c.place(e.pos)
+    c.emit(OP_ITER_OPEN, if is_async { 1 } else { 0 }, it, v, 0)
+    c.load_value(v, UNDEFINED)
+    c.load_value(v + 1, Value.int(0))
+    let again = c.here()
+    c.emit(OP_DELEGATE, 0, v, it, 0)
+    if is_async { c.emit(OP_AWAIT, 0, v, v, 0) }
+    c.emit(OP_DELEGATE_CHECK, if is_async { 1 } else { 0 }, v, 0, 0)
+    let done = c.jump(OP_JTRUE, v + 2)
+    c.emit(OP_YIELD, 1, v, v, 0)
+    c.jump_back(again)
+    c.patch(done)
+    let j = c.jump(OP_JFALSE, v + 1)
+    c.leave_function(v)?
+    c.patch(j)
+    c.emit(OP_MOVE, 0, dst, v, 0)
+}

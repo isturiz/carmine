@@ -1,0 +1,112 @@
+/// Turns compiled units into code that runs: names become strings, numbers of units become numbers of codes.
+namespace js
+
+/// Strings for all names of a script. The compiler's fixed names have the same numbers as the heap's.
+priv fn Vm.link_names(mut vm: Vm, names: Names) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(names.len())
+    for i in 0..names.len() {
+        if i < FIXED_STRS { out.push(i.to_u32()) } else {
+            let s = vm.heap.str_from_units(names.text(i.to_u32()))
+            out.push(vm.heap.intern(s))
+        }
+    }
+    out
+}
+
+pub fn BigIntOf(digits: str) -> std.bigint.BigInt {
+    let n = digits.len()
+    if n > 2 && digits.byte(0) == '0' {
+        let radix: u32 = match digits.byte(1) { 'x' => 16, 'o' => 8, 'b' => 2, _ => 10 }
+        if radix != 10 { return std.bigint.BigInt.parse_radix(digits[2..n].clone(), radix) ?? std.bigint.BigInt.zero() }
+    }
+    std.bigint.BigInt.parse(digits) ?? std.bigint.BigInt.zero()
+}
+
+/// Adds the units of a compiled script. Returns the number of the code of the last one.
+pub fn Vm.link(mut vm: Vm, move c: Compiler, script: u32, module: u32) -> u32 {
+    let names = vm.link_names(c.tree.names)
+    let first = vm.codes.len().to_u32()
+    for i in 0..c.units.len() {
+        let start = vm.ops.len().to_u32()
+        for w in c.units[i].ops { vm.ops.push(w) }
+        let consts = vm.consts.len().to_u32()
+        for j in 0..c.units[i].consts.len() {
+            let k = c.units[i].consts[j]
+            vm.consts.push(match k.kind {
+                K_VALUE => Value { bits: k.bits },
+                K_NAME => Value.str(names[k.bits]),
+                K_BIGINT => vm.heap.new_big(BigIntOf(c.tree.names.show(k.bits.to_u32()))),
+                _ => {
+                    // The strings of a template: an array of cooked and raw ones by turns, until the object is asked for.
+                    let n = c.tree.lists[k.bits]
+                    let vals: Vec<Value> = []
+                    for t in 0..n * 2 {
+                        let name = c.tree.lists[k.bits + 1 + t.to_u64()]
+                        vals.push(if name == 0 { UNDEFINED } else { Value.str(names[name.to_u64()]) })
+                    }
+                    let id = vm.heap.records.put(move vals)
+                    Value.int(id.to_i32())
+                }
+            })
+        }
+        let sites = vm.sites.len().to_u32()
+        for s in c.units[i].sites {
+            let key = vm.heap.key_of(names[s.to_u64()])
+            // An index such as `a["0"]` has no id. Its sites always take the slow way.
+            vm.sites.push(Site { key: if key.is_index() { names[s.to_u64()] } else { key.id() }, shape: 0, holder: 0, slot: 0, epoch: 0 })
+        }
+        let kids = vm.kids.len().to_u32()
+        for k in c.units[i].children { vm.kids.push(first + k) }
+        vm.heads.push(Head { start, consts, sites, kids, regs: c.units[i].regs, params: c.units[i].params, flags: c.units[i].flags })
+        let evals = std.mem.take(mut c.units[i].evals)
+        for e in mut evals { for s in mut e.scopes { for v in mut s.vars { v.name = names[v.name.to_u64()] } } }
+        let declared = std.mem.take(mut c.units[i].declared)
+        for d in mut declared {
+            for n in mut d.lets { n = names[n.to_u64()] }
+            for n in mut d.consts { n = names[n.to_u64()] }
+            for n in mut d.vars { n = names[n.to_u64()] }
+            for n in mut d.funcs { n = names[n.to_u64()] }
+            for n in mut d.soft { n = names[n.to_u64()] }
+        }
+        let empties = std.mem.take(mut c.units[i].empties)
+        for e in mut empties { e = (e.0, names[e.1.to_u64()]) }
+        vm.codes.push(Code {
+            name: names[c.units[i].name.to_u64()], len: vm.ops.len().to_u32() - start, handlers: std.mem.take(mut c.units[i].handlers), places: std.mem.take(mut c.units[i].places), empties: move empties,
+            evals: move evals, declared: move declared, mapped: std.mem.take(mut c.units[i].mapped), arity: c.units[i].arity, kind: c.units[i].kind, script, module, start: c.units[i].start, end: c.units[i].end,
+        })
+    }
+    vm.codes.len().to_u32() - 1
+}
+
+/// Keeps a source text. Returns its number.
+pub fn Vm.add_script(mut vm: Vm, source: u32, units: [u16], url: str, first_line: u32, host_id: u64) -> u32 {
+    let lines: Vec<u32> = [0]
+    for i in 0..units.len() {
+        let u = units[i]
+        if u == 10 || u == 0x2028 || u == 0x2029 || u == 13 && !(i + 1 < units.len() && units[i + 1] == 10) { lines.push((i + 1).to_u32()) }
+    }
+    vm.scripts.push(Script { url: url.clone(), source, lines: move lines, first_line, host_id })
+    (vm.scripts.len() - 1).to_u32()
+}
+
+/// Line and column of a position, both counted from 1.
+pub fn Script.locate(s: Script, pos: u32) -> (u32, u32) {
+    let lo: u64 = 0
+    let hi = s.lines.len()
+    while lo + 1 < hi {
+        let m = (lo + hi) / 2
+        if s.lines[m] <= pos { lo = m } else { hi = m }
+    }
+    (lo.to_u32() + s.first_line, pos - s.lines[lo] + 1)
+}
+
+/// The position in the source of an instruction, given as an offset in its code.
+pub fn Code.position(c: Code, at: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = c.places.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if c.places[m].0 <= at { lo = m + 1 } else { hi = m }
+    }
+    if lo == 0 { c.start } else { c.places[lo - 1].1 }
+}

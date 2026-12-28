@@ -1,0 +1,558 @@
+/// RegExp, 22.2.
+namespace js
+
+pub fn Vm.init_regexp(mut vm: Vm) {
+    let p = vm.new_object()
+    vm.set_intrinsic(I_REGEXP_PROTO, Value.obj(p))
+    let c = vm.global_constructor(G_REGEXP, 0, "RegExp", 2, p)
+    vm.set_intrinsic(I_REGEXP, Value.obj(c))
+    vm.define_rows(c, G_REGEXP, [("escape", 1, 1), ("get @@species", 2, 0)])
+    vm.define_rows(p, G_REGEXP, [
+        ("exec", 10, 1), ("get dotAll", 20, 0), ("get flags", 11, 0), ("get global", 21, 0), ("get hasIndices", 22, 0), ("get ignoreCase", 23, 0), ("get multiline", 24, 0), ("get source", 12, 0), ("get sticky", 25, 0),
+        ("get unicode", 26, 0), ("get unicodeSets", 27, 0), ("compile", 13, 2), ("test", 14, 1), ("toString", 15, 0), ("@@match", 16, 1), ("@@matchAll", 17, 1), ("@@replace", 18, 2), ("@@search", 19, 1), ("@@split", 30, 2),
+    ])
+    vm.set_intrinsic(I_REGEXP_EXEC, vm.heap.slot(p, vm.heap.find_own(p, A_EXEC).slot))
+}
+
+/// IsRegExp, 7.2.8.
+pub fn Vm.is_regexp(mut vm: Vm, v: Value) -> bool needs { Host } fails { Throw } {
+    if !v.is_object() { return false }
+    let m = vm.get(v, Key.symbol(SYM_MATCH))?
+    if !m.is_undefined() { return vm.to_bool(m) }
+    vm.heap.class_of(v.handle()) == C_REGEXP
+}
+
+/// The compiled form of a pattern. The last ones are kept.
+priv fn Vm.program_for(mut vm: Vm, source: u32, flags: u32) -> u32 fails { Throw } {
+    let atom = vm.heap.intern(source)
+    let k = (flags.to_u64() << 32u64) | atom.to_u64()
+    if vm.program_ix.find(k) is .Some(i) { return i }
+    let units = vm.heap.units(atom)
+    let r = compile_regexp(units, flags)
+    match move r {
+        .Err(why) => {
+            let s = vm.heap.text(atom)
+            fail vm.syntax_error("Invalid regular expression: /$s/${flags_text(flags)}: $why")
+        }
+        .Ok(p) => {
+            p.source = atom
+            vm.programs.push(move p)
+            let i = (vm.programs.len() - 1).to_u32()
+            vm.program_ix.insert(k, i)
+            i
+        }
+    }
+}
+
+pub fn flags_text(f: u32) -> str {
+    let out: str = ""
+    for (bit, c) in [(RF_INDICES, "d"), (RF_GLOBAL, "g"), (RF_IGNORE_CASE, "i"), (RF_MULTILINE, "m"), (RF_DOT_ALL, "s"), (RF_UNICODE, "u"), (RF_SETS, "v"), (RF_STICKY, "y")] { if (f & bit) != 0 { out.push(c) } }
+    out
+}
+
+/// An object without a pattern yet.
+priv fn Vm.alloc_regexp(mut vm: Vm, proto: u32, plain: bool) -> u32 {
+    let d = vm.heap.regexps.put(RegExpData { program: 0, source: A_EMPTY, flags: 0, realm: vm.realm, plain })
+    let o = vm.new_classed(C_REGEXP, proto, d)
+    vm.heap.add_prop(o, A_LAST_INDEX, WRITABLE, ZERO)
+    o
+}
+
+/// RegExpInitialize, 22.2.3.3.
+priv fn Vm.init_pattern(mut vm: Vm, o: u32, source: u32, flags: u32) needs { Host } fails { Throw } {
+    let units = vm.heap.units(flags)
+    let .Some(f) = parse_flags(units) else { fail vm.syntax_error("Invalid flags supplied to RegExp constructor '${vm.heap.text(flags)}'") }
+    let i = vm.program_for(source, f)?
+    let d = vm.heap.objs[o.to_u64()].data.to_u64()
+    vm.heap.regexps.items[d].program = i
+    vm.heap.regexps.items[d].source = vm.programs[i.to_u64()].source
+    vm.heap.regexps.items[d].flags = f
+    vm.set(Value.obj(o), Key.atom(A_LAST_INDEX), ZERO)?
+}
+
+/// A regular expression from pattern and flags, both strings.
+pub fn Vm.new_regexp(mut vm: Vm, source: u32, flags: u32) -> Value needs { Host } fails { Throw } {
+    let o = vm.alloc_regexp(vm.proto(I_REGEXP_PROTO), true)
+    vm.init_pattern(o, source, flags)?
+    Value.obj(o)
+}
+
+/// `/.../` in a script.
+pub fn Vm.regexp_literal(mut vm: Vm, source: u32, flags: u32) -> Value needs { Host } fails { Throw } { vm.new_regexp(source, flags)? }
+
+priv fn Vm.regexp_data(vm: Vm, o: u32) -> u64 { vm.heap.objs[o.to_u64()].data.to_u64() }
+
+pub fn Vm.regexp_fn(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Throw } {
+    let x = vm.arg(a, 0)
+    let t = vm.this(a)
+    match id {
+        0 => return vm.regexp_construct(a)?,
+        1 => {
+            if !x.is_string() { fail vm.type_error("RegExp.escape requires a string") }
+            return Value.str(vm.escape_pattern(x.handle()))
+        }
+        2 => return t,
+        _ => {}
+    }
+    if !t.is_object() { fail vm.type_error("RegExp.prototype method called on incompatible receiver ${vm.show_value(t)}") }
+    let o = t.handle()
+    let is_regexp = vm.heap.class_of(o) == C_REGEXP
+    match id {
+        10 => {
+            if !is_regexp { fail vm.type_error("Method RegExp.prototype.exec called on incompatible receiver ${vm.show_value(t)}") }
+            let s = vm.to_str(x)?
+            vm.builtin_exec(o, s)?
+        }
+        11 => {
+            let out: str = ""
+            for (name, c) in [("hasIndices", "d"), ("global", "g"), ("ignoreCase", "i"), ("multiline", "m"), ("dotAll", "s"), ("unicode", "u"), ("unicodeSets", "v"), ("sticky", "y")] { if vm.to_bool(vm.get(t, vm.heap.key(name))?) { out.push(c) } }
+            Value.str(vm.heap.str_from(out))
+        }
+        12 => {
+            if !is_regexp {
+                if t == vm.intrinsic(I_REGEXP_PROTO) { return Value.str(vm.heap.str_from("(?:)")) }
+                fail vm.type_error("RegExp.prototype.source getter called on non-RegExp object")
+            }
+            Value.str(vm.pattern_text(vm.heap.regexps.items[vm.regexp_data(o)].source))
+        }
+        13 => {
+            if !is_regexp { fail vm.type_error("Method RegExp.prototype.compile called on incompatible receiver ${vm.show_value(t)}") }
+            let d = vm.regexp_data(o)
+            if vm.heap.regexps.items[d].realm != vm.realm || !vm.heap.regexps.items[d].plain { fail vm.type_error("RegExp.prototype.compile can't be used on this object") }
+            let y = vm.arg(a, 1)
+            if x.is_object() && vm.heap.class_of(x.handle()) == C_REGEXP {
+                if !y.is_undefined() { fail vm.type_error("Invalid flags") }
+                let e = vm.regexp_data(x.handle())
+                let f = vm.heap.str_from(flags_text(vm.heap.regexps.items[e].flags))
+                vm.init_pattern(o, vm.heap.regexps.items[e].source, f)?
+                return t
+            }
+            let p = if x.is_undefined() { A_EMPTY } else { vm.to_str(x)? }
+            let f = if y.is_undefined() { A_EMPTY } else { vm.to_str(y)? }
+            vm.init_pattern(o, p, f)?
+            t
+        }
+        14 => {
+            let s = vm.to_str(x)?
+            Value.bool(!vm.regexp_exec(t, s)?.is_null())
+        }
+        15 => {
+            let b = StrBuf.new()
+            b.push('/')
+            let p = vm.to_str(vm.get(t, Key.atom(A_SOURCE))?)?
+            vm.heap.flatten(p)
+            vm.heap.append_str(mut b, p)
+            b.push('/')
+            let f = vm.to_str(vm.get(t, Key.atom(A_FLAGS))?)?
+            vm.heap.flatten(f)
+            vm.heap.append_str(mut b, f)
+            Value.str(vm.heap.finish(b))
+        }
+        16 => vm.regexp_match(t, vm.to_str(x)?)?,
+        17 => {
+            let s = vm.to_str(x)?
+            let c = vm.species(o, vm.intrinsic(I_REGEXP))?
+            let f = vm.to_str(vm.get(t, Key.atom(A_FLAGS))?)?
+            let r = vm.construct(c, [t, Value.str(f)], c)?
+            vm.set(r, Key.atom(A_LAST_INDEX), Value.from_u64(vm.to_length(vm.get(t, Key.atom(A_LAST_INDEX))?)?))?
+            let text = vm.heap.text(f)
+            vm.new_iter(vm.proto(I_REGEXP_STRING_ITERATOR_PROTO), Iter { kind: IT_REGEXP_STRING, flags: (if text.contains("g") { 1 } else { 0 }) | (if text.contains("u") || text.contains("v") { 2 } else { 0 }), at: 0, a: r, b: Value.str(s), c: FALSE, d: UNDEFINED })
+        }
+        18 => vm.regexp_replace(t, vm.to_str(x)?, vm.arg(a, 1))?,
+        19 => {
+            let s = vm.to_str(x)?
+            let old = vm.get(t, Key.atom(A_LAST_INDEX))?
+            if !vm.same_value(old, ZERO) { vm.set(t, Key.atom(A_LAST_INDEX), ZERO)? }
+            let r = vm.regexp_exec(t, s)?
+            let now = vm.get(t, Key.atom(A_LAST_INDEX))?
+            if !vm.same_value(now, old) { vm.set(t, Key.atom(A_LAST_INDEX), old)? }
+            if r.is_null() { Value.int(-1) } else { vm.get(r, Key.atom(A_INDEX))? }
+        }
+        30 => vm.regexp_split(t, vm.to_str(x)?, vm.arg(a, 1))?,
+        _ => {
+            if !is_regexp {
+                if t == vm.intrinsic(I_REGEXP_PROTO) { return UNDEFINED }
+                fail vm.type_error("RegExp.prototype flag getter called on non-RegExp object")
+            }
+            let bit = match id { 20 => RF_DOT_ALL, 21 => RF_GLOBAL, 22 => RF_INDICES, 23 => RF_IGNORE_CASE, 24 => RF_MULTILINE, 25 => RF_STICKY, 26 => RF_UNICODE, _ => RF_SETS }
+            Value.bool((vm.heap.regexps.items[vm.regexp_data(o)].flags & bit) != 0)
+        }
+    }
+}
+
+priv fn Vm.regexp_construct(mut vm: Vm, a: Args) -> Value needs { Host } fails { Throw } {
+    let x = vm.arg(a, 0)
+    let y = vm.arg(a, 1)
+    let like = vm.is_regexp(x)?
+    let target = a.target
+    if target.is_undefined() {
+        target = Value.obj(a.callee)
+        if like && y.is_undefined() && vm.get(x, Key.atom(A_CONSTRUCTOR))? == target { return x }
+    }
+    let p: Value = x
+    let f: Value = y
+    if x.is_object() && vm.heap.class_of(x.handle()) == C_REGEXP {
+        let d = vm.regexp_data(x.handle())
+        p = Value.str(vm.heap.regexps.items[d].source)
+        if y.is_undefined() { f = Value.str(vm.heap.str_from(flags_text(vm.heap.regexps.items[d].flags))) }
+    } else if like {
+        p = vm.get(x, Key.atom(A_SOURCE))?
+        if y.is_undefined() { f = vm.get(x, Key.atom(A_FLAGS))? }
+    }
+    let proto = vm.proto_for(target, I_REGEXP_PROTO)?
+    let o = vm.alloc_regexp(proto, target == Value.obj(a.callee))
+    let ps = if p.is_undefined() { A_EMPTY } else { vm.to_str(p)? }
+    let fs = if f.is_undefined() { A_EMPTY } else { vm.to_str(f)? }
+    vm.init_pattern(o, ps, fs)?
+    Value.obj(o)
+}
+
+/// EscapeRegExpPattern, 22.2.6.13.1.
+priv fn Vm.pattern_text(mut vm: Vm, s: u32) -> u32 {
+    let units = vm.heap.units(s)
+    if units.len() == 0 { return vm.heap.str_from("(?:)") }
+    let b = StrBuf.new()
+    let in_class = false
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        if u == '\\' && i + 1 < units.len() && !is_line_end(units[i + 1]) {
+            b.push(u)
+            b.push(units[i + 1])
+            i += 2
+            continue
+        }
+        if u == '[' { in_class = true } else if u == ']' { in_class = false }
+        if u == '/' && !in_class { b.push_text("\\/") } else if u == 10 { b.push_text("\\n") } else if u == 13 { b.push_text("\\r") } else if u == 0x2028 { b.push_text("\\u2028") } else if u == 0x2029 { b.push_text("\\u2029") } else { b.push(u) }
+        i += 1
+    }
+    vm.heap.finish(b)
+}
+
+/// RegExp.escape, 22.2.5.1.
+priv fn Vm.escape_pattern(mut vm: Vm, s: u32) -> u32 {
+    vm.heap.flatten(s)
+    let n = vm.heap.str_len(s)
+    let b = StrBuf.new()
+    let i: u64 = 0
+    while i < n {
+        let (c, k) = vm.heap.code_point(s, i, n)
+        let ascii = c < 0x80
+        let alnum = ascii && std.text.is_ascii_alnum(c.to_u8())
+        if i == 0 && alnum {
+            b.push_text("\\x")
+            push_hex_lower(mut b, c, 2)
+        } else if ascii && in_text(c, "^$$\\.*+?()[]{}|/") {
+            b.push('\\')
+            b.push(c.to_u16())
+        } else if c == 9 { b.push_text("\\t") } else if c == 10 { b.push_text("\\n") } else if c == 11 { b.push_text("\\v") } else if c == 12 { b.push_text("\\f") } else if c == 13 { b.push_text("\\r") } else if ascii && in_text(c, ",-=<>#&!%:;@~'`\"") || c < 0x10000 && (is_space_unit(c.to_u16()) || c >= 0xD800 && c < 0xE000) {
+            if c <= 0xFF {
+                b.push_text("\\x")
+                push_hex_lower(mut b, c, 2)
+            } else {
+                b.push_text("\\u")
+                push_hex_lower(mut b, c, 4)
+            }
+        } else { b.push_code_point(c) }
+        i += k
+    }
+    vm.heap.finish(b)
+}
+
+priv fn in_text(c: u32, set: str) -> bool {
+    for b in std.bytes.of_str(set) { if b.to_u32() == c { return true } }
+    false
+}
+
+pub fn push_hex_lower(mut b: StrBuf, v: u32, digits: u32) {
+    let i = digits
+    while i > 0 {
+        i -= 1
+        let d = ((v >> (i * 4)) & 15).to_u16()
+        b.push(if d < 10 { 48 + d } else { 87 + d })
+    }
+}
+
+/// Whether nothing about a regular expression was changed that a script could notice, so that its built-in parts can be used directly.
+priv fn Vm.is_pristine(mut vm: Vm, r: Value) -> bool {
+    let o = r.handle()
+    if vm.heap.class_of(o) != C_REGEXP || vm.heap.proto_of(o) != vm.proto(I_REGEXP_PROTO) { return false }
+    let x = vm.heap.objs[o.to_u64()]
+    if vm.heap.shapes[x.shape.to_u64()].count != 1 { return false }
+    let f = vm.heap.find_own(vm.proto(I_REGEXP_PROTO), A_EXEC)
+    f.ok && vm.heap.slot(vm.proto(I_REGEXP_PROTO), f.slot) == vm.intrinsic(I_REGEXP_EXEC)
+}
+
+/// RegExpExec, 22.2.7.1.
+pub fn Vm.regexp_exec(mut vm: Vm, r: Value, s: u32) -> Value needs { Host } fails { Throw } {
+    if !vm.is_pristine(r) {
+        let f = vm.get(r, Key.atom(A_EXEC))?
+        if vm.is_callable(f) && f != vm.intrinsic(I_REGEXP_EXEC) {
+            let v = vm.call(f, r, [Value.str(s)])?
+            if !v.is_object() && !v.is_null() { fail vm.type_error("object null is not a function") }
+            return v
+        }
+        if vm.heap.class_of(r.handle()) != C_REGEXP { fail vm.type_error("RegExp.prototype.exec called on incompatible receiver") }
+    }
+    vm.builtin_exec(r.handle(), s)?
+}
+
+/// Runs the matcher. True if it matched; the positions are in `vm.matcher.caps`.
+priv fn Vm.run_program(mut vm: Vm, program: u64, s: u32, from: u64, sticky: bool) -> bool fails { Throw } {
+    vm.heap.flatten(s)
+    let r = vm.heap.strs[s.to_u64()]
+    let at = r.off.to_u64()
+    let n = r.len.to_u64()
+    vm.matcher.steps = 0
+    let m = if r.kind == STR_LATIN1 { find_match(vm.programs[program], mut vm.matcher, vm.heap.b8.view_range(at, at + n), from, sticky) } else { find_match(vm.programs[program], mut vm.matcher, vm.heap.b16[at..at + n], from, sticky) }
+    match m {
+        .Found => true,
+        .NotFound => false,
+        .TooLong => fail vm.range_error("Regular expression takes too long to match"),
+    }
+}
+
+/// RegExpBuiltinExec, 22.2.7.2, without making the result. False if there is no match.
+priv fn Vm.exec_raw(mut vm: Vm, o: u32, s: u32) -> bool needs { Host } fails { Throw } {
+    let last = vm.to_length(vm.get(Value.obj(o), Key.atom(A_LAST_INDEX))?)?
+    let d = vm.regexp_data(o)
+    let flags = vm.heap.regexps.items[d].flags
+    let moving = (flags & (RF_GLOBAL | RF_STICKY)) != 0
+    if !moving { last = 0 }
+    let hit = last <= vm.heap.str_len(s) && vm.run_program(vm.heap.regexps.items[d].program.to_u64(), s, last, (flags & RF_STICKY) != 0)?
+    if !hit {
+        if moving { vm.set(Value.obj(o), Key.atom(A_LAST_INDEX), ZERO)? }
+        return false
+    }
+    if moving { vm.set(Value.obj(o), Key.atom(A_LAST_INDEX), Value.from_u32(vm.matcher.caps[1]))? }
+    true
+}
+
+pub fn Vm.builtin_exec(mut vm: Vm, o: u32, s: u32) -> Value needs { Host } fails { Throw } {
+    if !vm.exec_raw(o, s)? { return NULL }
+    let d = vm.regexp_data(o)
+    let p = vm.heap.regexps.items[d].program.to_u64()
+    let caps = vm.matcher.caps.clone()
+    let vals: Vec<Value> = []
+    for g in 0..caps.len() / 2 { vals.push(if caps[g * 2] == NO_POSITION || caps[g * 2 + 1] == NO_POSITION { UNDEFINED } else { Value.str(vm.heap.substring(s, caps[g * 2].to_u64(), caps[g * 2 + 1].to_u64())) }) }
+    let r = vm.new_array(vals)
+    vm.heap.add_prop(r, A_INDEX, PLAIN, Value.from_u32(caps[0]))
+    vm.heap.add_prop(r, A_INPUT, PLAIN, Value.str(s))
+    let named = vm.programs[p].names.len() > 0
+    let groups = UNDEFINED
+    if named {
+        groups = Value.obj(vm.new_object_of(0))
+        for i in 0..vm.programs[p].names.len() {
+            let k = vm.heap.key_of(vm.heap.str_from_units(vm.programs[p].names[i].name))
+            let v = vals[vm.programs[p].names[i].group.to_u64()]
+            // Of several groups with one name the one that matched counts.
+            if v.is_undefined() && vm.has_own(groups.handle(), k)? { continue }
+            vm.heap.put(groups.handle(), k, v, PLAIN)
+        }
+    }
+    vm.heap.add_prop(r, A_GROUPS, PLAIN, groups)
+    if (vm.heap.regexps.items[d].flags & RF_INDICES) != 0 {
+        let pairs: Vec<Value> = []
+        for g in 0..caps.len() / 2 { pairs.push(if vals[g].is_undefined() { UNDEFINED } else { Value.obj(vm.new_array([Value.from_u32(caps[g * 2]), Value.from_u32(caps[g * 2 + 1])])) }) }
+        let ix = vm.new_array(pairs)
+        let ig = UNDEFINED
+        if named {
+            ig = Value.obj(vm.new_object_of(0))
+            for i in 0..vm.programs[p].names.len() {
+                let k = vm.heap.key_of(vm.heap.str_from_units(vm.programs[p].names[i].name))
+                let v = pairs[vm.programs[p].names[i].group.to_u64()]
+                if v.is_undefined() && vm.has_own(ig.handle(), k)? { continue }
+                vm.heap.put(ig.handle(), k, v, PLAIN)
+            }
+        }
+        vm.heap.add_prop(ix, A_GROUPS, PLAIN, ig)
+        vm.heap.add_prop(r, A_INDICES, PLAIN, Value.obj(ix))
+    }
+    Value.obj(r)
+}
+
+/// AdvanceStringIndex, 22.2.7.3.
+priv fn Vm.advance(vm: Vm, s: u32, i: u64, unicode: bool) -> u64 {
+    if !unicode || i + 1 >= vm.heap.str_len(s) { return i + 1 }
+    i + vm.heap.code_point(s, i, vm.heap.str_len(s)).1
+}
+
+/// Moves on after an empty match.
+priv fn Vm.step_last_index(mut vm: Vm, r: Value, s: u32, unicode: bool) needs { Host } fails { Throw } {
+    let i = vm.to_length(vm.get(r, Key.atom(A_LAST_INDEX))?)?
+    vm.set(r, Key.atom(A_LAST_INDEX), Value.from_u64(vm.advance(s, i, unicode)))?
+}
+
+priv fn Vm.regexp_match(mut vm: Vm, r: Value, s: u32) -> Value needs { Host } fails { Throw } {
+    vm.heap.keep(Value.str(s))
+    vm.heap.flatten(s)
+    let f = vm.to_text(vm.get(r, Key.atom(A_FLAGS))?)?
+    if !f.contains("g") { return vm.regexp_exec(r, s)? }
+    let unicode = f.contains("u") || f.contains("v")
+    vm.set(r, Key.atom(A_LAST_INDEX), ZERO)?
+    let out: Vec<Value> = []
+    while true {
+        if vm.is_pristine(r) {
+            if !vm.exec_raw(r.handle(), s)? { break }
+            let (a, b) = (vm.matcher.caps[0], vm.matcher.caps[1])
+            let v = Value.str(vm.heap.substring(s, a.to_u64(), b.to_u64()))
+            out.push(v)
+            if a == b { vm.step_last_index(r, s, unicode)? }
+            continue
+        }
+        let m = vm.regexp_exec(r, s)?
+        if m.is_null() { break }
+        let t = vm.to_str(vm.get(m, Key.index(0))?)?
+        vm.heap.keep(Value.str(t))
+        out.push(Value.str(t))
+        if vm.heap.str_len(t) == 0 { vm.step_last_index(r, s, unicode)? }
+    }
+    if out.len() == 0 { NULL } else { Value.obj(vm.new_array(out)) }
+}
+
+pub fn Vm.regexp_iterator_next(mut vm: Vm, d: u64) -> Value needs { Host } fails { Throw } {
+    let t = vm.heap.iters.items[d]
+    if t.c == TRUE { return vm.iter_result(UNDEFINED, true) }
+    let m = vm.regexp_exec(t.a, t.b.handle())?
+    if m.is_null() || (t.flags & 1) == 0 { vm.heap.iters.items[d].c = TRUE }
+    if m.is_null() { return vm.iter_result(UNDEFINED, true) }
+    if (t.flags & 1) != 0 {
+        let s = vm.to_str(vm.get(m, Key.index(0))?)?
+        if vm.heap.str_len(s) == 0 { vm.step_last_index(t.a, t.b.handle(), (t.flags & 2) != 0)? }
+    }
+    vm.iter_result(m, false)
+}
+
+/// RegExp.prototype [ %Symbol.replace% ], 22.2.6.11.
+priv fn Vm.regexp_replace(mut vm: Vm, r: Value, s: u32, with: Value) -> Value needs { Host } fails { Throw } {
+    vm.heap.keep(Value.str(s))
+    vm.heap.flatten(s)
+    let n = vm.heap.str_len(s)
+    let is_fn = vm.is_callable(with)
+    let template = if is_fn { with } else { Value.str(vm.to_str(with)?) }
+    vm.heap.keep(template)
+    let f = vm.to_text(vm.get(r, Key.atom(A_FLAGS))?)?
+    let global = f.contains("g")
+    let unicode = f.contains("u") || f.contains("v")
+    if global { vm.set(r, Key.atom(A_LAST_INDEX), ZERO)? }
+    let results: Vec<Value> = []
+    while true {
+        let m = vm.regexp_exec(r, s)?
+        if m.is_null() { break }
+        results.push(m)
+        if !global { break }
+        let t = vm.to_str(vm.get(m, Key.index(0))?)?
+        if vm.heap.str_len(t) == 0 { vm.step_last_index(r, s, unicode)? }
+    }
+    let b = StrBuf.new()
+    let next: u64 = 0
+    let mark = vm.heap.scoped.len()
+    for m in results {
+        vm.heap.scoped.truncate(mark)
+        let count = std.num.max(vm.length_of(m.handle())?, 1)
+        let matched = vm.to_str(vm.get(m, Key.index(0))?)?
+        vm.heap.keep(Value.str(matched))
+        let len = vm.heap.str_len(matched)
+        let at = std.f64.clamp(vm.to_integer(vm.get(m, Key.atom(A_INDEX))?)?, 0.0, n.to_f64()).to_u64()
+        let caps: Vec<Value> = []
+        for i in 1..count {
+            let c = vm.get(m, vm.index_key(i))?
+            if !c.is_undefined() {
+                c = Value.str(vm.to_str(c)?)
+                vm.heap.keep(c)
+            }
+            caps.push(c)
+        }
+        let groups = vm.get(m, Key.atom(A_GROUPS))?
+        let piece = StrBuf.new()
+        if is_fn {
+            let args: Vec<Value> = [Value.str(matched)]
+            args.append_copy(caps)
+            args.push(Value.from_u64(at))
+            args.push(Value.str(s))
+            if !groups.is_undefined() { args.push(groups) }
+            let t = vm.to_str(vm.call(with, UNDEFINED, args)?)?
+            vm.heap.flatten(t)
+            vm.heap.append_str(mut piece, t)
+        } else {
+            if !groups.is_undefined() { groups = Value.obj(vm.to_object(groups)?) }
+            // A changed `exec` may give a match that isn't in the string.
+            vm.heap.flatten(matched)
+            if vm.heap.matches(s, at, matched) { vm.substitute(mut piece, template.handle(), s, at, at + len, caps, groups)? } else { vm.substitute_match(mut piece, template.handle(), s, at, matched, caps, groups)? }
+        }
+        if at >= next {
+            vm.heap.append_range(mut b, s, next, at)
+            if piece.is_wide { b.push_units(piece.wide) } else { for c in piece.narrow { b.push(c.to_u16()) } }
+            next = std.num.min(at + len, n)
+        }
+        if b.len() > MAX_STRING { fail vm.range_error("Invalid string length") }
+    }
+    if next < n { vm.heap.append_range(mut b, s, next, n) }
+    Value.str(vm.heap.finish(b))
+}
+
+/// `substitute` for a match whose text isn't what the string has there.
+priv fn Vm.substitute_match(mut vm: Vm, mut b: StrBuf, template: u32, s: u32, at: u64, matched: u32, caps: [Value], groups: Value) needs { Host } fails { Throw } {
+    let t = StrBuf.new()
+    vm.heap.append_range(mut t, s, 0, at)
+    vm.heap.append_str(mut t, matched)
+    let tail = std.num.min(at + vm.heap.str_len(matched), vm.heap.str_len(s))
+    vm.heap.append_range(mut t, s, tail, vm.heap.str_len(s))
+    let u = vm.heap.finish(t)
+    vm.heap.keep(Value.str(u))
+    vm.substitute(mut b, template, u, at, at + vm.heap.str_len(matched), caps, groups)?
+}
+
+/// RegExp.prototype [ %Symbol.split% ], 22.2.6.14.
+priv fn Vm.regexp_split(mut vm: Vm, r: Value, s: u32, limit: Value) -> Value needs { Host } fails { Throw } {
+    vm.heap.keep(Value.str(s))
+    vm.heap.flatten(s)
+    let c = vm.species(r.handle(), vm.intrinsic(I_REGEXP))?
+    let fv = vm.to_str(vm.get(r, Key.atom(A_FLAGS))?)?
+    let f = vm.heap.text(fv)
+    let unicode = f.contains("u") || f.contains("v")
+    let nf = if f.contains("y") { fv } else { vm.heap.str_from("${f}y") }
+    let splitter = vm.construct(c, [r, Value.str(nf)], c)?
+    let max = if limit.is_undefined() { 0xFFFF_FFFFu32 } else { vm.to_uint32(limit)? }
+    let out: Vec<Value> = []
+    if max == 0 { return Value.obj(vm.new_array([])) }
+    let n = vm.heap.str_len(s)
+    if n == 0 {
+        if vm.regexp_exec(splitter, s)?.is_null() { out.push(Value.str(s)) }
+        return Value.obj(vm.new_array(out))
+    }
+    let p: u64 = 0
+    let q: u64 = 0
+    while q < n {
+        if vm.is_pristine(splitter) {
+            // The same without `y` finds the next place at once.
+            let d = vm.regexp_data(splitter.handle())
+            if !vm.run_program(vm.heap.regexps.items[d].program.to_u64(), s, q, false)? { break }
+            q = vm.matcher.caps[0].to_u64()
+            if q >= n { break }
+        }
+        vm.set(splitter, Key.atom(A_LAST_INDEX), Value.from_u64(q))?
+        let m = vm.regexp_exec(splitter, s)?
+        if m.is_null() {
+            q = vm.advance(s, q, unicode)
+            continue
+        }
+        let e = std.num.min(vm.to_length(vm.get(splitter, Key.atom(A_LAST_INDEX))?)?, n)
+        if e == p {
+            q = vm.advance(s, q, unicode)
+            continue
+        }
+        let piece = Value.str(vm.heap.substring(s, p, q))
+        out.push(piece)
+        if out.len() == max.to_u64() { return Value.obj(vm.new_array(out)) }
+        p = e
+        let count = vm.length_of(m.handle())?
+        for i in 1..std.num.max(count, 1) {
+            out.push(vm.get(m, vm.index_key(i))?)
+            if out.len() == max.to_u64() { return Value.obj(vm.new_array(out)) }
+        }
+        q = p
+    }
+    out.push(Value.str(vm.heap.substring(s, p, n)))
+    Value.obj(vm.new_array(out))
+}

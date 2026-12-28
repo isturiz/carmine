@@ -1,0 +1,17 @@
+/// Modules, 16.2. (Being written.)
+namespace js
+
+pub struct Module { pub code: u32, pub ns: Value, pub values: Vec<Value> }
+pub fn Module.trace(m: Module, mut t: Tracer) {
+    t.value(m.ns)
+    for v in m.values { t.value(v) }
+}
+pub fn Vm.current_module(vm: Vm) -> u32 { if vm.frames.len() == 0 { 0 } else { vm.codes[vm.frames[vm.frames.len() - 1].code.to_u64()].module } }
+pub fn Vm.namespace_own(mut vm: Vm, o: u32, k: Key) -> Option<Desc> needs { Host } fails { Throw } { .None }
+pub fn Vm.namespace_define(mut vm: Vm, o: u32, k: Key, d: Desc) -> bool needs { Host } fails { Throw } { false }
+pub fn Vm.namespace_delete(mut vm: Vm, o: u32, k: Key) -> bool needs { Host } fails { Throw } { false }
+pub fn Vm.namespace_keys(mut vm: Vm, o: u32) -> Vec<Key> { [] }
+pub fn Vm.dynamic_import(mut vm: Vm, code: u32, v: Value, options: Value, deferred: bool) -> Value needs { Host } fails { Throw } { fail vm.type_error("Modules are not supported yet") }
+pub fn Vm.import_meta(mut vm: Vm, code: u32) -> Value needs { Host } fails { Throw } { fail vm.type_error("Modules are not supported yet") }
+pub fn Vm.imported(mut vm: Vm, code: u32, i: u32) -> Value needs { Host } fails { Throw } { UNDEFINED }
+pub fn Vm.module_fn(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Throw } { UNDEFINED }

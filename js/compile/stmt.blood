@@ -1,0 +1,517 @@
+/// Statements.
+namespace js
+
+pub fn new_control(kind: u8, reg: u32) -> Control { Control { kind, labels: [], breaks: [], continues: [], reg, enters: [], exits: [] } }
+
+priv fn Compiler.push_control(mut c: Compiler, move x: Control) {
+    let t = c.top()
+    c.fns[t].controls.push(move x)
+}
+
+priv fn Compiler.pop_control(mut c: Compiler) -> Control {
+    let t = c.top()
+    c.fns[t].controls.try_pop() ?? new_control(CT_LABEL, 0)
+}
+
+/// Whether a `break` with this label, or without one, ends the statement.
+priv fn Control.takes(x: Control, exit: Exit) -> bool {
+    if exit.label != 0 { return (exit.kind == X_BREAK || x.kind == CT_LOOP) && x.labels.contains(exit.label) }
+    x.kind == CT_LOOP || x.kind == CT_SWITCH && exit.kind == X_BREAK
+}
+
+/// Leaves everything between here and the target of a `break`, `continue` or `return`. `value` is the register of what is returned.
+pub fn Compiler.leave_to(mut c: Compiler, exit: Exit, value: u32) fails { TooLarge } {
+    let t = c.top()
+    let i = c.fns[t].controls.len()
+    while i > 0 {
+        i -= 1
+        let kind = c.fns[t].controls[i].kind
+        let reg = c.fns[t].controls[i].reg
+        match kind {
+            CT_LOOP | CT_SWITCH | CT_LABEL => {
+                if exit.kind != X_RETURN && c.fns[t].controls[i].takes(exit) {
+                    let j = c.jump(OP_JUMP, 0)
+                    if exit.kind == X_BREAK { c.fns[t].controls[i].breaks.push(j) } else { c.fns[t].controls[i].continues.push(j) }
+                    return
+                }
+            }
+            CT_FINALLY => {
+                let n: u64 = 0
+                while n < c.fns[t].controls[i].exits.len() && c.fns[t].controls[i].exits[n] != exit { n += 1 }
+                if n == c.fns[t].controls[i].exits.len() { c.fns[t].controls[i].exits.push(exit) }
+                if exit.kind == X_RETURN { c.emit(OP_MOVE, 0, reg + 1, value, 0) }
+                c.load_value(reg, Value.int((n + 2).to_i32()))
+                let j = c.jump(OP_JUMP, 0)
+                c.fns[t].controls[i].enters.push(j)
+                return
+            }
+            _ => {
+                // Going on with the loop itself keeps its iterator.
+                if exit.kind == X_CONTINUE && i > 0 && c.fns[t].controls[i - 1].takes(exit) { continue }
+                c.load_value(reg + 2, TRUE)
+                if kind == CT_ITER { c.emit(OP_ITER_CLOSE, 0, 0, reg, 0) } else { c.close_async(reg)? }
+            }
+        }
+    }
+    if c.tree.funcs[c.fns[t].func.to_u64()].kind == F_DERIVED && c.fns[t].is_ctor {
+        let j = c.jump(OP_JNOT_UNDEF, value)
+        c.return_this()?
+        c.patch(j)
+    }
+    c.emit(OP_RET, 0, value, 0, 0)
+}
+
+/// Returns `this` of a derived constructor, if there is one by now.
+pub fn Compiler.return_this(mut c: Compiler) fails { TooLarge } {
+    let t = c.top()
+    let v = c.tree.lookup(c.tree.funcs[c.fns[t].func.to_u64()].scope, A_THIS)
+    let m = c.mark()
+    let r = c.reg()?
+    let at = c.read_var(r, v, false)
+    c.emit(OP_THIS_CHECK, 0, at, 0, 0)
+    c.emit(OP_RET, 0, at, 0, 0)
+    c.release(m)
+}
+
+/// Closes the iterator of a `for await` that is left early, 7.4.13.
+priv fn Compiler.close_async(mut c: Compiler, it: u32) fails { TooLarge } {
+    let m = c.mark()
+    let r = c.reg()?
+    c.emit(OP_ITER_RETURN, 0, r, it, 0)
+    let j = c.jump(OP_JEMPTY, r)
+    c.emit(OP_AWAIT, 0, r, r, 0)
+    c.emit(OP_CHECK_RESULT, 0, r, 0, 0)
+    c.patch(j)
+    c.release(m)
+}
+
+/// Returns the value in a register from the function.
+pub fn Compiler.leave_function(mut c: Compiler, value: u32) fails { TooLarge } { c.leave_to(Exit { kind: X_RETURN, label: 0 }, value)? }
+
+/// Sets the completion value to undefined, which statements with parts begin with.
+priv fn Compiler.clear_result(mut c: Compiler) {
+    let r = c.fns[c.top()].result
+    if r != NO_REG { c.load_value(r, UNDEFINED) }
+}
+
+/// A list of statements whose scope is open. Its functions are made first.
+pub fn Compiler.statements(mut c: Compiler, at: u32, n: u32) fails { TooLarge } {
+    c.hoist(at, n)?
+    for i in at..at + n { c.statement(c.tree.item(i))? }
+}
+
+/// Gives the functions declared in a list their values.
+pub fn Compiler.hoist(mut c: Compiler, at: u32, n: u32) fails { TooLarge } {
+    for i in at..at + n {
+        let k = c.tree.item(i)
+        while c.node(k).kind == N_LABELED { k = c.node(k).b }
+        let e = c.node(k)
+        if e.kind != N_FUNC_DECL { continue }
+        let id = c.node(e.b)
+        if c.is_global(id.b) { continue }
+        let m = c.mark()
+        let r = c.reg()?
+        c.closure(e.a, r, 0)?
+        c.write_var(id.b, r, false)
+        c.release(m)
+    }
+}
+
+pub fn Compiler.statement(mut c: Compiler, n: u32) fails { TooLarge } {
+    c.enter()?
+    let e = c.node(n)
+    let t = c.top()
+    let m = c.mark()
+    match e.kind {
+        N_EXPR => {
+            let r = c.fns[t].result
+            if r != NO_REG { c.expr_to(e.a, r)? } else { c.effect(e.a)? }
+        }
+        N_VAR => c.declaration(e)?,
+        N_BLOCK => {
+            c.open_scope(e.c)?
+            c.statements(e.a, e.b)?
+            c.close_scope(e.c)
+        }
+        N_IF => {
+            c.clear_result()
+            let no: Vec<u64> = []
+            c.branch(e.a, false, mut no)?
+            c.statement(e.b)?
+            if e.c != 0 {
+                let end = c.jump(OP_JUMP, 0)
+                for j in no { c.patch(j) }
+                c.statement(e.c)?
+                c.patch(end)
+            } else { for j in no { c.patch(j) } }
+        }
+        N_FOR | N_FOR_IN | N_FOR_OF | N_WHILE | N_DO => {
+            c.clear_result()
+            let labels = std.mem.take(mut c.fns[t].labels)
+            if e.kind == N_FOR { c.for_loop(e, move labels)? } else if e.kind == N_FOR_IN { c.for_in(e, move labels)? } else if e.kind == N_FOR_OF { c.for_of(e, move labels)? } else { c.while_loop(e, move labels)? }
+        }
+        N_RETURN => {
+            let r = c.reg()?
+            if e.a != 0 { c.expr_to(e.a, r)? } else { c.load_value(r, UNDEFINED) }
+            c.place(e.pos)
+            if e.a != 0 && c.fns[t].is_async && c.fns[t].is_generator { c.emit(OP_AWAIT, 0, r, r, 0) }
+            c.leave_function(r)?
+        }
+        N_BREAK => c.leave_to(Exit { kind: X_BREAK, label: e.a }, 0)?,
+        N_CONTINUE => c.leave_to(Exit { kind: X_CONTINUE, label: e.a }, 0)?,
+        N_THROW => {
+            let r = c.expr(e.a)?
+            c.place(e.pos)
+            c.emit(OP_THROW, 0, r, 0, 0)
+        }
+        N_TRY => c.try_statement(e)?,
+        N_SWITCH => {
+            c.clear_result()
+            c.switch_statement(e)?
+        }
+        N_LABELED => {
+            c.fns[t].labels.push(e.a)
+            let k = c.node(e.b).kind
+            if k == N_LABELED || k == N_FOR || k == N_FOR_IN || k == N_FOR_OF || k == N_WHILE || k == N_DO { c.statement(e.b)? } else {
+                let x = new_control(CT_LABEL, 0)
+                x.labels = std.mem.take(mut c.fns[t].labels)
+                c.push_control(move x)
+                c.statement(e.b)?
+                let y = c.pop_control()
+                for j in y.breaks { c.patch(j) }
+            }
+        }
+        N_WITH => {
+            c.clear_result()
+            let r = c.expr(e.a)?
+            let o = c.reg()?
+            c.place(e.pos)
+            c.emit(OP_TO_OBJECT, 0, o, r, 0)
+            c.open_scope(e.c)?
+            c.write_var(c.tree.find_var(e.c, A_DOT_WITH), o, false)
+            c.statement(e.b)?
+            c.close_scope(e.c)
+        }
+        N_FUNC_DECL => {
+            // The block's function also becomes the value of the variable outside, B.3.3.1.
+            if e.c != 0 {
+                let r = c.reg()?
+                c.read_name(e.b, r, false)?
+                c.write_name(e.c, r, c.name_object(e.c)?)
+            }
+        }
+        N_CLASS_DECL => {
+            let r = c.reg()?
+            c.class(e.a, r, 0, NO_REG)?
+            c.bind(e.b, r, true)?
+        }
+        N_EXPORT_DEFAULT => {
+            let r = c.reg()?
+            c.named_to(e.a, r, A_DEFAULT)?
+            c.write_var(c.node(e.b).b, r, false)
+        }
+        N_DEBUGGER | N_EMPTY => {}
+        _ => fail c.too_large("Unexpected syntax tree node ${e.kind}"),
+    }
+    c.release(m)
+    c.leave()
+}
+
+priv fn Compiler.declaration(mut c: Compiler, e: Node) fails { TooLarge } {
+    for i in e.a..e.a + e.b {
+        let d = c.tree.at(i)
+        let target = c.node(d.a)
+        let m = c.mark()
+        if d.b == 0 {
+            if e.op != V_VAR {
+                let r = c.reg()?
+                c.load_value(r, UNDEFINED)
+                c.bind(d.a, r, true)?
+            }
+            c.release(m)
+            continue
+        }
+        if target.kind == N_IDENT {
+            let v = if target.b != 0 { c.tree.vars[target.b.to_u64()] } else { c.tree.vars[0] }
+            let local = target.b != 0 && !v.captured && !c.is_global(target.b) && !c.tree.has_dynamic(target.c, v.scope)
+            if local && v.kind != D_FNAME && (e.op != V_VAR || !v.tdz) { c.expr_into_var(d.b, v.at, target.a)? } else {
+                let o = if e.op == V_VAR { c.name_object(d.a)? } else { NO_REG }
+                let r = c.reg()?
+                c.named_to(d.b, r, target.a)?
+                if e.op == V_VAR { c.write_name(d.a, r, o) } else { c.bind(d.a, r, true)? }
+            }
+        } else {
+            let r = c.reg()?
+            c.expr_to(d.b, r)?
+            c.pattern(d.a, r, e.op != V_VAR)?
+        }
+        c.release(m)
+    }
+}
+
+/// Ends a loop: `next` is where `continue` goes.
+priv fn Compiler.end_loop(mut c: Compiler, next: u64) {
+    let x = c.pop_control()
+    for j in x.continues { c.patch_to(j, next) }
+    for j in x.breaks { c.patch(j) }
+}
+
+priv fn Compiler.begin_loop(mut c: Compiler, move labels: Vec<u32>) {
+    let x = new_control(CT_LOOP, 0)
+    x.labels = move labels
+    c.push_control(move x)
+}
+
+priv fn Compiler.while_loop(mut c: Compiler, e: Node, move labels: Vec<u32>) fails { TooLarge } {
+    c.begin_loop(move labels)
+    let first: u64 = 0
+    if e.kind == N_WHILE { first = c.jump(OP_JUMP, 0) }
+    let top = c.here()
+    c.statement(e.b)?
+    let next = c.here()
+    if e.kind == N_WHILE { c.patch(first) }
+    let back: Vec<u64> = []
+    c.branch(e.a, true, mut back)?
+    for j in back { c.patch_to(j, top) }
+    c.end_loop(next)
+}
+
+priv fn Compiler.for_loop(mut c: Compiler, e: Node, move labels: Vec<u32>) fails { TooLarge } {
+    let init = c.tree.item(e.a)
+    let cond = c.tree.item(e.a + 1)
+    let update = c.tree.item(e.a + 2)
+    let body = c.tree.item(e.a + 3)
+    let s = c.tree.item(e.a + 4)
+    c.open_scope(s)?
+    if init != 0 { if c.node(init).kind == N_VAR { c.declaration(c.node(init))? } else { c.effect(init)? } }
+    // Each round has its own copy of variables that closures see, 14.7.4.4.
+    let env = if c.tree.scopes[s.to_u64()].has_env { c.env_of_parent(0) } else { NO_REG }
+    if env != NO_REG { c.emit(OP_COPY_ENV, 0, env, 0, 0) }
+    c.begin_loop(move labels)
+    let first: u64 = 0
+    if cond != 0 { first = c.jump(OP_JUMP, 0) }
+    let top = c.here()
+    c.statement(body)?
+    let next = c.here()
+    if env != NO_REG { c.emit(OP_COPY_ENV, 0, env, 0, 0) }
+    if update != 0 { c.effect(update)? }
+    if cond != 0 {
+        c.patch(first)
+        let back: Vec<u64> = []
+        c.branch(cond, true, mut back)?
+        for j in back { c.patch_to(j, top) }
+    } else { c.jump_back(top) }
+    c.end_loop(next)
+    c.close_scope(s)
+}
+
+/// Assigns the value in `v` to the target of a `for`-`in` or `for`-`of`.
+priv fn Compiler.loop_target(mut c: Compiler, target: u32, v: u32) fails { TooLarge } {
+    let t = c.node(target)
+    if t.kind == N_VAR {
+        let d = c.tree.at(t.a)
+        c.pattern(d.a, v, t.op != V_VAR)?
+    } else { c.pattern(target, v, false)? }
+}
+
+/// Evaluates the object of a loop, where the loop's variables exist but have no value.
+priv fn Compiler.loop_object(mut c: Compiler, target: u32, object: u32, s: u32, dst: u32) fails { TooLarge } {
+    let t = c.node(target)
+    if t.kind == N_VAR && t.op == V_VAR {
+        // `for (var x = 1 in y)`, B.3.5.
+        let d = c.tree.at(t.a)
+        if d.b != 0 { c.declaration(t)? }
+    }
+    c.open_scope(s)?
+    c.expr_to(object, dst)?
+    c.close_scope(s)
+}
+
+priv fn Compiler.for_in(mut c: Compiler, e: Node, move labels: Vec<u32>) fails { TooLarge } {
+    let target = c.tree.item(e.a)
+    let s = c.tree.item(e.a + 3)
+    let st = c.reg()?
+    let v = c.reg()?
+    c.loop_object(target, c.tree.item(e.a + 1), s, v)?
+    c.place(e.pos)
+    c.emit(OP_FORIN_OPEN, 0, st, v, 0)
+    c.begin_loop(move labels)
+    let first = c.jump(OP_JUMP, 0)
+    let top = c.here()
+    let m = c.mark()
+    c.open_scope(s)?
+    c.loop_target(target, v)?
+    c.statement(c.tree.item(e.a + 2))?
+    c.close_scope(s)
+    c.release(m)
+    let next = c.here()
+    c.patch(first)
+    c.emit(OP_FORIN_STEP, 0, v, st, 0)
+    let end = c.jump(OP_JEMPTY, v)
+    c.jump_back(top)
+    c.patch(end)
+    c.end_loop(next)
+}
+
+priv fn Compiler.for_of(mut c: Compiler, e: Node, move labels: Vec<u32>) fails { TooLarge } {
+    let target = c.tree.item(e.a)
+    let s = c.tree.item(e.a + 3)
+    let is_async = (e.op & 127) == 1
+    let it = c.regs(3)?
+    let v = c.reg()?
+    c.loop_object(target, c.tree.item(e.a + 1), s, v)?
+    c.place(e.pos)
+    c.emit(OP_ITER_OPEN, if is_async { 1 } else { 0 }, it, v, 0)
+    c.begin_loop(move labels)
+    c.push_control(new_control(if is_async { CT_ASYNC_ITER } else { CT_ITER }, it))
+    let start = c.here()
+    let first = c.jump(OP_JUMP, 0)
+    let top = c.here()
+    let m = c.mark()
+    c.open_scope(s)?
+    c.loop_target(target, v)?
+    c.statement(c.tree.item(e.a + 2))?
+    c.close_scope(s)
+    c.release(m)
+    let next = c.here()
+    c.patch(first)
+    c.place(e.pos)
+    if is_async {
+        c.emit(OP_ITER_NEXT, 0, v, it, 0)
+        c.emit(OP_AWAIT, 0, v, v, 0)
+        c.emit(OP_ITER_UNWRAP, 0, v, v, it + 2)
+    } else { c.emit(OP_ITER_STEP, 0, v, it, 0) }
+    let back = c.jump(OP_JFALSE, it + 2)
+    c.patch_to(back, top)
+    let end = c.here()
+    let out = c.jump(OP_JUMP, 0)
+    let _ = c.pop_control()
+    // Something in the loop threw: close the iterator and let nothing it throws get in the way, 7.4.11.
+    let err = c.reg()?
+    c.handle(start, end, err)
+    let skip = c.jump(OP_JTRUE, it + 2)
+    if is_async {
+        let r = c.reg()?
+        c.load_value(it + 2, TRUE)
+        let from = c.here()
+        c.emit(OP_ITER_RETURN, 1, r, it, 0)
+        let j = c.jump(OP_JEMPTY, r)
+        c.emit(OP_AWAIT, 0, r, r, 0)
+        c.patch(j)
+        let to = c.here()
+        let over = c.jump(OP_JUMP, 0)
+        c.handle(from, to, r)
+        c.patch(over)
+    } else { c.emit(OP_ITER_CLOSE, 1, 0, it, 0) }
+    c.patch(skip)
+    c.emit(OP_THROW, 1, err, 0, 0)
+    c.patch(out)
+    c.end_loop(next)
+}
+
+/// Emits a jump that is taken if the integer in `r` isn't `k`.
+priv fn Compiler.unless_int(mut c: Compiler, r: u32, k: i32) -> u64 fails { TooLarge } {
+    let m = c.mark()
+    let t = c.reg()?
+    c.load_value(t, Value.int(k))
+    c.emit(OP_JSEQ, 1, t, r, 1)
+    c.release(m)
+    c.jump(OP_JUMP, 0)
+}
+
+priv fn Compiler.try_statement(mut c: Compiler, e: Node) fails { TooLarge } {
+    c.clear_result()
+    let last = c.tree.item(e.a + 4)
+    if last == 0 { return c.try_catch(e)? }
+    let r = c.regs(2)?
+    c.push_control(new_control(CT_FINALLY, r))
+    let start = c.here()
+    c.try_catch(e)?
+    let end = c.here()
+    let x = c.pop_control()
+    c.load_value(r, Value.int(1))
+    let normal = c.jump(OP_JUMP, 0)
+    c.handle(start, end, r + 1)
+    c.load_value(r, Value.int(0))
+    c.patch(normal)
+    for j in x.enters { c.patch(j) }
+    // What the block evaluates to doesn't count.
+    let t = c.top()
+    let result = c.fns[t].result
+    if result != NO_REG { c.fns[t].result = c.reg()? }
+    c.statement(last)?
+    c.fns[t].result = result
+    let skip = c.unless_int(r, 0)?
+    c.emit(OP_THROW, 1, r + 1, 0, 0)
+    c.patch(skip)
+    for i in 0..x.exits.len() {
+        let j = c.unless_int(r, (i + 2).to_i32())?
+        c.leave_to(x.exits[i], r + 1)?
+        c.patch(j)
+    }
+}
+
+priv fn Compiler.try_catch(mut c: Compiler, e: Node) fails { TooLarge } {
+    let handler = c.tree.item(e.a + 3)
+    let start = c.here()
+    c.statement(c.tree.item(e.a))?
+    if handler == 0 { return }
+    let end = c.here()
+    let out = c.jump(OP_JUMP, 0)
+    let m = c.mark()
+    let err = c.reg()?
+    c.handle(start, end, err)
+    let s = c.tree.item(e.a + 2)
+    c.clear_result()
+    c.open_scope(s)?
+    let param = c.tree.item(e.a + 1)
+    if param != 0 { c.pattern(param, err, true)? }
+    c.statement(handler)?
+    c.close_scope(s)
+    c.release(m)
+    c.patch(out)
+}
+
+priv fn Compiler.switch_statement(mut c: Compiler, e: Node) fails { TooLarge } {
+    let v = c.reg()?
+    c.expr_to(e.a, v)?
+    let s = c.tree.item(e.b)
+    let n = c.tree.item(e.b + 1)
+    let first = e.b + 2
+    c.open_scope(s)?
+    let t = c.top()
+    let x = new_control(CT_SWITCH, 0)
+    x.labels = std.mem.take(mut c.fns[t].labels)
+    c.push_control(move x)
+    for i in first..first + n {
+        let k = c.tree.at(i)
+        c.hoist(k.b, k.c)?
+    }
+    let enters: Vec<u64> = []
+    for i in first..first + n {
+        let k = c.tree.at(i)
+        if k.a == 0 {
+            enters.push(0)
+            continue
+        }
+        let m = c.mark()
+        let r = c.expr(k.a)?
+        c.emit(OP_JSEQ, 0, v, r, 1)
+        enters.push(c.jump(OP_JUMP, 0))
+        c.release(m)
+    }
+    let none = c.jump(OP_JUMP, 0)
+    let has_default = false
+    for i in 0..n {
+        let k = c.tree.at(first + i)
+        if k.a == 0 {
+            has_default = true
+            c.patch(none)
+        } else { c.patch(enters[i.to_u64()]) }
+        for j in k.b..k.b + k.c { c.statement(c.tree.item(j))? }
+    }
+    if !has_default { c.patch(none) }
+    let y = c.pop_control()
+    for j in y.breaks { c.patch(j) }
+    c.close_scope(s)
+}

@@ -1,0 +1,634 @@
+/// Tokens, ECMA-262 clause 12. The parser asks for one token at a time, because a `/` or a `}` means different things in different places.
+namespace js
+
+pub const T_EOF: u8 = 0
+/// An identifier or a reserved word: `atom`.
+pub const T_NAME: u8 = 1
+pub const T_NUM: u8 = 2
+pub const T_BIGINT: u8 = 3
+pub const T_STRING: u8 = 4
+/// A template up to `${` or its end: `atom` cooked, `raw`.
+pub const T_TEMPLATE: u8 = 5
+pub const T_TEMPLATE_END: u8 = 6
+/// `#name`; `atom` includes the `#`.
+pub const T_PRIVATE: u8 = 7
+pub const T_REGEXP: u8 = 8
+pub const T_LBRACE: u8 = 10
+pub const T_RBRACE: u8 = 11
+pub const T_LPAREN: u8 = 12
+pub const T_RPAREN: u8 = 13
+pub const T_LBRACK: u8 = 14
+pub const T_RBRACK: u8 = 15
+pub const T_DOT: u8 = 16
+pub const T_ELLIPSIS: u8 = 17
+pub const T_SEMI: u8 = 18
+pub const T_COMMA: u8 = 19
+pub const T_QUESTION: u8 = 20
+/// `?.`
+pub const T_CHAIN: u8 = 21
+pub const T_COLON: u8 = 22
+pub const T_ARROW: u8 = 23
+pub const T_NOT: u8 = 24
+pub const T_TILDE: u8 = 25
+pub const T_INC: u8 = 26
+pub const T_DEC: u8 = 27
+pub const T_NULLISH: u8 = 28
+pub const T_AND: u8 = 29
+pub const T_OR: u8 = 30
+/// `=`
+pub const T_ASSIGN: u8 = 31
+/// An operator with `=`: `op` is what `N_ASSIGN` holds.
+pub const T_ASSIGN_OP: u8 = 32
+/// A binary operator: `op` is `B_*`.
+pub const T_BINARY: u8 = 33
+
+@derive(Copy)
+pub struct Token {
+    pub kind: u8
+    pub op: u8
+    pub start: u32
+    pub end: u32
+    /// A line ended between the previous token and this one.
+    pub nl: bool
+    /// It was written with an escape, or has an old octal escape or number in it.
+    pub escaped: bool
+    pub octal: bool
+    pub atom: u32
+    pub raw: u32
+    pub num: f64
+}
+
+pub const NO_TOKEN: Token = Token { kind: 0, op: 0, start: 0, end: 0, nl: false, escaped: false, octal: false, atom: 0, raw: 0, num: 0.0 }
+
+/// Why a script can't be parsed. The text is in `Parser.message`.
+@derive(Copy)
+pub struct SyntaxFault { pub at: u32 }
+
+pub fn is_line_end(c: u16) -> bool { c == 10 || c == 13 || c == 0x2028 || c == 0x2029 }
+
+/// WhiteSpace, 12.2, without line ends.
+pub fn is_blank(c: u16) -> bool {
+    if c < 0x80 { return c == 32 || c == 9 || c == 11 || c == 12 }
+    c == 0xA0 || c == 0xFEFF || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+pub fn hex_value(c: u16) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u32() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u32() + 10 }
+    99
+}
+
+@inline
+priv fn is_digit(c: u16) -> bool { c >= '0' && c <= '9' }
+
+@inline
+priv fn ascii_id(c: u16) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '$' || c == '_' || (c >= '0' && c <= '9') }
+
+/// The unit at `i`, or 0 past the end.
+@inline
+pub fn Parser.ch(p: Parser, i: u64) -> u16 { if i < p.src.len() { p.src[i] } else { 0 } }
+
+pub fn Parser.error(mut p: Parser, at: u64, message: str) -> SyntaxFault {
+    p.message = message.clone()
+    p.fault = at.to_u32()
+    SyntaxFault { at: at.to_u32() }
+}
+
+priv fn Parser.code_point_at(p: Parser, i: u64) -> (u32, u64) {
+    let hi = p.ch(i)
+    if hi >= 0xD800 && hi < 0xDC00 {
+        let lo = p.ch(i + 1)
+        if lo >= 0xDC00 && lo < 0xE000 { return (std.utf16.surrogate_scalar(hi, lo), 2) }
+    }
+    (hi.to_u32(), 1)
+}
+
+/// Skips blanks and comments. Returns whether a line ended.
+priv fn Parser.skip_space(mut p: Parser) -> bool fails { SyntaxFault } {
+    let nl = p.pos == 0
+    while p.pos < p.src.len() {
+        let c = p.src[p.pos]
+        if c == 32 || c == 9 {
+            p.pos += 1
+        } else if is_line_end(c) {
+            nl = true
+            p.pos += 1
+        } else if c == '/' && p.ch(p.pos + 1) == '/' {
+            p.skip_line()
+        } else if c == '/' && p.ch(p.pos + 1) == '*' {
+            let start = p.pos
+            p.pos += 2
+            while true {
+                if p.pos >= p.src.len() { fail p.error(start, "Invalid or unexpected token") }
+                let d = p.src[p.pos]
+                if d == '*' && p.ch(p.pos + 1) == '/' { break }
+                if is_line_end(d) { nl = true }
+                p.pos += 1
+            }
+            p.pos += 2
+        } else if c == '<' && !p.is_module && p.ch(p.pos + 1) == '!' && p.ch(p.pos + 2) == '-' && p.ch(p.pos + 3) == '-' {
+            p.skip_line()
+        } else if c == '-' && nl && !p.is_module && p.ch(p.pos + 1) == '-' && p.ch(p.pos + 2) == '>' {
+            p.skip_line()
+        } else if is_blank(c) {
+            p.pos += 1
+        } else { break }
+    }
+    nl
+}
+
+priv fn Parser.skip_line(mut p: Parser) { while p.pos < p.src.len() && !is_line_end(p.src[p.pos]) { p.pos += 1 } }
+
+/// Reads the next token into `p.tok`.
+pub fn Parser.next(mut p: Parser) fails { SyntaxFault } {
+    p.last_end = p.tok.end
+    let nl = p.skip_space()?
+    let start = p.pos
+    p.tok = Token { start: start.to_u32(), nl, ..NO_TOKEN }
+    if start >= p.src.len() {
+        p.tok.end = start.to_u32()
+        return
+    }
+    let c = p.src[start]
+    if ascii_id(c) && !is_digit(c) {
+        // Most names are plain ASCII.
+        let i = start + 1
+        while i < p.src.len() && ascii_id(p.src[i]) { i += 1 }
+        let e = p.ch(i)
+        if e < 0x80 && e != '\\' {
+            p.pos = i
+            p.tok.kind = T_NAME
+            p.tok.atom = p.tree.names.intern(p.src[start..i])
+            p.tok.end = i.to_u32()
+            return
+        }
+    }
+    if ascii_id(c) && !is_digit(c) || c == '\\' || c >= 0x80 {
+        let (atom, escaped) = p.scan_name(0)?
+        p.tok.kind = T_NAME
+        p.tok.atom = atom
+        p.tok.escaped = escaped
+    } else if is_digit(c) || c == '.' && is_digit(p.ch(start + 1)) { p.scan_number()? } else if c == '"' || c == '\'' { p.scan_string(c)? } else if c == '`' {
+        p.pos += 1
+        p.scan_template()?
+    } else if c == '#' {
+        p.pos += 1
+        let (atom, _) = p.scan_name('#')?
+        p.tok.kind = T_PRIVATE
+        p.tok.atom = atom
+    } else { p.scan_punctuator(c)? }
+    p.tok.end = p.pos.to_u32()
+}
+
+/// An identifier name with escapes or characters outside of ASCII. `first` goes in front of the name.
+priv fn Parser.scan_name(mut p: Parser, first: u16) -> (u32, bool) fails { SyntaxFault } {
+    let text: Vec<u16> = []
+    let escaped = false
+    if first != 0 { text.push(first) }
+    let begin = text.len()
+    while p.pos < p.src.len() {
+        let (c, n) = p.code_point_at(p.pos)
+        let at = p.pos
+        if c == '\\' {
+            if p.ch(p.pos + 1) != 'u' { fail p.error(at, "Invalid Unicode escape sequence") }
+            p.pos += 2
+            c = p.scan_unicode_escape()?
+            escaped = true
+            n = 0
+        }
+        let ok = if text.len() == begin { is_id_start(c) } else { is_id_continue(c) }
+        if !ok {
+            if n == 0 { fail p.error(at, "Invalid Unicode escape sequence") }
+            break
+        }
+        p.pos += n
+        push_units(mut text, c)
+    }
+    if text.len() == begin { fail p.error(p.pos, "Invalid or unexpected token") }
+    (p.tree.names.intern(text), escaped)
+}
+
+pub fn push_units(mut out: Vec<u16>, c: u32) {
+    if c < 0x10000 { out.push(c.to_u16()) } else {
+        out.push((0xD800 + ((c - 0x10000) >> 10u32)).to_u16())
+        out.push((0xDC00 + ((c - 0x10000) & 0x3FF)).to_u16())
+    }
+}
+
+/// What follows `\u`.
+priv fn Parser.scan_unicode_escape(mut p: Parser) -> u32 fails { SyntaxFault } {
+    let at = p.pos
+    let v: u32 = 0
+    if p.ch(p.pos) == '{' {
+        p.pos += 1
+        let digits: u64 = 0
+        while hex_value(p.ch(p.pos)) < 16 {
+            v = v * 16 + hex_value(p.ch(p.pos))
+            if v > 0x10FFFF { fail p.error(at, "Undefined Unicode code-point") }
+            p.pos += 1
+            digits += 1
+        }
+        if digits == 0 || p.ch(p.pos) != '}' { fail p.error(at, "Invalid Unicode escape sequence") }
+        p.pos += 1
+        return v
+    }
+    for _ in 0..4 {
+        let d = hex_value(p.ch(p.pos))
+        if d > 15 { fail p.error(at, "Invalid Unicode escape sequence") }
+        v = v * 16 + d
+        p.pos += 1
+    }
+    v
+}
+
+/// Digits of `radix`, with single `_` between them.
+priv fn Parser.scan_digits(mut p: Parser, radix: u32, mut out: Vec<u8>) fails { SyntaxFault } {
+    let last_sep = true
+    while true {
+        let c = p.ch(p.pos)
+        if c == '_' {
+            if last_sep { fail p.error(p.pos, "Only one underscore is allowed as numeric separator") }
+            last_sep = true
+            p.pos += 1
+            continue
+        }
+        if hex_value(c) >= radix { break }
+        out.push(c.to_u8())
+        last_sep = false
+        p.pos += 1
+    }
+    if last_sep && p.pos > 0 && p.ch(p.pos - 1) == '_' { fail p.error(p.pos, "Numeric separators are not allowed at the end of numeric literals") }
+}
+
+priv fn Parser.scan_number(mut p: Parser) fails { SyntaxFault } {
+    let start = p.pos
+    let digits: Vec<u8> = []
+    let c = p.src[p.pos]
+    let d = p.ch(p.pos + 1) | 32
+    p.tok.kind = T_NUM
+    if c == '0' && (d == 'x' || d == 'o' || d == 'b') {
+        let radix: u32 = if d == 'x' { 16 } else if d == 'o' { 8 } else { 2 }
+        p.pos += 2
+        p.scan_digits(radix, mut digits)?
+        if digits.len() == 0 { fail p.error(p.pos, "Invalid or unexpected token") }
+        if p.ch(p.pos) == 'n' {
+            p.pos += 1
+            let text: Vec<u16> = ['0', d]
+            for x in digits { text.push(x.to_u16()) }
+            p.tok.kind = T_BIGINT
+            p.tok.atom = p.tree.names.intern(text)
+        } else { p.tok.num = digits_to_f64(digits, radix) }
+        return p.end_number()?
+    }
+    if c == '0' && is_digit(p.ch(p.pos + 1)) {
+        // Old octal numbers, and decimals that look like them, B.1.1.
+        let octal = true
+        while is_digit(p.ch(p.pos)) {
+            if p.ch(p.pos) >= '8' { octal = false }
+            digits.push(p.ch(p.pos).to_u8())
+            p.pos += 1
+        }
+        if p.strict { fail p.error(start, if octal { "Octal literals are not allowed in strict mode." } else { "Decimals with leading zeros are not allowed in strict mode." }) }
+        p.tok.octal = true
+        if octal {
+            p.tok.num = digits_to_f64(digits, 8)
+            return p.end_number()?
+        }
+    } else if c == '0' && p.ch(p.pos + 1) == '_' { fail p.error(p.pos + 1, "Numeric separator can not be used after leading 0.") } else if c != '.' { p.scan_digits(10, mut digits)? }
+    if !p.tok.octal && p.ch(p.pos) == 'n' {
+        p.pos += 1
+        let text: Vec<u16> = []
+        for x in digits { text.push(x.to_u16()) }
+        p.tok.kind = T_BIGINT
+        p.tok.atom = p.tree.names.intern(text)
+        return p.end_number()?
+    }
+    if p.ch(p.pos) == '.' {
+        p.pos += 1
+        digits.push('.')
+        if is_digit(p.ch(p.pos)) || p.ch(p.pos) == '_' { p.scan_digits(10, mut digits)? }
+    }
+    if (p.ch(p.pos) | 32) == 'e' {
+        p.pos += 1
+        digits.push('e')
+        if p.ch(p.pos) == '+' || p.ch(p.pos) == '-' {
+            digits.push(p.ch(p.pos).to_u8())
+            p.pos += 1
+        }
+        if !is_digit(p.ch(p.pos)) { fail p.error(p.pos, "Invalid or unexpected token") }
+        p.scan_digits(10, mut digits)?
+    }
+    p.tok.num = decimal_to_f64(digits)
+    p.end_number()?
+}
+
+priv fn Parser.end_number(mut p: Parser) fails { SyntaxFault } {
+    let (c, _) = p.code_point_at(p.pos)
+    if is_id_start(c) || c == '\\' || is_digit(p.ch(p.pos)) { fail p.error(p.pos, "Invalid or unexpected token") }
+}
+
+/// The number that decimal digits with an optional point and exponent stand for.
+pub fn decimal_to_f64(digits: [u8]) -> f64 {
+    // std wants digits on both sides of the point.
+    let s: Vec<u8> = []
+    for i in 0..digits.len() {
+        let c = digits[i]
+        if c == '.' && s.len() == 0 { s.push('0') }
+        if c == 'e' && s.len() > 0 && s[s.len() - 1] == '.' { s.push('0') }
+        s.push(c)
+    }
+    if s.len() > 0 && s[s.len() - 1] == '.' { s.push('0') }
+    std.num.parse_f64_bytes(s) ?? std.f64.NAN
+}
+
+/// Digits below `radix`, rounded to the nearest double when `radix` is a power of two, 12.9.3.
+pub fn digits_to_f64(digits: [u8], radix: u32) -> f64 {
+    let exact: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() && exact < (1u64 << 53u64) / 36 {
+        exact = exact * radix.to_u64() + hex_or_letter(digits[i]).to_u64()
+        i += 1
+    }
+    if i == digits.len() { return exact.to_f64() }
+    if radix == 10 { return decimal_to_f64(digits) }
+    let shift: u64 = if radix == 2 { 1 } else if radix == 4 { 2 } else if radix == 8 { 3 } else if radix == 16 { 4 } else if radix == 32 { 5 } else { 0 }
+    if shift == 0 {
+        // The specification lets other radixes round in steps.
+        let x = exact.to_f64()
+        for j in i..digits.len() { x = x * radix.to_f64() + hex_or_letter(digits[j]).to_f64() }
+        return x
+    }
+    // Collect 64 significant bits, and whether anything is below them.
+    let m: u64 = 0
+    let extra: u64 = 0
+    let sticky = false
+    for c in digits {
+        let v = hex_or_letter(c).to_u64()
+        let k = shift
+        while k > 0 {
+            k -= 1
+            let bit = (v >> k) & 1
+            if (m >> 63u64) == 0 { m = (m << 1u64) | bit } else {
+                extra += 1
+                if bit == 1 { sticky = true }
+            }
+        }
+    }
+    let low = m & 0x7FF
+    let r = m >> 11u64
+    if low > 0x400 || (low == 0x400 && (sticky || (r & 1) == 1)) { r += 1 }
+    if extra > 2000 { return std.f64.INFINITY }
+    let x = r.to_f64() * 2048.0
+    for _ in 0..extra { x = x * 2.0 }
+    x
+}
+
+pub fn hex_or_letter(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    let l = c | 32
+    if l >= 'a' && l <= 'z' { return (l - 'a').to_u32() + 10 }
+    99
+}
+
+priv fn Parser.scan_string(mut p: Parser, quote: u16) fails { SyntaxFault } {
+    let start = p.pos
+    p.pos += 1
+    let i = p.pos
+    // Strings without escapes are the rule.
+    while i < p.src.len() && p.src[i] != quote && p.src[i] != '\\' && p.src[i] != 10 && p.src[i] != 13 { i += 1 }
+    p.tok.kind = T_STRING
+    if i < p.src.len() && p.src[i] == quote {
+        p.tok.atom = p.tree.names.intern(p.src[p.pos..i])
+        p.pos = i + 1
+        return
+    }
+    let text: Vec<u16> = []
+    while true {
+        if p.pos >= p.src.len() { fail p.error(start, "Invalid or unexpected token") }
+        let c = p.src[p.pos]
+        if c == quote { break }
+        if c == 10 || c == 13 { fail p.error(start, "Invalid or unexpected token") }
+        p.pos += 1
+        if c == '\\' {
+            p.tok.escaped = true
+            let _ = p.scan_escape(mut text, false)?
+        } else { text.push(c) }
+    }
+    p.pos += 1
+    p.tok.atom = p.tree.names.intern(text)
+}
+
+/// What follows a backslash in a string or template. Returns false for an escape that a template may only have with a tag.
+priv fn Parser.scan_escape(mut p: Parser, mut out: Vec<u16>, template: bool) -> bool fails { SyntaxFault } {
+    let at = p.pos
+    let c = p.ch(p.pos)
+    if at >= p.src.len() { fail p.error(at, "Invalid or unexpected token") }
+    p.pos += 1
+    match c {
+        'n' => out.push(10),
+        't' => out.push(9),
+        'r' => out.push(13),
+        'b' => out.push(8),
+        'f' => out.push(12),
+        'v' => out.push(11),
+        13 => { if p.ch(p.pos) == 10 { p.pos += 1 } }
+        10 | 0x2028 | 0x2029 => {}
+        'x' => {
+            let a = hex_value(p.ch(p.pos))
+            let b = hex_value(p.ch(p.pos + 1))
+            if a > 15 || b > 15 {
+                if template { return false }
+                fail p.error(at, "Invalid hexadecimal escape sequence")
+            }
+            p.pos += 2
+            out.push((a * 16 + b).to_u16())
+        }
+        'u' => {
+            let r = try p.scan_unicode_escape()
+            match r {
+                .Ok(v) => push_units(mut out, v),
+                .Err(e) => {
+                    if template { return false }
+                    fail e
+                }
+            }
+        }
+        _ => {
+            if !is_digit(c) {
+                out.push(c)
+                return true
+            }
+            if c == '0' && !is_digit(p.ch(p.pos)) {
+                out.push(0)
+                return true
+            }
+            if template { return false }
+            if p.strict { fail p.error(at, if c >= '8' { "\\8 and \\9 are not allowed in strict mode." } else { "Octal escape sequences are not allowed in strict mode." }) }
+            p.tok.octal = true
+            if c >= '8' {
+                out.push(c)
+                return true
+            }
+            let v = c - '0'
+            if p.ch(p.pos) >= '0' && p.ch(p.pos) <= '7' {
+                v = v * 8 + (p.ch(p.pos) - '0')
+                p.pos += 1
+                if c <= '3' && p.ch(p.pos) >= '0' && p.ch(p.pos) <= '7' {
+                    v = v * 8 + (p.ch(p.pos) - '0')
+                    p.pos += 1
+                }
+            }
+            out.push(v)
+        }
+    }
+    true
+}
+
+/// The part of a template from `p.pos` to the next `${` or the end. `atom` is 0 if an escape is wrong.
+pub fn Parser.scan_template(mut p: Parser) fails { SyntaxFault } {
+    let start = p.pos
+    let cooked: Vec<u16> = []
+    let raw: Vec<u16> = []
+    let ok = true
+    while true {
+        if p.pos >= p.src.len() { fail p.error(start, "Unterminated template literal") }
+        let c = p.src[p.pos]
+        if c == '`' {
+            p.pos += 1
+            p.tok.kind = T_TEMPLATE_END
+            break
+        }
+        if c == '$' && p.ch(p.pos + 1) == '{' {
+            p.pos += 2
+            p.tok.kind = T_TEMPLATE
+            break
+        }
+        let from = p.pos
+        p.pos += 1
+        if c == '\\' {
+            if !p.scan_escape(mut cooked, true)? { ok = false }
+        } else if c == 13 {
+            if p.ch(p.pos) == 10 { p.pos += 1 }
+            cooked.push(10)
+        } else { cooked.push(c) }
+        let i = from
+        while i < p.pos {
+            if p.src[i] == 13 {
+                raw.push(10)
+                if p.ch(i + 1) == 10 { i += 1 }
+            } else { raw.push(p.src[i]) }
+            i += 1
+        }
+    }
+    p.tok.atom = if ok { p.tree.names.intern(cooked) } else { 0 }
+    p.tok.raw = p.tree.names.intern(raw)
+    p.tok.end = p.pos.to_u32()
+}
+
+/// Reads a regular expression whose `/` is the current token: `atom` is the pattern, `raw` the flags.
+pub fn Parser.scan_regexp(mut p: Parser) fails { SyntaxFault } {
+    let start = p.tok.start.to_u64()
+    p.pos = start + 1
+    let in_class = false
+    while true {
+        let c = p.ch(p.pos)
+        if p.pos >= p.src.len() || is_line_end(c) { fail p.error(start, "Invalid regular expression: missing /") }
+        if c == '/' && !in_class { break }
+        if c == '[' { in_class = true } else if c == ']' { in_class = false } else if c == '\\' {
+            p.pos += 1
+            if p.pos >= p.src.len() || is_line_end(p.ch(p.pos)) { fail p.error(start, "Invalid regular expression: missing /") }
+        }
+        p.pos += 1
+    }
+    p.tok.kind = T_REGEXP
+    p.tok.atom = p.tree.names.intern(p.src[start + 1..p.pos])
+    p.pos += 1
+    let from = p.pos
+    while p.pos < p.src.len() {
+        let (c, n) = p.code_point_at(p.pos)
+        if c == '\\' { fail p.error(p.pos, "Invalid regular expression flags") }
+        if !is_id_continue(c) { break }
+        p.pos += n
+    }
+    p.tok.raw = p.tree.names.intern(p.src[from..p.pos])
+    p.tok.end = p.pos.to_u32()
+}
+
+priv fn Parser.punct(mut p: Parser, kind: u8, n: u64) {
+    p.tok.kind = kind
+    p.pos += n
+}
+
+priv fn Parser.operator(mut p: Parser, op: u8, n: u64) {
+    if p.ch(p.pos + n) == '=' {
+        p.tok.op = op + 1
+        p.punct(T_ASSIGN_OP, n + 1)
+    } else {
+        p.tok.op = op
+        p.punct(T_BINARY, n)
+    }
+}
+
+/// An operator that has no form with `=` after it.
+priv fn Parser.comparison(mut p: Parser, op: u8, n: u64) {
+    p.tok.op = op
+    p.punct(T_BINARY, n)
+}
+
+priv fn Parser.scan_punctuator(mut p: Parser, c: u16) fails { SyntaxFault } {
+    let d = p.ch(p.pos + 1)
+    let e = p.ch(p.pos + 2)
+    match c {
+        '{' => p.punct(T_LBRACE, 1),
+        '}' => p.punct(T_RBRACE, 1),
+        '(' => p.punct(T_LPAREN, 1),
+        ')' => p.punct(T_RPAREN, 1),
+        '[' => p.punct(T_LBRACK, 1),
+        ']' => p.punct(T_RBRACK, 1),
+        ';' => p.punct(T_SEMI, 1),
+        ',' => p.punct(T_COMMA, 1),
+        ':' => p.punct(T_COLON, 1),
+        '~' => p.punct(T_TILDE, 1),
+        '.' => if d == '.' && e == '.' { p.punct(T_ELLIPSIS, 3) } else { p.punct(T_DOT, 1) },
+        '?' => {
+            if d == '.' && !is_digit(e) { p.punct(T_CHAIN, 2) } else if d == '?' {
+                if e == '=' {
+                    p.tok.op = 64 + L_NULLISH
+                    p.punct(T_ASSIGN_OP, 3)
+                } else { p.punct(T_NULLISH, 2) }
+            } else { p.punct(T_QUESTION, 1) }
+        }
+        '=' => {
+            if d == '=' { if e == '=' { p.comparison(B_SEQ, 3) } else { p.comparison(B_EQ, 2) } } else if d == '>' { p.punct(T_ARROW, 2) } else { p.punct(T_ASSIGN, 1) }
+        }
+        '!' => { if d == '=' { if e == '=' { p.comparison(B_SNE, 3) } else { p.comparison(B_NE, 2) } } else { p.punct(T_NOT, 1) } }
+        '+' => if d == '+' { p.punct(T_INC, 2) } else { p.operator(B_ADD, 1) },
+        '-' => if d == '-' { p.punct(T_DEC, 2) } else { p.operator(B_SUB, 1) },
+        '*' => if d == '*' { p.operator(B_EXP, 2) } else { p.operator(B_MUL, 1) },
+        '/' => p.operator(B_DIV, 1),
+        '%' => p.operator(B_MOD, 1),
+        '^' => p.operator(B_XOR, 1),
+        '&' => {
+            if d == '&' {
+                if e == '=' {
+                    p.tok.op = 64 + L_AND
+                    p.punct(T_ASSIGN_OP, 3)
+                } else { p.punct(T_AND, 2) }
+            } else { p.operator(B_AND, 1) }
+        }
+        '|' => {
+            if d == '|' {
+                if e == '=' {
+                    p.tok.op = 64 + L_OR
+                    p.punct(T_ASSIGN_OP, 3)
+                } else { p.punct(T_OR, 2) }
+            } else { p.operator(B_OR, 1) }
+        }
+        '<' => { if d == '<' { p.operator(B_SHL, 2) } else if d == '=' { p.comparison(B_LE, 2) } else { p.comparison(B_LT, 1) } }
+        '>' => {
+            if d == '>' { if e == '>' { p.operator(B_USHR, 3) } else { p.operator(B_SHR, 2) } } else if d == '=' { p.comparison(B_GE, 2) } else { p.comparison(B_GT, 1) }
+        }
+        _ => fail p.error(p.pos, "Invalid or unexpected token"),
+    }
+}

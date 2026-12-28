@@ -1,0 +1,9 @@
+/// What depends on a language. (Being written.)
+namespace js
+
+pub fn Vm.number_locale_string(mut vm: Vm, v: Value, locales: Value, options: Value) -> Value needs { Host } fails { Throw } { Value.str(vm.to_str(v)?) }
+pub fn Vm.date_locale_string(mut vm: Vm, t: f64, id: u32, locales: Value, options: Value) -> Value needs { Host } fails { Throw } { Value.str(vm.heap.str_from(date_string(t))) }
+pub fn Vm.locale_compare(mut vm: Vm, a: u32, b: u32, locales: Value, options: Value) -> Value needs { Host } fails { Throw } {
+    Value.int(match vm.heap.str_cmp(a, b) { .Less => -1, .Equal => 0, .Greater => 1 })
+}
+pub fn Vm.array_from_async(mut vm: Vm, a: Args) -> Value needs { Host } fails { Throw } { fail vm.type_error("Not implemented") }

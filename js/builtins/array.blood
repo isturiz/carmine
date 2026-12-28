@@ -1,0 +1,677 @@
+/// Array, 23.1.
+namespace js
+
+pub fn Vm.init_array(mut vm: Vm) {
+    let p = vm.proto(I_ARRAY_PROTO)
+    let c = vm.global_constructor(G_ARRAY, 0, "Array", 1, p)
+    vm.set_intrinsic(I_ARRAY, Value.obj(c))
+    vm.define_rows(c, G_ARRAY, [("from", 1, 1), ("fromAsync", 2, 1), ("isArray", 3, 1), ("of", 4, 0), ("get @@species", 5, 0)])
+    vm.define_rows(p, G_ARRAY, [
+        ("at", 10, 1), ("concat", 11, 1), ("copyWithin", 12, 2), ("entries", 13, 0), ("every", 14, 1), ("fill", 15, 1), ("filter", 16, 1), ("find", 17, 1), ("findIndex", 18, 1), ("findLast", 19, 1),
+        ("findLastIndex", 20, 1), ("flat", 21, 0), ("flatMap", 22, 1), ("forEach", 23, 1), ("includes", 24, 1), ("indexOf", 25, 1), ("join", 26, 1), ("keys", 27, 0), ("lastIndexOf", 28, 1), ("map", 29, 1),
+        ("pop", 30, 0), ("push", 31, 1), ("reduce", 32, 1), ("reduceRight", 33, 1), ("reverse", 34, 0), ("shift", 35, 0), ("slice", 36, 2), ("some", 37, 1), ("sort", 38, 1), ("splice", 39, 2),
+        ("toLocaleString", 40, 0), ("toReversed", 41, 0), ("toSorted", 42, 1), ("toSpliced", 43, 2), ("toString", 44, 0), ("unshift", 45, 1), ("values", 46, 0), ("with", 47, 2),
+    ])
+    let values = vm.heap.slot(p, vm.heap.find_own(p, A_VALUES).slot)
+    vm.set_intrinsic(I_ARRAY_VALUES, values)
+    vm.set_intrinsic(I_ARRAY_TO_STRING, vm.heap.slot(p, vm.heap.find_own(p, A_TO_STRING).slot))
+    vm.heap.put(p, Key.symbol(SYM_ITERATOR), values, HIDDEN)
+    let u = vm.new_object_of(0)
+    for name in ["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"] { vm.put_named(u, name, TRUE, PLAIN) }
+    vm.heap.put(p, Key.symbol(SYM_UNSCOPABLES), Value.obj(u), CONFIGURABLE)
+}
+
+pub fn Vm.array_fn(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Throw } {
+    match id {
+        0 => return vm.array_construct(a)?,
+        1 => return vm.array_from(a)?,
+        2 => return vm.array_from_async(a)?,
+        3 => return Value.bool(vm.is_array(vm.arg(a, 0))?),
+        4 => {
+            let c = vm.this(a)
+            let o = if vm.is_constructor(c) { vm.construct(c, [Value.from_u32(a.n)], c)? } else { Value.obj(vm.new_array([])) }
+            for i in 0..a.n { vm.create_or_throw(o.handle(), Key.index(i), vm.arg(a, i))? }
+            vm.set(o, Key.atom(A_LENGTH), Value.from_u32(a.n))?
+            return o
+        }
+        5 => return vm.this(a),
+        _ => {}
+    }
+    let o = vm.to_object(vm.this(a))?
+    vm.heap.keep(Value.obj(o))
+    match id {
+        13 | 27 | 46 => return vm.new_iter(vm.proto(I_ARRAY_ITERATOR_PROTO), Iter { kind: IT_ARRAY, flags: if id == 13 { IT_ENTRIES } else if id == 27 { IT_KEYS } else { IT_VALUES }, at: 0, a: Value.obj(o), b: UNDEFINED, c: UNDEFINED, d: UNDEFINED }),
+        11 => return vm.array_concat(o, a)?,
+        26 => {
+            let n = vm.length_of(o)?
+            let sep = if vm.arg(a, 0).is_undefined() { 44u32 + 1 } else { vm.to_str(vm.arg(a, 0))? }
+            return vm.array_join(o, n, sep, false)?
+        }
+        40 => {
+            let n = vm.length_of(o)?
+            return vm.array_join(o, n, 45, true)?
+        }
+        44 => {
+            let f = vm.get(Value.obj(o), Key.atom(A_JOIN))?
+            return if vm.is_callable(f) { vm.call(f, Value.obj(o), [])? } else { vm.object_to_string(Value.obj(o))? }
+        }
+        _ => {}
+    }
+    if id == 31 && a.n == 1 && vm.push_fast(o, vm.arg(a, 0)) { return Value.from_u32(vm.heap.objs[o.to_u64()].aux) }
+    let n = vm.length_of(o)?
+    match id {
+        14 | 16 | 17 | 18 | 19 | 20 | 23 | 29 | 32 | 33 | 37 => vm.array_visit(id, o, n, a)?,
+        24 | 25 | 28 => vm.array_search(id, o, n, a)?,
+        21 | 22 => vm.array_flat(id, o, n, a)?,
+        38 | 42 => vm.array_sort(id, o, n, a)?,
+        _ => vm.array_change(id, o, n, a)?,
+    }
+}
+
+/// `push` of one value onto a plain dense array.
+@inline
+priv fn Vm.push_fast(mut vm: Vm, o: u32, v: Value) -> bool {
+    let r = vm.heap.objs[o.to_u64()]
+    if r.class != C_ARRAY || (r.flags & (OF_SPARSE | OF_SEALED_ELEMS | OF_FIXED_LENGTH | OF_IS_PROTO)) != 0 || r.aux != r.elen || vm.heap.proto_elems || r.elen >= 0x0800_0000 || !vm.heap.is_open(o) { return false }
+    if r.elen.to_u64() >= seg_cap(r.ecap) { vm.heap.reserve_elems(o, r.elen.to_u64() + 1) }
+    let at = vm.heap.objs[o.to_u64()].elems.to_u64() + r.elen.to_u64()
+    vm.heap.mem[at] = v
+    vm.heap.objs[o.to_u64()].elen = r.elen + 1
+    vm.heap.objs[o.to_u64()].aux = r.elen + 1
+    true
+}
+
+/// An array whose elements can be read and moved as they lie: dense, without holes, with nothing inherited to consider.
+pub fn Vm.is_plain_array(vm: Vm, o: u32) -> bool {
+    let r = vm.heap.objs[o.to_u64()]
+    if r.class != C_ARRAY || (r.flags & OF_SPARSE) != 0 || r.aux != r.elen { return false }
+    if !vm.heap.proto_elems { return true }
+    for v in vm.heap.mem[r.elems.to_u64()..r.elems.to_u64() + r.elen.to_u64()] { if v.is_empty() { return false } }
+    true
+}
+
+/// Whether the elements of a plain array may also be changed, and their number.
+priv fn Vm.is_soft_array(vm: Vm, o: u32) -> bool { vm.is_plain_array(o) && (vm.heap.objs[o.to_u64()].flags & (OF_SEALED_ELEMS | OF_FROZEN_ELEMS | OF_FIXED_LENGTH | OF_IS_PROTO)) == 0 && vm.heap.is_open(o) && !vm.heap.proto_elems }
+
+priv fn Vm.array_construct(mut vm: Vm, a: Args) -> Value needs { Host } fails { Throw } {
+    let p = vm.proto_for(if a.target.is_undefined() { Value.obj(a.callee) } else { a.target }, I_ARRAY_PROTO)?
+    let s = vm.heap.root_shape(p)
+    if a.n == 1 && vm.arg(a, 0).is_number() {
+        let x = vm.arg(a, 0).as_f64()
+        let n = f64_to_i32(x).to_u32()
+        if n.to_f64() != x { fail vm.range_error("Invalid array length") }
+        let o = vm.heap.new_elems(s, C_ARRAY, 0, [])
+        vm.heap.objs[o.to_u64()].aux = n
+        return Value.obj(o)
+    }
+    Value.obj(vm.heap.new_elems(s, C_ARRAY, 0, vm.args_from(a, 0)))
+}
+
+/// ArraySpeciesCreate, 23.1.3.
+priv fn Vm.array_species(mut vm: Vm, o: u32, n: u64) -> u32 needs { Host } fails { Throw } {
+    let c: Value = UNDEFINED
+    if vm.is_array(Value.obj(o))? {
+        c = vm.get(Value.obj(o), Key.atom(A_CONSTRUCTOR))?
+        if vm.is_constructor(c) {
+            // The Array of another realm counts as no answer.
+            let r = vm.realm_of(c.handle())?
+            if r != vm.realm && c == vm.realms[r.to_u64()].intrinsics[I_ARRAY.to_u64()] { c = UNDEFINED }
+        }
+        if c.is_object() {
+            c = vm.get(c, Key.symbol(SYM_SPECIES))?
+            if c.is_null() { c = UNDEFINED }
+        }
+    }
+    if c.is_undefined() || c == vm.intrinsic(I_ARRAY) {
+        if n > 0xFFFF_FFFF { fail vm.range_error("Invalid array length") }
+        return vm.new_empty_array(n.to_u32())
+    }
+    if !vm.is_constructor(c) { fail vm.type_error("object.constructor[Symbol.species] is not a constructor") }
+    let r = vm.construct(c, [Value.from_u64(n)], c)?
+    r.handle()
+}
+
+priv fn Vm.set_length(mut vm: Vm, o: u32, n: u64) needs { Host } fails { Throw } { vm.set(Value.obj(o), Key.atom(A_LENGTH), Value.from_u64(n))? }
+
+/// Methods that call a function for each element.
+priv fn Vm.array_visit(mut vm: Vm, id: u32, o: u32, n: u64, a: Args) -> Value needs { Host } fails { Throw } {
+    let f = vm.need_callable(vm.arg(a, 0))?
+    let t = vm.arg(a, 1)
+    let me = Value.obj(o)
+    let out: u32 = 0
+    if id == 16 { out = vm.array_species(o, 0)? }
+    if id == 29 { out = vm.array_species(o, n)? }
+    let kept: u64 = 0
+    let backwards = id == 19 || id == 20 || id == 33
+    // `find` and its relatives also visit holes.
+    let holes = id >= 17 && id <= 20
+    let i: u64 = 0
+    let acc = EMPTY
+    if id == 32 || id == 33 { if a.n > 1 { acc = t } }
+    let mark = vm.heap.scoped.len()
+    while i < n {
+        let at = if backwards { n - 1 - i } else { i }
+        i += 1
+        let k = vm.index_key(at)
+        vm.heap.scoped.truncate(mark)
+        if out != 0 { vm.heap.keep(Value.obj(out)) }
+        vm.heap.keep(acc)
+        let r = vm.heap.objs[o.to_u64()]
+        let v = EMPTY
+        if at < r.elen.to_u64() && r.class == C_ARRAY { v = vm.heap.mem[r.elems.to_u64() + at] }
+        if v.is_empty() {
+            if !holes && !vm.has(o, k)? { continue }
+            v = vm.get(me, k)?
+        } else { vm.heap.keep(v) }
+        if id == 32 || id == 33 {
+            acc = if acc.is_empty() { v } else { vm.call(f, UNDEFINED, [acc, v, Value.from_u64(at), me])? }
+            continue
+        }
+        let x = vm.call(f, t, [v, Value.from_u64(at), me])?
+        match id {
+            14 => if !vm.to_bool(x) { return FALSE },
+            37 => if vm.to_bool(x) { return TRUE },
+            16 => if vm.to_bool(x) {
+                vm.create_or_throw(out, vm.index_key(kept), v)?
+                kept += 1
+            },
+            17 | 19 => if vm.to_bool(x) { return v },
+            18 | 20 => if vm.to_bool(x) { return Value.from_u64(at) },
+            29 => vm.create_or_throw(out, k, x)?,
+            _ => {}
+        }
+    }
+    match id {
+        14 => TRUE,
+        37 => FALSE,
+        16 | 29 => Value.obj(out),
+        18 | 20 => Value.int(-1),
+        32 | 33 => {
+            if acc.is_empty() { fail vm.type_error("Reduce of empty array with no initial value") }
+            acc
+        }
+        _ => UNDEFINED,
+    }
+}
+
+/// `includes` (24), `indexOf` (25), `lastIndexOf` (28).
+priv fn Vm.array_search(mut vm: Vm, id: u32, o: u32, n: u64, a: Args) -> Value needs { Host } fails { Throw } {
+    let x = vm.arg(a, 0)
+    let miss = if id == 24 { FALSE } else { Value.int(-1) }
+    if n == 0 { return miss }
+    if id == 28 {
+        let from = if a.n > 1 { vm.to_integer(vm.arg(a, 1))? } else { n.to_f64() - 1.0 }
+        let i = if from >= 0.0 { std.f64.min(from, n.to_f64() - 1.0) } else { n.to_f64() + from }
+        while i >= 0.0 {
+            let k = vm.index_key(i.to_u64())
+            if vm.has(o, k)? && vm.strict_equals(vm.get(Value.obj(o), k)?, x) { return Value.num(i) }
+            i = i - 1.0
+        }
+        return miss
+    }
+    let start = vm.to_position(vm.arg(a, 1), n, 0)?
+    for i in start..n {
+        let r = vm.heap.objs[o.to_u64()]
+        let v = EMPTY
+        if i < r.elen.to_u64() && r.class == C_ARRAY { v = vm.heap.mem[r.elems.to_u64() + i] }
+        if v.is_empty() {
+            let k = vm.index_key(i)
+            if id == 25 && !vm.has(o, k)? { continue }
+            v = vm.get(Value.obj(o), k)?
+        }
+        if id == 24 { if vm.same_value_zero(v, x) { return TRUE } } else if vm.strict_equals(v, x) { return Value.from_u64(i) }
+    }
+    miss
+}
+
+priv fn Vm.array_concat(mut vm: Vm, o: u32, a: Args) -> Value needs { Host } fails { Throw } {
+    let out = vm.array_species(o, 0)?
+    let n: u64 = 0
+    for i in 0..a.n + 1 {
+        let e = if i == 0 { Value.obj(o) } else { vm.arg(a, i - 1) }
+        let spread = false
+        if e.is_object() {
+            let s = vm.get(e, Key.symbol(SYM_IS_CONCAT_SPREADABLE))?
+            spread = if s.is_undefined() { vm.is_array(e)? } else { vm.to_bool(s) }
+        }
+        if !spread {
+            if n >= 9007199254740991 { fail vm.type_error("Invalid array length") }
+            vm.create_or_throw(out, vm.index_key(n), e)?
+            n += 1
+            continue
+        }
+        let len = vm.length_of(e.handle())?
+        if n + len > 9007199254740991 { fail vm.type_error("Invalid array length") }
+        if vm.is_plain_array(e.handle()) && vm.is_soft_array(out) && vm.heap.objs[out.to_u64()].elen.to_u64() == n {
+            vm.heap.reserve_elems(out, n + len)
+            for j in 0..len.to_u32() { vm.heap.put_elem(out, (n + j.to_u64()).to_u32(), vm.heap.find_elem(e.handle(), j).0, PLAIN) }
+            vm.heap.objs[out.to_u64()].aux = (n + len).to_u32()
+        } else { for j in 0..len {
+            let k = vm.index_key(j)
+            if vm.has(e.handle(), k)? { vm.create_or_throw(out, vm.index_key(n + j), vm.get(e, k)?)? }
+        } }
+        n += len
+    }
+    vm.set_length(out, n)?
+    Value.obj(out)
+}
+
+/// `join`, and `toLocaleString` if `locale` is set. An array inside itself counts as empty.
+priv fn Vm.array_join(mut vm: Vm, o: u32, n: u64, sep: u32, locale: bool) -> Value needs { Host } fails { Throw } {
+    if vm.joining.contains(o) { return Value.str(A_EMPTY) }
+    vm.joining.push(o)
+    let r = try vm.join_elements(o, n, sep, locale)
+    vm.joining.truncate(vm.joining.len() - 1)
+    r?
+}
+
+priv fn Vm.join_elements(mut vm: Vm, o: u32, n: u64, sep: u32, locale: bool) -> Value needs { Host } fails { Throw } {
+    let b = StrBuf.new()
+    vm.heap.flatten(sep)
+    let sep_len = vm.heap.str_len(sep)
+    if n > 0 && sep_len * (n - 1) > MAX_STRING { fail vm.range_error("Invalid string length") }
+    let mark = vm.heap.scoped.len()
+    for i in 0..n {
+        vm.heap.scoped.truncate(mark)
+        if i > 0 && sep_len > 0 { vm.heap.append_str(mut b, sep) }
+        let v = vm.get(Value.obj(o), vm.index_key(i))?
+        if v.is_nullish() { continue }
+        if locale { v = vm.invoke(v, "toLocaleString", [])? }
+        let s = vm.to_str(v)?
+        vm.heap.flatten(s)
+        vm.heap.append_str(mut b, s)
+        if b.len() > MAX_STRING { fail vm.range_error("Invalid string length") }
+    }
+    Value.str(vm.heap.finish(b))
+}
+
+/// Calls a method by name, 7.3.20.
+pub fn Vm.invoke(mut vm: Vm, v: Value, name: str, args: [Value]) -> Value needs { Host } fails { Throw } {
+    let k = vm.builtin_key(name)
+    let f = vm.get(v, k)?
+    if !vm.is_callable(f) { fail vm.type_error("${vm.show_value(v)}.$name is not a function") }
+    vm.call(f, v, args)?
+}
+
+/// `flat` (21) and `flatMap` (22).
+priv fn Vm.array_flat(mut vm: Vm, id: u32, o: u32, n: u64, a: Args) -> Value needs { Host } fails { Throw } {
+    let depth: f64 = 1.0
+    if id == 21 { if !vm.arg(a, 0).is_undefined() { depth = vm.to_integer(vm.arg(a, 0))? } } else { let _ = vm.need_callable(vm.arg(a, 0))? }
+    let out = vm.array_species(o, 0)?
+    let _ = vm.flatten_into(out, o, n, 0, depth, if id == 22 { vm.arg(a, 0) } else { UNDEFINED }, vm.arg(a, 1))?
+    Value.obj(out)
+}
+
+priv fn Vm.flatten_into(mut vm: Vm, out: u32, o: u32, n: u64, at: u64, depth: f64, f: Value, t: Value) -> u64 needs { Host } fails { Throw } {
+    if vm.native_depth >= vm.limits.native_depth { fail vm.range_error("Maximum call stack size exceeded") }
+    let to = at
+    for i in 0..n {
+        let k = vm.index_key(i)
+        if !vm.has(o, k)? { continue }
+        let v = vm.get(Value.obj(o), k)?
+        if !f.is_undefined() { v = vm.call(f, t, [v, Value.from_u64(i), Value.obj(o)])? }
+        if depth > 0.0 && vm.is_array(v)? {
+            let len = vm.length_of(v.handle())?
+            vm.native_depth += 1
+            let r = try vm.flatten_into(out, v.handle(), len, to, depth - 1.0, UNDEFINED, UNDEFINED)
+            vm.native_depth -= 1
+            to = r?
+        } else {
+            vm.create_or_throw(out, vm.index_key(to), v)?
+            to += 1
+        }
+    }
+    to
+}
+
+/// Methods that change the array or make a changed copy.
+priv fn Vm.array_change(mut vm: Vm, id: u32, o: u32, n: u64, a: Args) -> Value needs { Host } fails { Throw } {
+    let me = Value.obj(o)
+    match id {
+        10 => {
+            let i = vm.to_integer(vm.arg(a, 0))?
+            let at = if i < 0.0 { n.to_f64() + i } else { i }
+            if at < 0.0 || at >= n.to_f64() { UNDEFINED } else { vm.get(me, vm.index_key(at.to_u64()))? }
+        }
+        12 => {
+            let to = vm.to_position(vm.arg(a, 0), n, 0)?
+            let from = vm.to_position(vm.arg(a, 1), n, 0)?
+            let end = vm.to_position(vm.arg(a, 2), n, n)?
+            let count = std.num.min(if end > from { end - from } else { 0 }, n - to)
+            let back = from < to && to < from + count
+            for i in 0..count {
+                let j = if back { count - 1 - i } else { i }
+                vm.move_element(o, from + j, to + j)?
+            }
+            me
+        }
+        15 => {
+            let from = vm.to_position(vm.arg(a, 1), n, 0)?
+            let end = vm.to_position(vm.arg(a, 2), n, n)?
+            for i in from..std.num.max(end, from) { vm.set(me, vm.index_key(i), vm.arg(a, 0))? }
+            me
+        }
+        30 => {
+            if n == 0 {
+                vm.set_length(o, 0)?
+                return UNDEFINED
+            }
+            if vm.is_soft_array(o) {
+                let v = vm.heap.find_elem(o, (n - 1).to_u32()).0
+                if !v.is_empty() {
+                    let _ = vm.array_truncate(o, (n - 1).to_u32())
+                    return v
+                }
+            }
+            let k = vm.index_key(n - 1)
+            let v = vm.get(me, k)?
+            vm.delete_or_throw(o, k)?
+            vm.set_length(o, n - 1)?
+            v
+        }
+        31 => {
+            if n + a.n.to_u64() > 9007199254740991 { fail vm.type_error("Pushing ${a.n} elements on an array-like of length $n is disallowed by ECMA-262") }
+            for i in 0..a.n { vm.set(me, vm.index_key(n + i.to_u64()), vm.arg(a, i))? }
+            vm.set_length(o, n + a.n.to_u64())?
+            Value.from_u64(n + a.n.to_u64())
+        }
+        34 => {
+            for lo in 0..n / 2 {
+                let hi = n - 1 - lo
+                let (p, q) = (vm.index_key(lo), vm.index_key(hi))
+                let has_lo = vm.has(o, p)?
+                let x = if has_lo { vm.get(me, p)? } else { UNDEFINED }
+                let has_hi = vm.has(o, q)?
+                let y = if has_hi { vm.get(me, q)? } else { UNDEFINED }
+                if has_hi { vm.set(me, p, y)? } else if has_lo { vm.delete_or_throw(o, p)? }
+                if has_lo { vm.set(me, q, x)? } else if has_hi { vm.delete_or_throw(o, q)? }
+            }
+            me
+        }
+        35 => {
+            if n == 0 {
+                vm.set_length(o, 0)?
+                return UNDEFINED
+            }
+            let v = vm.get(me, Key.index(0))?
+            if vm.is_soft_array(o) {
+                let r = vm.heap.objs[o.to_u64()]
+                vm.heap.mem.copy_within(r.elems.to_u64(), r.elems.to_u64() + 1, r.elen.to_u64() - 1)
+                let _ = vm.array_truncate(o, (n - 1).to_u32())
+                return v
+            }
+            for i in 1..n { vm.move_element(o, i, i - 1)? }
+            vm.delete_or_throw(o, vm.index_key(n - 1))?
+            vm.set_length(o, n - 1)?
+            v
+        }
+        36 => {
+            let from = vm.to_position(vm.arg(a, 0), n, 0)?
+            let end = vm.to_position(vm.arg(a, 1), n, n)?
+            let count = if end > from { end - from } else { 0 }
+            let out = vm.array_species(o, count)?
+            if vm.is_plain_array(o) && vm.is_soft_array_empty(out) && from + count <= vm.heap.objs[o.to_u64()].elen.to_u64() {
+                vm.heap.reserve_elems(out, count)
+                for i in 0..count {
+                    let v = vm.heap.find_elem(o, (from + i).to_u32()).0
+                    if !v.is_empty() { vm.heap.put_elem(out, i.to_u32(), v, PLAIN) }
+                }
+                vm.heap.objs[out.to_u64()].aux = count.to_u32()
+                return Value.obj(out)
+            }
+            for i in 0..count {
+                let k = vm.index_key(from + i)
+                if vm.has(o, k)? { vm.create_or_throw(out, vm.index_key(i), vm.get(me, k)?)? }
+            }
+            vm.set_length(out, count)?
+            Value.obj(out)
+        }
+        39 => vm.array_splice(o, n, a)?,
+        41 => {
+            if n > 0xFFFF_FFFF { fail vm.range_error("Invalid array length") }
+            let vals: Vec<Value> = []
+            for i in 0..n { vals.push(vm.get(me, vm.index_key(n - 1 - i))?) }
+            Value.obj(vm.new_array(vals))
+        }
+        43 => {
+            let from = vm.to_position(vm.arg(a, 0), n, 0)?
+            let skip = if a.n == 0 { 0 } else if a.n == 1 { n - from } else { std.f64.clamp(vm.to_integer(vm.arg(a, 1))?, 0.0, (n - from).to_f64()).to_u64() }
+            let added = if a.n > 2 { (a.n - 2).to_u64() } else { 0 }
+            if n + added - skip > 9007199254740991 { fail vm.type_error("Invalid array length") }
+            if n + added - skip > 0xFFFF_FFFF { fail vm.range_error("Invalid array length") }
+            let vals: Vec<Value> = []
+            for i in 0..from { vals.push(vm.get(me, vm.index_key(i))?) }
+            for i in 2..std.num.max(a.n, 2) { vals.push(vm.arg(a, i)) }
+            for i in from + skip..n { vals.push(vm.get(me, vm.index_key(i))?) }
+            Value.obj(vm.new_array(vals))
+        }
+        45 => {
+            let c = a.n.to_u64()
+            if c > 0 {
+                if n + c > 9007199254740991 { fail vm.type_error("Invalid array length") }
+                if vm.is_soft_array(o) && n + c < 0x0800_0000 {
+                    vm.heap.reserve_elems(o, n + c)
+                    let at = vm.heap.objs[o.to_u64()].elems.to_u64()
+                    vm.heap.mem.copy_within(at + c, at, n)
+                    for i in 0..a.n { vm.heap.mem[at + i.to_u64()] = vm.arg(a, i) }
+                    vm.heap.objs[o.to_u64()].elen = (n + c).to_u32()
+                    vm.heap.objs[o.to_u64()].aux = (n + c).to_u32()
+                    return Value.from_u64(n + c)
+                }
+                for i in 0..n { vm.move_element(o, n - 1 - i, n - 1 - i + c)? }
+                for i in 0..a.n { vm.set(me, Key.index(i), vm.arg(a, i))? }
+            }
+            vm.set_length(o, n + c)?
+            Value.from_u64(n + c)
+        }
+        _ => {
+            let i = vm.to_integer(vm.arg(a, 0))?
+            let at = if i < 0.0 { n.to_f64() + i } else { i }
+            if at < 0.0 || at >= n.to_f64() { fail vm.range_error("Invalid index : ${number_text(i)}") }
+            if n > 0xFFFF_FFFF { fail vm.range_error("Invalid array length") }
+            let vals: Vec<Value> = []
+            for j in 0..n { vals.push(if j == at.to_u64() { vm.arg(a, 1) } else { vm.get(me, vm.index_key(j))? }) }
+            Value.obj(vm.new_array(vals))
+        }
+    }
+}
+
+priv fn Vm.is_soft_array_empty(vm: Vm, o: u32) -> bool {
+    let r = vm.heap.objs[o.to_u64()]
+    r.class == C_ARRAY && r.elen == 0 && (r.flags & (OF_SPARSE | OF_SEALED_ELEMS | OF_FIXED_LENGTH)) == 0 && vm.heap.is_open(o)
+}
+
+/// Copies element `from` to `to`, or deletes `to` if there is none.
+priv fn Vm.move_element(mut vm: Vm, o: u32, from: u64, to: u64) needs { Host } fails { Throw } {
+    let k = vm.index_key(from)
+    let t = vm.index_key(to)
+    if vm.has(o, k)? { vm.set(Value.obj(o), t, vm.get(Value.obj(o), k)?)? } else { vm.delete_or_throw(o, t)? }
+}
+
+priv fn Vm.array_splice(mut vm: Vm, o: u32, n: u64, a: Args) -> Value needs { Host } fails { Throw } {
+    let from = vm.to_position(vm.arg(a, 0), n, 0)?
+    let gone = if a.n == 0 { 0 } else if a.n == 1 { n - from } else { std.f64.clamp(vm.to_integer(vm.arg(a, 1))?, 0.0, (n - from).to_f64()).to_u64() }
+    let c = if a.n > 2 { (a.n - 2).to_u64() } else { 0 }
+    if n + c - gone > 9007199254740991 { fail vm.type_error("Invalid array length") }
+    let out = vm.array_species(o, gone)?
+    if vm.is_soft_array(o) && vm.is_soft_array_empty(out) && vm.heap.objs[o.to_u64()].elen.to_u64() == n && n + c < 0x0800_0000 {
+        vm.heap.reserve_elems(out, gone)
+        for i in 0..gone {
+            let v = vm.heap.find_elem(o, (from + i).to_u32()).0
+            if !v.is_empty() { vm.heap.put_elem(out, i.to_u32(), v, PLAIN) }
+        }
+        vm.heap.objs[out.to_u64()].aux = gone.to_u32()
+        let len = n + c - gone
+        vm.heap.reserve_elems(o, len)
+        let at = vm.heap.objs[o.to_u64()].elems.to_u64()
+        vm.heap.mem.copy_within(at + from + c, at + from + gone, n - from - gone)
+        for i in 0..c { vm.heap.mem[at + from + i] = vm.arg(a, (i + 2).to_u32()) }
+        for i in len..n { vm.heap.mem[at + i] = EMPTY }
+        vm.heap.objs[o.to_u64()].elen = len.to_u32()
+        vm.heap.objs[o.to_u64()].aux = len.to_u32()
+        return Value.obj(out)
+    }
+    let me = Value.obj(o)
+    for i in 0..gone {
+        let k = vm.index_key(from + i)
+        if vm.has(o, k)? { vm.create_or_throw(out, vm.index_key(i), vm.get(me, k)?)? }
+    }
+    vm.set_length(out, gone)?
+    if c < gone {
+        for i in from..n - gone { vm.move_element(o, i + gone, i + c)? }
+        for i in 0..gone - c { vm.delete_or_throw(o, vm.index_key(n - 1 - i))? }
+    } else if c > gone { for i in 0..n - gone - from { vm.move_element(o, n - 1 - i, n - 1 - i + c - gone)? } }
+    for i in 0..c { vm.set(me, vm.index_key(from + i), vm.arg(a, (i + 2).to_u32()))? }
+    vm.set_length(o, n + c - gone)?
+    Value.obj(out)
+}
+
+/// `sort` (38) and `toSorted` (42), 23.1.3.30.
+priv fn Vm.array_sort(mut vm: Vm, id: u32, o: u32, n: u64, a: Args) -> Value needs { Host } fails { Throw } {
+    let f = vm.arg(a, 0)
+    if !f.is_undefined() && !vm.is_callable(f) { fail vm.type_error("The comparison function must be either a function or undefined") }
+    if id == 42 && n > 0xFFFF_FFFF { fail vm.range_error("Invalid array length") }
+    let me = Value.obj(o)
+    let vals: Vec<Value> = []
+    let undefs: u64 = 0
+    for i in 0..n {
+        let k = vm.index_key(i)
+        if id == 38 && !vm.has(o, k)? { continue }
+        let v = vm.get(me, k)?
+        if v.is_undefined() { undefs += 1 } else { vals.push(v) }
+    }
+    vm.sort_values(mut vals, f)?
+    let count = vals.len()
+    for _ in 0..undefs { vals.push(UNDEFINED) }
+    let _ = count
+    if id == 42 { return Value.obj(vm.new_array(vals)) }
+    for i in 0..vals.len() { vm.set(me, vm.index_key(i), vals[i])? }
+    for i in vals.len()..n {
+        let k = vm.index_key(i)
+        if vm.has(o, k)? { vm.delete_or_throw(o, k)? }
+    }
+    me
+}
+
+/// Sorts values with a function, or as strings if it is undefined. A merge sort, so equal ones keep their order whatever the function does.
+pub fn Vm.sort_values(mut vm: Vm, mut vals: Vec<Value>, f: Value) needs { Host } fails { Throw } {
+    let n = vals.len()
+    if n < 2 { return }
+    let keys: Vec<Value> = []
+    if f.is_undefined() {
+        let ints = true
+        for v in vals { if !v.is_string() { ints = false } }
+        for v in vals {
+            let s = if ints { v } else { Value.str(vm.to_str(v)?) }
+            vm.heap.keep(s)
+            keys.push(s)
+        }
+    }
+    let order: Vec<u32> = []
+    for i in 0..n { order.push(i.to_u32()) }
+    let next = order.clone()
+    // Runs of 8 by insertion, then merging.
+    let run: u64 = 8
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(at + run, n)
+        for i in at + 1..end {
+            let x = order[i]
+            let j = i
+            while j > at && vm.comes_after(vals, keys, order[j - 1], x, f)? {
+                order[j] = order[j - 1]
+                j -= 1
+            }
+            order[j] = x
+        }
+        at = end
+    }
+    let width = run
+    while width < n {
+        let lo: u64 = 0
+        while lo < n {
+            let mid = std.num.min(lo + width, n)
+            let hi = std.num.min(lo + width * 2, n)
+            let (i, j, k) = (lo, mid, lo)
+            while i < mid && j < hi {
+                if vm.comes_after(vals, keys, order[i], order[j], f)? {
+                    next[k] = order[j]
+                    j += 1
+                } else {
+                    next[k] = order[i]
+                    i += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                next[k] = order[i]
+                i += 1
+                k += 1
+            }
+            while j < hi {
+                next[k] = order[j]
+                j += 1
+                k += 1
+            }
+            lo = hi
+        }
+        std.mem.swap(mut order, mut next)
+        width = width * 2
+    }
+    let out = Vec.with_capacity<Value>(n)
+    for i in order { out.push(vals[i.to_u64()]) }
+    vals = move out
+}
+
+priv fn Vm.comes_after(mut vm: Vm, vals: Vec<Value>, keys: Vec<Value>, i: u32, j: u32, f: Value) -> bool needs { Host } fails { Throw } {
+    if f.is_undefined() { return vm.heap.str_cmp(keys[i.to_u64()].handle(), keys[j.to_u64()].handle()) is .Greater }
+    let r = vm.call(f, UNDEFINED, [vals[i.to_u64()], vals[j.to_u64()]])?
+    if r.is_int() { return r.as_int() > 0 }
+    vm.to_number(r)? > 0.0
+}
+
+/// Array.from, 23.1.2.1.
+priv fn Vm.array_from(mut vm: Vm, a: Args) -> Value needs { Host } fails { Throw } {
+    let c = vm.this(a)
+    let items = vm.arg(a, 0)
+    let f = vm.arg(a, 1)
+    if !f.is_undefined() { let _ = vm.need_callable(f)? }
+    let g = vm.get_method(items, Key.symbol(SYM_ITERATOR))?
+    if g.is_undefined() {
+        let like = vm.to_object(items)?
+        vm.heap.keep(Value.obj(like))
+        let n = vm.length_of(like)?
+        let o = if vm.is_constructor(c) { vm.construct(c, [Value.from_u64(n)], c)? } else {
+            if n > 0xFFFF_FFFF { fail vm.range_error("Invalid array length") }
+            Value.obj(vm.new_empty_array(n.to_u32()))
+        }
+        for i in 0..n {
+            let k = vm.index_key(i)
+            let v = vm.get(Value.obj(like), k)?
+            if !f.is_undefined() { v = vm.call(f, vm.arg(a, 2), [v, Value.from_u64(i)])? }
+            vm.create_or_throw(o.handle(), k, v)?
+        }
+        vm.set(o, Key.atom(A_LENGTH), Value.from_u64(n))?
+        return o
+    }
+    let o = if vm.is_constructor(c) { vm.construct(c, [], c)? } else { Value.obj(vm.new_array([])) }
+    let (it, next) = vm.iterator_from(items, g)?
+    let i: u64 = 0
+    while true {
+        let v = vm.iter_step(it, next)?
+        if v.is_empty() { break }
+        let r = try vm.from_step(o, i, v, f, vm.arg(a, 2))
+        if !r.is_ok() {
+            vm.close_quietly(it)
+            fail Throw {}
+        }
+        i += 1
+    }
+    vm.set(o, Key.atom(A_LENGTH), Value.from_u64(i))?
+    o
+}
+
+priv fn Vm.from_step(mut vm: Vm, o: Value, i: u64, v: Value, f: Value, t: Value) needs { Host } fails { Throw } {
+    let x = if f.is_undefined() { v } else { vm.call(f, t, [v, Value.from_u64(i)])? }
+    vm.create_or_throw(o.handle(), vm.index_key(i), x)?
+}

@@ -1,0 +1,120 @@
+/// Numbers as text, 6.1.6.1.20.
+namespace js
+
+/// The shortest decimal digits that read back as `x`, and the exponent `n` with which `x` is 0.digits times 10^n. `x` is finite and not 0.
+pub fn shortest_digits(x: f64) -> (Vec<u8>, i64) {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, std.f64.abs(x))
+    let digits: Vec<u8> = []
+    let point: i64 = -1
+    let e: i64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '.' { point = digits.len().to_i64() } else if c == 'e' || c == 'E' {
+            let tail = s[i + 1..s.len()].clone()
+            e = std.num.parse_i64(tail.replace("+", "")) ?? 0
+            break
+        } else { digits.push(c) }
+        i += 1
+    }
+    let n = (if point < 0 { digits.len().to_i64() } else { point }) + e
+    // Without zeros at either end.
+    let from: u64 = 0
+    while from + 1 < digits.len() && digits[from] == '0' { from += 1 }
+    let to = digits.len()
+    while to > from + 1 && digits[to - 1] == '0' { to -= 1 }
+    (digits[from..to].to_vec(), n - from.to_i64())
+}
+
+/// Number::toString for radix 10.
+pub fn number_text(x: f64) -> str {
+    if x != x { return "NaN" }
+    if x == 0.0 { return "0" }
+    if x == std.f64.INFINITY { return "Infinity" }
+    if x == std.f64.NEG_INFINITY { return "-Infinity" }
+    let (digits, n) = shortest_digits(x)
+    let k = digits.len().to_i64()
+    let out: Vec<u8> = []
+    if x < 0.0 { out.push('-') }
+    if k <= n && n <= 21 {
+        out.push_bytes(digits)
+        for _ in k..n { out.push('0') }
+    } else if n > 0 && n <= 21 {
+        out.push_bytes(digits[0..n.to_u64()])
+        out.push('.')
+        out.push_bytes(digits[n.to_u64()..digits.len()])
+    } else if n > -6 && n <= 0 {
+        out.push_bytes("0.")
+        for _ in n..0 { out.push('0') }
+        out.push_bytes(digits)
+    } else {
+        out.push(digits[0])
+        if k > 1 {
+            out.push('.')
+            out.push_bytes(digits[1..digits.len()])
+        }
+        out.push('e')
+        out.push(if n - 1 < 0 { '-' } else { '+' })
+        out.push_i64(if n - 1 < 0 { 1 - n } else { n - 1 })
+    }
+    out.to_str() ?? ""
+}
+
+pub fn Vm.number_to_string(mut vm: Vm, x: f64) -> u32 {
+    let i = x.to_i32()
+    if i.to_f64() == x { return vm.int_to_str(i) }
+    vm.heap.str_from_latin1(number_text(x))
+}
+
+/// Number::toString for other radixes: the shortest digits that tell the number from its neighbours.
+pub fn radix_text(x: f64, radix: u32) -> str {
+    if x != x { return "NaN" }
+    if x == 0.0 { return "0" }
+    if std.f64.is_infinite(x) { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    let a = std.f64.abs(x)
+    let whole = std.f64.floor(a)
+    let part = a - whole
+    // Half the distance to the next double.
+    let bits = std.f64.to_bits(a)
+    let delta = std.num.max(0.5 * (std.f64.from_bits(bits + 1) - a), std.f64.from_bits(1))
+    let out: Vec<u8> = []
+    if x < 0.0 { out.push('-') }
+    let r = radix.to_f64()
+    let tail: Vec<u8> = []
+    if part >= delta {
+        while true {
+            part = part * r
+            delta = delta * r
+            let d = part.to_u32()
+            tail.push(d.to_u8())
+            part = part - d.to_f64()
+            if part > 0.5 || part == 0.5 && (d & 1) == 1 {
+                if part + delta > 1.0 {
+                    // Round up, with a carry.
+                    while true {
+                        if tail.len() == 0 {
+                            whole = whole + 1.0
+                            break
+                        }
+                        let l = tail.len() - 1
+                        let c = tail[l]
+                        tail.truncate(l)
+                        if c.to_u32() + 1 < radix {
+                            tail.push(c + 1)
+                            break
+                        }
+                    }
+                    break
+                }
+            }
+            if part < delta { break }
+        }
+    }
+    out.push_bytes(f64_to_big(whole).to_str_radix(radix))
+    if tail.len() > 0 {
+        out.push('.')
+        for d in tail { out.push(if d < 10 { 48 + d } else { 87 + d }) }
+    }
+    out.to_str() ?? ""
+}

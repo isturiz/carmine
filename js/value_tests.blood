@@ -1,0 +1,29 @@
+namespace js
+
+test "integers are stored as integers, and -0 is not 0" {
+    assert Value.num(5.0).is_int() && Value.num(5.0).as_int() == 5
+    assert Value.num(-2147483648.0).is_int()
+    assert Value.num(2147483648.0).is_double()
+    let nz = Value.num(-0.0)
+    assert nz.is_double() && nz.is_number() && nz.as_f64() == 0.0
+    assert nz.bits != ZERO.bits
+    assert Value.num(std.f64.NAN).bits == NAN.bits
+}
+
+test "tags don't overlap" {
+    let all: Vec<Value> = [Value.int(-1), UNDEFINED, Value.str(7), Value.sym(7), Value.big(7), Value.obj(7), Value.num(1.5), Value.num(std.f64.NEG_INFINITY)]
+    for i in 0..all.len() { for j in 0..all.len() { assert (all[i].bits == all[j].bits) == (i == j) } }
+    assert Value.obj(0xFFFF_FFFF).handle() == 0xFFFF_FFFF && Value.obj(3).is_object()
+    assert !UNDEFINED.is_heap() && !Value.int(3).is_heap() && Value.str(1).is_heap()
+}
+
+test "ToInt32 takes the low 32 bits" {
+    assert f64_to_i32(4294967296.0) == 0
+    assert f64_to_i32(4294967297.0) == 1
+    assert f64_to_i32(-4294967297.0) == -1
+    assert f64_to_i32(2147483648.0) == -2147483648
+    assert f64_to_i32(-1.9) == -1
+    assert f64_to_i32(std.f64.NAN) == 0 && f64_to_i32(std.f64.INFINITY) == 0
+    assert f64_to_i32(9007199254740993.0) == 0
+    assert f64_to_i32(6442450943.0) == 2147483647
+}

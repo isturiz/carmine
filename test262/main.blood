@@ -1,0 +1,35 @@
+namespace test262
+
+fn walk(path: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(path)?
+    let names: Vec<(str, bool)> = []
+    for e in entries { names.push((e.name.clone(), e.kind is .Dir)) }
+    names.sort()
+    for (name, dir) in names {
+        let full = std.path.join(path, name)
+        if dir { walk(full, mut out)? } else if name.ends_with(".js") && !name.contains("_FIXTURE") { out.push(full) }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let files: Vec<str> = []
+        for a in args { if a.ends_with(".js") { files.push(a.clone()) } else { walk(a, mut files)? } }
+        let ok: u64 = 0
+        let bad: u64 = 0
+        for f in files {
+            let src = std.text.from_utf8_lossy(std.sys.Fs.read(f)?)
+            let m = read_meta(src)
+            let p = js.Parser.new(std.utf16.utf8_to_utf16(src), js.ParseOptions { is_module: m.has("module"), strict: m.has("onlyStrict"), seed: 7 })
+            let r = try p.script()
+            let want_error = m.negative_phase == "parse"
+            if r.is_ok() == want_error {
+                bad += 1
+                let at = match r { .Err(e) => e.at, .Ok(_) => 0 }
+                std.sys.Stdio.eprintln("$f: ${if want_error { "should fail" } else { p.message }} at $at")
+            } else { ok += 1 }
+        }
+        std.sys.Stdio.eprintln("ok $ok bad $bad")
+    }
+}

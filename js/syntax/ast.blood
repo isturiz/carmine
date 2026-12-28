@@ -1,0 +1,501 @@
+/// The syntax tree: flat arrays of nodes, lists, scopes and functions that refer to each other by number.
+///
+/// A parser makes one `Tree` for a script. Node, scope and variable 0 mean "none".
+namespace js
+
+/// A node. What `a`, `b` and `c` hold is said at each `N_*`.
+@derive(Copy)
+pub struct Node {
+    pub kind: u8
+    /// An operator or a set of `NF_*`.
+    pub op: u8
+    /// Offset in the source.
+    pub pos: u32
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+/// The expression was in parentheses.
+pub const NF_PAREN: u8 = 128
+/// This `N_IDENT` is where a name is declared.
+pub const NF_BINDING: u8 = 1
+
+// Expressions.
+/// `a`: index in `Tree.nums`.
+pub const N_NUM: u8 = 1
+/// `a`: name.
+pub const N_STR: u8 = 2
+/// `a`: name with the digits, as decimal or with a prefix.
+pub const N_BIGINT: u8 = 3
+/// `a`: name, `b`: variable once resolved, `c`: scope.
+pub const N_IDENT: u8 = 4
+/// `b`, `c` as for `N_IDENT`.
+pub const N_THIS: u8 = 5
+pub const N_NULL: u8 = 6
+pub const N_TRUE: u8 = 7
+pub const N_FALSE: u8 = 8
+/// `a`, `b`: list of elements.
+pub const N_ARRAY: u8 = 9
+pub const N_HOLE: u8 = 10
+/// `a`: expression.
+pub const N_SPREAD: u8 = 11
+/// `a`, `b`: list of `N_PROP`, `N_SPREAD`.
+pub const N_OBJECT: u8 = 12
+/// `op`: `PK_*`, `a`: key node, `b`: value, `c`: 1 for a computed key.
+pub const N_PROP: u8 = 13
+/// `a`: function.
+pub const N_FUNC: u8 = 14
+/// `a`: index in `Tree.classes`.
+pub const N_CLASS: u8 = 15
+/// `op`: `OP_*`, `a`: operand.
+pub const N_UNARY: u8 = 16
+/// `op`: bit 0 for `--`, bit 1 for prefix, `a`: target.
+pub const N_UPDATE: u8 = 17
+/// `op`: `B_*`, `a`, `b`: operands.
+pub const N_BINARY: u8 = 18
+/// `op`: `L_*`, `a`, `b`: operands.
+pub const N_LOGICAL: u8 = 19
+/// `op`: 0, or 1 + `B_*`, or 64 + `L_*`; `a`: target, `b`: value.
+pub const N_ASSIGN: u8 = 20
+/// `a` ? `b` : `c`
+pub const N_COND: u8 = 21
+/// `a`: callee, `b`, `c`: list of arguments, `op`: 1 for `?.(`.
+pub const N_CALL: u8 = 22
+pub const N_NEW: u8 = 23
+/// `a`: object, `b`: name, `op`: 1 for `?.`.
+pub const N_MEMBER: u8 = 24
+/// `a`: object, `b`: key expression, `op`: 1 for `?.`.
+pub const N_INDEX: u8 = 25
+/// `a`: object, `b`: an `N_IDENT` with the private name, `op`: 1 for `?.`.
+pub const N_PRIVATE: u8 = 26
+/// `a`: a chain with `?.` in it.
+pub const N_CHAIN: u8 = 27
+/// `a`, `b`: list.
+pub const N_SEQ: u8 = 28
+/// `a`: operand or 0.
+pub const N_YIELD: u8 = 29
+pub const N_YIELD_STAR: u8 = 30
+pub const N_AWAIT: u8 = 31
+/// `a`: specifier, `b`: options or 0, `op`: 1 for `import.defer`.
+pub const N_IMPORT_CALL: u8 = 32
+pub const N_IMPORT_META: u8 = 33
+/// `b`, `c` as for `N_IDENT`.
+pub const N_NEW_TARGET: u8 = 34
+/// `#x in a`: `a`: object, `b`: an `N_IDENT` with the private name.
+pub const N_PRIVATE_IN: u8 = 35
+/// `a`, `b`: list of cooked (`N_STR`) and expression nodes, alternating.
+pub const N_TEMPLATE: u8 = 36
+/// `a`: tag, `b`: index in `Tree.lists` of: number of strings, then for each a cooked name (0 if invalid) and a raw one, then the expressions.
+pub const N_TAGGED: u8 = 37
+/// `a`: name of the pattern, `b`: name of the flags.
+pub const N_REGEXP: u8 = 38
+/// `super`, only as the object of a member or a callee. `b`: an `N_THIS`, `c`: the function object variable's `N_IDENT` or 0.
+pub const N_SUPER: u8 = 39
+
+// Patterns. A pattern may also be an identifier, or a member in an assignment.
+/// `a`, `b`: list of patterns, `N_HOLE`, `N_REST`.
+pub const N_ARRAY_PAT: u8 = 40
+/// `a`, `b`: list of `N_PROP`, `N_REST`.
+pub const N_OBJECT_PAT: u8 = 41
+/// `a`: pattern, `b`: initializer.
+pub const N_DEFAULT: u8 = 42
+/// `a`: pattern.
+pub const N_REST: u8 = 43
+
+// Statements.
+/// `a`: expression.
+pub const N_EXPR: u8 = 50
+/// `op`: `V_*`, `a`, `b`: list of `N_DECL`.
+pub const N_VAR: u8 = 51
+/// `a`: pattern, `b`: initializer or 0.
+pub const N_DECL: u8 = 52
+/// `a`, `b`: list, `c`: scope.
+pub const N_BLOCK: u8 = 53
+/// if `a` `b` else `c`
+pub const N_IF: u8 = 54
+/// `a`: index in `lists` of: init, test, update, body, scope.
+pub const N_FOR: u8 = 55
+/// `a`: index in `lists` of: target or `N_VAR`, object, body, scope, scope of the object expression.
+pub const N_FOR_IN: u8 = 56
+/// The same; `op`: 1 for `for await`.
+pub const N_FOR_OF: u8 = 57
+/// `a`: test, `b`: body.
+pub const N_WHILE: u8 = 58
+pub const N_DO: u8 = 59
+pub const N_RETURN: u8 = 60
+/// `a`: label or 0.
+pub const N_BREAK: u8 = 61
+pub const N_CONTINUE: u8 = 62
+pub const N_THROW: u8 = 63
+/// `a`: index in `lists` of: block, catch parameter or 0, catch scope, catch body or 0, finally block or 0.
+pub const N_TRY: u8 = 64
+/// `a`: value, `b`: index in `lists` of: scope, number of cases, then the `N_CASE`s.
+pub const N_SWITCH: u8 = 65
+/// `a`: test or 0 for `default`, `b`, `c`: list.
+pub const N_CASE: u8 = 66
+/// `a`: label, `b`: statement.
+pub const N_LABELED: u8 = 67
+pub const N_EMPTY: u8 = 68
+/// `a`: object, `b`: body, `c`: scope.
+pub const N_WITH: u8 = 69
+/// `a`: function, `b`: the name's `N_IDENT`, `c`: an `N_IDENT` in the function's scope that gets the value too (Annex B.3.3), or 0.
+pub const N_FUNC_DECL: u8 = 70
+/// `a`: class, `b`: the name's `N_IDENT`.
+pub const N_CLASS_DECL: u8 = 71
+/// `export default` of an expression. `a`: expression, `b`: `N_IDENT` of `*default*`.
+pub const N_EXPORT_DEFAULT: u8 = 72
+pub const N_DEBUGGER: u8 = 73
+
+// Kinds of properties and class members.
+pub const PK_INIT: u8 = 0
+pub const PK_SHORTHAND: u8 = 1
+pub const PK_METHOD: u8 = 2
+pub const PK_GET: u8 = 3
+pub const PK_SET: u8 = 4
+/// `__proto__: value`
+pub const PK_PROTO: u8 = 5
+pub const PK_FIELD: u8 = 6
+pub const PK_STATIC_BLOCK: u8 = 7
+/// The property started out as `a = 1`, which only a pattern may have.
+pub const PK_COVER_INIT: u8 = 8
+
+// Kinds of variable declarations.
+pub const V_VAR: u8 = 0
+pub const V_LET: u8 = 1
+pub const V_CONST: u8 = 2
+pub const V_USING: u8 = 3
+pub const V_AWAIT_USING: u8 = 4
+
+// Binary operators.
+pub const B_ADD: u8 = 0
+pub const B_SUB: u8 = 1
+pub const B_MUL: u8 = 2
+pub const B_DIV: u8 = 3
+pub const B_MOD: u8 = 4
+pub const B_EXP: u8 = 5
+pub const B_SHL: u8 = 6
+pub const B_SHR: u8 = 7
+pub const B_USHR: u8 = 8
+pub const B_AND: u8 = 9
+pub const B_OR: u8 = 10
+pub const B_XOR: u8 = 11
+pub const B_LT: u8 = 12
+pub const B_GT: u8 = 13
+pub const B_LE: u8 = 14
+pub const B_GE: u8 = 15
+pub const B_EQ: u8 = 16
+pub const B_NE: u8 = 17
+pub const B_SEQ: u8 = 18
+pub const B_SNE: u8 = 19
+pub const B_IN: u8 = 20
+pub const B_INSTANCEOF: u8 = 21
+
+pub const L_AND: u8 = 0
+pub const L_OR: u8 = 1
+pub const L_NULLISH: u8 = 2
+
+// Unary operators.
+pub const U_NEG: u8 = 0
+pub const U_PLUS: u8 = 1
+pub const U_NOT: u8 = 2
+pub const U_BIT_NOT: u8 = 3
+pub const U_TYPEOF: u8 = 4
+pub const U_VOID: u8 = 5
+pub const U_DELETE: u8 = 6
+
+// Scopes.
+/// Looked through: it became no scope of its own.
+pub const S_NONE: u8 = 0
+/// A function: its parameters, and everything `var` declares unless there is an `S_BODY`.
+pub const S_FUNC: u8 = 1
+/// The body of a function whose parameters have expressions.
+pub const S_BODY: u8 = 2
+pub const S_BLOCK: u8 = 3
+/// The parameter of a `catch`. Its block is a scope inside.
+pub const S_CATCH: u8 = 4
+pub const S_CLASS: u8 = 5
+pub const S_WITH: u8 = 6
+pub const S_SCRIPT: u8 = 7
+pub const S_MODULE: u8 = 8
+pub const S_EVAL: u8 = 9
+/// A scope around the code of a direct `eval`, rebuilt from what the compiler kept of it.
+pub const S_OUTER: u8 = 10
+pub const S_SWITCH: u8 = 11
+/// The name of a function expression.
+pub const S_NAME: u8 = 12
+/// After `extends`. The names in the class body aren't visible there, but the class name is.
+pub const S_HERITAGE: u8 = 13
+
+pub struct Scope {
+    pub kind: u8
+    pub strict: bool
+    /// The `S_FUNC` of an arrow function: `this` and `arguments` come from further out.
+    pub arrow: bool
+    pub parent: u32
+    /// The function scope it lies in, itself included, once names are resolved.
+    pub func: u32
+    pub vars: Vec<u32>
+    /// A direct `eval` lies in it, in it or deeper.
+    pub has_eval: bool
+    /// A sloppy direct `eval` can add variables to this function scope.
+    pub dynamic: bool
+    /// For `S_OUTER`: what kind of scope it was.
+    pub outer_kind: u8
+    /// It exists at run time, because one of its variables is captured.
+    pub has_env: bool
+}
+
+// Kinds of variables.
+pub const D_VAR: u8 = 0
+pub const D_PARAM: u8 = 1
+/// A function declared at the top of a function or script.
+pub const D_FUNC: u8 = 2
+pub const D_LET: u8 = 3
+pub const D_CONST: u8 = 4
+pub const D_CLASS: u8 = 5
+/// A function declared in a block.
+pub const D_BLOCK_FUNC: u8 = 6
+pub const D_CATCH: u8 = 7
+/// The name of a function expression: assignments are ignored, or fail in strict code.
+pub const D_FNAME: u8 = 8
+pub const D_IMPORT: u8 = 9
+pub const D_THIS: u8 = 10
+pub const D_NEW_TARGET: u8 = 11
+pub const D_ARGUMENTS: u8 = 12
+/// Values the compiler needs: the object of a `with`, the current function.
+pub const D_HIDDEN: u8 = 13
+pub const D_PRIVATE: u8 = 14
+/// Marks that a `var` was declared in a scope further in, which forbids `let` of the same name here.
+pub const D_VAR_PASSES: u8 = 15
+/// `catch (e)`, which `var e` may share a name with.
+pub const D_CATCH_SIMPLE: u8 = 16
+
+@derive(Copy)
+pub struct Var {
+    pub name: u32
+    pub kind: u8
+    pub scope: u32
+    pub pos: u32
+    /// A closure or an `eval` uses it, so it lives in a scope on the heap.
+    pub captured: bool
+    /// Register or slot, given by the compiler.
+    pub at: u32
+    /// For a private name: `PV_*`. For a block's function: 1 if it may be declared again.
+    pub detail: u8
+    /// From here on in the source it has a value, unless a function lies between.
+    pub init_end: u32
+    /// Something may use it before that, so it has to start out empty.
+    pub tdz: bool
+}
+
+pub const PV_FIELD: u8 = 0
+pub const PV_METHOD: u8 = 1
+pub const PV_GET: u8 = 2
+pub const PV_SET: u8 = 3
+pub const PV_BOTH: u8 = 4
+pub const PV_STATIC: u8 = 8
+
+// Kinds of functions.
+pub const F_NORMAL: u8 = 0
+pub const F_ARROW: u8 = 1
+pub const F_METHOD: u8 = 2
+pub const F_GETTER: u8 = 3
+pub const F_SETTER: u8 = 4
+pub const F_CONSTRUCTOR: u8 = 5
+pub const F_DERIVED: u8 = 6
+/// Defines the fields of an object, or runs a static block. Made by the compiler for `Class.field_scope`.
+pub const F_FIELDS: u8 = 7
+pub const F_SCRIPT: u8 = 8
+pub const F_MODULE: u8 = 9
+pub const F_EVAL: u8 = 10
+
+pub struct Func {
+    pub kind: u8
+    pub is_async: bool
+    pub is_generator: bool
+    pub strict: bool
+    pub name: u32
+    /// Source text of the whole function.
+    pub start: u32
+    pub end: u32
+    /// Its `S_FUNC` scope, or the scope of a script.
+    pub scope: u32
+    /// Its `S_BODY` scope, or the same as `scope`.
+    pub body_scope: u32
+    /// Patterns, defaults and rest.
+    pub params: Vec<u32>
+    pub simple_params: bool
+    /// `length`
+    pub arity: u32
+    /// List of statements, or one expression.
+    pub body_at: u32
+    pub body_len: u32
+    pub expr_body: bool
+    /// The `S_NAME` scope of a named function expression, or 0.
+    pub name_scope: u32
+    pub uses_super: bool
+}
+
+/// A member of a class.
+@derive(Copy)
+pub struct Member {
+    pub kind: u8
+    pub is_static: bool
+    pub computed: bool
+    /// Key: a literal, an expression if computed, or the `N_IDENT` of a private name.
+    pub key: u32
+    pub is_private: bool
+    /// A function node, the expression of a field's value, or 0.
+    pub value: u32
+    /// The hidden variable that keeps the computed key of a field, or a private method.
+    pub key_var: u32
+    pub pos: u32
+}
+
+pub struct Class {
+    pub name: u32
+    pub heritage: u32
+    pub scope: u32
+    /// Function node of the constructor, or 0.
+    pub ctor: u32
+    pub members: Vec<Member>
+    /// Function scopes for the values of fields, or 0.
+    pub field_scope: u32
+    pub static_scope: u32
+    pub start: u32
+    pub end: u32
+}
+
+@derive(Copy)
+pub struct Import {
+    /// Index in `Tree.requests`.
+    pub request: u32
+    /// Name in the other module; 0 for its namespace.
+    pub name: u32
+    pub local: u32
+    pub pos: u32
+}
+
+@derive(Copy)
+pub struct Export {
+    /// Name to the outside; 0 for `export * from`.
+    pub name: u32
+    /// Local name, or the name in the other module; 0 for its namespace.
+    pub local: u32
+    /// 1 + index in `Tree.requests` when the name comes from another module.
+    pub from: u32
+    pub pos: u32
+}
+
+/// A module that is imported, with the value of the attribute `type`, or 0.
+@derive(Copy, Eq)
+pub struct Request { pub specifier: u32, pub kind: u32, pub deferred: bool }
+
+pub struct Tree {
+    pub nodes: Vec<Node>
+    pub lists: Vec<u32>
+    pub nums: Vec<f64>
+    pub scopes: Vec<Scope>
+    pub vars: Vec<Var>
+    /// Variables by scope and name.
+    pub var_map: IdMap
+    pub funcs: Vec<Func>
+    pub classes: Vec<Class>
+    pub names: Names
+    pub imports: Vec<Import>
+    pub exports: Vec<Export>
+    pub requests: Vec<Request>
+    /// What direct `eval`s may contain, by the scope they are in.
+    pub eval_contexts: Vec<(u32, Context)>
+    /// Nodes that assign, in ascending order.
+    pub assigns: Vec<u32>
+    /// The module has `await` outside of functions.
+    pub has_await: bool
+    /// Function of the script itself.
+    pub main: u32
+}
+
+pub fn Tree.node(t: Tree, n: u32) -> Node { t.nodes[n.to_u64()] }
+pub fn Tree.item(t: Tree, i: u32) -> u32 { t.lists[i.to_u64()] }
+/// The node of an element of a list.
+pub fn Tree.at(t: Tree, i: u32) -> Node { t.nodes[t.lists[i.to_u64()].to_u64()] }
+
+/// Whether an assignment lies among the nodes after `a` up to `b`.
+pub fn Tree.assigns_between(t: Tree, a: u32, b: u32) -> bool {
+    let lo: u64 = 0
+    let hi = t.assigns.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if t.assigns[m] <= a { lo = m + 1 } else { hi = m }
+    }
+    lo < t.assigns.len() && t.assigns[lo] <= b
+}
+
+/// Text of a script's names. The numbers of `NAMES` and of single characters are the same as the handles in a `Heap`.
+pub struct Names {
+    priv chars: Vec<u16>
+    priv spans: Vec<(u32, u32)>
+    priv table: Vec<u32>
+    priv seed: u64
+}
+
+pub fn Names.new(seed: u64) -> Names {
+    let n = Names { chars: [], spans: [(0, 0)], table: Vec.filled<u32>(1024, 0), seed }
+    for c in 0..256u32 { let _ = n.intern([c.to_u16()]) }
+    let none: [u16; 0] = []
+    let _ = n.intern(none)
+    for i in 0..NAMES.len() {
+        let units: Vec<u16> = []
+        for b in std.bytes.of_str(NAMES[i]) { units.push(b.to_u16()) }
+        let _ = n.intern(units)
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn hash_units(units: [u16], seed: u64) -> u64 {
+    let x = seed ^ units.len()
+    for u in units {
+        x = (x ^ u.to_u64()) * 0x9E37_79B9_7F4A_7C15
+        x = x ^ (x >> 29u64)
+    }
+    x ^ (x >> 32u64)
+}
+
+pub fn Names.intern(mut n: Names, units: [u16]) -> u32 {
+    if n.spans.len() * 2 > n.table.len() { n.grow() }
+    let mask = n.table.len() - 1
+    let i = hash_units(units, n.seed) & mask
+    while true {
+        let id = n.table[i]
+        if id == 0 { break }
+        if std.slice.eq(n.text(id), units) { return id }
+        i = (i + 1) & mask
+    }
+    let id = n.spans.len().to_u32()
+    let at = n.chars.len().to_u32()
+    for u in units { n.chars.push(u) }
+    n.spans.push((at, units.len().to_u32()))
+    n.table[i] = id
+    id
+}
+
+priv fn Names.grow(mut n: Names) {
+    let size = n.table.len() * 2
+    n.table = Vec.filled<u32>(size, 0)
+    for id in 1..n.spans.len() {
+        let i = hash_units(n.text(id.to_u32()), n.seed) & (size - 1)
+        while n.table[i] != 0 { i = (i + 1) & (size - 1) }
+        n.table[i] = id.to_u32()
+    }
+}
+
+pub fn Names.len(n: Names) -> u64 { n.spans.len() }
+
+pub fn Names.text(n: Names, id: u32) -> [u16] {
+    let (at, len) = n.spans[id.to_u64()]
+    n.chars[at.to_u64()..at.to_u64() + len.to_u64()]
+}
+
+pub fn Names.show(n: Names, id: u32) -> str { std.utf16.utf16_to_utf8_lossy(n.text(id)) }

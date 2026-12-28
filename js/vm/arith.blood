@@ -1,0 +1,259 @@
+/// Operators on values that aren't both small integers.
+namespace js
+
+/// `a + b`
+@inline(never)
+pub fn Vm.add(mut vm: Vm, a: Value, b: Value) -> Value needs { Host } fails { Throw } {
+    if a.is_string() && b.is_string() { return vm.concat(a.handle(), b.handle())? }
+    let x = vm.to_primitive(a, 0)?
+    vm.heap.keep(x)
+    let y = vm.to_primitive(b, 0)?
+    if x.is_string() || y.is_string() {
+        let s = vm.to_str(x)?
+        let t = vm.to_str(y)?
+        return vm.concat(s, t)?
+    }
+    if x.is_number() && y.is_number() { return Value.num(x.as_f64() + y.as_f64()) }
+    vm.arith(OP_ADD, x, y)?
+}
+
+pub fn Vm.concat(mut vm: Vm, a: u32, b: u32) -> Value needs { Host } fails { Throw } {
+    let r = vm.heap.concat(a, b)
+    if r == 0 { fail vm.range_error("Invalid string length") }
+    Value.str(r)
+}
+
+/// An arithmetic or bitwise operator on any values, 13.15.3.
+@inline(never)
+pub fn Vm.arith(mut vm: Vm, op: u8, a: Value, b: Value) -> Value needs { Host } fails { Throw } {
+    let x = vm.to_numeric(a)?
+    vm.heap.keep(x)
+    let y = vm.to_numeric(b)?
+    if x.is_bigint() || y.is_bigint() {
+        if !x.is_bigint() || !y.is_bigint() { fail vm.type_error("Cannot mix BigInt and other types, use explicit conversions") }
+        return vm.big_arith(op, x, y)?
+    }
+    let p = x.as_f64()
+    let q = y.as_f64()
+    match op {
+        OP_ADD => Value.num(p + q),
+        OP_SUB => Value.num(p - q),
+        OP_MUL => Value.num(p * q),
+        OP_DIV => Value.num(p / q),
+        OP_MOD => Value.num(float_mod(p, q)),
+        OP_EXP => Value.num(float_pow(p, q)),
+        OP_AND => Value.int(f64_to_i32(p) & f64_to_i32(q)),
+        OP_OR => Value.int(f64_to_i32(p) | f64_to_i32(q)),
+        OP_XOR => Value.int(f64_to_i32(p) ^ f64_to_i32(q)),
+        OP_SHL => Value.int(shift_left(f64_to_i32(p), f64_to_i32(q) & 31)),
+        OP_SHR => Value.int(f64_to_i32(p) >> (f64_to_i32(q) & 31)),
+        _ => Value.from_u32(f64_to_i32(p).to_u32() >> (f64_to_i32(q) & 31).to_u32()),
+    }
+}
+
+@overflow(wrap)
+priv fn shift_left(x: i32, n: i32) -> i32 { x << n }
+
+/// The remainder with the sign of the dividend, 6.1.6.1.6, without rounding.
+pub fn float_mod(x: f64, y: f64) -> f64 {
+    if x != x || y != y || std.f64.is_infinite(x) || y == 0.0 { return std.f64.NAN }
+    if std.f64.is_infinite(y) || x == 0.0 { return x }
+    let a = std.f64.abs(x)
+    let b = std.f64.abs(y)
+    if a < b { return x }
+    let r: f64 = 0.0
+    if a < 9007199254740992.0 && std.f64.floor(a) == a && std.f64.floor(b) == b { r = (a.to_u64() % b.to_u64()).to_f64() } else { r = mod_by_bits(a, b) }
+    if x < 0.0 { -r } else { r }
+}
+
+/// Long division on the mantissas.
+priv fn mod_by_bits(a: f64, b: f64) -> f64 {
+    let (ma, ea) = split_float(a)
+    let (mb, eb) = split_float(b)
+    let m = ma
+    let e = ea
+    // ea >= eb because a >= b.
+    while e > eb {
+        m = m % mb
+        // Shift by as much as fits in 64 bits.
+        let n = std.num.min(11, e - eb)
+        m = m << n.to_u64()
+        e -= n
+    }
+    m = m % mb
+    join_float(m, eb)
+}
+
+/// x = m * 2^e with a whole `m` below 2^53.
+priv fn split_float(x: f64) -> (u64, i64) {
+    let bits = std.f64.to_bits(x)
+    let e = ((bits >> 52u64) & 0x7FF).to_i64()
+    let f = bits & 0xF_FFFF_FFFF_FFFF
+    if e == 0 { (f, -1074) } else { (f | 0x10_0000_0000_0000, e - 1075) }
+}
+
+priv fn join_float(m: u64, e: i64) -> f64 {
+    if m == 0 { return 0.0 }
+    let x = m.to_f64()
+    let k = e
+    while k > 0 {
+        let n = std.num.min(k, 1000)
+        x = x * std.f64.from_bits((n + 1023).to_u64() << 52u64)
+        k -= n
+    }
+    // The product is exact, since the result has no more bits than `m`.
+    while k < 0 {
+        let n = std.num.min(0 - k, 1000)
+        x = x * std.f64.from_bits((1023 - n).to_u64() << 52u64)
+        k += n
+    }
+    x
+}
+
+/// Number::exponentiate, 6.1.6.1.3.
+pub fn float_pow(x: f64, y: f64) -> f64 {
+    if y != y { return std.f64.NAN }
+    if y == 0.0 { return 1.0 }
+    if (x == 1.0 || x == -1.0) && std.f64.is_infinite(y) { return std.f64.NAN }
+    // Small whole powers are exact as long as the result is.
+    if y > 0.0 && y <= 64.0 && std.f64.floor(y) == y && std.f64.floor(x) == x {
+        let r: f64 = 1.0
+        for _ in 0..y.to_u64() { r = r * x }
+        if std.f64.abs(r) <= 9007199254740992.0 { return r }
+    }
+    std.f64.pow(x, y)
+}
+
+priv fn Vm.big_arith(mut vm: Vm, op: u8, x: Value, y: Value) -> Value needs { Host } fails { Throw } {
+    let i = x.handle().to_u64()
+    let j = y.handle().to_u64()
+    match op {
+        OP_ADD => return vm.heap.new_big(vm.heap.bigs[i].n.add(vm.heap.bigs[j].n)),
+        OP_SUB => return vm.heap.new_big(vm.heap.bigs[i].n.sub(vm.heap.bigs[j].n)),
+        OP_AND => return vm.heap.new_big(vm.heap.bigs[i].n.bit_and(vm.heap.bigs[j].n)),
+        OP_OR => return vm.heap.new_big(vm.heap.bigs[i].n.bit_or(vm.heap.bigs[j].n)),
+        OP_XOR => return vm.heap.new_big(vm.heap.bigs[i].n.bit_xor(vm.heap.bigs[j].n)),
+        OP_MUL => {
+            if vm.heap.bigs[i].n.bit_len() + vm.heap.bigs[j].n.bit_len() > MAX_BIG_BITS { fail vm.range_error("Maximum BigInt size exceeded") }
+            return vm.heap.new_big(vm.heap.bigs[i].n.mul(vm.heap.bigs[j].n))
+        }
+        OP_DIV | OP_MOD => {
+            if vm.heap.bigs[j].n.is_zero() { fail vm.range_error("Division by zero") }
+            let zero = std.bigint.BigInt.zero()
+            let r = if op == OP_DIV { vm.heap.bigs[i].n.div(vm.heap.bigs[j].n) ?? zero } else { vm.heap.bigs[i].n.rem(vm.heap.bigs[j].n) ?? zero }
+            return vm.heap.new_big(move r)
+        }
+        OP_EXP => {
+            if vm.heap.bigs[j].n.is_neg() { fail vm.range_error("Exponent must be non-negative") }
+            let bits = vm.heap.bigs[i].n.bit_len()
+            let small = bits <= 1
+            let e = vm.heap.bigs[j].n.to_u64_checked() ?? 0xFFFF_FFFF_FFFF
+            if small { return vm.heap.new_big(if vm.heap.bigs[i].n.is_neg() && (vm.heap.bigs[j].n.to_u64_wrapping() & 1) == 0 { vm.heap.bigs[i].n.neg() } else if vm.heap.bigs[j].n.is_zero() { std.bigint.BigInt.one() } else { vm.heap.bigs[i].n.clone() }) }
+            if e > MAX_BIG_BITS / bits { fail vm.range_error("Maximum BigInt size exceeded") }
+            return vm.heap.new_big(vm.heap.bigs[i].n.pow(e.to_u32()))
+        }
+        OP_SHL | OP_SHR => {
+            let left = (op == OP_SHL) != vm.heap.bigs[j].n.is_neg()
+            let n = vm.heap.bigs[j].n.abs().to_u64_checked() ?? 0xFFFF_FFFF_FFFF
+            if vm.heap.bigs[i].n.is_zero() { return x }
+            if left {
+                if n + vm.heap.bigs[i].n.bit_len() > MAX_BIG_BITS { fail vm.range_error("Maximum BigInt size exceeded") }
+                return vm.heap.new_big(vm.heap.bigs[i].n.shl(n))
+            }
+            return vm.heap.new_big(vm.heap.bigs[i].n.shr(n))
+        }
+        _ => fail vm.type_error("BigInts have no unsigned right shift, use >> instead"),
+    }
+}
+
+/// BigInts with more bits are refused.
+pub const MAX_BIG_BITS: u64 = 4_000_000
+
+/// `x < y`, `x > y`, `x <= y` or `x >= y` for `op` 0 to 3.
+@inline
+pub fn Vm.compare(mut vm: Vm, op: u8, x: Value, y: Value) -> bool needs { Host } fails { Throw } {
+    if x.is_number() && y.is_number() {
+        let a = x.as_f64()
+        let b = y.as_f64()
+        return if op == 0 { a < b } else if op == 1 { a > b } else if op == 2 { a <= b } else { a >= b }
+    }
+    vm.compare_slow(op, x, y)?
+}
+
+@inline(never)
+priv fn Vm.compare_slow(mut vm: Vm, op: u8, x: Value, y: Value) -> bool needs { Host } fails { Throw } {
+    match op {
+        0 => vm.less_than(x, y, true)? == 1,
+        1 => vm.less_than(y, x, false)? == 1,
+        2 => vm.less_than(y, x, false)? == 0,
+        _ => vm.less_than(x, y, true)? == 0,
+    }
+}
+
+pub fn Vm.negate(mut vm: Vm, v: Value) -> Value needs { Host } fails { Throw } {
+    let x = vm.to_numeric(v)?
+    if x.is_bigint() { return vm.heap.new_big(vm.heap.bigs[x.handle().to_u64()].n.neg()) }
+    Value.num(-x.as_f64())
+}
+
+pub fn Vm.bit_not(mut vm: Vm, v: Value) -> Value needs { Host } fails { Throw } {
+    let x = vm.to_numeric(v)?
+    if x.is_bigint() { return vm.heap.new_big(vm.heap.bigs[x.handle().to_u64()].n.bit_not()) }
+    Value.int(~f64_to_i32(x.as_f64()))
+}
+
+/// `v` plus 1 or -1.
+pub fn Vm.step(mut vm: Vm, v: Value, by: i64) -> Value needs { Host } fails { Throw } {
+    let x = vm.to_numeric(v)?
+    if x.is_bigint() { return vm.heap.new_big(vm.heap.bigs[x.handle().to_u64()].n.add(std.bigint.BigInt.from_i64(by))) }
+    Value.num(x.as_f64() + by.to_f64())
+}
+
+/// The string that `typeof` gives.
+pub fn Vm.type_name(vm: Vm, v: Value) -> u32 {
+    match v.tag() {
+        TAG_SPECIAL => if v == UNDEFINED { A_UNDEFINED } else if v == NULL { A_OBJECT } else { A_BOOLEAN },
+        TAG_STRING => A_STRING,
+        TAG_SYMBOL => A_SYMBOL,
+        TAG_BIGINT => A_BIGINT,
+        TAG_OBJECT => if (vm.heap.objs[v.handle().to_u64()].flags & (OF_CALLABLE | OF_HTMLDDA)) == 0 { A_OBJECT } else if vm.heap.has_flag(v.handle(), OF_HTMLDDA) { A_UNDEFINED } else { A_FUNCTION },
+        _ => A_NUMBER,
+    }
+}
+
+pub fn Vm.op_in(mut vm: Vm, k: Value, v: Value) -> Value needs { Host } fails { Throw } {
+    if !v.is_object() { fail vm.type_error("Cannot use 'in' operator to search for '${if k.is_object() { "#<Object>" } else { vm.show_value(k) }}' in ${vm.show_value(v)}") }
+    let key = vm.to_key(k)?
+    Value.bool(vm.has(v.handle(), key)?)
+}
+
+/// InstanceofOperator, 13.10.2.
+pub fn Vm.instance_of(mut vm: Vm, v: Value, f: Value) -> bool needs { Host } fails { Throw } {
+    if !f.is_object() { fail vm.type_error("Right-hand side of 'instanceof' is not callable") }
+    let h = vm.get_method(f, Key.symbol(SYM_HAS_INSTANCE))?
+    if !h.is_undefined() {
+        // The method that every function inherits does what comes below.
+        let r = vm.heap.objs[h.handle().to_u64()]
+        if r.class == C_NATIVE && vm.heap.natives.items[r.data.to_u64()].group == G_FUNCTION && vm.heap.natives.items[r.data.to_u64()].id == HAS_INSTANCE_ID { return vm.ordinary_instance(v, f)? }
+        return vm.to_bool(vm.call(h, f, [v])?)
+    }
+    if !vm.is_callable(f) { fail vm.type_error("Right-hand side of 'instanceof' is not callable") }
+    vm.ordinary_instance(v, f)?
+}
+
+/// OrdinaryHasInstance, 7.3.21.
+pub fn Vm.ordinary_instance(mut vm: Vm, v: Value, f: Value) -> bool needs { Host } fails { Throw } {
+    if !vm.is_callable(f) { return false }
+    let r = vm.heap.objs[f.handle().to_u64()]
+    if r.class == C_BOUND { return vm.instance_of(v, Value.obj(vm.heap.bounds.items[r.data.to_u64()].target))? }
+    if !v.is_object() { return false }
+    let p = vm.get_atom(f, A_PROTOTYPE)?
+    if !p.is_object() { fail vm.type_error("Function has non-object prototype '${vm.show_value(p)}' in instanceof check") }
+    let o = v
+    while true {
+        o = vm.proto_of(o.handle())?
+        if !o.is_object() { return false }
+        if o == p { return true }
+    }
+    false
+}

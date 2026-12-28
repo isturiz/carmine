@@ -1,0 +1,46 @@
+/// BigInt, 21.2.
+namespace js
+
+pub fn Vm.init_bigint(mut vm: Vm) {
+    let p = vm.new_object()
+    vm.set_intrinsic(I_BIGINT_PROTO, Value.obj(p))
+    let c = vm.global_constructor(G_BIGINT, 0, "BigInt", 1, p)
+    vm.define_rows(c, G_BIGINT, [("asIntN", 1, 2), ("asUintN", 2, 2)])
+    vm.define_rows(p, G_BIGINT, [("toLocaleString", 3, 0), ("toString", 4, 0), ("valueOf", 5, 0)])
+    vm.put_tag(p, "BigInt")
+}
+
+pub fn Vm.bigint_fn(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Throw } {
+    match id {
+        0 => {
+            if !a.target.is_undefined() { fail vm.type_error("BigInt is not a constructor") }
+            let p = vm.to_primitive(vm.arg(a, 0), 1)?
+            if !p.is_number() { return vm.to_bigint(p)? }
+            let x = p.as_f64()
+            if !std.f64.is_finite(x) || std.f64.trunc(x) != x { fail vm.range_error("The number ${number_text(x)} cannot be converted to a BigInt because it is not an integer") }
+            vm.heap.new_big(f64_to_big(x))
+        }
+        1 | 2 => {
+            let bits = vm.to_index(vm.arg(a, 0))?
+            let b = vm.to_bigint(vm.arg(a, 1))?
+            let n = vm.heap.bigs[b.handle().to_u64()].n.clone()
+            if bits == 0 { return vm.heap.new_big(std.bigint.BigInt.zero()) }
+            if n.bit_len() < bits && (id == 1 || !n.is_neg()) { return b }
+            if bits > MAX_BIG_BITS { fail vm.range_error("Maximum BigInt size exceeded") }
+            let mask = std.bigint.BigInt.one().shl(bits).sub(std.bigint.BigInt.one())
+            let r = n.bit_and(mask)
+            if id == 1 && r.bit_len() == bits { r = r.sub(std.bigint.BigInt.one().shl(bits)) }
+            vm.heap.new_big(move r)
+        }
+        _ => {
+            let v = vm.this(a)
+            if v.is_object() && vm.heap.class_of(v.handle()) == C_BIGINT { v = vm.heap.inner(v.handle()) }
+            if !v.is_bigint() { fail vm.type_error("BigInt.prototype method requires that 'this' be a BigInt") }
+            if id == 5 { return v }
+            if id == 3 { return vm.number_locale_string(v, vm.arg(a, 0), vm.arg(a, 1))? }
+            let r = if vm.arg(a, 0).is_undefined() { 10.0 } else { vm.to_integer(vm.arg(a, 0))? }
+            if r < 2.0 || r > 36.0 { fail vm.range_error("toString() radix must be between 2 and 36") }
+            Value.str(vm.bigint_to_str(v, r.to_u32()))
+        }
+    }
+}

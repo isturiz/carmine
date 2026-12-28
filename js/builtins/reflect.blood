@@ -1,0 +1,101 @@
+/// Reflect and Proxy, 28.1 and 28.2.
+namespace js
+
+pub fn Vm.init_reflect(mut vm: Vm) {
+    let g = vm.realms[vm.realm.to_u64()].global
+    let r = vm.new_object()
+    vm.put_named(g, "Reflect", Value.obj(r), HIDDEN)
+    vm.define_rows(r, G_REFLECT, [
+        ("apply", 0, 3), ("construct", 1, 2), ("defineProperty", 2, 3), ("deleteProperty", 3, 2), ("get", 4, 2), ("getOwnPropertyDescriptor", 5, 2), ("getPrototypeOf", 6, 1), ("has", 7, 2),
+        ("isExtensible", 8, 1), ("ownKeys", 9, 1), ("preventExtensions", 10, 1), ("set", 11, 3), ("setPrototypeOf", 12, 2),
+    ])
+    vm.put_tag(r, "Reflect")
+    let label = vm.heap.str_from("Proxy")
+    let p = vm.new_native(Native { group: G_REFLECT, id: 20, realm: 0, a: UNDEFINED, b: UNDEFINED, c: UNDEFINED }, label, 2, OF_CONSTRUCTOR)
+    vm.define_rows(p, G_REFLECT, [("revocable", 21, 2)])
+    vm.put_named(g, "Proxy", Value.obj(p), HIDDEN)
+}
+
+priv fn Vm.new_proxy(mut vm: Vm, t: Value, h: Value) -> u32 fails { Throw } {
+    if !t.is_object() || !h.is_object() { fail vm.type_error("Cannot create proxy with a non-object as target or handler") }
+    let s = vm.heap.root_shape(0)
+    let o = vm.heap.new_obj(s, C_PROXY, OF_EXOTIC | (vm.heap.objs[t.handle().to_u64()].flags & (OF_CALLABLE | OF_CONSTRUCTOR)))
+    vm.heap.objs[o.to_u64()].data = t.handle()
+    vm.heap.objs[o.to_u64()].aux = h.handle()
+    o
+}
+
+pub fn Vm.reflect_fn(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Throw } {
+    let x = vm.arg(a, 0)
+    let y = vm.arg(a, 1)
+    match id {
+        0 => {
+            if !vm.is_callable(x) { fail vm.type_error("Function.prototype.apply was called on ${vm.show_value(x)}, which is ${vm.show_typeof(x)} and not a function") }
+            let args = vm.list_from_array_like(vm.arg(a, 2))?
+            return vm.call(x, y, args)?
+        }
+        1 => {
+            if !vm.is_constructor(x) { fail vm.type_error("${vm.show_value(x)} is not a constructor") }
+            let t = if a.n > 2 { vm.arg(a, 2) } else { x }
+            if !vm.is_constructor(t) { fail vm.type_error("${vm.show_value(t)} is not a constructor") }
+            let args = vm.list_from_array_like(y)?
+            return vm.construct(x, args, t)?
+        }
+        20 => {
+            vm.need_new(a, "Proxy")?
+            return Value.obj(vm.new_proxy(x, y)?)
+        }
+        21 => {
+            let p = Value.obj(vm.new_proxy(x, y)?)
+            let f = vm.new_inner(G_REFLECT, 22, 0, p, UNDEFINED, UNDEFINED)
+            let o = vm.new_object()
+            vm.heap.put(o, Key.atom(A_PROXY), p, PLAIN)
+            vm.heap.put(o, Key.atom(A_REVOKE), f, PLAIN)
+            return Value.obj(o)
+        }
+        22 => {
+            let p = vm.native_of(a).a
+            if p.is_object() {
+                vm.heap.objs[p.handle().to_u64()].data = 0
+                vm.heap.objs[p.handle().to_u64()].aux = 0
+            }
+            return UNDEFINED
+        }
+        _ => {}
+    }
+    if !x.is_object() { fail vm.type_error("Reflect method called on non-object") }
+    let o = x.handle()
+    match id {
+        2 => {
+            let k = vm.to_key(y)?
+            let d = vm.to_desc(vm.arg(a, 2))?
+            Value.bool(vm.define(o, k, d)?)
+        }
+        3 => Value.bool(vm.delete(o, vm.to_key(y)?)?),
+        4 => {
+            let k = vm.to_key(y)?
+            vm.get_from(o, k, if a.n > 2 { vm.arg(a, 2) } else { x })?
+        }
+        5 => {
+            let k = vm.to_key(y)?
+            if vm.own_property(o, k)? is .Some(d) { vm.desc_object(d) } else { UNDEFINED }
+        }
+        6 => vm.proto_of(o)?,
+        7 => Value.bool(vm.has(o, vm.to_key(y)?)?),
+        8 => Value.bool(vm.is_extensible(o)?),
+        9 => {
+            let out: Vec<Value> = []
+            for k in vm.own_keys(o)? { out.push(vm.heap.key_value(k)) }
+            Value.obj(vm.new_array(out))
+        }
+        10 => Value.bool(vm.prevent_extensions(o)?),
+        11 => {
+            let k = vm.to_key(y)?
+            Value.bool(vm.set_on(o, k, vm.arg(a, 2), if a.n > 3 { vm.arg(a, 3) } else { x })?)
+        }
+        _ => {
+            if !y.is_object() && !y.is_null() { fail vm.type_error("Object prototype may only be an Object or null: ${vm.show_value(y)}") }
+            Value.bool(vm.set_proto_of(o, y)?)
+        }
+    }
+}

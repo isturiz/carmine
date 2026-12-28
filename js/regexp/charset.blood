@@ -1,0 +1,137 @@
+/// Sets of code points, for character classes.
+namespace js
+
+/// Sorted ranges, both ends included, that neither overlap nor touch.
+@derive(std.Default)
+pub struct CharSet { pub ranges: Vec<(u32, u32)> }
+
+pub fn CharSet.new() -> CharSet { CharSet { ranges: [] } }
+pub fn CharSet.of(ranges: [(u32, u32)]) -> CharSet {
+    let s = CharSet { ranges: ranges.to_vec() }
+    s.tidy()
+    s
+}
+
+pub fn CharSet.add(mut s: CharSet, lo: u32, hi: u32) { s.ranges.push((lo, hi)) }
+pub fn CharSet.add_all(mut s: CharSet, o: CharSet) { s.ranges.append_copy(o.ranges) }
+
+/// Restores the order after additions.
+pub fn CharSet.tidy(mut s: CharSet) {
+    s.ranges.sort()
+    let out: Vec<(u32, u32)> = []
+    for r in s.ranges {
+        let n = out.len()
+        if n > 0 && r.0 <= out[n - 1].1 + 1 { if r.1 > out[n - 1].1 { out[n - 1] = (out[n - 1].0, r.1) } } else { out.push(r) }
+    }
+    s.ranges = move out
+}
+
+pub fn CharSet.has(s: CharSet, c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = s.ranges.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if s.ranges[m].1 < c { lo = m + 1 } else { hi = m }
+    }
+    lo < s.ranges.len() && s.ranges[lo].0 <= c
+}
+
+/// Everything that isn't in the set.
+pub fn CharSet.complement(s: CharSet) -> CharSet {
+    let out = CharSet.new()
+    let next: u32 = 0
+    for r in s.ranges {
+        if r.0 > next { out.add(next, r.0 - 1) }
+        next = r.1 + 1
+    }
+    if next <= 0x10FFFF { out.add(next, 0x10FFFF) }
+    out
+}
+
+pub fn CharSet.intersect(s: CharSet, o: CharSet) -> CharSet {
+    let out = CharSet.new()
+    let (i, j) = (0u64, 0u64)
+    while i < s.ranges.len() && j < o.ranges.len() {
+        let lo = std.num.max(s.ranges[i].0, o.ranges[j].0)
+        let hi = std.num.min(s.ranges[i].1, o.ranges[j].1)
+        if lo <= hi { out.add(lo, hi) }
+        if s.ranges[i].1 < o.ranges[j].1 { i += 1 } else { j += 1 }
+    }
+    out
+}
+
+pub fn CharSet.minus(s: CharSet, o: CharSet) -> CharSet { s.intersect(o.complement()) }
+
+pub fn digit_set() -> CharSet { CharSet.of([(48, 57)]) }
+pub fn word_set() -> CharSet { CharSet.of([(48, 57), (65, 90), (95, 95), (97, 122)]) }
+pub fn space_set() -> CharSet { CharSet.of([(9, 13), (32, 32), (0xA0, 0xA0), (0x1680, 0x1680), (0x2000, 0x200A), (0x2028, 0x2029), (0x202F, 0x202F), (0x205F, 0x205F), (0x3000, 0x3000), (0xFEFF, 0xFEFF)]) }
+
+/// Characters with other forms in upper or lower case: pairs of what a character is compared as and the character, sorted.
+pub struct CaseTable { pub pairs: Vec<(u32, u32)>, pub unicode: bool }
+
+/// Canonicalize, 22.2.2.7.3, for `/i` with or without `u` or `v`.
+pub fn canonical(c: u32, unicode: bool) -> u32 {
+    if c < 0x80 {
+        if unicode { return if c >= 65 && c <= 90 { c + 32 } else { c } }
+        return if c >= 97 && c <= 122 { c - 32 } else { c }
+    }
+    if unicode { return simple_fold(c) }
+    if c > 0xFFFF || c >= 0xD800 && c < 0xE000 || special_upper(c) is .Some(_) { return c }
+    let u = std.text.upper_char(std.text.Char(c))
+    if u < 0x80 || u > 0xFFFF { c } else { u }
+}
+
+pub fn CaseTable.new(unicode: bool) -> CaseTable {
+    let pairs: Vec<(u32, u32)> = []
+    // Only characters that map to something else, and what they map to, matter.
+    let targets: Vec<u32> = []
+    for block in CASED_BLOCKS { for c in block.0..block.1 + 1 {
+        let k = canonical(c, unicode)
+        if k != c {
+            pairs.push((k, c))
+            targets.push(k)
+        }
+    } }
+    targets.sort()
+    targets.dedup()
+    for k in targets { pairs.push((k, k)) }
+    pairs.sort()
+    CaseTable { pairs: move pairs, unicode }
+}
+
+/// Ranges that contain every character with a case mapping, with room to spare.
+priv const CASED_BLOCKS: [(u32, u32); 13] = [(0x41, 0x7A), (0xB5, 0x588), (0x10A0, 0x1FFF), (0x2126, 0x2188), (0x24B6, 0x24E9), (0x2C00, 0x2D2D), (0xA640, 0xA7FF), (0xAB53, 0xABBF), (0xFB05, 0xFB06), (0xFF21, 0xFF5A), (0x10400, 0x10D85), (0x118A0, 0x16EFF), (0x1E900, 0x1E943)]
+
+/// Adds every character that `/i` can't tell from one in the set.
+pub fn CharSet.close_case(mut s: CharSet, t: CaseTable) {
+    let extra: Vec<(u32, u32)> = []
+    let i: u64 = 0
+    while i < t.pairs.len() {
+        let k = t.pairs[i].0
+        let j = i
+        let any = false
+        while j < t.pairs.len() && t.pairs[j].0 == k {
+            if s.has(t.pairs[j].1) { any = true }
+            j += 1
+        }
+        if any { for x in i..j { extra.push((t.pairs[x].1, t.pairs[x].1)) } }
+        i = j
+    }
+    if extra.len() > 0 {
+        s.ranges.append_copy(extra)
+        s.tidy()
+    }
+}
+
+/// All characters that are the same as `c` for `/i`, itself included.
+pub fn CaseTable.variants(t: CaseTable, c: u32) -> Vec<u32> {
+    let k = canonical(c, t.unicode)
+    let out: Vec<u32> = []
+    let i = t.pairs.view_of().partition_point { p => p.0 < k }
+    while i < t.pairs.len() && t.pairs[i].0 == k {
+        out.push(t.pairs[i].1)
+        i += 1
+    }
+    if out.len() == 0 { out.push(c) }
+    out
+}

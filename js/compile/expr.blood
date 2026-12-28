@@ -1,0 +1,734 @@
+/// Expressions.
+///
+/// `expr` gives the register that holds the value, which is a variable's own register if the expression is just that variable. `expr_to` puts the value into a given one.
+namespace js
+
+/// Evaluates into any register.
+pub fn Compiler.expr(mut c: Compiler, n: u32) -> u32 fails { TooLarge } {
+    let e = c.node(n)
+    if e.kind == N_IDENT && e.b != 0 || e.kind == N_THIS {
+        let r = c.plain_read(n)
+        if r != NO_REG { return r }
+    }
+    let dst = c.reg()?
+    c.expr_to(n, dst)?
+    dst
+}
+
+/// The register of a variable that lives in one, or NO_REG.
+priv fn Compiler.plain_read(mut c: Compiler, n: u32) -> u32 {
+    let e = c.node(n)
+    let v = c.tree.vars[e.b.to_u64()]
+    if e.b == 0 || v.captured || v.kind == D_IMPORT || c.tree.scopes[v.scope.to_u64()].kind == S_SCRIPT || c.tree.has_dynamic(e.c, v.scope) { return NO_REG }
+    if e.kind == N_THIS {
+        if v.at != 0 { c.emit(OP_THIS_CHECK, 0, v.at, 0, 0) }
+        return v.at
+    }
+    c.place(e.pos)
+    c.read_var(0, e.b, c.tree.needs_check(n))
+}
+
+/// `expr` for the left one of two operands: a copy if evaluating the right one, up to node `end`, may change the variable.
+pub fn Compiler.operand(mut c: Compiler, n: u32, end: u32) -> u32 fails { TooLarge } {
+    if c.node(n).kind == N_IDENT && c.tree.assigns_between(n, end) {
+        let dst = c.reg()?
+        c.expr_to(n, dst)?
+        return dst
+    }
+    c.expr(n)?
+}
+
+/// Whether an `eval` or `with` between two scopes may add variables.
+pub fn Tree.has_dynamic(t: Tree, from: u32, to: u32) -> bool {
+    let s = from
+    while s != to && s != 0 {
+        let x = t.scopes[s.to_u64()].kind
+        if x == S_WITH || t.scopes[s.to_u64()].dynamic { return true }
+        if x == S_OUTER && (t.find_var(s, A_DOT_WITH) != 0 || t.find_var(s, A_DOT_EVALVARS) != 0) { return true }
+        s = t.scopes[s.to_u64()].parent
+    }
+    // Names that nobody declares are looked for in every object on the way.
+    false
+}
+
+/// Evaluates for the effects only.
+pub fn Compiler.effect(mut c: Compiler, n: u32) fails { TooLarge } {
+    let m = c.mark()
+    let e = c.node(n)
+    match e.kind {
+        N_UPDATE => {
+            // The old value isn't needed, so `x++` is `++x`.
+            let dst = c.reg()?
+            c.update(Node { op: e.op | 2, ..e }, n, dst)?
+        }
+        N_SEQ => { for i in e.a..e.a + e.b { c.effect(c.tree.item(i))? } }
+        N_LOGICAL => {
+            let l = c.expr(e.a)?
+            let j = c.jump(if (e.op & 127) == L_AND { OP_JFALSE } else if (e.op & 127) == L_OR { OP_JTRUE } else { OP_JNOT_NULLISH }, l)
+            c.effect(e.b)?
+            c.patch(j)
+        }
+        _ => { let _ = c.expr(n)? }
+    }
+    c.release(m)
+}
+
+/// Whether `expr_to` writes the target only when everything is evaluated.
+priv fn writes_last(kind: u8) -> bool {
+    match kind {
+        N_NUM | N_STR | N_BIGINT | N_IDENT | N_THIS | N_NULL | N_TRUE | N_FALSE | N_FUNC | N_UNARY | N_BINARY | N_CALL | N_NEW | N_MEMBER | N_INDEX | N_PRIVATE | N_REGEXP | N_UPDATE | N_NEW_TARGET => true,
+        _ => false,
+    }
+}
+
+/// Evaluates into `dst`, which may be a variable that the expression uses.
+pub fn Compiler.expr_into_var(mut c: Compiler, n: u32, dst: u32, name: u32) fails { TooLarge } {
+    if writes_last(c.node(n).kind) { return c.named_to(n, dst, name)? }
+    let m = c.mark()
+    let r = c.reg()?
+    c.named_to(n, r, name)?
+    c.emit(OP_MOVE, 0, dst, r, 0)
+    c.release(m)
+}
+
+/// Whether an expression is a function or class without a name, 8.4.4.
+pub fn Compiler.is_anonymous(c: Compiler, n: u32) -> bool {
+    let e = c.node(n)
+    if e.kind == N_FUNC { return c.tree.funcs[e.a.to_u64()].name_scope == 0 && c.tree.funcs[e.a.to_u64()].name == 0 }
+    if e.kind == N_CLASS { return c.tree.classes[e.a.to_u64()].name == 0 }
+    false
+}
+
+/// Evaluates into `dst`. An anonymous function or class gets the name.
+pub fn Compiler.named_to(mut c: Compiler, n: u32, dst: u32, name: u32) fails { TooLarge } {
+    if name != 0 && c.is_anonymous(n) {
+        let e = c.node(n)
+        if e.kind == N_FUNC { return c.closure(e.a, dst, name)? }
+        return c.class(e.a, dst, name, NO_REG)?
+    }
+    c.expr_to(n, dst)?
+}
+
+pub fn Compiler.expr_to(mut c: Compiler, n: u32, dst: u32) fails { TooLarge } {
+    c.enter()?
+    let m = c.mark()
+    c.expr_inner(n, dst)?
+    c.release(m)
+    c.leave()
+}
+
+priv fn Compiler.expr_inner(mut c: Compiler, n: u32, dst: u32) fails { TooLarge } {
+    let e = c.node(n)
+    let op = e.op & 127
+    match e.kind {
+        N_NUM => c.load_value(dst, Value.num(c.tree.nums[e.a.to_u64()])),
+        N_STR => c.load_name(dst, e.a),
+        N_BIGINT => {
+            let k = c.konst(Konst { kind: K_BIGINT, bits: e.a.to_u64() })
+            c.emit_wide(OP_CONST, 0, dst, k)
+        }
+        N_NULL => c.load_value(dst, NULL),
+        N_TRUE => c.load_value(dst, TRUE),
+        N_FALSE => c.load_value(dst, FALSE),
+        N_HOLE => c.load_value(dst, UNDEFINED),
+        N_IDENT => c.read_name(n, dst, false)?,
+        N_THIS => c.read_this(n, dst),
+        N_NEW_TARGET => {
+            let r = c.read_var(dst, e.b, false)
+            if r != dst { c.emit(OP_MOVE, 0, dst, r, 0) }
+        }
+        N_ARRAY => c.array(e, dst)?,
+        N_OBJECT => c.object(e, dst)?,
+        N_FUNC => c.closure(e.a, dst, 0)?,
+        N_CLASS => c.class(e.a, dst, 0, NO_REG)?,
+        N_UNARY => c.unary(e, op, dst)?,
+        N_UPDATE => c.update(e, n, dst)?,
+        N_BINARY => c.binary(n, dst)?,
+        N_LOGICAL => {
+            c.expr_to(e.a, dst)?
+            let j = c.jump(if op == L_AND { OP_JFALSE } else if op == L_OR { OP_JTRUE } else { OP_JNOT_NULLISH }, dst)
+            c.expr_to(e.b, dst)?
+            c.patch(j)
+        }
+        N_ASSIGN => {
+            let r = c.assignment(n, dst)?
+            if r != dst { c.emit(OP_MOVE, 0, dst, r, 0) }
+        }
+        N_COND => {
+            let no: Vec<u64> = []
+            c.branch(e.a, false, mut no)?
+            c.expr_to(e.b, dst)?
+            let end = c.jump(OP_JUMP, 0)
+            for j in no { c.patch(j) }
+            c.expr_to(e.c, dst)?
+            c.patch(end)
+        }
+        N_CALL => c.call(n, dst)?,
+        N_NEW => c.construct(e, dst)?,
+        N_MEMBER | N_INDEX | N_PRIVATE => {
+            let o = if c.node(e.a).kind == N_SUPER { 0u32 } else { c.operand(e.a, n)? }
+            if op == 1 { c.leave_chain(o) }
+            c.read_member(e, o, dst)?
+        }
+        N_CHAIN => {
+            c.chains.push([])
+            c.expr_to(e.a, dst)?
+            c.end_chain(dst, NO_REG)
+        }
+        N_SEQ => {
+            for i in e.a..e.a + e.b - 1 { c.effect(c.tree.item(i))? }
+            c.expr_to(c.tree.item(e.a + e.b - 1), dst)?
+        }
+        N_TEMPLATE => c.template(e, dst)?,
+        N_TAGGED => c.tagged(e, dst)?,
+        N_REGEXP => {
+            // The two constants have to be neighbours, so they aren't shared.
+            let t = c.top()
+            let k = c.fns[t].unit.consts.len().to_u32()
+            c.fns[t].unit.consts.push(Konst { kind: K_NAME, bits: e.a.to_u64() })
+            c.fns[t].unit.consts.push(Konst { kind: K_NAME, bits: e.b.to_u64() })
+            c.place(e.pos)
+            c.emit_wide(OP_REGEXP, 0, dst, k)
+        }
+        N_YIELD => c.yield_value(e, dst)?,
+        N_YIELD_STAR => c.delegate(e, dst)?,
+        N_AWAIT => {
+            let r = c.expr(e.a)?
+            c.place(e.pos)
+            c.emit(OP_AWAIT, 0, dst, r, 0)
+        }
+        N_IMPORT_CALL => {
+            let r = c.operand(e.a, n)?
+            let o = c.reg()?
+            if e.b != 0 { c.expr_to(e.b, o)? } else { c.load_value(o, UNDEFINED) }
+            c.place(e.pos)
+            c.emit(OP_IMPORT, op.to_u32(), dst, r, o)
+        }
+        N_IMPORT_META => c.emit(OP_IMPORT_META, 0, dst, 0, 0),
+        N_PRIVATE_IN => {
+            let o = c.expr(e.a)?
+            let k = c.private_name(e.b)?
+            c.place(e.pos)
+            c.emit(OP_HAS_PRIVATE, 0, dst, o, k)
+        }
+        _ => fail c.too_large("Unexpected syntax tree node ${e.kind}"),
+    }
+}
+
+/// The register with the private name that an `N_IDENT` means.
+pub fn Compiler.private_name(mut c: Compiler, n: u32) -> u32 fails { TooLarge } {
+    let r = c.reg()?
+    c.read_var(r, c.node(n).b, false)
+}
+
+priv fn Compiler.read_this(mut c: Compiler, n: u32, dst: u32) {
+    let e = c.node(n)
+    let v = c.tree.vars[e.b.to_u64()]
+    let k = c.tree.scopes[v.scope.to_u64()].kind
+    if k == S_SCRIPT { return c.emit(OP_GLOBAL_THIS, 0, dst, 0, 0) }
+    let r = c.read_var(dst, e.b, false)
+    c.place(e.pos)
+    // Only constructors of derived classes start without `this`.
+    if v.captured || r != 0 { c.emit(OP_THIS_CHECK, 0, r, 0, 0) }
+    if r != dst { c.emit(OP_MOVE, 0, dst, r, 0) }
+}
+
+/// The objects that a `with` or a sloppy `eval` puts in front of a variable, from the inside out.
+priv fn Compiler.dynamic_vars(c: Compiler, from: u32, to: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let s = from
+    while s != to && s != 0 {
+        for name in [A_DOT_WITH, A_DOT_EVALVARS] {
+            let v = c.tree.find_var(s, name)
+            if v != 0 { out.push(v) }
+        }
+        s = c.tree.scopes[s.to_u64()].parent
+    }
+    out
+}
+
+/// Where a name's value comes from when objects may have it. `object` is undefined if none does.
+priv fn Compiler.find_dynamic(mut c: Compiler, vars: Vec<u32>, name: u32, object: u32) fails { TooLarge } {
+    let done: Vec<u64> = []
+    for v in vars {
+        let m = c.mark()
+        let t = c.reg()?
+        let o = c.read_var(t, v, false)
+        let k = c.name_const(name)
+        c.emit(OP_DYN_FIND, if c.tree.vars[v.to_u64()].name == A_DOT_WITH { 1 } else { 0 }, object, o, k)
+        c.release(m)
+        done.push(c.jump(OP_JNOT_UNDEF, object))
+    }
+    for j in done { c.patch(j) }
+}
+
+/// The scope to stop at when looking for objects in front of the variable of an `N_IDENT`. A `with` object is also in front of the variables of its own scope, but those have no names.
+priv fn Compiler.var_scope(c: Compiler, e: Node) -> u32 { if e.b == 0 { 0 } else { c.tree.vars[e.b.to_u64()].scope } }
+
+/// Reads a name. For `typeof`, a missing global is undefined.
+pub fn Compiler.read_name(mut c: Compiler, n: u32, dst: u32, for_typeof: bool) fails { TooLarge } {
+    let e = c.node(n)
+    let vars = c.dynamic_vars(e.c, c.var_scope(e))
+    if vars.len() > 0 {
+        let o = c.reg()?
+        c.place(e.pos)
+        c.find_dynamic(vars, e.a, o)?
+        let j = c.jump(OP_JUNDEF, o)
+        c.get_name(dst, o, e.a)
+        let end = c.jump(OP_JUMP, 0)
+        c.patch(j)
+        c.read_static(n, dst, for_typeof)
+        c.patch(end)
+        return
+    }
+    c.read_static(n, dst, for_typeof)
+}
+
+priv fn Compiler.read_static(mut c: Compiler, n: u32, dst: u32, for_typeof: bool) {
+    let e = c.node(n)
+    c.place(e.pos)
+    if c.is_global(e.b) {
+        let (x, s) = c.site(e.a)
+        return c.emit(OP_GET_GLOBAL, x, dst, if for_typeof { 1 } else { 0 }, s)
+    }
+    let r = c.read_var(dst, e.b, c.tree.needs_check(n))
+    if r != dst { c.emit(OP_MOVE, 0, dst, r, 0) }
+}
+
+/// Whether a variable is reached by name through the global scope.
+pub fn Compiler.is_global(c: Compiler, v: u32) -> bool { v == 0 || c.tree.scopes[c.tree.vars[v.to_u64()].scope.to_u64()].kind == S_SCRIPT }
+
+/// Assigns to what an `N_IDENT` names. `object` holds what `find_dynamic` found, or is NO_REG.
+pub fn Compiler.write_name(mut c: Compiler, n: u32, src: u32, object: u32) {
+    let e = c.node(n)
+    c.place(e.pos)
+    let end: u64 = 0
+    if object != NO_REG {
+        let j = c.jump(OP_JUNDEF, object)
+        c.set_name(object, src, e.a)
+        end = c.jump(OP_JUMP, 0)
+        c.patch(j)
+    }
+    if c.is_global(e.b) {
+        let (x, s) = c.site(e.a)
+        c.emit(OP_SET_GLOBAL, x, src, 0, s)
+    } else {
+        let v = c.tree.vars[e.b.to_u64()]
+        let strict = c.tree.scopes[e.c.to_u64()].strict
+        match v.kind {
+            D_CONST | D_IMPORT => {
+                if c.tree.needs_check(n) {
+                    let r = c.read_var(c.mark(), e.b, true)
+                    let _ = r
+                    // The value isn't kept, but the frame needs room for it.
+                    let t = c.top()
+                    if c.fns[t].next + 1 > c.fns[t].unit.regs { c.fns[t].unit.regs = c.fns[t].next + 1 }
+                }
+                c.throw_error(ERR_TYPE, "Assignment to constant variable.")
+            }
+            D_FNAME => { if strict { c.throw_error(ERR_TYPE, "Assignment to constant variable.") } }
+            _ => c.write_var(e.b, src, c.tree.needs_check(n)),
+        }
+    }
+    if object != NO_REG { c.patch(end) }
+}
+
+/// Looks for the object of a name before a value is computed. Gives NO_REG if the name can't be in one.
+pub fn Compiler.name_object(mut c: Compiler, n: u32) -> u32 fails { TooLarge } {
+    let e = c.node(n)
+    let vars = c.dynamic_vars(e.c, c.var_scope(e))
+    if vars.len() == 0 { return NO_REG }
+    let o = c.reg()?
+    c.find_dynamic(vars, e.a, o)?
+    o
+}
+
+/// Leaves an optional chain if `r` is undefined or null.
+pub fn Compiler.leave_chain(mut c: Compiler, r: u32) {
+    let j = c.jump(OP_JNULLISH, r)
+    let i = c.chains.len() - 1
+    c.chains[i].push(j)
+}
+
+/// Where the jumps out of a chain arrive: the value, and `this` if it is wanted, are undefined.
+pub fn Compiler.end_chain(mut c: Compiler, dst: u32, this_reg: u32) {
+    let exits = c.chains.try_pop() ?? []
+    let end = c.jump(OP_JUMP, 0)
+    for j in exits { c.patch(j) }
+    c.load_value(dst, UNDEFINED)
+    if this_reg != NO_REG { c.load_value(this_reg, UNDEFINED) }
+    c.patch(end)
+}
+
+/// dst = o.member. `e` is an `N_MEMBER`, `N_INDEX` or `N_PRIVATE`; `o` isn't used for `super`.
+pub fn Compiler.read_member(mut c: Compiler, e: Node, o: u32, dst: u32) fails { TooLarge } {
+    let m = c.mark()
+    let head = c.node(e.a)
+    if head.kind == N_SUPER {
+        let t = c.reg()?
+        c.read_this(head.b, t)
+        let k = c.member_key(e)?
+        c.place(e.pos)
+        c.emit(OP_GET_SUPER, 0, dst, t, k)
+    } else if e.kind == N_MEMBER {
+        c.place(e.pos)
+        c.get_name(dst, o, e.b)
+    } else if e.kind == N_INDEX {
+        let x = c.node(e.b)
+        if x.kind == N_STR {
+            c.place(e.pos)
+            c.get_name(dst, o, x.a)
+        } else {
+            let k = c.expr(e.b)?
+            c.place(e.pos)
+            c.emit(OP_GET_AT, 0, dst, o, k)
+        }
+    } else {
+        let k = c.private_name(e.b)?
+        c.place(e.pos)
+        c.emit(OP_GET_PRIVATE, 0, dst, o, k)
+    }
+    c.release(m)
+}
+
+/// The key of a member in a register.
+pub fn Compiler.member_key(mut c: Compiler, e: Node) -> u32 fails { TooLarge } {
+    if e.kind == N_INDEX { return c.expr(e.b)? }
+    if e.kind == N_PRIVATE { return c.private_name(e.b)? }
+    let k = c.reg()?
+    c.load_name(k, e.b)
+    k
+}
+
+/// A place that can be assigned to, whose parts are evaluated already.
+@derive(Copy)
+pub struct Ref { pub kind: u8, pub node: u32, pub object: u32, pub key: u32 }
+
+pub const REF_NAME: u8 = 0
+pub const REF_MEMBER: u8 = 1
+pub const REF_INDEX: u8 = 2
+pub const REF_PRIVATE: u8 = 3
+pub const REF_SUPER: u8 = 4
+/// A call, which throws as soon as it is assigned to.
+pub const REF_CALL: u8 = 5
+
+/// Evaluates the parts of an assignment target. `end` is a node after everything that is evaluated before the assignment.
+pub fn Compiler.reference(mut c: Compiler, n: u32, end: u32) -> Ref fails { TooLarge } {
+    let e = c.node(n)
+    match e.kind {
+        N_IDENT => return Ref { kind: REF_NAME, node: n, object: c.name_object(n)?, key: 0 },
+        N_CALL => {
+            let _ = c.expr(n)?
+            c.throw_error(ERR_REFERENCE, "Invalid left-hand side in assignment")
+            return Ref { kind: REF_CALL, node: n, object: 0, key: 0 }
+        }
+        _ => {}
+    }
+    let head = c.node(e.a)
+    if head.kind == N_SUPER {
+        let t = c.reg()?
+        c.read_this(head.b, t)
+        return Ref { kind: REF_SUPER, node: n, object: t, key: c.member_key(e)? }
+    }
+    let o = c.operand(e.a, end)?
+    if e.kind == N_MEMBER { return Ref { kind: REF_MEMBER, node: n, object: o, key: e.b } }
+    if e.kind == N_PRIVATE { return Ref { kind: REF_PRIVATE, node: n, object: o, key: c.private_name(e.b)? } }
+    if c.node(e.b).kind == N_STR { return Ref { kind: REF_MEMBER, node: n, object: o, key: c.node(e.b).a } }
+    Ref { kind: REF_INDEX, node: n, object: o, key: c.operand(e.b, end)? }
+}
+
+pub fn Compiler.read_ref(mut c: Compiler, r: Ref, dst: u32) fails { TooLarge } {
+    let e = c.node(r.node)
+    c.place(e.pos)
+    match r.kind {
+        REF_NAME => {
+            if r.object == NO_REG { return c.read_static(r.node, dst, false) }
+            let j = c.jump(OP_JUNDEF, r.object)
+            c.get_name(dst, r.object, e.a)
+            let end = c.jump(OP_JUMP, 0)
+            c.patch(j)
+            c.read_static(r.node, dst, false)
+            c.patch(end)
+        }
+        REF_MEMBER => c.get_name(dst, r.object, r.key),
+        REF_INDEX => {
+            // The key becomes a string only once, 13.15.2.
+            c.emit(OP_REQUIRE_OBJECT, 0, r.object, 0, 0)
+            c.emit(OP_GET_AT, 0, dst, r.object, r.key)
+        }
+        REF_PRIVATE => c.emit(OP_GET_PRIVATE, 0, dst, r.object, r.key),
+        REF_SUPER => c.emit(OP_GET_SUPER, 0, dst, r.object, r.key),
+        _ => c.load_value(dst, UNDEFINED),
+    }
+}
+
+pub fn Compiler.write_ref(mut c: Compiler, r: Ref, src: u32) {
+    c.place(c.node(r.node).pos)
+    match r.kind {
+        REF_NAME => c.write_name(r.node, src, r.object),
+        REF_MEMBER => c.set_name(r.object, src, r.key),
+        REF_INDEX => c.emit(OP_SET_AT, 0, r.object, r.key, src),
+        REF_PRIVATE => c.emit(OP_SET_PRIVATE, 0, r.object, r.key, src),
+        REF_SUPER => c.emit(OP_SET_SUPER, 0, r.object, r.key, src),
+        _ => {}
+    }
+}
+
+/// An assignment. Returns the register with its value; `dst` may be used for it.
+priv fn Compiler.assignment(mut c: Compiler, n: u32, dst: u32) -> u32 fails { TooLarge } {
+    let e = c.node(n)
+    let target = c.node(e.a)
+    if e.op == 0 {
+        if target.kind == N_ARRAY_PAT || target.kind == N_OBJECT_PAT {
+            c.expr_to(e.b, dst)?
+            c.pattern(e.a, dst, false)?
+            return dst
+        }
+        if target.kind == N_IDENT && target.b != 0 {
+            let v = c.tree.vars[target.b.to_u64()]
+            let writable = v.kind != D_CONST && v.kind != D_FNAME && v.kind != D_IMPORT
+            if writable && !v.captured && !c.is_global(target.b) && !c.tree.has_dynamic(target.c, v.scope) && !c.tree.needs_check(e.a) {
+                c.expr_into_var(e.b, v.at, c.name_for(e.a))?
+                return v.at
+            }
+        }
+        let r = c.reference(e.a, n)?
+        c.named_to(e.b, dst, c.name_for(e.a))?
+        c.write_ref(r, dst)
+        return dst
+    }
+    let r = c.reference(e.a, n)?
+    if r.kind == REF_INDEX {
+        let k = c.reg()?
+        c.emit(OP_REQUIRE_OBJECT, 0, r.object, 0, 0)
+        c.place(target.pos)
+        c.emit(OP_TO_KEY, 0, k, r.key, 0)
+        r = Ref { key: k, ..r }
+    }
+    c.read_ref(r, dst)?
+    if e.op >= 64 {
+        let op = e.op - 64
+        let j = c.jump(if op == L_AND { OP_JFALSE } else if op == L_OR { OP_JTRUE } else { OP_JNOT_NULLISH }, dst)
+        c.named_to(e.b, dst, c.name_for(e.a))?
+        c.write_ref(r, dst)
+        c.patch(j)
+        return dst
+    }
+    let v = c.expr(e.b)?
+    c.place(e.pos)
+    c.emit(OP_ADD + e.op - 1, 0, dst, dst, v)
+    c.write_ref(r, dst)
+    dst
+}
+
+/// The name an assignment gives an anonymous function: only plain identifiers do.
+priv fn Compiler.name_for(c: Compiler, target: u32) -> u32 {
+    let t = c.node(target)
+    if t.kind == N_IDENT && (t.op & NF_PAREN) == 0 { t.a } else { 0 }
+}
+
+priv fn Compiler.update(mut c: Compiler, e: Node, n: u32, dst: u32) fails { TooLarge } {
+    let step = if (e.op & 1) == 0 { OP_INC } else { OP_DEC }
+    let prefix = (e.op & 2) != 0
+    let r = c.reference(e.a, n)?
+    if r.kind == REF_INDEX {
+        let k = c.reg()?
+        c.emit(OP_REQUIRE_OBJECT, 0, r.object, 0, 0)
+        c.emit(OP_TO_KEY, 0, k, r.key, 0)
+        r = Ref { key: k, ..r }
+    }
+    if prefix {
+        // A plain local is counted in place.
+        let t = c.node(e.a)
+        if t.kind == N_IDENT && t.b != 0 && r.object == NO_REG && !c.is_global(t.b) {
+            let v = c.tree.vars[t.b.to_u64()]
+            if !v.captured && v.kind != D_CONST && v.kind != D_FNAME && v.kind != D_IMPORT && !c.tree.needs_check(e.a) {
+                c.place(e.pos)
+                c.emit(step, 0, v.at, v.at, 0)
+                if dst != v.at { c.emit(OP_MOVE, 0, dst, v.at, 0) }
+                return
+            }
+        }
+        c.read_ref(r, dst)?
+        c.place(e.pos)
+        c.emit(step, 0, dst, dst, 0)
+        c.write_ref(r, dst)
+        return
+    }
+    let new = c.reg()?
+    c.read_ref(r, new)?
+    c.place(e.pos)
+    let old = c.reg()?
+    c.emit(OP_TO_NUMERIC, 0, old, new, 0)
+    c.emit(step, 0, new, old, 0)
+    c.write_ref(r, new)
+    c.emit(OP_MOVE, 0, dst, old, 0)
+}
+
+priv fn Compiler.unary(mut c: Compiler, e: Node, op: u8, dst: u32) fails { TooLarge } {
+    match op {
+        U_VOID => {
+            c.effect(e.a)?
+            return c.load_value(dst, UNDEFINED)
+        }
+        U_TYPEOF => {
+            if c.node(e.a).kind == N_IDENT {
+                let t = c.reg()?
+                c.read_name(e.a, t, true)?
+                return c.emit(OP_TYPEOF, 0, dst, t, 0)
+            }
+        }
+        U_DELETE => return c.delete(e, dst)?,
+        _ => {}
+    }
+    let r = c.expr(e.a)?
+    c.place(e.pos)
+    c.emit(match op { U_NEG => OP_NEG, U_PLUS => OP_PLUS, U_NOT => OP_NOT, U_BIT_NOT => OP_BIT_NOT, _ => OP_TYPEOF }, 0, dst, r, 0)
+}
+
+priv fn Compiler.delete(mut c: Compiler, e: Node, dst: u32) fails { TooLarge } {
+    let t = c.node(e.a)
+    match t.kind {
+        N_IDENT => {
+            let o = c.name_object(e.a)?
+            let end: u64 = 0
+            if o != NO_REG {
+                let j = c.jump(OP_JUNDEF, o)
+                let k = c.reg()?
+                c.load_name(k, t.a)
+                c.emit(OP_DELETE, 0, dst, o, k)
+                end = c.jump(OP_JUMP, 0)
+                c.patch(j)
+            }
+            if c.is_global(t.b) {
+                let k = c.name_const(t.a)
+                c.emit_wide(OP_DELETE_NAME, 0, dst, k)
+            } else { c.load_value(dst, FALSE) }
+            if o != NO_REG { c.patch(end) }
+        }
+        N_MEMBER | N_INDEX => {
+            if c.node(t.a).kind == N_SUPER {
+                let r = c.reg()?
+                c.read_this(c.node(t.a).b, r)
+                if t.kind == N_INDEX { let _ = c.expr(t.b)? }
+                return c.throw_error(ERR_REFERENCE, "Unsupported reference to 'super'")
+            }
+            let o = c.operand(t.a, e.a)?
+            if (t.op & 127) == 1 { c.leave_chain(o) }
+            let k = c.member_key(t)?
+            c.place(e.pos)
+            c.emit(OP_DELETE, 0, dst, o, k)
+        }
+        N_CHAIN => {
+            c.chains.push([])
+            c.delete(Node { a: t.a, ..e }, dst)?
+            let exits = c.chains.try_pop() ?? []
+            let end = c.jump(OP_JUMP, 0)
+            for j in exits { c.patch(j) }
+            c.load_value(dst, TRUE)
+            c.patch(end)
+        }
+        _ => {
+            c.effect(e.a)?
+            c.load_value(dst, TRUE)
+        }
+    }
+}
+
+/// A chain of binary operators that lean to the left is done in a loop, since programs contain very long ones.
+priv fn Compiler.binary(mut c: Compiler, n: u32, dst: u32) fails { TooLarge } {
+    let chain: Vec<u32> = [n]
+    let at = c.node(n).a
+    while c.node(at).kind == N_BINARY {
+        chain.push(at)
+        at = c.node(at).a
+    }
+    let i = chain.len()
+    let m = c.mark()
+    let left = c.operand(at, c.node(chain[i - 1]).b)?
+    // A temporary for what is computed on the way, so that `dst` is written last.
+    let tmp = if i > 1 { c.reg()? } else { dst }
+    while i > 0 {
+        i -= 1
+        let e = c.node(chain[i])
+        let to = if i == 0 { dst } else { tmp }
+        let k = c.mark()
+        let r = c.node(e.b)
+        if (e.op == B_ADD || e.op == B_SUB) && r.kind == N_NUM {
+            let v = c.tree.nums[r.a.to_u64()]
+            let w = if e.op == B_ADD { v } else { 0.0 - v }
+            let whole = w.to_i32()
+            if whole.to_f64() == w && whole >= -32768 && whole <= 32767 && v != 0.0 {
+                c.place(e.pos)
+                // `x - 1` is `x + -1` for numbers only; the sign bit in `x` tells which it was.
+                c.emit(OP_ADD_INT, if e.op == B_ADD { 0 } else { 1 }, to, left, whole.to_u32())
+                left = to
+                continue
+            }
+        }
+        let right = c.expr(e.b)?
+        c.place(e.pos)
+        c.emit(OP_ADD + e.op, 0, to, left, right)
+        c.release(k)
+        left = to
+    }
+    c.release(m)
+}
+
+/// Jumps if the condition is `want`. The jumps are added to `out`.
+pub fn Compiler.branch(mut c: Compiler, n: u32, want: bool, mut out: Vec<u64>) fails { TooLarge } {
+    c.enter()?
+    let e = c.node(n)
+    let op = e.op & 127
+    let m = c.mark()
+    match e.kind {
+        N_UNARY => {
+            if op == U_NOT {
+                c.branch(e.a, !want, mut out)?
+                c.leave()
+                return
+            }
+        }
+        N_LOGICAL => {
+            if op != L_NULLISH {
+                // Whether the left side alone decides for `want`.
+                if (op == L_OR) == want {
+                    c.branch(e.a, want, mut out)?
+                    c.branch(e.b, want, mut out)?
+                } else {
+                    let skip: Vec<u64> = []
+                    c.branch(e.a, !want, mut skip)?
+                    c.branch(e.b, want, mut out)?
+                    for j in skip { c.patch(j) }
+                }
+                c.leave()
+                return
+            }
+        }
+        N_TRUE | N_FALSE => {
+            if (e.kind == N_TRUE) == want { out.push(c.jump(OP_JUMP, 0)) }
+            c.leave()
+            return
+        }
+        N_BINARY => {
+            let j: u8 = match e.op { B_LT => OP_JLT, B_GT => OP_JGT, B_LE => OP_JLE, B_GE => OP_JGE, B_SEQ | B_SNE => OP_JSEQ, B_EQ | B_NE => OP_JEQ, _ => 0 }
+            if j != 0 {
+                let l = c.operand(e.a, e.b)?
+                let r = c.expr(e.b)?
+                let sense = if e.op == B_SNE || e.op == B_NE { !want } else { want }
+                c.place(e.pos)
+                // The short jump leads to a long one if it is taken.
+                c.emit(j, if sense { 0 } else { 1 }, l, r, 1)
+                out.push(c.jump(OP_JUMP, 0))
+                c.release(m)
+                c.leave()
+                return
+            }
+        }
+        _ => {}
+    }
+    let r = c.expr(n)?
+    out.push(c.jump(if want { OP_JTRUE } else { OP_JFALSE }, r))
+    c.release(m)
+    c.leave()
+}

@@ -1,0 +1,58 @@
+namespace js
+
+test "every name constant is the handle of its name" {
+    let all: Vec<(u32, str)> = [
+        (A_LENGTH, "length"), (A_PROTOTYPE, "prototype"), (A_CONSTRUCTOR, "constructor"), (A_NAME, "name"), (A_MESSAGE, "message"),
+        (A_STACK, "stack"), (A_CAUSE, "cause"), (A_ERRORS, "errors"), (A_TO_STRING, "toString"), (A_VALUE_OF, "valueOf"), (A_TO_JSON, "toJSON"),
+        (A_TO_PRIMITIVE, "toPrimitive"), (A_GET, "get"), (A_SET, "set"), (A_VALUE, "value"), (A_WRITABLE, "writable"), (A_ENUMERABLE, "enumerable"),
+        (A_CONFIGURABLE, "configurable"), (A_DONE, "done"), (A_NEXT, "next"), (A_RETURN, "return"), (A_THROW, "throw"), (A_THEN, "then"),
+        (A_CATCH, "catch"), (A_FINALLY, "finally"), (A_RESOLVE, "resolve"), (A_REJECT, "reject"), (A_INDEX, "index"), (A_INPUT, "input"),
+        (A_GROUPS, "groups"), (A_INDICES, "indices"), (A_LAST_INDEX, "lastIndex"), (A_EXEC, "exec"), (A_FLAGS, "flags"), (A_SOURCE, "source"),
+        (A_GLOBAL, "global"), (A_IGNORE_CASE, "ignoreCase"), (A_MULTILINE, "multiline"), (A_DOT_ALL, "dotAll"), (A_UNICODE, "unicode"),
+        (A_UNICODE_SETS, "unicodeSets"), (A_STICKY, "sticky"), (A_HAS_INDICES, "hasIndices"), (A_RAW, "raw"), (A_CALLEE, "callee"),
+        (A_CALLER, "caller"), (A_ARGUMENTS, "arguments"), (A_EVAL, "eval"), (A_DEFAULT, "default"), (A_UNDEFINED, "undefined"), (A_NULL, "null"),
+        (A_TRUE, "true"), (A_FALSE, "false"), (A_NA_N, "NaN"), (A_INFINITY, "Infinity"), (A_NUMBER, "number"), (A_STRING, "string"),
+        (A_BOOLEAN, "boolean"), (A_SYMBOL, "symbol"), (A_BIGINT, "bigint"), (A_OBJECT, "object"), (A_FUNCTION, "function"),
+        (A_ANONYMOUS, "anonymous"), (A_THIS, "this"), (A_NEW, "new"), (A_NEW_TARGET, "new.target"), (A_SUPER, "super"), (A_AWAIT, "await"),
+        (A_ASYNC, "async"), (A_YIELD, "yield"), (A_LET, "let"), (A_STATIC, "static"), (A_OF, "of"), (A_FROM, "from"), (A_AS, "as"),
+        (A_TARGET, "target"), (A_META, "meta"), (A_TYPE, "type"), (A_WITH, "with"), (A_ACCESSOR, "accessor"), (A_USE_STRICT, "use strict"),
+        (A_PROTO, "__proto__"), (A_DEFINE_GETTER, "__defineGetter__"), (A_DEFINE_SETTER, "__defineSetter__"), (A_LOOKUP_GETTER, "__lookupGetter__"),
+        (A_LOOKUP_SETTER, "__lookupSetter__"), (A_JOIN, "join"), (A_CONCAT, "concat"), (A_SPECIES, "species"), (A_ITERATOR, "iterator"),
+        (A_ASYNC_ITERATOR, "asyncIterator"), (A_HAS, "has"), (A_ADD, "add"), (A_DELETE, "delete"), (A_SIZE, "size"), (A_KEYS, "keys"),
+        (A_VALUES, "values"), (A_ENTRIES, "entries"), (A_KEY, "key"), (A_PROXY, "proxy"), (A_REVOKE, "revoke"), (A_OWN_KEYS, "ownKeys"),
+        (A_GET_PROTOTYPE_OF, "getPrototypeOf"), (A_SET_PROTOTYPE_OF, "setPrototypeOf"), (A_IS_EXTENSIBLE, "isExtensible"),
+        (A_PREVENT_EXTENSIONS, "preventExtensions"), (A_GET_OWN_PROPERTY_DESCRIPTOR, "getOwnPropertyDescriptor"),
+        (A_DEFINE_PROPERTY, "defineProperty"), (A_APPLY, "apply"), (A_CONSTRUCT, "construct"), (A_DELETE_PROPERTY, "deleteProperty"),
+        (A_C_OBJECT, "Object"), (A_C_FUNCTION, "Function"), (A_C_ARRAY, "Array"), (A_C_STRING, "String"), (A_C_NUMBER, "Number"),
+        (A_C_BOOLEAN, "Boolean"), (A_C_SYMBOL, "Symbol"), (A_C_MATH, "Math"), (A_C_JSON, "JSON"), (A_C_DATE, "Date"), (A_C_REG_EXP, "RegExp"),
+        (A_C_MAP, "Map"), (A_C_SET, "Set"), (A_C_WEAK_MAP, "WeakMap"), (A_C_WEAK_SET, "WeakSet"), (A_C_WEAK_REF, "WeakRef"),
+        (A_C_FINALIZATION_REGISTRY, "FinalizationRegistry"), (A_C_PROMISE, "Promise"), (A_C_ITERATOR, "Iterator"), (A_C_GENERATOR, "Generator"),
+        (A_C_PROXY, "Proxy"), (A_C_REFLECT, "Reflect"), (A_C_ERROR, "Error"), (A_C_AGGREGATE_ERROR, "AggregateError"),
+        (A_C_SUPPRESSED_ERROR, "SuppressedError"), (A_C_EVAL_ERROR, "EvalError"), (A_C_RANGE_ERROR, "RangeError"),
+        (A_C_REFERENCE_ERROR, "ReferenceError"), (A_C_SYNTAX_ERROR, "SyntaxError"), (A_C_TYPE_ERROR, "TypeError"), (A_C_URIERROR, "URIError"),
+        (A_C_ARRAY_BUFFER, "ArrayBuffer"), (A_C_SHARED_ARRAY_BUFFER, "SharedArrayBuffer"), (A_C_DATA_VIEW, "DataView"), (A_C_BIG_INT, "BigInt"),
+        (A_C_ATOMICS, "Atomics"), (A_C_INTL, "Intl"), (A_GLOBAL_THIS, "globalThis"), (A_C_GENERATOR_FUNCTION, "GeneratorFunction"),
+        (A_C_ASYNC_FUNCTION, "AsyncFunction"), (A_C_ASYNC_GENERATOR_FUNCTION, "AsyncGeneratorFunction"), (A_C_ASYNC_GENERATOR, "AsyncGenerator"),
+        (A_C_MODULE, "Module"), (A_C_ARGUMENTS, "Arguments"), (A_FULFILLED, "fulfilled"), (A_REJECTED, "rejected"), (A_STATUS, "status"),
+        (A_REASON, "reason"), (A_PROMISE, "promise"), (A_WITH_RESOLVERS, "withResolvers"), (A_YEAR, "year"), (A_MONTH, "month"), (A_DAY, "day"),
+        (A_HOUR, "hour"), (A_MINUTE, "minute"), (A_SECOND, "second"), (A_STYLE, "style"), (A_LOCALE, "locale"), (A_CURRENCY, "currency"),
+        (A_EXPORTS, "exports"), (A_IMPORT, "import"), (A_EXPORT, "export"), (A_CLASS, "class"), (A_IF, "if"), (A_ELSE, "else"), (A_FOR, "for"),
+        (A_WHILE, "while"), (A_DO, "do"), (A_IN, "in"), (A_INSTANCEOF, "instanceof"), (A_TYPEOF, "typeof"), (A_VOID, "void"), (A_BREAK, "break"),
+        (A_CONTINUE, "continue"), (A_SWITCH, "switch"), (A_CASE, "case"), (A_TRY, "try"), (A_VAR, "var"), (A_CONST, "const"), (A_EXTENDS, "extends"),
+        (A_DEBUGGER, "debugger"), (A_ENUM, "enum"), (A_IMPLEMENTS, "implements"), (A_INTERFACE, "interface"), (A_PACKAGE, "package"),
+        (A_PRIVATE, "private"), (A_PROTECTED, "protected"), (A_PUBLIC, "public"), (A_RAW_JSON, "rawJSON"), (A_PARSE, "parse"),
+        (A_STRINGIFY, "stringify"), (A_AT, "at"), (A_BUFFER, "buffer"), (A_BYTE_LENGTH, "byteLength"), (A_BYTE_OFFSET, "byteOffset"),
+        (A_BYTES_PER_ELEMENT, "BYTES_PER_ELEMENT"), (A_MAX_BYTE_LENGTH, "maxByteLength"), (A_START, "start"), (A_END, "end"), (A_USAGE, "usage"),
+        (A_USING, "using"), (A_DOT_WITH, ".with"), (A_DOT_EVALVARS, ".evalvars"), (A_DOT_CALLEE, ".callee"), (A_DOT_DEFAULT, ".default"),
+        (A_DOT_CLASS, ".class"), (A_DOT_FIELDS, ".fields"), (A_STAR_DEFAULT, "*default*"), (A_USE_ASM, "use asm"), (A_GET_SPACE, "get "),
+        (A_SET_SPACE, "set "), (A_DOT_KEY, ".key"), (A_DOT_ITER, ".iter"), (A_DEFER, "defer"), (A_STATIC_INIT, "<static_initializer>"),
+        (A_FIELD_INIT, "<instance_members_initializer>"),
+    ]
+    assert all.len() == NAMES.len()
+    let h = Heap.new(std.crypto.SipKey.from_bytes([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]))
+    for i in 0..all.len() {
+        assert all[i].0 == FIRST_NAME + i.to_u32()
+        assert h.str_is(all[i].0, all[i].1)
+        assert h.atom(all[i].1) == all[i].0
+    }
+}

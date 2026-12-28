@@ -1,0 +1,530 @@
+/// Functions, classes and whole scripts.
+namespace js
+
+priv fn Compiler.begin(mut c: Compiler, func: u32, scope: u32, move unit: Unit, first_reg: u32) {
+    let f = c.tree.funcs[func.to_u64()]
+    let is_async = f.is_async
+    let is_generator = f.is_generator
+    unit.regs = first_reg
+    c.fns.push(Fn {
+        unit: move unit, func, next: first_reg, envs: [], scope: c.tree.scopes[scope.to_u64()].parent, controls: [], const_ix: IdMap.new(0), is_async, is_generator, result: NO_REG, labels: [],
+        is_ctor: false,
+    })
+}
+
+/// Finishes the function. Returns the number of its unit.
+priv fn Compiler.end(mut c: Compiler) -> u32 {
+    if c.fns.try_pop() is .Some(f) {
+        let Fn { unit, .. } = move f
+        c.units.push(move unit)
+    }
+    (c.units.len() - 1).to_u32()
+}
+
+/// Makes a finished unit a child of the current function.
+priv fn Compiler.adopt(mut c: Compiler, unit: u32) -> u32 fails { TooLarge } {
+    let t = c.top()
+    c.fns[t].unit.children.push(unit)
+    let i = (c.fns[t].unit.children.len() - 1).to_u32()
+    if i >= 0xFFFF { fail c.too_large("Too many functions in one function") }
+    i
+}
+
+/// dst = the function. `name` is what an anonymous one is called.
+pub fn Compiler.closure(mut c: Compiler, func: u32, dst: u32, name: u32) fails { TooLarge } {
+    let ns = c.tree.funcs[func.to_u64()].name_scope
+    let m = c.mark()
+    if ns != 0 { c.open_scope(ns)? }
+    let u = c.function(func, name, 0)?
+    let i = c.adopt(u)?
+    c.emit(OP_FUNC, 0, dst, c.env_of_parent(0), i)
+    if ns != 0 {
+        let v = c.tree.scopes[ns.to_u64()].vars[0]
+        c.write_var(v, dst, false)
+        c.close_scope(ns)
+    }
+    c.release(m)
+}
+
+priv fn func_flags(f: Func) -> u32 {
+    let x: u32 = 0
+    if f.strict { x = x | CF_STRICT }
+    if f.kind == F_ARROW { x = x | CF_ARROW }
+    if f.is_async { x = x | CF_ASYNC }
+    if f.is_generator { x = x | CF_GENERATOR }
+    if f.kind == F_NORMAL && !f.is_async && !f.is_generator || f.kind == F_CONSTRUCTOR || f.kind == F_DERIVED { x = x | CF_CONSTRUCTOR }
+    if f.kind == F_DERIVED { x = x | CF_DERIVED }
+    if f.kind == F_CONSTRUCTOR || f.kind == F_DERIVED { x = x | CF_CLASS }
+    if f.kind >= F_METHOD && f.kind <= F_FIELDS { x = x | CF_METHOD }
+    x
+}
+
+/// Compiles a function. `class` is 1 + the number of the class it constructs, or 0.
+pub fn Compiler.function(mut c: Compiler, func: u32, name: u32, class: u32) -> u32 fails { TooLarge } {
+    c.enter()?
+    let f = c.tree.funcs[func.to_u64()]
+    let unit = new_unit()
+    unit.name = if f.name != 0 { f.name } else if name != 0 { name } else { A_EMPTY }
+    unit.kind = f.kind
+    unit.flags = func_flags(f)
+    unit.arity = f.arity
+    unit.start = f.start
+    unit.end = f.end
+    let scope = f.scope
+    let body_scope = f.body_scope
+    let simple = f.simple_params
+    let params = f.params.clone()
+    let derived = f.kind == F_DERIVED
+    let (body_at, body_len, expr_body) = (f.body_at, f.body_len, f.expr_body)
+    let is_generator = f.is_generator
+    let strict = f.strict
+    let count: u32 = 0
+    for p in params { if c.node(p).kind != N_REST { count += 1 } }
+    unit.params = count
+    if class != 0 {
+        let k = c.tree.classes[(class - 1).to_u64()]
+        unit.start = k.start
+        unit.end = k.end
+    }
+    c.begin(func, scope, move unit, 1 + count)
+    let t = c.top()
+    c.fns[t].is_ctor = class != 0
+    if simple {
+        for i in 0..params.len() {
+            let v = c.node(params[i]).b.to_u64()
+            if !c.tree.vars[v].captured { c.tree.vars[v].at = 1 + i.to_u32() }
+        }
+    }
+    c.open_scope(scope)?
+    c.prologue(scope, class, derived)?
+    let args_var = c.tree.find_var(body_scope, A_ARGUMENTS)
+    if args_var != 0 {
+        let k = c.tree.vars[args_var.to_u64()].kind
+        let wanted = k == D_ARGUMENTS || k == D_VAR
+        if k == D_VAR && c.tree.vars[args_var.to_u64()].detail != VD_FROM_BLOCK || k == D_ARGUMENTS { if wanted && !c.tree.scopes[scope.to_u64()].arrow {
+            if simple { for i in 0..params.len() {
+                let v = c.node(params[i]).b
+                if c.tree.vars[v.to_u64()].captured { c.write_var(v, 1 + i.to_u32(), false) }
+            } }
+            c.make_arguments(args_var, scope, simple && !strict && params.len() > 0)?
+        } }
+    }
+    if scope != body_scope {
+        let v = c.tree.find_var(scope, A_ARGUMENTS)
+        if v != 0 && c.tree.vars[v.to_u64()].kind == D_ARGUMENTS { c.make_arguments(v, scope, false)? }
+    }
+    if simple {
+        for i in 0..params.len() {
+            let v = c.node(params[i]).b
+            if c.tree.vars[v.to_u64()].captured { c.write_var(v, 1 + i.to_u32(), false) }
+        }
+    } else {
+        for i in 0..params.len() {
+            let m = c.mark()
+            let x = c.node(params[i])
+            if x.kind == N_REST {
+                let r = c.reg()?
+                c.emit(OP_REST, 0, r, i.to_u32(), 0)
+                c.fns[t].unit.flags |= CF_ALL_ARGS
+                c.pattern(x.a, r, true)?
+            } else { c.param(params[i], 1 + i.to_u32())? }
+            c.release(m)
+        }
+    }
+    if body_scope != scope {
+        c.open_scope(body_scope)?
+        // `var`s with the name of a parameter start with its value.
+        for v in c.tree.scopes[body_scope.to_u64()].vars.clone() {
+            let x = c.tree.vars[v.to_u64()]
+            if x.kind != D_VAR { continue }
+            let p = c.tree.find_var(scope, x.name)
+            if p == 0 { continue }
+            let m = c.mark()
+            let r = c.reg()?
+            c.write_var(v, c.read_var(r, p, false), false)
+            c.release(m)
+        }
+    }
+    if expr_body {
+        let r = c.reg()?
+        c.expr_to(c.tree.item(body_at), r)?
+        c.emit(OP_RET, 0, r, 0, 0)
+    } else {
+        c.hoist(body_at, body_len)?
+        if is_generator { c.emit(OP_START, 0, 0, 0, 0) }
+        for i in body_at..body_at + body_len { c.statement(c.tree.item(i))? }
+        if derived && class != 0 { c.return_this()? } else {
+            let r = c.reg()?
+            c.load_value(r, UNDEFINED)
+            c.emit(OP_RET, 0, r, 0, 0)
+        }
+    }
+    let u = c.end()
+    c.leave()
+    u
+}
+
+priv fn Compiler.param(mut c: Compiler, n: u32, r: u32) fails { TooLarge } {
+    let x = c.node(n)
+    if x.kind == N_DEFAULT {
+        let v = c.reg()?
+        c.emit(OP_MOVE, 0, v, r, 0)
+        let j = c.jump(OP_JNOT_UNDEF, v)
+        let t = c.node(x.a)
+        c.named_to(x.b, v, if t.kind == N_IDENT { t.a } else { 0 })?
+        c.patch(j)
+        return c.pattern(x.a, v, true)?
+    }
+    c.pattern(n, r, true)?
+}
+
+priv fn Compiler.make_arguments(mut c: Compiler, v: u32, scope: u32, mapped: bool) fails { TooLarge } {
+    let t = c.top()
+    c.fns[t].unit.flags |= CF_ALL_ARGS
+    let m = c.mark()
+    let r = c.reg()?
+    let env = c.env_of_parent(0)
+    if mapped && c.tree.scopes[scope.to_u64()].has_env {
+        c.emit(OP_ARGUMENTS, 1, r, env, 0)
+        // Which slot each parameter has; of two with one name the last counts.
+        let params = c.tree.funcs[c.fns[t].func.to_u64()].params.clone()
+        for i in 0..params.len() {
+            let p = c.node(params[i]).b
+            let last = true
+            for j in i + 1..params.len() { if c.node(params[j]).b == p { last = false } }
+            let slot = c.tree.vars[p.to_u64()].at
+            c.fns[t].unit.mapped.push(if last { slot } else { 0xFFFF_FFFF })
+        }
+    } else { c.emit(OP_ARGUMENTS, 0, r, NO_REG, 0) }
+    c.write_var(v, r, false)
+    c.release(m)
+}
+
+/// Gives `this`, `new.target` and the like their places.
+priv fn Compiler.prologue(mut c: Compiler, scope: u32, class: u32, derived: bool) fails { TooLarge } {
+    let t = c.top()
+    for v in c.tree.scopes[scope.to_u64()].vars.clone() {
+        let x = c.tree.vars[v.to_u64()]
+        match x.kind {
+            D_THIS => {
+                c.fns[t].unit.flags |= CF_BOX_THIS
+                if !derived && x.captured { c.write_var(v, 0, false) }
+            }
+            D_NEW_TARGET => c.set_special(v, OP_NEW_TARGET)?,
+            D_HIDDEN => {
+                if x.name == A_DOT_CALLEE { c.set_special(v, OP_CALLEE)? }
+                if x.name == A_DOT_EVALVARS { c.set_special(v, OP_NEW_EVAL_VARS)? }
+            }
+            _ => {}
+        }
+    }
+    if class != 0 && !derived && c.tree.classes[(class - 1).to_u64()].field_scope != 0 {
+        let m = c.mark()
+        let r = c.reg()?
+        c.emit(OP_CALLEE, 0, r, 0, 0)
+        c.emit(OP_RUN_FIELDS, 0, 0, r, 0)
+        c.release(m)
+    }
+}
+
+priv fn Compiler.set_special(mut c: Compiler, v: u32, op: u8) fails { TooLarge } {
+    let x = c.tree.vars[v.to_u64()]
+    if !x.captured { return c.emit(op, 0, x.at, 0, 0) }
+    let m = c.mark()
+    let r = c.reg()?
+    c.emit(op, 0, r, 0, 0)
+    c.write_var(v, r, false)
+    c.release(m)
+}
+
+/// The constructor of a class that doesn't write one.
+priv fn Compiler.default_constructor(mut c: Compiler, class: u32) -> u32 fails { TooLarge } {
+    let k = c.tree.classes[class.to_u64()]
+    let derived = k.heritage != 0
+    let has_fields = k.field_scope != 0
+    let unit = new_unit()
+    unit.name = if k.name != 0 { k.name } else { A_EMPTY }
+    unit.kind = if derived { F_DERIVED } else { F_CONSTRUCTOR }
+    unit.flags = CF_STRICT | CF_CONSTRUCTOR | CF_CLASS | (if derived { CF_DERIVED | CF_ALL_ARGS } else { 0 })
+    unit.start = k.start
+    unit.end = k.end
+    c.begin(0, k.scope, move unit, 1)
+    let r = c.regs(2)?
+    if derived {
+        c.emit(OP_CALLEE, 0, r, 0, 0)
+        c.emit(OP_NEW_TARGET, 0, r + 1, 0, 0)
+        c.emit(OP_SUPER_OF, 0, r, r, 0)
+        c.emit(OP_SUPER_CALL, 2, 0, r, 0)
+    }
+    if has_fields {
+        c.emit(OP_CALLEE, 0, r, 0, 0)
+        c.emit(OP_RUN_FIELDS, 0, 0, r, 0)
+    }
+    c.emit(OP_RET, 0, 0, 0, 0)
+    c.end()
+}
+
+/// The function that defines the fields of an object, or the static ones of the class.
+priv fn Compiler.fields_function(mut c: Compiler, class: u32, is_static: bool) -> u32 fails { TooLarge } {
+    let scope = if is_static { c.tree.classes[class.to_u64()].static_scope } else { c.tree.classes[class.to_u64()].field_scope }
+    let members = c.tree.classes[class.to_u64()].members.clone()
+    let unit = new_unit()
+    unit.name = if is_static { A_STATIC_INIT } else { A_FIELD_INIT }
+    unit.kind = F_FIELDS
+    unit.flags = CF_STRICT | CF_METHOD
+    let func = c.fields_func(scope)
+    c.begin(func, scope, move unit, 1)
+    c.open_scope(scope)?
+    c.prologue(scope, 0, false)?
+    for x in members {
+        if x.is_static != is_static || !x.is_private || x.kind == PK_FIELD { continue }
+        let m = c.mark()
+        let k = c.private_name(x.key)?
+        let r = c.reg()?
+        let f = c.read_var(r, x.key_var, false)
+        c.emit(OP_ADD_PRIVATE, if x.kind == PK_METHOD { 1 } else if x.kind == PK_GET { 2 } else { 3 }, 0, k, f)
+        c.release(m)
+    }
+    for x in members {
+        if x.is_static != is_static { continue }
+        let m = c.mark()
+        if x.kind == PK_STATIC_BLOCK {
+            let b = c.regs(2)?
+            c.expr_to(x.value, b)?
+            c.emit(OP_SET_HOME, 0, b, 0, 0)
+            c.emit(OP_MOVE, 0, b + 1, 0, 0)
+            c.emit(OP_CALL, 0, b, b, 0)
+        } else if x.kind == PK_FIELD {
+            let k = c.reg()?
+            let key = c.node(x.key)
+            let name: u32 = 0
+            if x.computed { k = c.read_var(k, x.key_var, false) } else if x.is_private {
+                k = c.private_name(x.key)?
+                name = key.a
+            } else {
+                c.expr_to(x.key, k)?
+                if key.kind == N_STR { name = key.a }
+            }
+            let v = c.reg()?
+            if x.value == 0 { c.load_value(v, UNDEFINED) } else if name != 0 { c.named_to(x.value, v, name)? } else { c.keyed_value(x.value, v, k)? }
+            c.place(x.pos)
+            if x.is_private { c.emit(OP_ADD_PRIVATE, 0, 0, k, v) } else { c.emit(OP_DEF_AT, 0, 0, k, v) }
+        }
+        c.release(m)
+    }
+    c.load_value(0, UNDEFINED)
+    c.emit(OP_RET, 0, 0, 0, 0)
+    c.end()
+}
+
+/// A function entry for the scope of field values, so that names in it resolve like in any function.
+priv fn Compiler.fields_func(mut c: Compiler, scope: u32) -> u32 {
+    c.tree.funcs.push(Func {
+        kind: F_FIELDS, is_async: false, is_generator: false, strict: true, name: A_EMPTY, start: 0, end: 0, scope, body_scope: scope, params: [], simple_params: true, arity: 0, body_at: 0, body_len: 0,
+        expr_body: false, name_scope: 0, uses_super: false,
+    })
+    (c.tree.funcs.len() - 1).to_u32()
+}
+
+/// dst = the class. `name` or the key in register `key` is what an anonymous one is called.
+pub fn Compiler.class(mut c: Compiler, class: u32, dst: u32, name: u32, key: u32) fails { TooLarge } {
+    let m = c.mark()
+    let scope = c.tree.classes[class.to_u64()].scope
+    let heritage = c.tree.classes[class.to_u64()].heritage
+    let ctor = c.tree.classes[class.to_u64()].ctor
+    let own_name = c.tree.classes[class.to_u64()].name
+    let members = c.tree.classes[class.to_u64()].members.clone()
+    let place = c.tree.classes[class.to_u64()].start
+    c.open_scope(scope)?
+    let f = c.regs(2)?
+    for v in c.tree.scopes[scope.to_u64()].vars.clone() {
+        if c.tree.vars[v.to_u64()].kind != D_PRIVATE { continue }
+        let k = c.name_const(c.tree.vars[v.to_u64()].name)
+        c.emit_wide(OP_NEW_PRIVATE, 0, f, k)
+        c.write_var(v, f, false)
+    }
+    let parent = c.reg()?
+    if heritage != 0 { c.expr_to(heritage, parent)? }
+    let u = if ctor != 0 { c.function(c.node(ctor).a, 0, class + 1)? } else { c.default_constructor(class)? }
+    c.units[u.to_u64()].name = if own_name != 0 { own_name } else if name != 0 { name } else { A_EMPTY }
+    let child = c.adopt(u)?
+    c.place(place)
+    c.emit(OP_NEW_CLASS, if heritage != 0 { 1 } else { 0 }, f, parent, c.env_of_parent(0))
+    c.emit(OP_NOP, 0, child, 0, 0)
+    if key != NO_REG { c.emit(OP_SET_NAME, 0, f, key, 0) }
+    let k0 = c.mark()
+    for x in members {
+        c.release(k0)
+        let on = if x.is_static { f } else { f + 1 }
+        if x.kind == PK_STATIC_BLOCK { continue }
+        if x.kind == PK_FIELD {
+            if x.computed {
+                let k = c.reg()?
+                c.key_to(x.key, true, k)?
+                c.write_var(x.key_var, k, false)
+            }
+            continue
+        }
+        let prefix: u32 = if x.kind == PK_GET { 1 } else if x.kind == PK_SET { 2 } else { 0 }
+        let k = c.reg()?
+        if x.is_private {
+            let r = c.reg()?
+            c.expr_to(x.value, r)?
+            let s = c.private_name(x.key)?
+            c.emit(OP_SET_NAME, prefix, r, s, 0)
+            c.emit(OP_SET_HOME, 0, r, on, 0)
+            c.write_var(x.key_var, r, false)
+            continue
+        }
+        c.key_to(x.key, x.computed, k)?
+        let r = c.reg()?
+        c.expr_to(x.value, r)?
+        if x.computed || c.node(x.key).kind != N_STR { c.emit(OP_SET_NAME, prefix, r, k, 0) }
+        c.place(x.pos)
+        c.emit(OP_DEF_METHOD, x.kind.to_u32(), on, k, r)
+    }
+    c.release(k0)
+    if own_name != 0 { c.write_var(c.tree.find_var(scope, own_name), f, false) }
+    if c.tree.classes[class.to_u64()].field_scope != 0 {
+        let u = c.fields_function(class, false)?
+        let i = c.adopt(u)?
+        let r = c.reg()?
+        c.emit(OP_FUNC, 0, r, c.env_of_parent(0), i)
+        c.emit(OP_SET_HOME, 0, r, f + 1, 0)
+        c.emit(OP_SET_FIELDS, 0, f, r, 0)
+        c.release(k0)
+    }
+    if c.tree.classes[class.to_u64()].static_scope != 0 {
+        let u = c.fields_function(class, true)?
+        let i = c.adopt(u)?
+        let b = c.regs(2)?
+        c.emit(OP_FUNC, 0, b, c.env_of_parent(0), i)
+        c.emit(OP_SET_HOME, 0, b, f, 0)
+        c.emit(OP_MOVE, 0, b + 1, f, 0)
+        c.emit(OP_CALL, 0, b, b, 0)
+    }
+    c.emit(OP_MOVE, 0, dst, f, 0)
+    c.close_scope(scope)
+    c.release(m)
+}
+
+/// Compiles a whole script, module or eval. Returns its unit, whose children come before it.
+pub fn Compiler.program(mut c: Compiler) -> u32 fails { TooLarge } {
+    let main = c.tree.main
+    let f = c.tree.funcs[main.to_u64()]
+    let (kind, scope, at, n, strict) = (f.kind, f.scope, f.body_at, f.body_len, f.strict)
+    let unit = new_unit()
+    unit.name = A_EMPTY
+    unit.kind = kind
+    unit.flags = func_flags(f)
+    unit.end = f.end
+    c.begin(main, scope, move unit, 1)
+    let t = c.top()
+    if kind == F_SCRIPT {
+        c.fns[t].scope = scope
+        c.declare_globals(scope, at, n)?
+    } else {
+        // The variables of a sloppy eval go to its surroundings, those of a strict one stay.
+        if kind == F_EVAL && !strict { c.declare_eval(scope, at, n)? } else { c.open_scope(scope)? }
+        let v = c.tree.find_var(scope, A_THIS)
+        if kind == F_MODULE && v != 0 && c.tree.vars[v.to_u64()].captured { c.write_var(v, 0, false) }
+        c.hoist(at, n)?
+        if kind == F_MODULE { c.emit(OP_START, 0, 0, 0, 0) }
+    }
+    if c.wants_result { c.fns[t].result = c.reg()? }
+    for i in at..at + n { c.statement(c.tree.item(i))? }
+    let r = c.fns[t].result
+    if r == NO_REG {
+        r = c.reg()?
+        c.load_value(r, UNDEFINED)
+    }
+    c.emit(OP_RET, 0, r, 0, 0)
+    c.end()
+}
+
+/// Makes the functions declared at the top and collects the names that become global.
+priv fn Compiler.collect(mut c: Compiler, scope: u32, at: u32, n: u32) -> Declared fails { TooLarge } {
+    let d = Declared { lets: [], consts: [], vars: [], funcs: [], funcs_at: 0, soft: [] }
+    for v in c.tree.scopes[scope.to_u64()].vars {
+        let x = c.tree.vars[v.to_u64()]
+        match x.kind {
+            D_LET | D_CLASS => d.lets.push(x.name),
+            D_CONST => d.consts.push(x.name),
+            D_VAR => if x.detail == VD_FROM_BLOCK { d.soft.push(x.name) } else { d.vars.push(x.name) },
+            _ => {}
+        }
+    }
+    let nodes: Vec<u32> = []
+    for i in at..at + n {
+        let k = c.tree.item(i)
+        while c.node(k).kind == N_LABELED { k = c.node(k).b }
+        if c.node(k).kind == N_FUNC_DECL { nodes.push(k) }
+    }
+    // Of several functions with one name the last one counts.
+    for i in 0..nodes.len() {
+        let name = c.node(c.node(nodes[i]).b).a
+        let last = true
+        for j in i + 1..nodes.len() { if c.node(c.node(nodes[j]).b).a == name { last = false } }
+        if !last { continue }
+        let r = c.reg()?
+        if d.funcs.len() == 0 { d.funcs_at = r }
+        d.funcs.push(name)
+        c.closure(c.node(nodes[i]).a, r, 0)?
+    }
+    d
+}
+
+priv fn Compiler.declare_globals(mut c: Compiler, scope: u32, at: u32, n: u32) fails { TooLarge } {
+    let m = c.mark()
+    let d = c.collect(scope, at, n)?
+    let t = c.top()
+    c.fns[t].unit.declared.push(move d)
+    c.emit_wide(OP_DECLARE, 0, 0, 0)
+    c.release(m)
+}
+
+/// 19.2.1.3 for sloppy code: `let` and `const` stay inside, `var` and functions go out.
+priv fn Compiler.declare_eval(mut c: Compiler, scope: u32, at: u32, n: u32) fails { TooLarge } {
+    let vars = c.tree.scopes[scope.to_u64()].vars.clone()
+    // Take the variables that go out from the scope, so that their names are looked up from there.
+    let inner: Vec<u32> = []
+    for v in vars { if c.tree.vars[v.to_u64()].kind != D_VAR && c.tree.vars[v.to_u64()].kind != D_FUNC { inner.push(v) } }
+    c.tree.scopes[scope.to_u64()].vars = move inner
+    c.tree.refresh_env(scope)
+    c.open_scope(scope)?
+    let m = c.mark()
+    c.tree.scopes[scope.to_u64()].vars = move vars
+    let d = c.collect(scope, at, n)?
+    let t = c.top()
+    // Names that the surrounding function has already are used, not made again.
+    let up = c.tree.scopes[scope.to_u64()].parent
+    d.vars = c.new_names(up, d.vars)
+    d.soft = c.new_names(up, d.soft)
+    for i in 0..d.funcs.len() {
+        let v = c.tree.outer_var(up, d.funcs[i])
+        if v != 0 {
+            c.write_var(v, d.funcs_at + i.to_u32(), false)
+            d.funcs[i] = 0
+        }
+    }
+    let target = c.tree.lookup(c.tree.scopes[scope.to_u64()].parent, A_DOT_EVALVARS)
+    c.fns[t].unit.declared.push(move d)
+    if target == 0 { c.emit(OP_EVAL_VARS, 0, 0, NO_REG, 0) } else {
+        let r = c.reg()?
+        c.emit(OP_EVAL_VARS, 0, 0, c.read_var(r, target, false), 0)
+    }
+    c.release(m)
+}
+
+priv fn Compiler.new_names(c: Compiler, scope: u32, names: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in names { if c.tree.outer_var(scope, n) == 0 { out.push(n) } }
+    out
+}
+
+/// Works out again whether a scope exists at run time.
+pub fn Tree.refresh_env(mut t: Tree, s: u32) {
+    let any = false
+    for v in t.scopes[s.to_u64()].vars { if t.vars[v.to_u64()].captured && t.vars[v.to_u64()].kind != D_VAR_PASSES && t.vars[v.to_u64()].kind != D_IMPORT { any = true } }
+    t.scopes[s.to_u64()].has_env = any
+}

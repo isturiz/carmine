@@ -1,0 +1,158 @@
+/// Destructuring, 8.6.2 and 13.15.5.
+namespace js
+
+/// Assigns the value in `src` to a pattern or a simple target. With `init`, its names are being declared.
+pub fn Compiler.pattern(mut c: Compiler, n: u32, src: u32, init: bool) fails { TooLarge } {
+    c.enter()?
+    let m = c.mark()
+    let e = c.node(n)
+    match e.kind {
+        N_ARRAY_PAT => c.array_pattern(e, src, init)?,
+        N_OBJECT_PAT => c.object_pattern(e, src, init)?,
+        N_IDENT => c.bind(n, src, init)?,
+        _ => {
+            let r = c.reference(n, n)?
+            c.write_ref(r, src)
+        }
+    }
+    c.release(m)
+    c.leave()
+}
+
+/// Gives a name its value: as its declaration does, or as an assignment.
+pub fn Compiler.bind(mut c: Compiler, n: u32, src: u32, init: bool) fails { TooLarge } {
+    let e = c.node(n)
+    if init && e.b != 0 {
+        let v = c.tree.vars[e.b.to_u64()]
+        if v.kind != D_VAR && v.kind != D_FUNC && v.kind != D_CATCH_SIMPLE || v.scope == e.c && !c.is_global(e.b) {
+            if c.is_global(e.b) {
+                let k = c.name_const(e.a)
+                return c.emit_wide(OP_INIT_GLOBAL, 0, src, k)
+            }
+            return c.write_var(e.b, src, false)
+        }
+    }
+    let o = c.name_object(n)?
+    c.write_name(n, src, o)
+}
+
+/// Whether a target has parts that are evaluated before the value is fetched.
+priv fn Compiler.is_complex(c: Compiler, n: u32) -> bool {
+    let k = c.node(n).kind
+    k == N_MEMBER || k == N_INDEX || k == N_PRIVATE || k == N_CALL
+}
+
+/// Assigns `v` to an element, whose initializer is used if the value is undefined. `r` is the evaluated target if that was complex.
+priv fn Compiler.element(mut c: Compiler, n: u32, v: u32, init: bool, r: Ref) fails { TooLarge } {
+    let e = c.node(n)
+    let target = n
+    if e.kind == N_DEFAULT {
+        target = e.a
+        let j = c.jump(OP_JNOT_UNDEF, v)
+        let t = c.node(e.a)
+        c.named_to(e.b, v, if t.kind == N_IDENT && (t.op & NF_PAREN) == 0 { t.a } else { 0 })?
+        c.patch(j)
+    }
+    if r.node != 0 { c.write_ref(r, v) } else { c.pattern(target, v, init)? }
+}
+
+/// Evaluates the target of an element early if it has to be.
+priv fn Compiler.early_ref(mut c: Compiler, n: u32, init: bool) -> Ref fails { TooLarge } {
+    let none = Ref { kind: 0, node: 0, object: 0, key: 0 }
+    if init { return none }
+    let e = c.node(n)
+    let target = if e.kind == N_DEFAULT { e.a } else { n }
+    if c.is_complex(target) || c.node(target).kind == N_IDENT && c.has_objects(target) { return c.reference(target, 0xFFFF_FFFF)? }
+    none
+}
+
+priv fn Compiler.has_objects(c: Compiler, n: u32) -> bool {
+    let e = c.node(n)
+    c.tree.has_dynamic(e.c, if e.b == 0 { 0 } else { c.tree.vars[e.b.to_u64()].scope })
+}
+
+priv fn Compiler.array_pattern(mut c: Compiler, e: Node, src: u32, init: bool) fails { TooLarge } {
+    let it = c.regs(3)?
+    c.place(e.pos)
+    c.emit(OP_ITER_OPEN, 0, it, src, 0)
+    let start = c.here()
+    let t = c.top()
+    c.fns[t].controls.push(new_control(CT_ITER, it))
+    let m = c.mark()
+    for i in e.a..e.a + e.b {
+        c.release(m)
+        let n = c.tree.item(i)
+        let x = c.node(n)
+        if x.kind == N_REST {
+            let r = c.early_ref(x.a, init)?
+            let v = c.reg()?
+            c.emit(OP_ITER_REST, 0, v, it, 0)
+            if r.node != 0 { c.write_ref(r, v) } else { c.pattern(x.a, v, init)? }
+            continue
+        }
+        if x.kind == N_HOLE {
+            let v = c.reg()?
+            c.emit(OP_ITER_STEP, 0, v, it, 0)
+            continue
+        }
+        let r = c.early_ref(n, init)?
+        let v = c.reg()?
+        c.emit(OP_ITER_STEP, 0, v, it, 0)
+        c.element(n, v, init, r)?
+    }
+    c.fns[t].controls.truncate(c.fns[t].controls.len() - 1)
+    c.close_iterator(it, start)?
+}
+
+/// After code that used the iterator at `it`: closes it, whether that code ended or threw.
+priv fn Compiler.close_iterator(mut c: Compiler, it: u32, start: u64) fails { TooLarge } {
+    let end = c.here()
+    let done = c.jump(OP_JTRUE, it + 2)
+    c.emit(OP_ITER_CLOSE, 0, 0, it, 0)
+    let out = c.jump(OP_JUMP, 0)
+    let err = c.reg()?
+    c.handle(start, end, err)
+    let skip = c.jump(OP_JTRUE, it + 2)
+    c.emit(OP_ITER_CLOSE, 1, 0, it, 0)
+    c.patch(skip)
+    c.emit(OP_THROW, 1, err, 0, 0)
+    c.patch(done)
+    c.patch(out)
+}
+
+priv fn Compiler.object_pattern(mut c: Compiler, e: Node, src: u32, init: bool) fails { TooLarge } {
+    c.place(e.pos)
+    c.emit(OP_REQUIRE_OBJECT, 0, src, 0, 0)
+    let has_rest = e.b > 0 && c.tree.at(e.a + e.b - 1).kind == N_REST
+    // Keys are collected for the rest: the source first, then one register for each.
+    let base: u32 = 0
+    if has_rest {
+        base = c.regs(e.b)?
+        c.emit(OP_MOVE, 0, base, src, 0)
+    }
+    let m = c.mark()
+    for i in 0..e.b {
+        c.release(m)
+        let p = c.tree.at(e.a + i)
+        if p.kind == N_REST {
+            let r = c.early_ref(p.a, init)?
+            let v = c.reg()?
+            c.place(p.pos)
+            c.emit(OP_OBJECT_REST, 0, v, base, e.b - 1)
+            if r.node != 0 { c.write_ref(r, v) } else { c.pattern(p.a, v, init)? }
+            continue
+        }
+        let key = c.node(p.a)
+        let k: u32 = 0
+        let by_name = p.c == 0 && key.kind == N_STR
+        if has_rest || !by_name {
+            k = if has_rest { base + 1 + i } else { c.reg()? }
+            c.key_to(p.a, p.c == 1, k)?
+        }
+        let r = c.early_ref(p.b, init)?
+        let v = c.reg()?
+        c.place(p.pos)
+        if by_name { c.get_name(v, src, key.a) } else { c.emit(OP_GET_AT, 0, v, src, k) }
+        c.element(p.b, v, init, r)?
+    }
+}

@@ -1,0 +1,372 @@
+/// Strings: UTF-16 units, kept as Latin-1 bytes when they fit, joined lazily.
+///
+/// The characters of all strings lie in two buffers, `b8` and `b16`, that only grow at their ends. A string is a small record that points into one of them, so a substring costs nothing but its record, and the collector can move characters without touching a reference.
+namespace js
+
+/// Longer strings are refused with a RangeError, as V8 does.
+pub const MAX_STRING: u64 = 536_870_888
+
+pub const STR_FREE: u8 = 0
+pub const STR_LATIN1: u8 = 1
+/// At least one unit is above 0xFF. A string that fits in Latin-1 is never stored wide, so two flat strings of different kinds differ.
+pub const STR_WIDE: u8 = 2
+/// Two strings that are to be joined: `off` is the left one, `link` the right one.
+pub const STR_ROPE: u8 = 3
+pub const STR_WIDE_ROPE: u8 = 4
+
+priv const NO_KEY: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// Joined strings up to this length are copied at once.
+priv const COPY_LEN: u64 = 24
+
+@derive(Copy)
+pub struct Str {
+    pub off: u32
+    /// The right half of a rope.
+    pub link: u32
+    pub len: u32
+    pub hash: u32
+    /// The property key of this text once it was used as one.
+    pub key: u64
+    pub kind: u8
+    pub interned: bool
+    pub mark: u8
+}
+
+/// Text that is being built. It becomes wide with the first unit that needs it.
+@derive(std.Default)
+pub struct StrBuf { pub narrow: Vec<u8>, pub wide: Vec<u16>, pub is_wide: bool }
+
+pub fn StrBuf.new() -> StrBuf { StrBuf { narrow: [], wide: [], is_wide: false } }
+pub fn StrBuf.len(b: StrBuf) -> u64 { if b.is_wide { b.wide.len() } else { b.narrow.len() } }
+
+@inline
+pub fn StrBuf.push(mut b: StrBuf, u: u16) {
+    if !b.is_wide {
+        if u < 0x100 {
+            b.narrow.push(u.to_u8())
+            return
+        }
+        b.widen()
+    }
+    b.wide.push(u)
+}
+
+@inline(never)
+priv fn StrBuf.widen(mut b: StrBuf) {
+    b.is_wide = true
+    b.wide.reserve(b.narrow.len() + 16)
+    for c in b.narrow { b.wide.push(c.to_u16()) }
+    b.narrow.clear()
+}
+
+/// Adds a code point as one or two units.
+pub fn StrBuf.push_code_point(mut b: StrBuf, c: u32) {
+    if c < 0x10000 { b.push(c.to_u16()) } else {
+        b.push((0xD800 + ((c - 0x10000) >> 10u32)).to_u16())
+        b.push((0xDC00 + ((c - 0x10000) & 0x3FF)).to_u16())
+    }
+}
+
+pub fn StrBuf.push_text(mut b: StrBuf, s: str) {
+    if !b.is_wide && std.bytes.is_ascii(s) {
+        b.narrow.push_bytes(s)
+        return
+    }
+    for c in s.chars() { b.push_code_point(c) }
+}
+
+pub fn StrBuf.push_units(mut b: StrBuf, units: [u16]) { for u in units { b.push(u) } }
+
+pub fn StrBuf.clear(mut b: StrBuf) {
+    b.narrow.clear()
+    b.wide.clear()
+    b.is_wide = false
+}
+
+/// Appends part of a flat string.
+pub fn Heap.append_range(h: Heap, mut b: StrBuf, s: u32, from: u64, to: u64) {
+    let r = h.strs[s.to_u64()]
+    let at = r.off.to_u64()
+    if r.kind == STR_LATIN1 {
+        if b.is_wide { for i in from..to { b.wide.push(h.b8.byte(at + i).to_u16()) } } else { b.narrow.push_bytes(h.b8.view_range(at + from, at + to)) }
+    } else { for i in from..to { b.push(h.b16[at + i]) } }
+}
+
+/// Appends a flat string.
+pub fn Heap.append_str(h: Heap, mut b: StrBuf, s: u32) { h.append_range(mut b, s, 0, h.str_len(s)) }
+
+@inline
+pub fn Heap.str_len(h: Heap, s: u32) -> u64 { h.strs[s.to_u64()].len.to_u64() }
+
+priv fn Heap.new_str(mut h: Heap, r: Str) -> u32 {
+    h.debt += 40
+    let s: u32 = 0
+    if h.free_strs.try_pop() is .Some(f) {
+        s = f
+        h.strs[s.to_u64()] = r
+    } else {
+        s = h.strs.len().to_u32()
+        h.strs.push(r)
+    }
+    h.scoped.push(Value.str(s))
+    s
+}
+
+pub fn Heap.flat(h: Heap, kind: u8, off: u64, len: u64) -> Str { Str { off: off.to_u32(), link: 0, len: len.to_u32(), hash: 0, key: NO_KEY, kind, interned: false, mark: h.color } }
+
+pub fn Heap.str_from_latin1(mut h: Heap, bytes: [u8]) -> u32 {
+    let n = bytes.len()
+    if n == 0 { return h.empty_str }
+    if n == 1 { return h.unit_strs[bytes[0].to_u64()] }
+    let off = h.b8.len()
+    h.b8.push_bytes(bytes)
+    h.debt += n
+    h.new_str(h.flat(STR_LATIN1, off, n))
+}
+
+/// `units` in the narrowest form.
+pub fn Heap.str_from_units(mut h: Heap, units: [u16]) -> u32 {
+    let n = units.len()
+    let wide = false
+    for u in units { if u > 0xFF { wide = true; break } }
+    if !wide {
+        if n == 0 { return h.empty_str }
+        if n == 1 { return h.unit_strs[units[0].to_u64()] }
+        let off = h.b8.len()
+        h.b8.reserve(n)
+        for u in units { h.b8.push_byte(u.to_u8()) }
+        h.debt += n
+        return h.new_str(h.flat(STR_LATIN1, off, n))
+    }
+    let off = h.b16.len()
+    h.b16.reserve(n)
+    for u in units { h.b16.push(u) }
+    h.debt += n * 2
+    h.new_str(h.flat(STR_WIDE, off, n))
+}
+
+pub fn Heap.str_from(mut h: Heap, s: str) -> u32 {
+    if std.bytes.is_ascii(s) { return h.str_from_latin1(s) }
+    h.str_from_units(std.utf16.utf8_to_utf16(s))
+}
+
+pub fn Heap.finish(mut h: Heap, b: StrBuf) -> u32 { if b.is_wide { h.str_from_units(b.wide) } else { h.str_from_latin1(b.narrow) } }
+
+pub fn Heap.str_from_unit(mut h: Heap, u: u16) -> u32 {
+    if u < 0x100 { return h.unit_strs[u.to_u64()] }
+    let off = h.b16.len()
+    h.b16.push(u)
+    h.debt += 2
+    h.new_str(h.flat(STR_WIDE, off, 1))
+}
+
+/// Unit `i` of a flat string.
+@inline
+pub fn Heap.unit(h: Heap, s: u32, i: u64) -> u16 {
+    let r = h.strs[s.to_u64()]
+    if r.kind == STR_LATIN1 { h.b8.byte(r.off.to_u64() + i).to_u16() } else { h.b16[r.off.to_u64() + i] }
+}
+
+/// The code point at `i` of a flat string of `n` units, and how many units it takes. A lone surrogate stands for itself.
+pub fn Heap.code_point(h: Heap, s: u32, i: u64, n: u64) -> (u32, u64) {
+    let hi = h.unit(s, i)
+    if hi >= 0xD800 && hi < 0xDC00 && i + 1 < n {
+        let lo = h.unit(s, i + 1)
+        if lo >= 0xDC00 && lo < 0xE000 { return (std.utf16.surrogate_scalar(hi, lo), 2) }
+    }
+    (hi.to_u32(), 1)
+}
+
+/// The units of a string, copied.
+pub fn Heap.units(mut h: Heap, s: u32) -> Vec<u16> {
+    h.flatten(s)
+    let r = h.strs[s.to_u64()]
+    let at = r.off.to_u64()
+    let n = r.len.to_u64()
+    let out = Vec.with_capacity<u16>(n)
+    if r.kind == STR_LATIN1 { for c in h.b8.view_range(at, at + n) { out.push(c.to_u16()) } } else { for c in h.b16[at..at + n] { out.push(c) } }
+    out
+}
+
+/// UTF-8 with U+FFFD for lone surrogates.
+pub fn Heap.text(mut h: Heap, s: u32) -> str {
+    h.flatten(s)
+    h.flat_text(s)
+}
+
+pub fn Heap.flat_text(h: Heap, s: u32) -> str {
+    let r = h.strs[s.to_u64()]
+    let at = r.off.to_u64()
+    let n = r.len.to_u64()
+    if r.kind == STR_LATIN1 {
+        let out = std.text.with_capacity(n)
+        for c in h.b8.view_range(at, at + n) { std.text.push_scalar(mut out, c.to_u32()) }
+        return out
+    }
+    std.utf16.utf16_to_utf8_lossy(h.b16[at..at + n])
+}
+
+/// `a` followed by `b`, or handle 0 when that is too long.
+pub fn Heap.concat(mut h: Heap, a: u32, b: u32) -> u32 {
+    let ra = h.strs[a.to_u64()]
+    let rb = h.strs[b.to_u64()]
+    if ra.len == 0 { return b }
+    if rb.len == 0 { return a }
+    let n = ra.len.to_u64() + rb.len.to_u64()
+    if n > MAX_STRING { return 0 }
+    if n <= COPY_LEN && ra.kind == STR_LATIN1 && rb.kind == STR_LATIN1 {
+        let off = h.b8.len()
+        h.b8.resize(off + n, 0)
+        h.b8.copy_within(off, ra.off.to_u64(), ra.len.to_u64())
+        h.b8.copy_within(off + ra.len.to_u64(), rb.off.to_u64(), rb.len.to_u64())
+        h.debt += n
+        return h.new_str(h.flat(STR_LATIN1, off, n))
+    }
+    let wide = ra.kind == STR_WIDE || ra.kind == STR_WIDE_ROPE || rb.kind == STR_WIDE || rb.kind == STR_WIDE_ROPE
+    h.new_str(Str { off: a, link: b, len: n.to_u32(), hash: 0, key: NO_KEY, kind: if wide { STR_WIDE_ROPE } else { STR_ROPE }, interned: false, mark: h.color })
+}
+
+/// Joins a rope. Afterwards the string has its units in one place.
+@inline
+pub fn Heap.flatten(mut h: Heap, s: u32) { if h.strs[s.to_u64()].kind >= STR_ROPE { h.join_rope(s) } }
+
+@inline(never)
+priv fn Heap.join_rope(mut h: Heap, s: u32) {
+    let top = h.strs[s.to_u64()]
+    let n = top.len.to_u64()
+    let rest: Vec<u32> = [s]
+    let off: u64 = 0
+    if top.kind == STR_ROPE {
+        off = h.b8.len()
+        h.b8.resize(off + n, 0)
+        let at = off
+        while rest.try_pop() is .Some(x) {
+            let r = h.strs[x.to_u64()]
+            if r.kind >= STR_ROPE {
+                rest.push(r.link)
+                rest.push(r.off)
+            } else {
+                h.b8.copy_within(at, r.off.to_u64(), r.len.to_u64())
+                at += r.len.to_u64()
+            }
+        }
+        h.debt += n
+    } else {
+        off = h.b16.len()
+        h.b16.reserve(n)
+        while rest.try_pop() is .Some(x) {
+            let r = h.strs[x.to_u64()]
+            let from = r.off.to_u64()
+            if r.kind >= STR_ROPE {
+                rest.push(r.link)
+                rest.push(r.off)
+            } else if r.kind == STR_LATIN1 { for i in 0..r.len.to_u64() { h.b16.push(h.b8.byte(from + i).to_u16()) } } else {
+                for i in 0..r.len.to_u64() {
+                    let u = h.b16[from + i]
+                    h.b16.push(u)
+                }
+            }
+        }
+        h.debt += n * 2
+    }
+    h.strs[s.to_u64()].kind = if top.kind == STR_ROPE { STR_LATIN1 } else { STR_WIDE }
+    h.strs[s.to_u64()].off = off.to_u32()
+    h.strs[s.to_u64()].link = 0
+}
+
+/// Units `from..to`. The characters are shared with `s`.
+pub fn Heap.substring(mut h: Heap, s: u32, from: u64, to: u64) -> u32 {
+    h.flatten(s)
+    let r = h.strs[s.to_u64()]
+    if from >= to { return h.empty_str }
+    if from == 0 && to == r.len.to_u64() { return s }
+    let at = r.off.to_u64() + from
+    let n = to - from
+    if r.kind == STR_LATIN1 {
+        if n == 1 { return h.unit_strs[h.b8.byte(at).to_u64()] }
+        return h.new_str(h.flat(STR_LATIN1, at, n))
+    }
+    let wide = false
+    for u in h.b16[at..at + n] { if u > 0xFF { wide = true; break } }
+    if wide { return h.new_str(h.flat(STR_WIDE, at, n)) }
+    let units = h.b16[at..at + n].to_vec()
+    h.str_from_units(units)
+}
+
+pub fn Heap.str_eq(mut h: Heap, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let ra = h.strs[a.to_u64()]
+    let rb = h.strs[b.to_u64()]
+    if ra.len != rb.len { return false }
+    if ra.interned && rb.interned { return false }
+    h.flatten(a)
+    h.flatten(b)
+    h.flat_eq(a, b)
+}
+
+pub fn Heap.flat_eq(h: Heap, a: u32, b: u32) -> bool {
+    let ra = h.strs[a.to_u64()]
+    let rb = h.strs[b.to_u64()]
+    if ra.len != rb.len || ra.kind != rb.kind { return false }
+    let x = ra.off.to_u64()
+    let y = rb.off.to_u64()
+    let n = ra.len.to_u64()
+    if ra.kind == STR_LATIN1 { return std.bytes.eq(h.b8.view_range(x, x + n), h.b8.view_range(y, y + n)) }
+    for i in 0..n { if h.b16[x + i] != h.b16[y + i] { return false } }
+    true
+}
+
+/// Order by UTF-16 units, as `<` has it.
+pub fn Heap.str_cmp(mut h: Heap, a: u32, b: u32) -> Ordering {
+    h.flatten(a)
+    h.flatten(b)
+    let ra = h.strs[a.to_u64()]
+    let rb = h.strs[b.to_u64()]
+    let x = ra.off.to_u64()
+    let y = rb.off.to_u64()
+    if ra.kind == STR_LATIN1 && rb.kind == STR_LATIN1 { return std.bytes.cmp(h.b8.view_range(x, x + ra.len.to_u64()), h.b8.view_range(y, y + rb.len.to_u64())) }
+    let n = std.num.min(ra.len, rb.len).to_u64()
+    for i in 0..n {
+        let u = h.unit(a, i)
+        let v = h.unit(b, i)
+        if u != v { return u.cmp(v) }
+    }
+    ra.len.cmp(rb.len)
+}
+
+/// Compares a flat string with ASCII text.
+pub fn Heap.str_is(h: Heap, s: u32, text: str) -> bool {
+    let r = h.strs[s.to_u64()]
+    let at = r.off.to_u64()
+    r.kind == STR_LATIN1 && r.len.to_u64() == text.len() && std.bytes.eq(h.b8.view_range(at, at + r.len.to_u64()), text)
+}
+
+/// The keyed hash of a flat string.
+pub fn Heap.hash_str(mut h: Heap, s: u32) -> u32 {
+    let r = h.strs[s.to_u64()]
+    if r.hash != 0 { return r.hash }
+    let x = h.hash_units(r)
+    h.strs[s.to_u64()].hash = x
+    x
+}
+
+priv fn Heap.hash_units(h: Heap, r: Str) -> u32 {
+    let at = r.off.to_u64()
+    let n = r.len.to_u64()
+    let x: u64 = 0
+    if r.kind == STR_LATIN1 { x = h.hash_bytes(h.b8.view_range(at, at + n)) } else {
+        let bytes = Vec.with_capacity<u8>(n * 2)
+        for u in h.b16[at..at + n] { bytes.push_u16_le(u) }
+        x = h.sip.hash13(bytes)
+    }
+    x.to_u32() | 1
+}
+
+@inline
+priv fn Heap.hash_bytes(h: Heap, b: [u8]) -> u64 {
+    let n = b.len()
+    if n > 8 { return h.sip.hash13(b) }
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8u64) | b[i].to_u64() }
+    h.sip.hash13_le(v, n)
+}

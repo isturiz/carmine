@@ -1,0 +1,270 @@
+/// The instructions of the register machine.
+///
+/// An instruction is one 64-bit word: operation in bits 0 to 7, `x` in 8 to 15, then `a`, `b` and `c` with 16 bits each. `wide` is `b` and `c` together, for constants and for jumps relative to the next instruction. A property site takes `x` as the upper bits of its number, so a function may have 2^24 of them.
+namespace js
+
+/// Instead of a register: the scope that the function was made in.
+pub const NO_REG: u32 = 0xFFFF
+
+/// Does nothing.
+pub const OP_NOP: u8 = 0
+/// A = b.
+pub const OP_MOVE: u8 = 1
+/// A = constant `wide`.
+pub const OP_CONST: u8 = 2
+/// A = the integer `wide`.
+pub const OP_INT: u8 = 3
+/// A = the special value x (undefined, null, false, true, empty).
+pub const OP_SPECIAL: u8 = 4
+/// A = closure of child c in the scope of register b (NO_REG for the function's own).
+pub const OP_FUNC: u8 = 5
+/// A = new scope with c variables inside the scope b (NO_REG for the function's own); the first x are undefined, the others empty.
+pub const OP_NEW_ENV: u8 = 6
+/// A = a copy of the scope in a.
+pub const OP_COPY_ENV: u8 = 7
+/// A = variable c of the scope in b; x: throw if it is empty.
+pub const OP_GET_ENV: u8 = 8
+/// Variable c of the scope in b = a; x: throw if it was empty.
+pub const OP_SET_ENV: u8 = 9
+/// A = variable c of the scope b steps out from the function's own; x as for GET_ENV.
+pub const OP_GET_OUTER: u8 = 10
+/// The same for writing.
+pub const OP_SET_OUTER: u8 = 11
+/// Throw if a is empty; `wide`: name.
+pub const OP_CHECK: u8 = 12
+/// A = global variable, site c; b: 1 to give undefined if there is none.
+pub const OP_GET_GLOBAL: u8 = 13
+/// Global variable = a, site c; b: 1 if it must exist.
+pub const OP_SET_GLOBAL: u8 = 14
+/// Initialize the global `let` or `const` with the name at constant `wide` to a.
+pub const OP_INIT_GLOBAL: u8 = 15
+/// A = the object b if it has the variable named by constant c, else undefined; x: 1 for a `with` object.
+pub const OP_DYN_FIND: u8 = 16
+/// A = whether the global variable named by constant `wide` could be deleted.
+pub const OP_DELETE_NAME: u8 = 17
+/// Throw if a is empty, because super() wasn't called.
+pub const OP_THIS_CHECK: u8 = 18
+/// A = b.key, site c.
+pub const OP_GET: u8 = 19
+/// A.key = b, site c.
+pub const OP_SET: u8 = 20
+/// A = b.length, site c.
+pub const OP_GET_LEN: u8 = 21
+/// A = b[c].
+pub const OP_GET_AT: u8 = 22
+/// A[b] = c.
+pub const OP_SET_AT: u8 = 23
+/// A = super[c] with b as this.
+pub const OP_GET_SUPER: u8 = 24
+/// Super[b] = c with a as this.
+pub const OP_SET_SUPER: u8 = 25
+/// A = delete b[c].
+pub const OP_DELETE: u8 = 26
+/// A = b.#c.
+pub const OP_GET_PRIVATE: u8 = 27
+/// A.#b = c.
+pub const OP_SET_PRIVATE: u8 = 28
+/// A = whether b has #c.
+pub const OP_HAS_PRIVATE: u8 = 29
+/// Adds to a the private member b with the value c; x: 0 field, 1 method, 2 getter, 3 setter.
+pub const OP_ADD_PRIVATE: u8 = 30
+/// A = new private name with the description at constant `wide`.
+pub const OP_NEW_PRIVATE: u8 = 31
+/// Defines a.key = b, site c.
+pub const OP_DEF: u8 = 32
+/// Defines a[b] = c.
+pub const OP_DEF_AT: u8 = 33
+/// Defines on a under b the function c; x: PK_* and 8 if enumerable.
+pub const OP_DEF_METHOD: u8 = 34
+/// Names the function a after the key b; x: 1 with "get ", 2 with "set " in front.
+pub const OP_SET_NAME: u8 = 35
+/// Sets the home object of the function a to b.
+pub const OP_SET_HOME: u8 = 36
+/// Sets the prototype of a to b if b is an object or null.
+pub const OP_SET_PROTO: u8 = 37
+/// Copies the own enumerable properties of b to a.
+pub const OP_COPY_PROPS: u8 = 38
+/// A = copy of b without the keys in the c registers after b.
+pub const OP_OBJECT_REST: u8 = 39
+/// A = {}.
+pub const OP_NEW_OBJECT: u8 = 40
+/// A = array of the c values from b on.
+pub const OP_NEW_ARRAY: u8 = 41
+/// Appends b to the array a; x: 1 for a hole.
+pub const OP_ARRAY_PUSH: u8 = 42
+/// Appends everything that iterating b gives to the array a.
+pub const OP_ARRAY_SPREAD: u8 = 43
+/// A = b + c.
+pub const OP_ADD: u8 = 44
+pub const OP_SUB: u8 = 45
+pub const OP_MUL: u8 = 46
+pub const OP_DIV: u8 = 47
+pub const OP_MOD: u8 = 48
+pub const OP_EXP: u8 = 49
+pub const OP_SHL: u8 = 50
+pub const OP_SHR: u8 = 51
+pub const OP_USHR: u8 = 52
+pub const OP_AND: u8 = 53
+pub const OP_OR: u8 = 54
+pub const OP_XOR: u8 = 55
+pub const OP_LT: u8 = 56
+pub const OP_GT: u8 = 57
+pub const OP_LE: u8 = 58
+pub const OP_GE: u8 = 59
+pub const OP_EQ: u8 = 60
+pub const OP_NE: u8 = 61
+pub const OP_SEQ: u8 = 62
+pub const OP_SNE: u8 = 63
+pub const OP_IN: u8 = 64
+pub const OP_INSTANCEOF: u8 = 65
+/// A = b + the signed 16 bits in c.
+pub const OP_ADD_INT: u8 = 66
+/// A = -b.
+pub const OP_NEG: u8 = 67
+/// A = +b.
+pub const OP_PLUS: u8 = 68
+/// A = !b.
+pub const OP_NOT: u8 = 69
+/// A = ~b.
+pub const OP_BIT_NOT: u8 = 70
+/// A = typeof b.
+pub const OP_TYPEOF: u8 = 71
+/// A = b + 1, for numbers and BigInts.
+pub const OP_INC: u8 = 72
+/// A = b - 1.
+pub const OP_DEC: u8 = 73
+/// A = ToNumeric(b).
+pub const OP_TO_NUMERIC: u8 = 74
+/// A = ToPropertyKey(b).
+pub const OP_TO_KEY: u8 = 75
+/// A = ToString(b).
+pub const OP_TO_STR: u8 = 76
+/// A = ToObject(b).
+pub const OP_TO_OBJECT: u8 = 77
+/// Throw if a is undefined or null, which can't be destructured.
+pub const OP_REQUIRE_OBJECT: u8 = 78
+/// To `wide`.
+pub const OP_JUMP: u8 = 79
+/// JUMP backwards; checks for interruption and collects garbage.
+pub const OP_LOOP: u8 = 80
+/// If a is truthy.
+pub const OP_JTRUE: u8 = 81
+pub const OP_JFALSE: u8 = 82
+/// If a is undefined.
+pub const OP_JUNDEF: u8 = 83
+pub const OP_JNOT_UNDEF: u8 = 84
+/// If a is undefined or null.
+pub const OP_JNULLISH: u8 = 85
+pub const OP_JNOT_NULLISH: u8 = 86
+/// If a is empty.
+pub const OP_JEMPTY: u8 = 87
+/// If (a < b) == x jump by the signed 16 bits in c.
+pub const OP_JLT: u8 = 88
+pub const OP_JGT: u8 = 89
+pub const OP_JLE: u8 = 90
+pub const OP_JGE: u8 = 91
+pub const OP_JSEQ: u8 = 92
+pub const OP_JEQ: u8 = 93
+/// A = call of the function in b with `this` in b + 1 and c arguments after it.
+pub const OP_CALL: u8 = 94
+/// The same with an array of arguments in b + 2; x: 1 for `new`.
+pub const OP_CALL_SPREAD: u8 = 95
+/// A = new b(c arguments from b + 2 on).
+pub const OP_NEW: u8 = 96
+/// A = super(...): b the active function, b + 1 new.target, c arguments; x: 1 for an array of them.
+pub const OP_SUPER_CALL: u8 = 97
+/// CALL that may be a direct eval; the OP_NOP after it has the number of its scope record in a and the register of the scope in b.
+pub const OP_CALL_EVAL: u8 = 98
+/// Defines the fields of the class whose constructor is b on the object a.
+pub const OP_RUN_FIELDS: u8 = 99
+/// Returns a.
+pub const OP_RET: u8 = 100
+/// Throws a. With x = 1 it was thrown before, so its stack stays.
+pub const OP_THROW: u8 = 101
+/// Throws an error of kind x with the message at constant `wide`.
+pub const OP_THROW_ERROR: u8 = 102
+/// A, a + 1, a + 2 = iterator over b, its `next`, whether it is done; x: 1 async.
+pub const OP_ITER_OPEN: u8 = 103
+/// A = next value of the iterator at b; sets b + 2.
+pub const OP_ITER_STEP: u8 = 104
+/// Calls `return` of the iterator at b; x: 1 ignores errors.
+pub const OP_ITER_CLOSE: u8 = 105
+/// A = result of calling `next` of the iterator at b, for async iteration.
+pub const OP_ITER_NEXT: u8 = 106
+/// A = value in the result object b; done goes to the register c.
+pub const OP_ITER_UNWRAP: u8 = 107
+/// A = result of calling `return` of the iterator at b, or empty if it has none; x: 1 ignores errors.
+pub const OP_ITER_RETURN: u8 = 108
+/// Throw if a, the result of an iterator, is no object.
+pub const OP_CHECK_RESULT: u8 = 109
+/// A = enumeration of the keys of b.
+pub const OP_FORIN_OPEN: u8 = 110
+/// A = the next key of the enumeration b, or empty.
+pub const OP_FORIN_STEP: u8 = 111
+/// Parks a generator before its body.
+pub const OP_START: u8 = 112
+/// Gives b to the caller. On resumption a = the sent value, and a + 1 = whether to return it. With x = 1 the caller gets b as it is, and a + 1 = 0, 1 or 2 for `next`, `throw` or `return`.
+pub const OP_YIELD: u8 = 113
+/// One step of `yield*`: passes the value a to the iterator at b by the method that a + 1 says; a = the result.
+pub const OP_DELEGATE: u8 = 114
+/// A = the value that b settles to.
+pub const OP_AWAIT: u8 = 115
+/// Resolves the promise of the async function with a.
+pub const OP_ASYNC_RETURN: u8 = 116
+/// A, a + 1 = constructor and prototype; b: parent; x: 1 if there is one; c: register of the scope; the OP_NOP after it has the number of the child function in a.
+pub const OP_NEW_CLASS: u8 = 117
+/// A's instances get the fields that the function b defines.
+pub const OP_SET_FIELDS: u8 = 118
+/// A = template object `wide`.
+pub const OP_TEMPLATE: u8 = 119
+/// A = regular expression at constants `wide` and `wide` + 1.
+pub const OP_REGEXP: u8 = 120
+/// A = import(b, c); x: 1 deferred.
+pub const OP_IMPORT: u8 = 121
+/// A = import.meta.
+pub const OP_IMPORT_META: u8 = 122
+/// A = the imported variable number `wide`.
+pub const OP_GET_IMPORT: u8 = 123
+/// A = new.target.
+pub const OP_NEW_TARGET: u8 = 124
+/// A = the function that runs.
+pub const OP_CALLEE: u8 = 125
+/// A = arguments object; x: 1 if its elements are the parameters, whose scope is in b.
+pub const OP_ARGUMENTS: u8 = 126
+/// A = array of the arguments from number b on.
+pub const OP_REST: u8 = 127
+/// A = the global object.
+pub const OP_GLOBAL_THIS: u8 = 128
+/// Declares the global names of the script, record `wide`.
+pub const OP_DECLARE: u8 = 129
+/// Declares the variables of a sloppy eval, record `wide`; b: object for them or NO_REG.
+pub const OP_EVAL_VARS: u8 = 130
+/// Adds the resource b to the stack a; x: 1 for `await using`.
+pub const OP_DISPOSE_ADD: u8 = 131
+/// Disposes the stack a; b, b + 1: kind and value of the completion; x: 1 async.
+pub const OP_DISPOSE_ALL: u8 = 132
+pub const OP_DEBUGGER: u8 = 133
+/// Looks at the result a of OP_DELEGATE: a + 2 = whether it is done. If it is, or if x is 1, a = its value; then a + 1 = whether to return.
+pub const OP_DELEGATE_CHECK: u8 = 134
+/// A = new object for the variables that a sloppy `eval` makes.
+pub const OP_NEW_EVAL_VARS: u8 = 135
+/// A = the object b if it is one of a `with`, else undefined.
+pub const OP_WITH_THIS: u8 = 136
+/// A = the parent constructor of the function b.
+pub const OP_SUPER_OF: u8 = 137
+/// A = array of what the iterator at b still gives.
+pub const OP_ITER_REST: u8 = 138
+
+pub const OP_NAMES: [str; 139] = [
+    "NOP", "MOVE", "CONST", "INT", "SPECIAL", "FUNC", "NEW_ENV", "COPY_ENV", "GET_ENV", "SET_ENV", "GET_OUTER", "SET_OUTER", "CHECK",
+    "GET_GLOBAL", "SET_GLOBAL", "INIT_GLOBAL", "DYN_FIND", "DELETE_NAME", "THIS_CHECK", "GET", "SET", "GET_LEN", "GET_AT", "SET_AT",
+    "GET_SUPER", "SET_SUPER", "DELETE", "GET_PRIVATE", "SET_PRIVATE", "HAS_PRIVATE", "ADD_PRIVATE", "NEW_PRIVATE", "DEF", "DEF_AT",
+    "DEF_METHOD", "SET_NAME", "SET_HOME", "SET_PROTO", "COPY_PROPS", "OBJECT_REST", "NEW_OBJECT", "NEW_ARRAY", "ARRAY_PUSH", "ARRAY_SPREAD",
+    "ADD", "SUB", "MUL", "DIV", "MOD", "EXP", "SHL", "SHR", "USHR", "AND", "OR", "XOR", "LT", "GT", "LE", "GE", "EQ", "NE", "SEQ", "SNE", "IN",
+    "INSTANCEOF", "ADD_INT", "NEG", "PLUS", "NOT", "BIT_NOT", "TYPEOF", "INC", "DEC", "TO_NUMERIC", "TO_KEY", "TO_STR", "TO_OBJECT",
+    "REQUIRE_OBJECT", "JUMP", "LOOP", "JTRUE", "JFALSE", "JUNDEF", "JNOT_UNDEF", "JNULLISH", "JNOT_NULLISH", "JEMPTY", "JLT", "JGT", "JLE",
+    "JGE", "JSEQ", "JEQ", "CALL", "CALL_SPREAD", "NEW", "SUPER_CALL", "CALL_EVAL", "RUN_FIELDS", "RET", "THROW", "THROW_ERROR", "ITER_OPEN",
+    "ITER_STEP", "ITER_CLOSE", "ITER_NEXT", "ITER_UNWRAP", "ITER_RETURN", "CHECK_RESULT", "FORIN_OPEN", "FORIN_STEP", "START", "YIELD",
+    "DELEGATE", "AWAIT", "ASYNC_RETURN", "NEW_CLASS", "SET_FIELDS", "TEMPLATE", "REGEXP", "IMPORT", "IMPORT_META", "GET_IMPORT",
+    "NEW_TARGET", "CALLEE", "ARGUMENTS", "REST", "GLOBAL_THIS", "DECLARE", "EVAL_VARS", "DISPOSE_ADD", "DISPOSE_ALL", "DEBUGGER", "DELEGATE_CHECK", "NEW_EVAL_VARS", "WITH_THIS", "SUPER_OF", "ITER_REST",
+]

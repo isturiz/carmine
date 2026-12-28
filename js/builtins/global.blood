@@ -1,0 +1,200 @@
+/// The global object and its functions, clause 19 and B.2.1.
+namespace js
+
+pub fn Vm.init_global(mut vm: Vm, g: u32) {
+    vm.define_rows(g, G_GLOBAL, [("eval", 0, 1), ("isFinite", 1, 1), ("isNaN", 2, 1), ("decodeURI", 5, 1), ("decodeURIComponent", 6, 1), ("encodeURI", 7, 1), ("encodeURIComponent", 8, 1), ("escape", 9, 1), ("unescape", 10, 1)])
+    vm.set_intrinsic(I_EVAL, vm.heap.slot(g, vm.heap.find_own(g, A_EVAL).slot))
+    vm.heap.put(g, Key.atom(A_UNDEFINED), UNDEFINED, 0)
+    vm.heap.put(g, Key.atom(A_NA_N), NAN, 0)
+    vm.heap.put(g, Key.atom(A_INFINITY), Value.num(std.f64.INFINITY), 0)
+    vm.put_named(g, "globalThis", Value.obj(g), HIDDEN)
+}
+
+pub fn Vm.global_fn(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Throw } {
+    let x = vm.arg(a, 0)
+    match id {
+        0 => vm.indirect_eval(x)?,
+        1 => Value.bool(std.f64.is_finite(vm.to_number(x)?)),
+        2 => Value.bool(std.f64.is_nan(vm.to_number(x)?)),
+        3 => vm.parse_int(x, vm.arg(a, 1))?,
+        4 => vm.parse_float(x)?,
+        5 => vm.decode_uri(vm.to_str(x)?, ";/?:@&=+$$,#")?,
+        6 => vm.decode_uri(vm.to_str(x)?, "")?,
+        7 => vm.encode_uri(vm.to_str(x)?, "-_.!~*'();/?:@&=+$$,#")?,
+        8 => vm.encode_uri(vm.to_str(x)?, "-_.!~*'()")?,
+        9 => {
+            let units = vm.heap.units(vm.to_str(x)?)
+            let b = StrBuf.new()
+            for u in units {
+                if u < 0x80 && (std.text.is_ascii_alnum(u.to_u8()) || in_set(u, "@*_+-./")) { b.push(u) } else if u < 256 {
+                    b.push('%')
+                    push_hex(mut b, u.to_u32(), 2)
+                } else {
+                    b.push_text("%u")
+                    push_hex(mut b, u.to_u32(), 4)
+                }
+            }
+            Value.str(vm.heap.finish(b))
+        }
+        _ => {
+            let units = vm.heap.units(vm.to_str(x)?)
+            let b = StrBuf.new()
+            let i: u64 = 0
+            while i < units.len() {
+                if units[i] == '%' {
+                    if i + 5 < units.len() && units[i + 1] == 'u' && read_hex(units, i + 2, 4) is .Some(v) {
+                        b.push(v.to_u16())
+                        i += 6
+                        continue
+                    }
+                    if i + 2 < units.len() && read_hex(units, i + 1, 2) is .Some(v) {
+                        b.push(v.to_u16())
+                        i += 3
+                        continue
+                    }
+                }
+                b.push(units[i])
+                i += 1
+            }
+            Value.str(vm.heap.finish(b))
+        }
+    }
+}
+
+priv fn in_set(u: u16, set: str) -> bool {
+    for c in std.bytes.of_str(set) { if c.to_u16() == u { return true } }
+    false
+}
+
+pub fn push_hex(mut b: StrBuf, v: u32, digits: u32) {
+    let i = digits
+    while i > 0 {
+        i -= 1
+        let d = ((v >> (i * 4)) & 15).to_u16()
+        b.push(if d < 10 { 48 + d } else { 55 + d })
+    }
+}
+
+/// `n` hexadecimal digits at `at`.
+pub fn read_hex(units: [u16], at: u64, n: u64) -> Option<u32> {
+    if at + n > units.len() { return .None }
+    let v: u32 = 0
+    for i in at..at + n {
+        let d = hex_value(units[i])
+        if d > 15 { return .None }
+        v = v * 16 + d
+    }
+    .Some(v)
+}
+
+/// Encode, 19.2.6.5.
+priv fn Vm.encode_uri(mut vm: Vm, s: u32, keep: str) -> Value fails { Throw } {
+    let units = vm.heap.units(s)
+    let b = StrBuf.new()
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        i += 1
+        if u < 0x80 && (std.text.is_ascii_alnum(u.to_u8()) || in_set(u, keep)) {
+            b.push(u)
+            continue
+        }
+        let c = u.to_u32()
+        if u >= 0xD800 && u < 0xE000 {
+            if u >= 0xDC00 || i >= units.len() || units[i] < 0xDC00 || units[i] >= 0xE000 { fail vm.error(ERR_URI, "URI malformed") }
+            c = std.utf16.surrogate_scalar(u, units[i])
+            i += 1
+        }
+        for x in std.bytes.of_str(std.text.from_scalar(c)) {
+            b.push('%')
+            push_hex(mut b, x.to_u32(), 2)
+        }
+    }
+    Value.str(vm.heap.finish(b))
+}
+
+/// Decode, 19.2.6.6. Characters in `keep` stay escaped.
+priv fn Vm.decode_uri(mut vm: Vm, s: u32, keep: str) -> Value fails { Throw } {
+    let units = vm.heap.units(s)
+    let b = StrBuf.new()
+    let i: u64 = 0
+    while i < units.len() {
+        if units[i] != '%' {
+            b.push(units[i])
+            i += 1
+            continue
+        }
+        let start = i
+        let .Some(first) = read_hex(units, i + 1, 2) else { fail vm.error(ERR_URI, "URI malformed") }
+        i += 3
+        if first < 0x80 {
+            if in_set(first.to_u16(), keep) { b.push_units(units[start..i]) } else { b.push(first.to_u16()) }
+            continue
+        }
+        let n: u64 = if first >= 0xF0 && first < 0xF8 { 4 } else if first >= 0xE0 && first < 0xF0 { 3 } else if first >= 0xC0 && first < 0xE0 { 2 } else { 0 }
+        if n == 0 { fail vm.error(ERR_URI, "URI malformed") }
+        let bytes: Vec<u8> = [first.to_u8()]
+        for _ in 1..n {
+            if i >= units.len() || units[i] != '%' { fail vm.error(ERR_URI, "URI malformed") }
+            let .Some(x) = read_hex(units, i + 1, 2) else { fail vm.error(ERR_URI, "URI malformed") }
+            bytes.push(x.to_u8())
+            i += 3
+        }
+        let r = try std.bytes.decode_utf8_at(bytes, 0)
+        match r {
+            .Ok(d) => b.push_code_point(d.c),
+            .Err(_) => fail vm.error(ERR_URI, "URI malformed"),
+        }
+    }
+    Value.str(vm.heap.finish(b))
+}
+
+/// parseInt, 19.2.5.
+priv fn Vm.parse_int(mut vm: Vm, v: Value, r: Value) -> Value needs { Host } fails { Throw } {
+    let units = vm.heap.units(vm.to_str(v)?)
+    let radix = vm.to_int32(r)?
+    let i: u64 = 0
+    while i < units.len() && is_space_unit(units[i]) { i += 1 }
+    let negative = false
+    if i < units.len() && (units[i] == '-' || units[i] == '+') {
+        negative = units[i] == '-'
+        i += 1
+    }
+    if radix != 0 && (radix < 2 || radix > 36) { return NAN }
+    if (radix == 0 || radix == 16) && i + 1 < units.len() && units[i] == '0' && (units[i + 1] | 32) == 'x' {
+        i += 2
+        radix = 16
+    }
+    if radix == 0 { radix = 10 }
+    let digits: Vec<u8> = []
+    while i < units.len() && units[i] < 0x80 && hex_or_letter(units[i].to_u8()) < radix.to_u32() {
+        digits.push(units[i].to_u8())
+        i += 1
+    }
+    if digits.len() == 0 { return NAN }
+    let x = digits_to_f64(digits, radix.to_u32())
+    Value.num(if negative { -x } else { x })
+}
+
+/// parseFloat, 19.2.4.
+priv fn Vm.parse_float(mut vm: Vm, v: Value) -> Value needs { Host } fails { Throw } {
+    let units = vm.heap.units(vm.to_str(v)?)
+    let i: u64 = 0
+    while i < units.len() && is_space_unit(units[i]) { i += 1 }
+    let t: Vec<u8> = []
+    while i < units.len() && units[i] < 0x80 {
+        t.push(units[i].to_u8())
+        i += 1
+    }
+    if t.len() == 0 { return NAN }
+    let at: u64 = 0
+    let negative = false
+    if t[0] == '+' || t[0] == '-' {
+        negative = t[0] == '-'
+        at = 1
+    }
+    let n = decimal_prefix(t[at..t.len()])
+    if n == 0 { return NAN }
+    let x = if t[at] == 'I' { std.f64.INFINITY } else { decimal_to_f64(t[at..at + n]) }
+    Value.num(if negative { -x } else { x })
+}

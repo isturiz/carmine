@@ -1,0 +1,359 @@
+/// Map and Set, 24.1 and 24.2.
+namespace js
+
+pub fn Vm.init_maps(mut vm: Vm) {
+    let p = vm.new_object()
+    vm.set_intrinsic(I_MAP_PROTO, Value.obj(p))
+    let c = vm.global_constructor(G_MAP, 0, "Map", 0, p)
+    vm.set_intrinsic(I_MAP, Value.obj(c))
+    vm.define_rows(c, G_MAP, [("groupBy", 1, 2), ("get @@species", 2, 0)])
+    vm.define_rows(p, G_MAP, [("clear", 10, 0), ("delete", 11, 1), ("entries", 12, 0), ("forEach", 13, 1), ("get", 14, 1), ("has", 15, 1), ("keys", 16, 0), ("set", 17, 2), ("get size", 18, 0), ("values", 19, 0)])
+    vm.heap.put(p, Key.symbol(SYM_ITERATOR), vm.heap.slot(p, vm.heap.find_own(p, A_ENTRIES).slot), HIDDEN)
+    vm.put_tag(p, "Map")
+    let q = vm.new_object()
+    vm.set_intrinsic(I_SET_PROTO, Value.obj(q))
+    let d = vm.global_constructor(G_MAP, 3, "Set", 0, q)
+    vm.set_intrinsic(I_SET, Value.obj(d))
+    vm.define_rows(d, G_MAP, [("get @@species", 2, 0)])
+    vm.define_rows(q, G_MAP, [
+        ("add", 30, 1), ("clear", 31, 0), ("delete", 32, 1), ("difference", 40, 1), ("entries", 33, 0), ("forEach", 34, 1), ("has", 35, 1), ("intersection", 41, 1), ("isDisjointFrom", 42, 1),
+        ("isSubsetOf", 43, 1), ("isSupersetOf", 44, 1), ("get size", 36, 0), ("symmetricDifference", 45, 1), ("union", 46, 1), ("values", 37, 0),
+    ])
+    let v = vm.heap.slot(q, vm.heap.find_own(q, A_VALUES).slot)
+    vm.heap.put(q, Key.atom(A_KEYS), v, HIDDEN)
+    vm.heap.put(q, Key.symbol(SYM_ITERATOR), v, HIDDEN)
+    vm.put_tag(q, "Set")
+}
+
+// The table.
+
+/// The form of a key that equal keys share: -0 is 0.
+priv fn plain_key(v: Value) -> Value { if v.is_double() && v.as_f64() == 0.0 { ZERO } else { v } }
+
+priv fn Vm.hash_value(mut vm: Vm, v: Value) -> u64 {
+    if v.is_string() {
+        vm.heap.flatten(v.handle())
+        return vm.heap.hash_str(v.handle()).to_u64()
+    }
+    if v.is_bigint() { return vm.heap.sip.hash13_le(vm.heap.bigs[v.handle().to_u64()].n.to_u64_wrapping(), 8) }
+    scramble(v.bits, vm.seed)
+}
+
+@overflow(wrap)
+priv fn scramble(k: u64, seed: u64) -> u64 {
+    let x = (k ^ seed) * 0x9E37_79B9_7F4A_7C15
+    (x ^ (x >> 32u64)) * 0xD6E8_FEB8_6659_FD93 >> 16u64
+}
+
+/// The entry of a key in map `d`, or -1.
+pub fn Vm.map_find(mut vm: Vm, d: u64, key: Value) -> i64 {
+    let k = plain_key(key)
+    let n = vm.heap.maps.items[d].table_len()
+    if n == 0 { return -1 }
+    let i = vm.hash_value(k) & (n - 1)
+    while true {
+        let e = vm.heap.maps.items[d].table_at(i)
+        if e == 0 { return -1 }
+        let x = vm.heap.maps.items[d].keys[(e - 1).to_u64()]
+        if x == k || !x.is_empty() && !x.is_number() && vm.strict_equals(x, k) { return (e - 1).to_i64() }
+        i = (i + 1) & (n - 1)
+    }
+    -1
+}
+
+/// Sets a key. `v` is ignored for sets.
+pub fn Vm.map_put(mut vm: Vm, d: u64, key: Value, v: Value, is_set: bool) {
+    let k = plain_key(key)
+    let at = vm.map_find(d, k)
+    if at >= 0 {
+        if !is_set { vm.heap.maps.items[d].vals[at.to_u64()] = v }
+        return
+    }
+    if (vm.heap.maps.items[d].keys.len() + 1) * 2 > vm.heap.maps.items[d].table_len() { vm.map_rehash(d) }
+    vm.heap.maps.items[d].keys.push(k)
+    if !is_set { vm.heap.maps.items[d].vals.push(v) }
+    vm.heap.maps.items[d].live += 1
+    vm.heap.debt += 24
+    let n = vm.heap.maps.items[d].table_len()
+    let i = vm.hash_value(k) & (n - 1)
+    while vm.heap.maps.items[d].table_at(i) != 0 { i = (i + 1) & (n - 1) }
+    let e = vm.heap.maps.items[d].keys.len().to_u32()
+    vm.heap.maps.items[d].set_table(i, e)
+}
+
+pub fn Vm.map_delete(mut vm: Vm, d: u64, key: Value) -> bool {
+    let at = vm.map_find(d, key)
+    if at < 0 { return false }
+    // The table keeps pointing to the entry, which no key equals any more.
+    vm.heap.maps.items[d].keys[at.to_u64()] = EMPTY
+    if at.to_u64() < vm.heap.maps.items[d].vals.len() { vm.heap.maps.items[d].vals[at.to_u64()] = UNDEFINED }
+    vm.heap.maps.items[d].live -= 1
+    true
+}
+
+pub fn Vm.map_clear(mut vm: Vm, d: u64) {
+    for i in 0..vm.heap.maps.items[d].cursors.len() {
+        let it = vm.heap.objs[vm.heap.maps.items[d].cursors[i].to_u64()].data.to_u64()
+        vm.heap.iters.items[it].at = 0
+    }
+    vm.heap.maps.items[d].wipe()
+}
+
+/// Makes the table larger, and squeezes out deleted entries.
+priv fn Vm.map_rehash(mut vm: Vm, d: u64) {
+    let keys = std.mem.take(mut vm.heap.maps.items[d].keys)
+    let vals = std.mem.take(mut vm.heap.maps.items[d].vals)
+    if vm.heap.maps.items[d].live < keys.len() {
+        // Iterators move back by the number of entries that go away in front of them.
+        for i in 0..vm.heap.maps.items[d].cursors.len() {
+            let it = vm.heap.objs[vm.heap.maps.items[d].cursors[i].to_u64()].data.to_u64()
+            let at = vm.heap.iters.items[it].at
+            let left: u64 = 0
+            for j in 0..std.num.min(at, keys.len()) { if !keys[j].is_empty() { left += 1 } }
+            vm.heap.iters.items[it].at = left
+        }
+    }
+    let new_keys: Vec<Value> = []
+    let new_vals: Vec<Value> = []
+    for j in 0..keys.len() {
+        if keys[j].is_empty() { continue }
+        new_keys.push(keys[j])
+        if j < vals.len() { new_vals.push(vals[j]) }
+    }
+    let size: u64 = 8
+    while size < (new_keys.len() + 1) * 3 { size = size * 2 }
+    let table = Vec.filled<u32>(size, 0)
+    for j in 0..new_keys.len() {
+        let i = vm.hash_value(new_keys[j]) & (size - 1)
+        while table[i] != 0 { i = (i + 1) & (size - 1) }
+        table[i] = (j + 1).to_u32()
+    }
+    vm.heap.debt += size * 4
+    vm.heap.maps.items[d].replace(move new_keys, move new_vals, move table)
+}
+
+pub fn Vm.new_map(mut vm: Vm, class: u8, proto: u32) -> u32 {
+    let d = vm.heap.maps.put(std.Default.default<MapData>())
+    vm.heap.debt += 100
+    vm.new_classed(class, proto, d)
+}
+
+priv fn Vm.map_iterator(mut vm: Vm, o: u32, kind: u8, flags: u8) -> Value {
+    let it = vm.new_iter(vm.proto(if kind == IT_MAP { I_MAP_ITERATOR_PROTO } else { I_SET_ITERATOR_PROTO }), Iter { kind, flags, at: 0, a: Value.obj(o), b: UNDEFINED, c: UNDEFINED, d: UNDEFINED })
+    let d = vm.heap.objs[o.to_u64()].data.to_u64()
+    vm.heap.maps.items[d].cursors.push(it.handle())
+    it
+}
+
+/// Moves a map iterator on. Gives the entry, or -1 at the end.
+priv fn Vm.map_advance(mut vm: Vm, it: u64) -> i64 {
+    let t = vm.heap.iters.items[it]
+    if t.a.is_undefined() { return -1 }
+    let d = vm.heap.objs[t.a.handle().to_u64()].data.to_u64()
+    let i = t.at
+    while i < vm.heap.maps.items[d].keys.len() && vm.heap.maps.items[d].keys[i].is_empty() { i += 1 }
+    if i >= vm.heap.maps.items[d].keys.len() {
+        vm.heap.iters.items[it].a = UNDEFINED
+        let live: Vec<u32> = []
+        for x in vm.heap.maps.items[d].cursors { if vm.heap.objs[x.to_u64()].data.to_u64() != it { live.push(x) } }
+        vm.heap.maps.items[d].cursors = move live
+        return -1
+    }
+    vm.heap.iters.items[it].at = i + 1
+    i.to_i64()
+}
+
+pub fn Vm.map_iterator_next(mut vm: Vm, it: u64) -> Value {
+    let t = vm.heap.iters.items[it]
+    let i = vm.map_advance(it)
+    if i < 0 { return vm.iter_result(UNDEFINED, true) }
+    let d = vm.heap.objs[t.a.handle().to_u64()].data.to_u64()
+    let k = vm.heap.maps.items[d].keys[i.to_u64()]
+    let v = if t.kind == IT_MAP { vm.heap.maps.items[d].vals[i.to_u64()] } else { k }
+    if t.flags == IT_KEYS { return vm.iter_result(k, false) }
+    if t.flags == IT_VALUES { return vm.iter_result(v, false) }
+    let pair = vm.new_array([k, v])
+    vm.iter_result(Value.obj(pair), false)
+}
+
+/// Fills a new Map, Set, WeakMap or WeakSet from an iterable through its own `set` or `add`.
+pub fn Vm.fill_collection(mut vm: Vm, o: Value, items: Value, pairs: bool) needs { Host } fails { Throw } {
+    if items.is_nullish() { return }
+    let adder = vm.get(o, Key.atom(if pairs { A_SET } else { A_ADD }))?
+    if !vm.is_callable(adder) { fail vm.type_error("'${vm.show_value(adder)}' returned for property '${if pairs { "set" } else { "add" }}' of object '${vm.show_value(o)}' is not a function") }
+    let (it, next) = vm.open_iterator(items)?
+    let mark = vm.heap.scoped.len()
+    while true {
+        vm.heap.scoped.truncate(mark)
+        let e = vm.iter_step(it, next)?
+        if e.is_empty() { break }
+        vm.heap.keep(e)
+        let r = try vm.fill_one(o, adder, e, pairs)
+        if !r.is_ok() {
+            vm.close_quietly(it)
+            fail Throw {}
+        }
+    }
+}
+
+priv fn Vm.fill_one(mut vm: Vm, o: Value, adder: Value, e: Value, pairs: bool) needs { Host } fails { Throw } {
+    if !pairs {
+        let _ = vm.call(adder, o, [e])?
+        return
+    }
+    if !e.is_object() { fail vm.type_error("Iterator value ${vm.show_value(e)} is not an entry object") }
+    let k = vm.get(e, Key.index(0))?
+    let v = vm.get(e, Key.index(1))?
+    let _ = vm.call(adder, o, [k, v])?
+}
+
+pub fn Vm.map_fn(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Throw } {
+    let x = vm.arg(a, 0)
+    match id {
+        0 | 3 => {
+            vm.need_new(a, if id == 0 { "Map" } else { "Set" })?
+            let p = vm.proto_for(a.target, if id == 0 { I_MAP_PROTO } else { I_SET_PROTO })?
+            let o = Value.obj(vm.new_map(if id == 0 { C_MAP } else { C_SET }, p))
+            vm.fill_collection(o, x, id == 0)?
+            return o
+        }
+        1 => return vm.map_group_by(x, vm.arg(a, 1))?,
+        2 => return vm.this(a),
+        _ => {}
+    }
+    let is_set = id >= 30
+    let o = vm.this_of(a, if is_set { C_SET } else { C_MAP }, if is_set { "Set.prototype method" } else { "Map.prototype method" })?
+    let d = vm.heap.objs[o.to_u64()].data.to_u64()
+    match id {
+        10 | 31 => {
+            vm.map_clear(d)
+            UNDEFINED
+        }
+        11 | 32 => Value.bool(vm.map_delete(d, x)),
+        12 | 16 | 19 => vm.map_iterator(o, IT_MAP, if id == 12 { IT_ENTRIES } else if id == 16 { IT_KEYS } else { IT_VALUES }),
+        33 | 37 => vm.map_iterator(o, IT_SET, if id == 33 { IT_ENTRIES } else { IT_VALUES }),
+        13 | 34 => {
+            let f = vm.need_callable(x)?
+            let it = vm.map_iterator(o, if is_set { IT_SET } else { IT_MAP }, IT_VALUES)
+            let e = vm.heap.objs[it.handle().to_u64()].data.to_u64()
+            let mark = vm.heap.scoped.len()
+            while true {
+                vm.heap.scoped.truncate(mark)
+                let i = vm.map_advance(e)
+                if i < 0 { break }
+                let k = vm.heap.maps.items[d].keys[i.to_u64()]
+                let v = if is_set { k } else { vm.heap.maps.items[d].vals[i.to_u64()] }
+                let _ = vm.call(f, vm.arg(a, 1), [v, k, Value.obj(o)])?
+            }
+            UNDEFINED
+        }
+        14 => {
+            let i = vm.map_find(d, x)
+            if i < 0 { UNDEFINED } else { vm.heap.maps.items[d].vals[i.to_u64()] }
+        }
+        15 | 35 => Value.bool(vm.map_find(d, x) >= 0),
+        17 => {
+            vm.map_put(d, x, vm.arg(a, 1), false)
+            Value.obj(o)
+        }
+        30 => {
+            vm.map_put(d, x, UNDEFINED, true)
+            Value.obj(o)
+        }
+        18 | 36 => Value.from_u64(vm.heap.maps.items[d].live),
+        _ => vm.set_algebra(id, d, x)?,
+    }
+}
+
+priv fn Vm.map_group_by(mut vm: Vm, items: Value, f: Value) -> Value needs { Host } fails { Throw } {
+    if items.is_nullish() { fail vm.type_error("${vm.show_value(items)} is not iterable") }
+    let _ = vm.need_callable(f)?
+    let o = vm.new_map(C_MAP, vm.proto(I_MAP_PROTO))
+    let d = vm.heap.objs[o.to_u64()].data.to_u64()
+    let (it, next) = vm.open_iterator(items)?
+    let i: u64 = 0
+    while true {
+        let v = vm.iter_step(it, next)?
+        if v.is_empty() { break }
+        let r = try vm.call(f, UNDEFINED, [v, Value.from_u64(i)])
+        let .Ok(k) = r else {
+            vm.close_quietly(it)
+            fail Throw {}
+        }
+        let at = vm.map_find(d, k)
+        if at >= 0 { vm.array_push(vm.heap.maps.items[d].vals[at.to_u64()].handle(), v) } else { vm.map_put(d, k, Value.obj(vm.new_array([v])), false) }
+        i += 1
+    }
+    Value.obj(o)
+}
+
+/// GetSetRecord, 24.2.1.2.
+@derive(Copy)
+priv struct SetRecord { object: Value, size: f64, has: Value, keys: Value }
+
+priv fn Vm.set_record(mut vm: Vm, v: Value) -> SetRecord needs { Host } fails { Throw } {
+    if !v.is_object() { fail vm.type_error("${vm.show_value(v)} is not an object") }
+    let n = vm.to_number(vm.get(v, Key.atom(A_SIZE))?)?
+    if n != n { fail vm.type_error("The 'size' property must be a number") }
+    let size = vm.to_integer(Value.num(n))?
+    if size < 0.0 { fail vm.range_error("'${number_text(size)}' is an invalid size") }
+    let has = vm.get(v, Key.atom(A_HAS))?
+    if !vm.is_callable(has) { fail vm.type_error("The 'has' property must be a function") }
+    let keys = vm.get(v, Key.atom(A_KEYS))?
+    if !vm.is_callable(keys) { fail vm.type_error("The 'keys' property must be a function") }
+    SetRecord { object: v, size, has, keys }
+}
+
+/// `difference` (40), `intersection` (41), `isDisjointFrom` (42), `isSubsetOf` (43), `isSupersetOf` (44), `symmetricDifference` (45), `union` (46).
+priv fn Vm.set_algebra(mut vm: Vm, id: u32, d: u64, other: Value) -> Value needs { Host } fails { Throw } {
+    let r = vm.set_record(other)?
+    let size = vm.heap.maps.items[d].live.to_f64()
+    let out = vm.new_map(C_SET, vm.proto(I_SET_PROTO))
+    let e = vm.heap.objs[out.to_u64()].data.to_u64()
+    vm.heap.keep(Value.obj(out))
+    if id == 40 || id == 45 || id == 46 { for i in 0..vm.heap.maps.items[d].keys.len() { if !vm.heap.maps.items[d].keys[i].is_empty() { vm.map_put(e, vm.heap.maps.items[d].keys[i], UNDEFINED, true) } } }
+    if id == 43 && size > r.size { return FALSE }
+    if id == 44 && size < r.size { return FALSE }
+    // Ask the other set about ours if ours is the smaller one.
+    if id == 43 || (id == 40 || id == 41 || id == 42) && size <= r.size {
+        let i: u64 = 0
+        while i < vm.heap.maps.items[d].keys.len() {
+            let k = vm.heap.maps.items[d].keys[i]
+            i += 1
+            if k.is_empty() { continue }
+            vm.heap.keep(k)
+            let yes = vm.to_bool(vm.call(r.has, r.object, [k])?)
+            match id {
+                40 => if yes { let _ = vm.map_delete(e, k) },
+                41 => if yes { vm.map_put(e, k, UNDEFINED, true) },
+                42 => if yes { return FALSE },
+                _ => if !yes { return FALSE },
+            }
+        }
+        return if id == 42 || id == 43 { TRUE } else { Value.obj(out) }
+    }
+    let it = vm.call(r.keys, r.object, [])?
+    if !it.is_object() { fail vm.type_error("${vm.show_value(it)} is not an object") }
+    let next = vm.get(it, Key.atom(A_NEXT))?
+    while true {
+        let k = vm.iter_step(it, next)?
+        if k.is_empty() { break }
+        vm.heap.keep(k)
+        let ours = vm.map_find(d, k) >= 0
+        match id {
+            40 => { let _ = vm.map_delete(e, k) }
+            41 => if ours { vm.map_put(e, k, UNDEFINED, true) },
+            42 => if ours {
+                vm.close_iterator(it)?
+                return FALSE
+            },
+            44 => if !ours {
+                vm.close_iterator(it)?
+                return FALSE
+            },
+            45 => if ours { let _ = vm.map_delete(e, k) } else { vm.map_put(e, k, UNDEFINED, true) },
+            _ => vm.map_put(e, k, UNDEFINED, true),
+        }
+    }
+    if id == 42 || id == 44 { TRUE } else { Value.obj(out) }
+}

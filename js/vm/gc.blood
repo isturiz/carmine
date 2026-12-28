@@ -1,0 +1,473 @@
+/// The garbage collector: precise mark and sweep over the arenas.
+///
+/// It runs between instructions, never inside a built-in function. What it starts from: the stack up to the innermost frame, `Heap.scoped` for values that waiting built-in functions hold, constants, realms, modules, jobs and the like.
+namespace js
+
+/// The marking in progress. An embedder gets one to report what its host objects keep alive.
+pub struct Tracer {
+    /// Values whose contents are still to be looked at.
+    priv gray: Vec<u64>
+    /// Weak maps that were reached; a value in one lives if its key does.
+    priv weak_maps: Vec<u32>
+}
+
+/// Reports a value that a host object keeps alive.
+pub fn Tracer.value(mut t: Tracer, v: Value) { if v.is_heap() { t.gray.push(v.bits) } }
+
+pub fn Vm.collect(mut vm: Vm) needs { Host } {
+    let t = Tracer { gray: [], weak_maps: [] }
+    vm.heap.color = 3 - vm.heap.color
+    vm.mark_roots(mut t)
+    vm.drain(mut t)
+    // Values in weak maps can make more keys reachable, 9.9.3.
+    while true {
+        let before = t.gray.len()
+        for i in 0..t.weak_maps.len() { vm.mark_ephemerons(t.weak_maps[i], mut t) }
+        if t.gray.len() == before { break }
+        vm.drain(mut t)
+    }
+    vm.sweep()
+    vm.heap.debt = 0
+    vm.collect_at = std.num.max(vm.heap.live_bytes() / 2, 16_000_000)
+}
+
+priv fn Vm.mark_roots(mut vm: Vm, mut t: Tracer) {
+    let c = vm.heap.color
+    for i in 0..FIXED_STRS { vm.heap.strs[i].mark = c }
+    for i in 0..WELL_KNOWN.len() + 1 {
+        vm.heap.syms[i].mark = c
+        t.value(vm.heap.syms[i].desc)
+    }
+    for i in 0..vm.stack_top().to_u64() { t.value(vm.stack[i]) }
+    for f in vm.frames {
+        t.value(f.new_target)
+        if f.func != 0 { t.value(Value.obj(f.func)) }
+        if f.coro != 0 { t.value(Value.obj(f.coro)) }
+    }
+    for v in vm.heap.scoped { t.value(v) }
+    for v in vm.consts { t.value(v) }
+    // What later instructions overwrite in the stack may be left over from frames that are gone.
+    for i in vm.stack_top().to_u64()..vm.stack.len() { vm.stack[i] = UNDEFINED }
+    t.value(vm.thrown)
+    t.value(vm.result)
+    for v in vm.kept { t.value(v) }
+    for r in vm.realms {
+        t.value(Value.obj(r.global))
+        for v in r.intrinsics { t.value(v) }
+    }
+    for i in 0..vm.realms.len() { for j in 0..vm.realms[i].shapes.len() { vm.mark_shape(vm.realms[i].shapes[j], mut t) } }
+    for x in vm.lexicals { t.value(x.value) }
+    for r in vm.realms {
+        for i in 0..r.names.places() { if r.names.entry_at(i) is .Some(e) { t.value(Value.str(e.0.to_u32())) } }
+        for i in 0..r.var_names.places() { if r.var_names.entry_at(i) is .Some(e) { t.value(Value.str(e.0.to_u32())) } }
+    }
+    for i in 0..vm.registry.places() {
+        if vm.registry.entry_at(i) is .Some(e) {
+            t.value(Value.str(e.0.to_u32()))
+            t.value(Value.sym(e.1))
+        }
+    }
+    for s in vm.scripts { t.value(Value.str(s.source)) }
+    for s in vm.sites { t.value(Value.str(s.key)) }
+    for x in vm.codes {
+        t.value(Value.str(x.name))
+        for e in x.empties { t.value(Value.str(e.1)) }
+        for e in x.evals { for s in e.scopes { for v in s.vars { t.value(Value.str(v.name)) } } }
+        for d in x.declared {
+            for list in [d.lets.view_of(), d.consts.view_of(), d.vars.view_of(), d.funcs.view_of(), d.soft.view_of()] { for n in list { t.value(Value.str(n)) } }
+        }
+    }
+    // Strings of templates whose object isn't made yet, and lists of other objects, which are traced again with them.
+    for r in vm.heap.records.items { for v in r { t.value(v) } }
+    for i in 0..vm.jobs.len() { if vm.jobs.get(i) is .Some(j) { j.trace(mut t) } }
+    for r in vm.rejections {
+        t.value(r.promise)
+        t.value(r.reason)
+    }
+    for m in vm.modules { m.trace(mut t) }
+    for p in vm.programs { p.trace(mut t) }
+}
+
+priv fn Vm.drain(mut vm: Vm, mut t: Tracer) needs { Host } {
+    let c = vm.heap.color
+    while t.gray.try_pop() is .Some(bits) {
+        let v = Value { bits }
+        let i = v.handle().to_u64()
+        match v.tag() {
+            TAG_STRING => {
+                if vm.heap.strs[i].mark == c { continue }
+                vm.heap.strs[i].mark = c
+                let r = vm.heap.strs[i]
+                if r.kind >= STR_ROPE {
+                    t.gray.push(Value.str(r.off).bits)
+                    t.gray.push(Value.str(r.link).bits)
+                } else if r.key != 0xFFFF_FFFF_FFFF_FFFF && !(Key { bits: r.key }).is_index() { t.gray.push(Value.str(r.key.to_u32()).bits) }
+            }
+            TAG_SYMBOL => {
+                if vm.heap.syms[i].mark == c { continue }
+                vm.heap.syms[i].mark = c
+                t.value(vm.heap.syms[i].desc)
+            }
+            TAG_BIGINT => { vm.heap.bigs[i].mark = c }
+            TAG_OBJECT => {
+                if vm.heap.objs[i].mark == c { continue }
+                vm.heap.objs[i].mark = c
+                vm.mark_object(v.handle(), mut t)
+            }
+            _ => {
+                if v.is_accessor() {
+                    if vm.heap.accessors[i].mark == c { continue }
+                    vm.heap.accessors[i].mark = c
+                    t.value(vm.heap.accessors[i].get)
+                    t.value(vm.heap.accessors[i].set)
+                } else { vm.mark_env(v.handle(), mut t) }
+            }
+        }
+    }
+}
+
+priv fn Vm.mark_env(mut vm: Vm, start: u32, mut t: Tracer) {
+    let c = vm.heap.color
+    let e = start.to_u64()
+    while e != 0 && vm.heap.envs[e].mark != c {
+        vm.heap.envs[e].mark = c
+        let r = vm.heap.envs[e]
+        for v in vm.heap.mem[r.base.to_u64()..r.base.to_u64() + r.len.to_u64()] { t.value(v) }
+        e = r.parent.to_u64()
+    }
+}
+
+priv fn Vm.mark_shape(mut vm: Vm, s: u32, mut t: Tracer) {
+    let c = vm.heap.color
+    let r = vm.heap.shapes[s.to_u64()]
+    if r.mark == c || s == 0 { return }
+    vm.heap.shapes[s.to_u64()].mark = c
+    if r.proto != 0 { t.value(Value.obj(r.proto)) }
+    let i = r.table.to_u64()
+    if vm.heap.tables[i].mark == c { return }
+    vm.heap.tables[i].mark = c
+    for p in vm.heap.tables[i].props { if p.id >= SYMBOL_BIT { t.value(Value.sym(p.id & 0x7FFF_FFFF)) } else if p.id != 0 { t.value(Value.str(p.id)) } }
+}
+
+priv fn Vm.mark_object(mut vm: Vm, o: u32, mut t: Tracer) needs { Host } {
+    let r = vm.heap.objs[o.to_u64()]
+    vm.mark_shape(r.shape, mut t)
+    let n = vm.heap.shapes[r.shape.to_u64()].count.to_u64()
+    for v in vm.heap.mem[r.slots.to_u64()..r.slots.to_u64() + n] { t.value(v) }
+    if (r.flags & OF_SPARSE) != 0 { for e in vm.heap.sparse.items[r.elems.to_u64()].items { t.value(e.value) } } else { for v in vm.heap.mem[r.elems.to_u64()..r.elems.to_u64() + r.elen.to_u64()] { t.value(v) } }
+    let d = r.data.to_u64()
+    match r.class {
+        C_FUNCTION => {
+            let x = vm.heap.closures.items[d]
+            if x.home != 0 { t.value(Value.obj(x.home)) }
+            if x.fields != 0 { t.value(Value.obj(x.fields)) }
+            vm.mark_env(x.env, mut t)
+        }
+        C_NATIVE => {
+            let x = vm.heap.natives.items[d]
+            t.value(x.a)
+            t.value(x.b)
+            t.value(x.c)
+        }
+        C_BOUND => {
+            t.value(Value.obj(vm.heap.bounds.items[d].target))
+            t.value(vm.heap.bounds.items[d].this_val)
+            for v in vm.heap.bounds.items[d].args { t.value(v) }
+        }
+        C_PROXY => {
+            if r.data != 0 { t.value(Value.obj(r.data)) }
+            if r.aux != 0 { t.value(Value.obj(r.aux)) }
+        }
+        C_BOOLEAN | C_NUMBER | C_STRING | C_SYMBOL | C_BIGINT => t.value(vm.heap.inner(o)),
+        C_REGEXP => t.value(Value.str(vm.heap.regexps.items[d].source)),
+        C_MAP | C_SET => {
+            for v in vm.heap.maps.items[d].keys { t.value(v) }
+            for v in vm.heap.maps.items[d].vals { t.value(v) }
+        }
+        C_WEAK_MAP => t.weak_maps.push(o),
+        C_FINALIZATION => {
+            t.value(vm.heap.fins.items[d].cleanup)
+            for x in vm.heap.fins.items[d].cells { t.value(x.held) }
+            for v in vm.heap.fins.items[d].ready { t.value(v) }
+        }
+        C_PROMISE => {
+            t.value(vm.heap.promises.items[d].value)
+            for x in vm.heap.promises.items[d].reactions { x.trace(mut t) }
+        }
+        C_GENERATOR | C_ASYNC_GENERATOR => {
+            let f = vm.heap.coros.items[d].frame
+            t.value(f.new_target)
+            if f.func != 0 { t.value(Value.obj(f.func)) }
+            t.value(vm.heap.coros.items[d].promise)
+            for v in vm.heap.coros.items[d].regs { t.value(v) }
+            for i in 0..vm.heap.coros.items[d].queue.len() {
+                if vm.heap.coros.items[d].queue.get(i) is .Some(q) {
+                    t.value(q.value)
+                    t.value(q.promise)
+                }
+            }
+        }
+        C_ITER => {
+            let x = vm.heap.iters.items[d]
+            t.value(x.a)
+            t.value(x.b)
+            t.value(x.c)
+            t.value(x.d)
+        }
+        C_MAPPED_ARGUMENTS => vm.mark_env(vm.heap.mapped.items[d].env, mut t),
+        C_TYPED_ARRAY | C_DATA_VIEW => t.value(Value.obj(vm.heap.views.items[d].buffer)),
+        C_HOST => Host.trace(vm.heap.hosts.items[d].class, vm.heap.hosts.items[d].slot, mut t),
+        C_INTL | C_TEMPORAL | C_RAW_JSON | C_DISPOSABLE_STACK | C_ASYNC_DISPOSABLE_STACK => { for v in vm.heap.records.items[d] { t.value(v) } }
+        _ => {}
+    }
+}
+
+pub fn Reaction.trace(r: Reaction, mut t: Tracer) {
+    t.value(r.target)
+    t.value(r.resolve)
+    t.value(r.reject)
+    t.value(r.on_ok)
+    t.value(r.on_fail)
+}
+
+/// Whether a value will survive the collection under way.
+priv fn Vm.is_marked(vm: Vm, v: Value) -> bool {
+    let c = vm.heap.color
+    match v.tag() {
+        TAG_OBJECT => vm.heap.objs[v.handle().to_u64()].mark == c,
+        TAG_SYMBOL => vm.heap.syms[v.handle().to_u64()].mark == c,
+        _ => true,
+    }
+}
+
+priv fn Vm.mark_ephemerons(mut vm: Vm, o: u32, mut t: Tracer) {
+    let d = vm.heap.objs[o.to_u64()].data.to_u64()
+    for i in 0..vm.heap.weaks.items[d].keys.len() {
+        let k = vm.heap.weaks.items[d].keys[i]
+        if k.is_empty() || !vm.is_marked(k) { continue }
+        let v = vm.heap.weaks.items[d].vals[i]
+        if v.is_heap() && !vm.is_marked_any(v) { t.value(v) }
+    }
+}
+
+priv fn Vm.is_marked_any(vm: Vm, v: Value) -> bool {
+    let c = vm.heap.color
+    let i = v.handle().to_u64()
+    match v.tag() {
+        TAG_STRING => vm.heap.strs[i].mark == c,
+        TAG_BIGINT => vm.heap.bigs[i].mark == c,
+        _ => vm.is_marked(v),
+    }
+}
+
+priv fn Vm.sweep(mut vm: Vm) {
+    let c = vm.heap.color
+    vm.sweep_weak()
+    vm.kept.clear()
+    // Property sites and the table of transitions know shapes without keeping them.
+    for s in mut vm.sites { if s.shape > 2 && vm.heap.shapes[s.shape.to_u64()].mark != c || s.holder != 0 && s.shape > 2 && s.epoch == 0 { s.shape = 0 } }
+    for i in 0..vm.sites.len() {
+        let s = vm.sites[i]
+        // After an addition `holder` is a shape. It dies on its own if no object has it any more.
+        if s.shape > 2 && s.holder != 0 && !vm.site_holder_lives(s) { vm.sites[i].shape = 0 }
+    }
+    vm.heap.sweep(c, mut vm.freed)
+}
+
+priv fn Vm.site_holder_lives(vm: Vm, s: Site) -> bool {
+    let c = vm.heap.color
+    let i = s.holder.to_u64()
+    // A site is for reading or for writing, but which isn't noted. A handle that is dead in either arena gives it up.
+    (i >= vm.heap.objs.len() || vm.heap.objs[i].mark == c) && (i >= vm.heap.shapes.len() || vm.heap.shapes[i].mark == c)
+}
+
+priv fn Vm.sweep_weak(mut vm: Vm) {
+    let c = vm.heap.color
+    for i in 1..vm.heap.objs.len() {
+        let r = vm.heap.objs[i]
+        if r.class < C_MAP || r.class > C_FINALIZATION || r.mark != c { continue }
+        let d = r.data.to_u64()
+        match r.class {
+            C_WEAK_MAP | C_WEAK_SET => {
+                for j in 0..vm.heap.weaks.items[d].keys.len() {
+                    let k = vm.heap.weaks.items[d].keys[j]
+                    if !k.is_empty() && !vm.is_marked(k) { vm.heap.weaks.items[d].forget(j) }
+                }
+            }
+            C_WEAK_REF => { if !vm.is_marked(vm.heap.inner(i.to_u32())) { vm.heap.set_inner(i.to_u32(), UNDEFINED) } }
+            C_FINALIZATION => vm.sweep_registry(i.to_u32(), d),
+            _ => {
+                // Iterators that nobody has any more needn't be told of changes.
+                let live: Vec<u32> = []
+                for x in vm.heap.maps.items[d].cursors { if vm.heap.objs[x.to_u64()].mark == c { live.push(x) } }
+                vm.heap.maps.items[d].cursors = move live
+            }
+        }
+    }
+}
+
+priv fn Vm.sweep_registry(mut vm: Vm, o: u32, d: u64) {
+    let left: Vec<FinCell> = []
+    let any = false
+    for j in 0..vm.heap.fins.items[d].cells.len() {
+        let x = vm.heap.fins.items[d].cells[j]
+        if vm.is_marked(x.target) { left.push(if vm.is_marked(x.token) { x } else { FinCell { token: UNDEFINED, ..x } }) } else {
+            vm.heap.fins.items[d].ready.push(x.held)
+            any = true
+        }
+    }
+    vm.heap.fins.items[d].cells = move left
+    if any && !vm.heap.fins.items[d].queued {
+        vm.heap.fins.items[d].queued = true
+        vm.jobs.push_back(Job.Cleanup { registry: Value.obj(o) })
+    }
+}
+
+/// Frees everything without the mark `c`.
+pub fn Heap.sweep(mut h: Heap, c: u8, mut freed: Vec<HostData>) {
+    for i in 0..h.transitions.places() { if h.transitions.entry_at(i) is .Some(e) {
+        let from = (e.0 >> 36u64)
+        if h.shapes[e.1.to_u64()].mark != c || from != 0 && h.shapes[from].mark != c { h.transitions.remove_at(i) }
+    } }
+    for i in 1..h.objs.len() { if h.objs[i].mark != c && h.objs[i].class != C_FREE { h.free_obj(i.to_u32(), mut freed) } }
+    for i in 1..h.envs.len() {
+        if h.envs[i].mark != c && h.envs[i].mark != 0 {
+            h.free_seg(h.envs[i].base, h.envs[i].cap)
+            h.envs[i].mark = 0
+            h.free_envs.push(i.to_u32())
+        }
+    }
+    for i in 1..h.accessors.len() {
+        if h.accessors[i].mark != c && h.accessors[i].mark != 0 {
+            h.accessors[i].mark = 0
+            h.free_accessors.push(i.to_u32())
+        }
+    }
+    for i in 1..h.shapes.len() {
+        if h.shapes[i].mark != c && h.shapes[i].mark != 0 {
+            h.shapes[i].mark = 0
+            h.free_shapes.push(i.to_u32())
+        }
+    }
+    for i in 1..h.tables.len() {
+        if h.tables[i].mark != c && h.tables[i].mark != 0 {
+            h.tables[i] = std.Default.default<PropTable>()
+            h.free_tables.push(i.to_u32())
+        }
+    }
+    for i in 1..h.bigs.len() {
+        if h.bigs[i].mark != c && h.bigs[i].mark != 0 {
+            h.bigs[i] = BigCell { n: std.bigint.BigInt.zero(), mark: 0 }
+            h.free_bigs.push(i.to_u32())
+        }
+    }
+    for i in 1..h.syms.len() {
+        if h.syms[i].mark != c && h.syms[i].mark != 0 {
+            h.syms[i].mark = 0
+            h.free_syms.push(i.to_u32())
+        }
+    }
+    h.sweep_atoms(c)
+    for i in FIXED_STRS..h.strs.len() {
+        if h.strs[i].mark != c && h.strs[i].kind != STR_FREE {
+            h.strs[i].kind = STR_FREE
+            h.strs[i].interned = false
+            h.free_strs.push(i.to_u32())
+        }
+    }
+    h.squeeze_chars()
+}
+
+priv fn Heap.free_obj(mut h: Heap, o: u32, mut freed: Vec<HostData>) {
+    let r = h.objs[o.to_u64()]
+    h.free_seg(r.slots, r.scap)
+    if (r.flags & OF_SPARSE) != 0 { h.sparse.drop_at(r.elems) } else { h.free_seg(r.elems, r.ecap) }
+    match r.class {
+        C_FUNCTION => h.closures.drop_at(r.data),
+        C_NATIVE => h.natives.drop_at(r.data),
+        C_BOUND => h.bounds.drop_at(r.data),
+        C_REGEXP => h.regexps.drop_at(r.data),
+        C_MAP | C_SET => h.maps.drop_at(r.data),
+        C_WEAK_MAP | C_WEAK_SET => h.weaks.drop_at(r.data),
+        C_FINALIZATION => h.fins.drop_at(r.data),
+        C_PROMISE => h.promises.drop_at(r.data),
+        C_GENERATOR | C_ASYNC_GENERATOR => h.coros.drop_at(r.data),
+        C_ITER => h.iters.drop_at(r.data),
+        C_MAPPED_ARGUMENTS => h.mapped.drop_at(r.data),
+        C_ARRAY_BUFFER => {
+            h.external -= std.num.min(h.external, h.buffers.items[r.data.to_u64()].bytes.len())
+            h.buffers.drop_at(r.data)
+        }
+        C_TYPED_ARRAY | C_DATA_VIEW => h.views.drop_at(r.data),
+        C_HOST => {
+            freed.push(h.hosts.items[r.data.to_u64()])
+            h.hosts.drop_at(r.data)
+        }
+        C_INTL | C_TEMPORAL | C_RAW_JSON | C_DISPOSABLE_STACK | C_ASYNC_DISPOSABLE_STACK => h.records.drop_at(r.data),
+        _ => {}
+    }
+    h.objs[o.to_u64()] = Obj { shape: 0, slots: 0, elems: 0, elen: 0, data: 0, aux: 0, flags: 0, class: C_FREE, mark: 0, scap: 0, ecap: 0 }
+    h.free_objs.push(o)
+}
+
+/// Bytes in cells that aren't free.
+pub fn Heap.live_bytes(h: Heap) -> u64 {
+    let free: u64 = 0
+    for k in 1..h.free_segs_len() { free += h.free_seg_count(k) * seg_cap(k.to_u8()) * 8 }
+    std.num.max(h.size(), free + h.free_objs.len() * 32 + h.free_strs.len() * 32) - free - h.free_objs.len() * 32 - h.free_strs.len() * 32
+}
+
+/// Moves the characters of live strings together when most of a buffer is garbage. Strings that share characters keep sharing them.
+priv fn Heap.squeeze_chars(mut h: Heap) {
+    let live8: u64 = 0
+    let live16: u64 = 0
+    for s in h.strs { if s.kind == STR_LATIN1 { live8 += s.len.to_u64() } else if s.kind == STR_WIDE { live16 += s.len.to_u64() } }
+    if h.b8.len() > 1_000_000 && live8 * 2 < h.b8.len() {
+        let order = h.by_offset(STR_LATIN1)
+        let out = std.bytes.Bytes.with_capacity(live8)
+        let (from, end, to): (u64, u64, u64) = (0, 0, 0)
+        for x in order {
+            let i = x & 0xFFFF_FFFF
+            let off = h.strs[i].off.to_u64()
+            let stop = off + h.strs[i].len.to_u64()
+            if off >= end {
+                from = off
+                end = off
+                to = out.len()
+            }
+            if stop > end {
+                out.push_bytes(h.b8.view_range(end, stop))
+                end = stop
+            }
+            h.strs[i].off = (to + off - from).to_u32()
+        }
+        h.b8 = move out
+    }
+    if h.b16.len() > 500_000 && live16 * 2 < h.b16.len() {
+        let order = h.by_offset(STR_WIDE)
+        let out = Vec.with_capacity<u16>(live16)
+        let (from, end, to): (u64, u64, u64) = (0, 0, 0)
+        for x in order {
+            let i = x & 0xFFFF_FFFF
+            let off = h.strs[i].off.to_u64()
+            let stop = off + h.strs[i].len.to_u64()
+            if off >= end {
+                from = off
+                end = off
+                to = out.len()
+            }
+            for j in end..stop { out.push(h.b16[j]) }
+            end = std.num.max(end, stop)
+            h.strs[i].off = (to + off - from).to_u32()
+        }
+        h.b16 = move out
+    }
+}
+
+/// Handles of all strings of a kind in the low half, sorted by where they begin.
+priv fn Heap.by_offset(h: Heap, kind: u8) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 1..h.strs.len() { if h.strs[i].kind == kind { out.push((h.strs[i].off.to_u64() << 32u64) | i) } }
+    out.sort_u64()
+    out
+}
