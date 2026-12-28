@@ -116,6 +116,9 @@ test "find, zoom and another size of the window" {
             let p = sit_down()
             p.go_to("${start}long")
             p.until("the long page is there", { b => shows(b, "Long") })
+            // Nobody has clicked in the page yet, and it has the keys all the same.
+            p.press(ui.engine.HOST_KEY_DOWN)
+            p.until("an arrow scrolls", { b => b.state.windows[0].tab().scroll.y == 40.0 })
             p.command('f')
             p.write("needle")
             p.until("all places are counted", { b => b.state.windows[0].tab().find is .Some(f) && f.of == 3 && f.at == 1 })
@@ -152,6 +155,22 @@ test "a form takes text and sends it" {
             p.write("c d")
             p.press(ui.engine.HOST_KEY_ENTER)
             p.until("the server has got it", { b => shows(b, "Found ac+d") })
+            // With a Spanish keyboard, in the address bar and in a page.
+            p.command('l')
+            p.accent("~", "ñ")
+            p.write("and")
+            p.accent("´", "ú")
+            p.write("@")
+            assert p.tab().typed == .Some("ñandú@")
+            p.go_to("${start}form")
+            p.until("the form is there again", { b => shows(b, "Form") })
+            p.click_page(150.0, 120.0)
+            p.accent("~", "ñ")
+            p.write("and")
+            p.accent("´", "ú")
+            p.write("@")
+            p.press(ui.engine.HOST_KEY_ENTER)
+            p.until("every sign has arrived", { b => shows(b, "Found %C3%B1and%C3%BA%40") })
         }
     }
 }

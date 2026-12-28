@@ -5,6 +5,9 @@ namespace app
 priv const PAGE_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 1 }
 priv const LEAST: ui.app.Size = ui.app.Size { w: 500.0, h: 360.0 }
 
+/// A window outside the screen, which never gets the keyboard, so that nobody at this Mac notices it.
+priv const UNSEEN: ui.app.WindowKind = ui.app.WindowKind.FloatingPanel { size: ui.app.Size { w: WINDOW_W, h: WINDOW_H }, origin: .Some(ui.app.Point { x: -9000.0, y: -9000.0 }), focus: .NoKey, ignores_mouse: true }
+
 /// Says which windows there are.
 priv fn declare(b: Browser, mut sh: ui.app.Shell<shell.WindowId, look.Msg>) {
     for w in b.state.windows {
@@ -13,7 +16,7 @@ priv fn declare(b: Browser, mut sh: ui.app.Shell<shell.WindowId, look.Msg>) {
         let title = if b.started { look.window_title(l, w) } else { "Carmine" }
         let id = w.id
         sh.window_with(id, title, ui.app.WindowSpec {
-            kind: .Standard { initial_size: ui.app.Size.new(WINDOW_W, WINDOW_H), min: .Some(LEAST), tabbed: true }
+            kind: if b.is_unseen { UNSEEN } else { .Standard { initial_size: ui.app.Size.new(WINDOW_W, WINDOW_H), min: .Some(LEAST), tabbed: true } }
             theme: l.theme(), capacity: 2048
         })
         sh.on_close(l.run(.CloseWindow))

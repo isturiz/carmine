@@ -5,6 +5,10 @@ namespace mac
 @derive(Copy) @repr(C)
 struct Spot { x: f64, y: f64 }
 
+/// An event of the system below AppKit.
+@derive(Copy) @repr(transparent)
+struct KeyEvent { priv raw: u64 }
+
 @target(os: "macos")
 pub extern service Events {
     @objc_class("NSApplication") priv fn hand_app() -> Object
@@ -14,67 +18,83 @@ pub extern service Events {
     @objc("objectAtIndex:") priv fn hand_at(list: Object, index: u64) -> Object
     @objc("isVisible") priv fn is_visible(window: Object) -> bool
     @objc("windowNumber") priv fn window_number(window: Object) -> i64
+    @objc("firstResponder") priv fn first_responder(window: Object) -> Object
+    @objc("inputContext") priv fn input_context(view: Object) -> Option<Object>
+    @objc("activate") priv fn activate(context: Object)
     @objc_class("NSProcessInfo") priv fn process_info() -> Object
     @objc("processInfo") priv fn this_process(class: Object) -> Object
     @objc("systemUptime") priv fn uptime(process: Object) -> f64
-    @objc_class("NSString") priv fn strings() -> Object
-    @objc("stringWithUTF8String:") priv fn text(class: Object, from: std.ffi.CStr) -> Object
     @objc_class("NSEvent") priv fn events() -> Object
     @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
     priv fn mouse_event(class: Object, kind: u64, move at: Spot, keys: u64, time: f64, window: i64, context: Option<Object>, number: i64, clicks: i64, pressure: f32) -> Object
-    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
-    priv fn key_event(class: Object, kind: u64, move at: Spot, keys: u64, time: f64, window: i64, context: Option<Object>, characters: Object, plain: Object, again: bool, code: u16) -> Object
+    @objc("eventWithCGEvent:") priv fn event_with(class: Object, event: KeyEvent) -> Object
     @objc("postEvent:atStart:") priv fn post(app: Object, event: Object, first: bool)
+    priv fn new_key_event(source: Option<KeyEvent>, code: u16, down: bool) -> KeyEvent = "CGEventCreateKeyboardEvent"
+    priv fn set_flags(event: KeyEvent, flags: u64) = "CGEventSetFlags"
+    priv fn set_field(event: KeyEvent, field: u32, value: i64) = "CGEventSetIntegerValueField"
+    priv fn release(event: KeyEvent) = "CFRelease"
 }
 
 @derive(Copy, Eq, Show)
 pub enum Button { Move, Down, Drag, Up }
 
-/// A key of the keyboard by its number, with what it types and what it would type without modifiers.
-@derive(Eq, Show)
-pub struct Stroke { pub code: u16, pub types: str = "", pub plain: str = "", pub shift: bool = false, pub option: bool = false, pub command: bool = false }
+/// A key by its number on the keyboard. What it types is up to the keyboard layout that is chosen on this Mac, as for a finger.
+@derive(Copy, Eq, Show)
+pub struct Stroke { pub code: u16, pub shift: bool = false, pub option: bool = false, pub command: bool = false }
 
 pub service Hand {
     /// Says `false` when there is no window. `x` and `y` are points from the left and the bottom edge of it.
     fn mouse(what: Button, x: f64, y: f64) -> bool
     /// Presses the key and lets it go.
     fn press(stroke: Stroke) -> bool
+    /// Lets the system's input methods work although the app isn't the active one.
+    fn wake_input() -> bool
 }
+
+/// The window that an event is for, among the fields of an event that have a number and no name.
+priv const WINDOW_FIELD: u32 = 51
 
 pub layer Hand.Live: Hand needs { Events } {
     fn mouse(what: Button, x: f64, y: f64) -> bool {
         let .Some(window) = own_window() else { return false }
         let kind: u64 = match what { .Down => 1, .Up => 2, .Move => 5, .Drag => 6 }
-        let e = Events.mouse_event(Events.events(), kind, Spot { x, y }, 0, now(), window, .None, 0, if what is .Move { 0 } else { 1 }, if what is .Down | .Drag { 1.0 } else { 0.0 })
+        let time = Events.uptime(Events.this_process(Events.process_info()))
+        let e = Events.mouse_event(Events.events(), kind, Spot { x, y }, 0, time, Events.window_number(window), .None, 0, if what is .Move { 0 } else { 1 }, if what is .Down | .Drag { 1.0 } else { 0.0 })
         Events.post(app(), e, false)
         true
     }
 
     fn press(stroke: Stroke) -> bool {
         let .Some(window) = own_window() else { return false }
-        // The bits of NSEventModifierFlags.
+        // The bits of CGEventFlags.
         let keys = if stroke.shift { 1u64 << 17 } else { 0 } + if stroke.option { 1u64 << 19 } else { 0 } + if stroke.command { 1u64 << 20 } else { 0 }
-        provide { std.mem.Arena } {
-            let types = std.ffi.CStr.from_str(stroke.types) catch { std.Malformed { .. } => return false }
-            let plain = std.ffi.CStr.from_str(stroke.plain) catch { std.Malformed { .. } => return false }
-            for kind in [10u64, 11u64] {
-                let e = Events.key_event(Events.events(), kind, Spot { x: 0.0, y: 0.0 }, keys, now(), window, .None, Events.text(Events.strings(), types), Events.text(Events.strings(), plain), false, stroke.code)
-                Events.post(app(), e, false)
-            }
+        for down in [true, false] {
+            // Only an event from below knows about an accent that waits for its letter.
+            let e = Events.new_key_event(.None, stroke.code, down)
+            Events.set_flags(e, keys)
+            Events.set_field(e, WINDOW_FIELD, Events.window_number(window))
+            Events.post(app(), Events.event_with(Events.events(), e), false)
+            Events.release(e)
         }
+        true
+    }
+
+    fn wake_input() -> bool {
+        let .Some(window) = own_window() else { return false }
+        let .Some(context) = Events.input_context(Events.first_responder(window)) else { return false }
+        Events.activate(context)
         true
     }
 }
 
 priv fn app() -> Object needs { Events } { Events.hand_shared(Events.hand_app()) }
-priv fn now() -> f64 needs { Events } { Events.uptime(Events.this_process(Events.process_info())) }
 
-/// The number of the first window that can be seen.
-priv fn own_window() -> Option<i64> needs { Events } {
+/// The first window that can be seen.
+priv fn own_window() -> Option<Object> needs { Events } {
     let list = Events.hand_windows(app())
     for i in 0..Events.hand_count(list) {
         let w = Events.hand_at(list, i)
-        if Events.is_visible(w) { return .Some(Events.window_number(w)) }
+        if Events.is_visible(w) { return .Some(w) }
     }
     .None
 }

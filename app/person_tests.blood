@@ -144,6 +144,15 @@ fn Person.write(mut p: Person, text: str) needs { ui.WindowHost } {
     }
 }
 
+/// Types a letter with an accent as the system's input method brings it: the accent waits, and then the whole letter is there.
+fn Person.accent(mut p: Person, mark: str, letter: str) {
+    p.scene.input_with(mut p.b, .Preedit { text: mark.clone(), cursor_start: mark.len().to_u32(), cursor_end: mark.len().to_u32() }, draw_front, hear_front)
+    p.draw()
+    p.scene.input_with(mut p.b, .Preedit { text: "", cursor_start: 0, cursor_end: 0 }, draw_front, hear_front)
+    p.scene.input_with(mut p.b, .Commit { text: letter.clone(), composed: true }, draw_front, hear_front)
+    p.draw()
+}
+
 /// Puts an address into the bar and goes there.
 fn Person.go_to(mut p: Person, address: str) needs { ui.WindowHost } {
     p.command('l')
