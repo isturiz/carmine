@@ -1,0 +1,192 @@
+/// The widths of table columns (CSS 2.2, 17.5.2, with the details of CSS Tables 3, 4).
+namespace layout
+
+/// What the cells of a column ask for. `percent` is of the table; `fixed` says that some cell has a width in pixels.
+@derive(Copy, Eq, Show)
+struct Column { min: f32 = 0.0, max: f32 = 0.0, percent: f32 = 0.0, fixed: bool = false }
+
+/// The horizontal and vertical space between cells.
+priv fn table_spacing(e: Env, b: u32) -> base.Size {
+    let st = e.style(b)
+    if e.tables[e.box(b).paragraph.to_u64()].collapsed() { return base.Size {} }
+    if st.text.border_collapse { return base.Size {} }
+    base.Size { w: at_least(snap(st.text.border_spacing.w), 0.0), h: at_least(snap(st.text.border_spacing.h), 0.0) }
+}
+
+/// Adds a wish for a width to a range.
+priv fn wish(e: Env, b: u32, frame: f32, mut c: Column) {
+    let st = e.style(b)
+    if st.width is .Set { to } {
+        if to.percent > 0.0 { c.percent = within(to.percent, 0.0, 100.0) } else if to.percent == 0.0 {
+            c.max = c.min.max(boxed(st, px(to, 0.0), frame))
+            c.fixed = to.px > 0.0
+        }
+    }
+    if fixed(st, st.min_width, .None, frame) is .Some(lo) { c.min = c.min.max(lo); c.max = c.max.max(lo) }
+    if fixed(st, st.max_width, .None, frame) is .Some(hi) { c.max = c.max.min(hi).max(c.min) }
+}
+
+/// Measures all cells. The result is kept, because layout needs it again after the table's own width.
+priv fn table_columns(e: Env, mut o: Out, b: u32) -> Vec<Column> {
+    if o.columns.get_view(b) is .Some(c) { return c.to_owned() }
+    let t = e.tables[e.box(b).paragraph.to_u64()]
+    let gap = table_spacing(e, b).w
+    let out = Vec.filled<Column>(t.cols.to_u64(), Column {})
+    for i in 0..t.columns.len() {
+        if t.columns[i] == NIL { continue }
+        let c = Column {}
+        wish(e, t.columns[i], 0.0, mut c)
+        // A `<col>` in a group without a width of its own has the group's.
+        let up = e.box(t.columns[i]).parent
+        if e.box(up).kind == .ColumnGroup && e.style(t.columns[i]).width == .Auto { wish(e, up, 0.0, mut c) }
+        out[i] = c
+    }
+    let spanning: Vec<(u32, u32)> = []
+    for i in 0..t.cells.len() {
+        let c = t.cells[i]
+        if c.cols > 1 { spanning.push((c.cols, i.to_u32())); continue }
+        let own = cell_wish(e, mut o, c.box)
+        let col = out[c.col.to_u64()]
+        out[c.col.to_u64()] = Column { min: col.min.max(own.min), max: col.max.max(own.max), percent: col.percent.max(own.percent), fixed: col.fixed || own.fixed }
+    }
+    // Cells over several columns, the narrow ones first, add what is missing.
+    spanning.sort_by({ a, c => a.0.cmp(c.0) })
+    for (_, i) in spanning {
+        let c = t.cells[i.to_u64()]
+        let own = cell_wish(e, mut o, c.box)
+        span_wish(mut out, own, c.col.to_u64(), (c.col + c.cols).to_u64(), gap)
+    }
+    // Percentages beyond 100 don't count.
+    let sum: f32 = 0.0
+    for i in 0..out.len() {
+        out[i].percent = out[i].percent.min(100.0 - sum)
+        sum += out[i].percent
+        out[i].max = out[i].max.max(out[i].min)
+    }
+    o.columns.insert(b, out.clone())
+    out
+}
+
+priv fn cell_wish(e: Env, mut o: Out, b: u32) -> Column {
+    let r = range(e, mut o, b)
+    let c = Column { min: r.min, max: r.max }
+    wish(e, b, e.frame(b, 0.0).across(), mut c)
+    c
+}
+
+/// Spreads what a cell over the columns `from` to `to` needs beyond their own wishes.
+priv fn span_wish(mut out: Vec<Column>, own: Column, from: u64, to: u64, gap: f32) {
+    let gaps = (to - from - 1).to_f32() * gap
+    let (min, max, percent) = (0.0f32, 0.0f32, 0.0f32)
+    let free = false
+    for i in from..to {
+        min += out[i].min
+        max += out[i].max.max(out[i].min)
+        percent += out[i].percent
+        if out[i].percent == 0.0 { free = true }
+    }
+    if own.percent > percent && free {
+        let weight: f32 = 0.0
+        let count: f32 = 0.0
+        for i in from..to { if out[i].percent == 0.0 { weight += out[i].max; count += 1.0 } }
+        let more = own.percent - percent
+        for i in from..to { if out[i].percent == 0.0 { out[i].percent = if weight > 0.0 { more * out[i].max / weight } else { more / count } } }
+    }
+    let (more_min, more_max) = (own.min - gaps - min, own.max - gaps - max)
+    if more_min <= 0.0 && more_max <= 0.0 { return }
+    // Columns without a width of their own give way first.
+    let open = false
+    for i in from..to { if !out[i].fixed && out[i].percent == 0.0 { open = true } }
+    let weight: f32 = 0.0
+    let count: f32 = 0.0
+    for i in from..to { if !open || (!out[i].fixed && out[i].percent == 0.0) { weight += out[i].max; count += 1.0 } }
+    for i in from..to {
+        if open && (out[i].fixed || out[i].percent > 0.0) { continue }
+        let part = if weight > 0.0 { out[i].max / weight } else { 1.0 / count }
+        if more_min > 0.0 { out[i].min += more_min * part }
+        if more_max > 0.0 { out[i].max += more_max * part }
+    }
+}
+
+/// The border box of a table by its content: as narrow as its cells allow, and as wide as they'd like.
+priv fn table_width_range(e: Env, mut o: Out, b: u32) -> Range {
+    let f = e.frame(b, 0.0)
+    let columns = table_columns(e, mut o, b)
+    let r = Range {}
+    let (percent, plain) = (0.0f32, 0.0f32)
+    // Wide enough that each percentage is enough for its column.
+    let wanted: f32 = 0.0
+    for c in columns {
+        r.min += c.min
+        r.max += c.max
+        percent += c.percent
+        if c.percent > 0.0 { wanted = wanted.max(c.max * 100.0 / c.percent) } else { plain += c.max }
+    }
+    if percent > 0.0 && plain > 0.0 { wanted = if percent < 100.0 { wanted.max(plain * 100.0 / (100.0 - percent)) } else { FAR } }
+    let more = table_spacing(e, b).w * (columns.len() + 1).to_f32() + f.across()
+    if columns.is_empty() { more = f.across() }
+    let min = snap_up(r.min) + more
+    let captions: f32 = 0.0
+    for c in e.tables[e.box(b).paragraph.to_u64()].captions { captions = captions.max(contribution(e, mut o, c).min) }
+    Range { min: min.max(captions), max: (snap_up(r.max.max(wanted.min(FAR / 4.0))) + more).max(captions) }
+}
+
+/// Gives the columns the width `room` together (CSS Tables 3, 4.5.1 and 4.5.2).
+priv fn share_width(columns: Vec<Column>, room: f32) -> Vec<f32> {
+    // Four guesses, each wider than the one before. The widths are between two of them.
+    let guess: [f32; 4] = [0.0; 4]
+    for c in columns { for k in 0..4u64 { guess[k] += guessed(c, k, room) } }
+    let out: Vec<f32> = []
+    if room <= guess[0] { return [c.min for c in columns] }
+    for k in 1..4u64 {
+        if room > guess[k] { continue }
+        let part = (room - guess[k - 1]) / (guess[k] - guess[k - 1])
+        for c in columns {
+            let low = guessed(c, k - 1, room)
+            out.push(low + (guessed(c, k, room) - low) * part)
+        }
+        return out
+    }
+    // More than all want: columns without a width take it, else those in pixels, else those with a percentage.
+    let more = room - guess[3]
+    let (plain, pixels, percent) = (0.0f32, 0.0f32, 0.0f32)
+    let count: f32 = 0.0
+    for c in columns { if c.percent > 0.0 { percent += c.percent } else if c.fixed { pixels += c.max } else { plain += c.max; count += 1.0 } }
+    for c in columns {
+        let own = guessed(c, 3, room)
+        let share = if plain > 0.0 { if c.percent == 0.0 && !c.fixed { c.max / plain } else { 0.0 } } else if count > 0.0 && pixels == 0.0 && percent == 0.0 { 1.0 / count } else if pixels > 0.0 { if c.percent == 0.0 && c.fixed { c.max / pixels } else { 0.0 } } else if count > 0.0 && percent > 0.0 { if c.percent == 0.0 { 1.0 / count } else { 0.0 } } else if percent > 0.0 { c.percent / percent } else { 1.0 / columns.len().to_f32() }
+        out.push(own + more * share)
+    }
+    out
+}
+
+/// The width of a column in one of the guesses: its least, with percentages, with pixels, with all wishes.
+priv fn guessed(c: Column, k: u64, room: f32) -> f32 {
+    if k > 0 && c.percent > 0.0 { return c.min.max(room * c.percent / 100.0) }
+    if (k > 1 && c.fixed) || k > 2 { c.max.max(c.min) } else { c.min }
+}
+
+/// `table-layout: fixed` (17.5.2.1): `<col>` elements and the first row decide.
+priv fn fixed_columns(e: Env, b: u32, room: f32) -> Vec<f32> {
+    let t = e.tables[e.box(b).paragraph.to_u64()]
+    let gap = table_spacing(e, b).w
+    let out = Vec.filled<f32>(t.cols.to_u64(), -1.0)
+    for i in 0..t.columns.len() {
+        if t.columns[i] == NIL { continue }
+        if fixed(e.style(t.columns[i]), e.style(t.columns[i]).width, .Some(room), 0.0) is .Some(w) { out[i] = w }
+    }
+    for c in t.cells {
+        if c.row > 0 { break }
+        let st = e.style(c.box)
+        let .Some(w) = fixed(st, st.width, .Some(room), e.frame(c.box, room).across()) else { continue }
+        let each = at_least((w - (c.cols - 1).to_f32() * gap) / c.cols.to_f32(), 0.0)
+        for k in c.col..c.col + c.cols { if out[k.to_u64()] < 0.0 { out[k.to_u64()] = each } }
+    }
+    let (sum, open) = (0.0f32, 0.0f32)
+    for w in out { if w < 0.0 { open += 1.0 } else { sum += w } }
+    let more = at_least(room - sum, 0.0)
+    for i in 0..out.len() {
+        if out[i] < 0.0 { out[i] = more / open } else if open == 0.0 && sum > 0.0 { out[i] += more * out[i] / sum } else if open == 0.0 { out[i] = more / out.len().to_f32() }
+    }
+    out
+}

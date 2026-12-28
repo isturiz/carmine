@@ -1,0 +1,127 @@
+namespace layout
+
+test "columns are as wide as their widest cell" {
+    let p = page("<table id=t><tr id=r><td id=a>aaa</td><td id=b>b</td></tr><tr><td id=c>c</td><td id=d>dddd</td></tr></table>")
+    assert p.at("t") == "0 0 70 40"
+    assert p.at("r") == "0 0 70 20"
+    assert p.at("a") == "0 0 30 20"
+    assert p.at("b") == "30 0 40 20"
+    assert p.at("c") == "0 20 30 20"
+    assert p.at("d") == "30 20 40 20"
+}
+
+test "spacing, padding and borders of tables" {
+    let p = page("<table id=t style='border-spacing:2px;border:1px;padding:3px'><tr><td id=a style='padding:1px'>aa</td><td id=b style='padding:1px'>b</td></tr><tr><td id=c>c</td></tr></table>")
+    // 1 + 3 + 2 before the first cell, 22 wide, 2 between.
+    assert p.at("a") == "6 6 22 22"
+    assert p.at("b") == "30 6 12 22"
+    assert p.at("c") == "6 30 22 20"
+    assert p.at("t") == "0 0 48 56"
+}
+
+test "a table shrinks to its container by breaking lines, but not further than its words" {
+    let p = page("<div style='width:100px'><table id=t><tr><td id=a>aa bb cc dd</td><td id=b>xxxxx</td></tr></table></div><div style='width:10px'><table id=u><tr><td id=c>aaa bb</td></tr></table></div>")
+    // Least widths 20 and 50, wishes 110 and 50: the first column takes the 30 px that are left.
+    assert p.at("t") == "0 0 100 40"
+    assert p.at("a") == "0 0 50 40"
+    assert p.at("b") == "50 0 50 40"
+    assert p.at("c") == "0 40 30 40"
+}
+
+test "a table with a width shares what is left by what columns want" {
+    let p = page("<table style='width:300px'><tr><td id=a>aa</td><td id=b>bbbb</td></tr></table><table style='width:300px'><tr><td id=c style='width:50px'>aa</td><td id=d>bbbb</td></tr></table><table style='width:300px'><tr><td id=e style='width:50%'>aa</td><td id=f>b</td><td id=g>ccc</td></tr></table>")
+    assert (p.at("a"), p.at("b")) == ("0 0 100 20", "100 0 200 20")
+    assert (p.at("c"), p.at("d")) == ("0 20 50 20", "50 20 250 20")
+    assert (p.at("e"), p.at("f"), p.at("g")) == ("0 40 150 20", "150 40 37.5 20", "187.5 40 112.5 20")
+}
+
+test "a percentage makes the table wide enough for it" {
+    let p = page("<table id=t><tr><td style='width:20%'>aaaa</td><td>bb</td></tr></table>")
+    // 40 px are 20 percent of 200.
+    assert p.at("t") == "0 0 200 20"
+}
+
+test "cells over several columns and rows" {
+    let p = page("<table id=t><tr><td id=a colspan=2>aaaaaaaaaa</td><td id=b rowspan=2>b</td></tr><tr><td id=c>c</td><td id=d>ddd</td></tr><tr><td id=e>e</td></tr></table>")
+    // 100 px over two columns that want 10 and 30: 60 more, one part to three.
+    assert p.at("a") == "0 0 100 20"
+    assert p.at("c") == "0 20 25 20"
+    assert p.at("d") == "25 20 75 20"
+    assert p.at("b") == "100 0 10 40"
+    assert p.at("e") == "0 40 25 20"
+}
+
+test "a high cell over two rows makes them higher" {
+    let p = page("<table><tr id=r><td rowspan=2 style='height:100px'>a</td><td>b</td></tr><tr id=s><td>c</td></tr><tr id=u><td>c</td></tr></table>")
+    assert p.at("r") == "0 0 20 50"
+    assert p.at("s") == "0 50 20 50"
+    assert p.at("u") == "0 100 20 20"
+}
+
+test "vertical-align in cells" {
+    let p = page("<table><tr><td id=x style='height:100px;vertical-align:top'>a</td><td style='vertical-align:middle' id=y>b</td><td id=z style='vertical-align:bottom'>c</td><td id=w>d</td><td id=v style='padding-top:30px'>e</td></tr></table>")
+    assert p.words("x") == "a@0,0"
+    assert p.words("y") == "b@10,40"
+    assert p.words("z") == "c@20,80"
+    // Its baseline is on that of the last cell, which is 30 px further down for its padding.
+    assert p.words("w") == "d@30,30"
+    assert p.words("v") == "e@40,30"
+    assert p.at("w") == "30 0 10 100"
+}
+
+test "fixed table layout" {
+    let p = page("<table id=t style='table-layout:fixed;width:300px'><col style='width:50px'><tr><td id=a>aaaaaaaaaaaa</td><td id=b style='width:100px'>b</td><td id=c>c</td></tr><tr><td></td><td style='width:200px'></td></tr></table>")
+    assert p.at("t") == "0 0 300 20"
+    assert p.at("a") == "0 0 50 20"
+    assert p.at("b") == "50 0 100 20"
+    assert p.at("c") == "150 0 150 20"
+}
+
+test "header groups come first and footer groups last" {
+    let p = page("<table><tfoot><tr><td id=f>f</td></tr></tfoot><tbody><tr><td id=b>b</td></tr></tbody><thead><tr><td id=h>h</td></tr></thead></table>")
+    assert (p.at("h"), p.at("b"), p.at("f")) == ("0 0 10 20", "0 20 10 20", "0 40 10 20")
+}
+
+test "captions are above the table" {
+    let p = page("<table id=t style='margin:0 auto'><caption id=c>two words</caption><tr><td id=a>aaaaaaaa</td></tr></table>")
+    assert p.at("c") == "360 0 80 40"
+    assert p.at("t") == "360 40 80 20"
+    assert p.at("a") == "360 40 80 20"
+}
+
+test "tables without all their parts" {
+    let p = page("<div id=o><div id=a style='display:table-cell'>aa</div> <div id=b style='display:table-cell;height:30px'>b</div></div>x<span style='display:inline-table'><span id=c style='display:table-cell'>c</span></span>y<table id=t>text</table>")
+    assert p.at("a") == "0 0 20 30"
+    assert p.at("b") == "20 0 10 30"
+    assert p.at("c") == "10 30 10 20"
+    assert p.at("t") == "0 50 40 20"
+}
+
+test "a table as high as it's asked to be" {
+    let p = page("<table id=t style='height:100px'><tr><td id=a>a</td></tr><tr style='height:30px'><td id=b>b</td></tr></table><div style='height:200px'><table style='height:50%'><tr><td id=c>c</td></tr></table></div>")
+    assert p.at("a") == "0 0 10 70"
+    assert p.at("b") == "0 70 10 30"
+    assert p.at("c") == "0 100 10 100"
+}
+
+test "borders collapse to the wider one" {
+    let p = page("<table id=t style='border-collapse:collapse;border:4px'><tr><td id=a style='border:2px'>aa</td><td id=b style='border:6px'>b</td></tr></table>")
+    // The upright edges are 4, 6 and 6 wide, and each side takes half: 2 + 2 + 20 + 3 + 3 + 10 + 3 + 3.
+    assert p.at("t") == "0 0 46 32"
+    assert p.at("a") == "2 3 25 26"
+    assert p.at("b") == "27 3 16 26"
+}
+
+test "hidden borders win and equal ones become one line" {
+    let p = page("<table style='border-collapse:collapse'><tr><td id=a style='border:2px;border-right:2px hidden'>a</td><td id=b style='border:4px'>b</td></tr></table>")
+    let upright = [plain(r.rect.x) for r in p.tree.rules if r.vertical]
+    // No line between the cells: the first column's left edge and the second one's right edge.
+    assert upright.len() == 2
+    let q = page("<table style='border-collapse:collapse'><tr><td style='border:2px'>a</td><td style='border:2px'>b</td></tr><tr><td style='border:2px'>a</td><td style='border:2px'>b</td></tr></table>")
+    assert [show_rect(r.rect) for r in q.tree.rules] == ["0 1 2 44", "12 1 2 44", "24 1 2 44", "0 0 26 2", "0 22 26 2", "0 44 26 2"]
+}
+
+test "tables center in a center element" {
+    let p = page("<center><table id=t style='width:100px'><tr><td>a</td></tr></table></center>")
+    assert p.at("t") == "350 0 100 20"
+}

@@ -36,7 +36,7 @@ fn Box.shrinks(b: Box) -> bool { b.kind is .Table | .Replaced || b.control is .B
 priv fn used_width(e: Env, mut o: Out, b: u32, s: Space) -> f32 {
     if s.set_w is .Some(w) { return at_least(w, 0.0) }
     let st = e.style(b)
-    let f = frame_of(st, s.base_w)
+    let f = e.frame(b, s.base_w)
     let m = margins_of(st, s.base_w)
     let room = s.room - across(m)
     let w = if extent(e, mut o, b, st.width, s.base_w, room, f.across()) is .Some(w) { w } else if ratio_width(st, f, s) is .Some(w) { w } else if s.fit || e.box(b).shrinks() {

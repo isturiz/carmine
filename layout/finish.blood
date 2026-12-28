@@ -11,8 +11,24 @@ priv fn build_counted<M: Measure>(doc: dom.Document, styles: css.Styles, mut m: 
     let g = generate(doc, styles, images)
     let lined = g.arrange(doc, styles)
     let Measured { paragraphs, fonts, dots } = measure(mut g, doc, styles, mut m, lined)
+    let tables: Vec<TableGrid> = []
+    let edges: Vec<base.Edges> = []
+    for b in 0..g.boxes.len() {
+        if g.boxes[b].kind != .Table { continue }
+        let t = g.table_grid(doc, styles, b.to_u32())
+        g.boxes[b].paragraph = tables.len().to_u32()
+        if t.collapsed() {
+            g.boxes[b].collapsed = edges.len().to_u32()
+            edges.push(t.outer_border())
+            for c in t.cells {
+                g.boxes[c.box.to_u64()].collapsed = edges.len().to_u32()
+                edges.push(t.cell_border(c))
+            }
+        }
+        tables.push(move t)
+    }
     let Gen { boxes, extra, strings, .. } = move g
-    let e = Env { doc, styles, images, window, boxes: move boxes, extra: move extra, strings: move strings, paragraphs: move paragraphs, fonts: move fonts, dots: move dots }
+    let e = Env { doc, styles, images, window, boxes: move boxes, extra: move extra, strings: move strings, paragraphs: move paragraphs, fonts: move fonts, dots: move dots, tables: move tables, edges: move edges }
     let o = Out.new(e.boxes.len())
     let root = layout(e, mut o, 0, Space { base_w: window.w, base_h: .Some(window.h), room: window.w, set_w: .Some(window.w), set_h: .Some(window.h) })
     let t = Finish { place: Vec.filled<Span>(e.boxes.len(), Span {}) }

@@ -5,14 +5,14 @@ namespace layout
 priv fn range(e: Env, mut o: Out, b: u32) -> Range {
     if o.ranges[b.to_u64()] is .Some(r) { return r }
     // Percentages of the padding count as 0 until the container has a width.
-    let r = range_with(e, mut o, b, frame_of(e.style(b), 0.0))
+    let r = range_with(e, mut o, b, e.frame(b, 0.0))
     o.ranges[b.to_u64()] = .Some(r)
     r
 }
 
 /// The same with a border and padding that are known.
 priv fn range_with(e: Env, mut o: Out, b: u32, f: Frame) -> Range {
-    let own = frame_of(e.style(b), 0.0).across()
+    let own = e.frame(b, 0.0).across()
     if o.ranges[b.to_u64()] is .Some(r) { return Range { min: r.min - own + f.across(), max: r.max - own + f.across() } }
     let x = e.box(b)
     let inner = if x.control is .Field | .Area | .Select {
@@ -26,7 +26,10 @@ priv fn range_with(e: Env, mut o: Out, b: u32, f: Frame) -> Range {
             }
             .Flex => flex_range(e, mut o, b)
             .Grid => grid_range(e, mut o, b)
-            .Table => table_range(e, mut o, b)
+            .Table => {
+                let r = table_width_range(e, mut o, b)
+                Range { min: r.min - own, max: r.max - own }
+            }
             _ => if x.paragraph == NIL { block_range(e, mut o, b) } else { paragraph_range(e, mut o, b) }
         }
     }
@@ -45,11 +48,13 @@ priv fn contribution(e: Env, mut o: Out, b: u32) -> Range {
 /// The same without its margins.
 priv fn outer(e: Env, mut o: Out, b: u32) -> Range {
     let st = e.style(b)
-    let across = frame_of(st, 0.0).across()
+    let across = e.frame(b, 0.0).across()
     let replaced = e.box(b).kind == .Replaced
     let r = match st.width {
         .Set { to } if to.percent == 0.0 => {
             let w = boxed(st, px(to, 0.0), across)
+            // A table can't be narrower than its cells.
+            if e.box(b).kind == .Table && !st.table_fixed { w = w.max(range(e, mut o, b).min) }
             Range { min: w, max: w }
         }
         .Set { .. } => {

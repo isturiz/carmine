@@ -5,9 +5,10 @@ namespace layout
 priv fn layout_block(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     let st = e.style(b)
     let x = e.box(b)
-    let fr = frame_of(st, s.base_w)
+    let fr = e.frame(b, s.base_w)
     let w = used_width(e, mut o, b, s)
-    let set = first_of(s.set_h, given_height(st, fr, w, s.base_h))
+    // The height of a cell is up to its row.
+    let set = if x.kind == .Cell { s.set_h } else { first_of(s.set_h, given_height(st, fr, w, s.base_h)) }
     let inner_h = inside_height(e, s, fr, set)
     let f = Flow { y: fr.top() }
     let mark = o.stack.len()
@@ -18,7 +19,7 @@ priv fn layout_block(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     // A formatting context reaches around its floats, and its last margin stays inside (10.6.7).
     let natural = (f.y + f.strut.sum()).max(f.low_left).max(f.low_right) + fr.bottom()
     if x.control is .Field | .Area | .Select { natural = control_height(e, mut o, b, natural, fr) }
-    let h = if s.set_h is .Some(h) { at_least(h, 0.0) } else { settled_height(st, x, fr, set, natural, s.base_h) }
+    let h = if s.set_h is .Some(h) { at_least(h, 0.0) } else if x.kind == .Cell { natural } else { settled_height(st, x, fr, set, natural, s.base_h) }
     let tail = root_height(e, b, s, h)
     if tail > h { h = tail }
     // The label of a button is in its middle.
@@ -114,13 +115,16 @@ fn Flow.clear(mut f: Flow, clear: css.Clear, m: f32, mut top: Option<f32>) {
 }
 
 /// The left edge of a block's border box between `left` and `right` (10.3.3). `m` has `auto` margins as 0.
-priv fn block_x(st: css.Computed, rtl: bool, left: f32, right: f32, w: f32, m: base.Edges) -> f32 {
+priv fn block_x(st: css.Computed, rtl: bool, pull: css.TextAlign, left: f32, right: f32, w: f32, m: base.Edges) -> f32 {
     let rest = right - left - w - across(m)
     let (auto_left, auto_right) = (st.margin[3].is_none(), st.margin[1].is_none())
     if rest > 0.0 {
         if auto_left && auto_right { return snap(left + rest / 2.0) }
         if auto_left { return left + rest }
         if auto_right { return left + m.left }
+        if pull == .Center { return snap(left + m.left + rest / 2.0) }
+        if pull == .Right { return left + m.left + rest }
+        if pull == .Left { return left + m.left }
     }
     if rtl { right - m.right - w } else { left + m.left }
 }
@@ -135,7 +139,7 @@ priv fn flow_block(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut 
     let s = Space { base_w: cb.w, base_h: cb.h, room: cb.w }
     if cb.h.is_none() && leans_on(st) { o.leaned = true }
     let w = used_width(e, mut o, c, s)
-    let left = block_x(st, e.style(b).text.direction == .Rtl, cb.x, cb.x + cb.w, w, m)
+    let left = block_x(st, e.style(b).text.direction == .Rtl, e.box(b).pull, cb.x, cb.x + cb.w, w, m)
     let set = given_height(st, fr, w, cb.h)
     let inner = Cb { x: left + fr.left(), w: at_least(w - fr.across(), 0.0), h: inside_height(e, s, fr, set) }
     f.strut.add(m.top)
@@ -190,6 +194,7 @@ priv fn flow_alone(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut 
     let st = e.style(c)
     let m = margins_of(st, cb.w)
     let rtl = e.style(b).text.direction == .Rtl
+    let pull = e.box(b).pull
     f.strut.add(m.top)
     let y = f.settle()
     if above.is_none() { above = .Some(y) }
@@ -216,7 +221,7 @@ priv fn flow_alone(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut 
             let (from2, to2) = (l2.max(left + m.left), r2.min(right - m.right))
             if g.w <= to2 - from2 + SLACK {
                 let around = base.Edges {}
-                x = block_x(st, rtl, from2, to2, g.w, around)
+                x = block_x(st, rtl, pull, from2, to2, g.w, around)
                 frag = id
                 break
             }
@@ -227,7 +232,7 @@ priv fn flow_alone(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut 
     }
     if frag == NIL {
         frag = layout(e, mut o, c, s)
-        x = block_x(st, rtl, left, right, o.frag(frag).w, m)
+        x = block_x(st, rtl, pull, left, right, o.frag(frag).w, m)
     }
     let g = o.frag(frag)
     lines.join(g, y)

@@ -76,7 +76,7 @@ fn Gen.arrange_table(mut g: Gen, doc: dom.Document, styles: css.Styles, b: u32, 
     for k in kids {
         let c = g.boxes[k.to_u64()]
         let wants = match kind {
-            .Table => if c.kind is .RowGroup | .Caption | .ColumnGroup | .Column { Kind.Table } else if c.kind == .Row { Kind.RowGroup } else { Kind.Row }
+            .Table => if c.kind is .RowGroup | .Caption | .ColumnGroup | .Column { Kind.Table } else { Kind.RowGroup }
             .RowGroup => if c.kind == .Row { Kind.Table } else { Kind.Row }
             .Row => if c.kind == .Cell { Kind.Table } else { Kind.Cell }
             _ => if c.kind == .Column { Kind.Table } else { continue }
@@ -89,7 +89,7 @@ fn Gen.arrange_table(mut g: Gen, doc: dom.Document, styles: css.Styles, b: u32, 
         }
         if g.is_blank(doc, styles, k) {
             // White space stays inside a run, where it may separate words.
-            if open != NIL && open_kind != .RowGroup { g.attach(open, k) }
+            if open != NIL { g.attach(open, k) }
             continue
         }
         if open == NIL || open_kind != wants {

@@ -5,7 +5,7 @@ namespace layout
 struct Tags {
     br: base.Atom, wbr: base.Atom, img: base.Atom, svg: base.Atom, video: base.Atom, canvas: base.Atom, iframe: base.Atom, embed: base.Atom, object: base.Atom
     input: base.Atom, textarea: base.Atom, select: base.Atom, button: base.Atom, progress: base.Atom, meter: base.Atom
-    ol: base.Atom, ul: base.Atom, menu: base.Atom, li: base.Atom, details: base.Atom, summary: base.Atom, fieldset: base.Atom, legend: base.Atom, html: base.Atom, body: base.Atom
+    ol: base.Atom, ul: base.Atom, menu: base.Atom, li: base.Atom, details: base.Atom, summary: base.Atom, fieldset: base.Atom, legend: base.Atom, html: base.Atom, body: base.Atom, center: base.Atom, div: base.Atom
 }
 
 priv fn tag(doc: dom.Document, name: str) -> base.Atom { doc.names.find(name) ?? base.Atom { ix: NIL } }
@@ -14,7 +14,7 @@ fn Tags.of(doc: dom.Document) -> Tags {
     Tags {
         br: tag(doc, "br"), wbr: tag(doc, "wbr"), img: tag(doc, "img"), svg: tag(doc, "svg"), video: tag(doc, "video"), canvas: tag(doc, "canvas"), iframe: tag(doc, "iframe"), embed: tag(doc, "embed"), object: tag(doc, "object")
         input: tag(doc, "input"), textarea: tag(doc, "textarea"), select: tag(doc, "select"), button: tag(doc, "button"), progress: tag(doc, "progress"), meter: tag(doc, "meter")
-        ol: tag(doc, "ol"), ul: tag(doc, "ul"), menu: tag(doc, "menu"), li: tag(doc, "li"), details: tag(doc, "details"), summary: tag(doc, "summary"), fieldset: tag(doc, "fieldset"), legend: tag(doc, "legend"), html: tag(doc, "html"), body: tag(doc, "body")
+        ol: tag(doc, "ol"), ul: tag(doc, "ul"), menu: tag(doc, "menu"), li: tag(doc, "li"), details: tag(doc, "details"), summary: tag(doc, "summary"), fieldset: tag(doc, "fieldset"), legend: tag(doc, "legend"), html: tag(doc, "html"), body: tag(doc, "body"), center: tag(doc, "center"), div: tag(doc, "div")
     }
 }
 
@@ -90,6 +90,8 @@ struct Step {
     /// The list that items belong to.
     list: dom.NodeId
     depth: u32
+    /// Where blocks go.
+    pull: css.TextAlign = css.TextAlign.Start
     /// Only `<summary>` is shown of a closed `<details>`.
     closed: bool = false
 }
@@ -222,12 +224,14 @@ priv fn generate(doc: dom.Document, styles: css.Styles, images: Images) -> Gen {
         }
         if control == .Field && doc.attr(node, "type") is .Some(ty) && same(ty, "hidden") { continue }
         let lists = if html && (n.name == t.ol || n.name == t.ul || n.name == t.menu) { node } else { list }
-        let below = Step { next: n.first, into, owner: node, list: lists, depth, closed: html && n.name == t.details && doc.attr(node, "open").is_none() }
+        let pull = blocks_align(doc, t, node, st.text.text_align, stack[top].pull, if owner == dom.DOCUMENT { css.TextAlign.Start } else { styles.list[styles.of[owner.at()].to_u64()].text.text_align })
+        let below = Step { next: n.first, into, owner: node, list: lists, depth, pull, closed: html && n.name == t.details && doc.attr(node, "open").is_none() }
         if owner == dom.DOCUMENT {
             // The root element is a block with a formatting context of its own.
             let b = box_for(st, node, Part.Itself, s)
             b.blockify()
             b.scrolls = false
+            b.pull = pull
             if b.place is .Static | .Sticky { b.place = css.Position.Static }
             below.into = g.place(into, b)
             below.depth = 1
@@ -247,6 +251,7 @@ priv fn generate(doc: dom.Document, styles: css.Styles, images: Images) -> Gen {
             continue
         }
         b.control = control
+        b.pull = pull
         // Overflow of the body belongs to the window while the root has none of its own.
         if html && n.name == t.body && b.scrolls {
             let root = doc.node(node).parent
@@ -296,6 +301,19 @@ priv fn generate(doc: dom.Document, styles: css.Styles, images: Images) -> Gen {
         stack.push(below)
     }
     g
+}
+
+/// Where an element puts the blocks inside it (HTML, 15.3.3: "align descendants"). It holds for its descendants until a style sheet aligns their text in another way.
+priv fn blocks_align(doc: dom.Document, t: Tags, node: dom.NodeId, own: css.TextAlign, above: css.TextAlign, text_above: css.TextAlign) -> css.TextAlign {
+    let n = doc.node(node)
+    if n.space == .Html {
+        let wanted = if n.name == t.center { css.TextAlign.Center } else if doc.attr(node, "align") is .Some(a) && (n.name == t.div || doc.names.text(n.name).starts_with("t")) {
+            if same(a, "center") || same(a, "middle") { css.TextAlign.Center } else if same(a, "right") { css.TextAlign.Right } else if same(a, "left") { css.TextAlign.Left } else { css.TextAlign.Start }
+        } else { css.TextAlign.Start }
+        // A table's own `align` places the table, not what's in it.
+        if wanted != .Start && wanted == own && !doc.is(node, "table") { return wanted }
+    }
+    if own == text_above { above } else { css.TextAlign.Start }
 }
 
 /// Whether a picture gets no size from its style.
