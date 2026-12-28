@@ -1,0 +1,94 @@
+/// Finding text in a page, without regard to case and accents (`text.push_folded`). A match may go through any number of elements, but not from one block into another.
+namespace page.edit
+
+/// More matches than this aren't looked for.
+pub const MAX_FOUND: u64 = 10_000
+
+/// All places where a text is shown, in the order of the page. They don't overlap.
+pub fn find(r: Reading, wanted: str) -> Vec<Selection> {
+    let out: Vec<Selection> = []
+    let needle = std.bytes.Bytes.new()
+    for c in wanted.trim().chars() { text.push_folded(mut needle, c) }
+    if needle.is_empty() { return out }
+    // The text as it is compared, and for each of its bytes where the character begins that it comes from.
+    let hay = std.bytes.Bytes.with_capacity(r.text.len())
+    let origins: Vec<u32> = Vec.with_capacity(r.text.len())
+    let b: [u8] = r.text
+    let at: u64 = 0
+    while at < b.len() {
+        let c = b[at]
+        if c < 128u8 {
+            // The only control character that counts ends a block. It can't be in what is wanted, where it became a space.
+            hay.push_byte(if c == 10u8 { 0u8 } else if c < 33u8 { 32u8 } else if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+            origins.push(at.to_u32())
+            at += 1
+        } else {
+            let d = std.text.decode_char(r.text, at)
+            text.push_folded(mut hay, d.c)
+            while origins.len() < hay.len() { origins.push(at.to_u32()) }
+            at += d.len
+        }
+    }
+    let from: u64 = 0
+    while out.len() < MAX_FOUND {
+        let found = std.bytes.find(hay, from, hay.len(), needle)
+        if found >= hay.len() { break }
+        let end = found + needle.len()
+        // Half of a character that became two isn't a match.
+        if found > 0 && origins[found - 1] == origins[found] || end < hay.len() && origins[end] == origins[end - 1] {
+            from = found + 1
+            continue
+        }
+        // Up to the next character that is compared, so that the last one keeps its accents.
+        let last = origins[end - 1].to_u64()
+        let to = last + std.text.decode_char(r.text, last).len
+        let next = if end < hay.len() { origins[end].to_u64() } else { r.text.len() }
+        while to < next && b[to] != 10u8 { to = std.text.next_grapheme(r.text, to) }
+        if r.place(origins[found].to_u64(), false) is .Some(a) && r.place(std.num.min(to, next), true) is .Some(z) { out.push(Selection.between(a, z)) }
+        from = end
+    }
+    out
+}
+
+/// A search that goes on while the page changes.
+pub struct Search {
+    pub wanted: str
+    pub found: Vec<Selection>
+    /// The match that a person is at, as its place in `found`.
+    pub now: u64 = 0
+}
+
+/// Begins at the first match from `near` on, such as the first text in the window or the end of the selection, else at the first of all.
+pub fn Search.start(r: Reading, wanted: str, near: Option<Place>) -> Search {
+    let s = Search { wanted: wanted.clone(), found: find(r, wanted) }
+    s.now = first_from(s.found, r, near)
+    s
+}
+
+/// Goes so many matches on, or back when `by` is negative, and around at the ends.
+pub fn Search.step(mut s: Search, by: i64) {
+    let n = s.found.len().to_i64()
+    if n > 0 { s.now = ((s.now.to_i64() + by % n + n) % n).to_u64() }
+}
+
+pub fn Search.present(s: Search) -> Option<Selection> { if s.now < s.found.len() { .Some(s.found[s.now]) } else { .None } }
+
+/// Looks again after the page has changed, and stays at the same place in it.
+pub fn Search.renew(mut s: Search, r: Reading) {
+    let near: Option<Place> = if s.present() is .Some(p) { .Some(p.from) } else { .None }
+    s.found = find(r, s.wanted)
+    s.now = first_from(s.found, r, near)
+}
+
+/// The first match that begins at a place or behind it, else the first of all.
+pub fn first_from(found: Vec<Selection>, r: Reading, near: Option<Place>) -> u64 {
+    let .Some(p) = near else { return 0 }
+    let .Some(at) = r.offset(p) else { return 0 }
+    let lo: u64 = 0
+    let hi = found.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if (r.offset(found[mid].from) ?? 0) < at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < found.len() { lo } else { 0 }
+}

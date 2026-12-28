@@ -1,0 +1,442 @@
+/// The text of a page as it is shown, in the order of the document: white space collapsed, one line break between blocks, and with every byte the way back to its node.
+///
+/// Selecting, copying and finding all work on this one text, so none of them cares where an element begins or ends.
+namespace page.edit
+
+/// A place in the document: before the byte `byte` of a text node.
+@derive(Copy, Eq, Show) pub struct Place { pub node: dom.NodeId, pub byte: u32 = 0 }
+
+/// What is selected in a page. `from` stays where it is and `to` moves, so `to` may come first.
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    pub from: Place
+    pub to: Place
+    /// The column that Up and Down keep to.
+    priv column: Option<f32> = .None
+    /// Whether it knows that `to` is the end that moves. After a double click either may.
+    priv directed: bool = true
+}
+
+pub fn Selection.between(from: Place, to: Place) -> Selection { Selection { from, to } }
+
+/// Bytes of `Reading.text` that are bytes of a text node, one for one.
+@derive(Copy) struct Piece { from: u32, len: u32, node: u32, byte: u32, selectable: bool, shape: css.TextTransform, whole: u32 }
+
+/// A line break in `Reading.text` that no text node has, and what stands for it in a copy: line breaks, or tabs between the cells of a table.
+@derive(Copy) struct Gap { at: u32, lines: u32, tabs: u32 }
+
+pub struct Reading {
+    pub text: str
+    priv pieces: Vec<Piece>
+    priv gaps: Vec<Gap>
+    /// For each node where it begins in `text`, `NIL` when it isn't shown.
+    priv entries: Vec<u32>
+    /// For each text node its first piece and how many it has.
+    priv firsts: Vec<u32>
+    priv counts: Vec<u32>
+}
+
+priv const NIL: u32 = 0xFFFF_FFFF
+
+@derive(Copy) struct Row { cells: u32, lines: u32, mark: u64 }
+
+/// Collects the text of a page.
+struct Reader {
+    out: Reading
+    /// Line breaks and tabs that come before the next character, if there is one.
+    lines: u32 = 0
+    tabs: u32 = 0
+    /// A collapsed space that shows only if a character follows on the same line.
+    space: Option<Place> = .None
+    /// At the start of a line, where spaces don't show.
+    bare: bool = true
+    /// The last character is a line break that stands in the page. At the end of a block it shows nothing.
+    broken: bool = false
+    /// Nothing has come in this cell yet, so blocks that begin in it start no line.
+    fresh: bool = false
+    rows: Vec<Row> = []
+    /// The element that is only selected as a whole, by number, 0 for none.
+    whole: u32 = 0
+    selectable: bool = true
+    shape: css.TextTransform = css.TextTransform.None
+}
+
+/// Reads a page. `tree` tells which texts are shown at all.
+pub fn Reading.of(doc: dom.Document, styles: css.Styles, tree: layout.Tree) -> Reading {
+    let count = doc.nodes.len()
+    let shown = Vec.filled<bool>(count, false)
+    for f in tree.fragments { if f.content is .Text { .. } && f.node.at() < count { shown[f.node.at()] = true } }
+    let r = Reader { out: Reading { text: "", pieces: [], gaps: [], entries: Vec.filled<u32>(count, NIL), firsts: Vec.filled<u32>(count, NIL), counts: Vec.filled<u32>(count, 0) } }
+    let at = doc.flat_first(dom.DOCUMENT)
+    while !at.is_none() {
+        let n = doc.node(at)
+        let style = if at.at() < styles.of.len() { styles.of[at.at()].to_u64() } else { 0 }
+        if style >= styles.list.len() { break }
+        let c = styles.list[style]
+        let inside = false
+        if n.kind == .Text {
+            r.out.entries[at.at()] = r.out.text.len().to_u32()
+            if c.text.visibility == .Visible && (shown[at.at()] || is_blank(n.text)) {
+                r.selectable = c.user_select != .None
+                r.shape = c.text.text_transform
+                r.add(at.ix, n.text, c.text.white_space)
+            }
+        } else if n.kind == .Element && c.display != .None {
+            r.out.entries[at.at()] = r.out.text.len().to_u32()
+            if doc.is(at, "br") { r.break_line() } else if is_object(doc, at) { r.object() } else {
+                r.enter(at.ix, c)
+                inside = true
+            }
+        }
+        let next = if inside { doc.flat_first(at) } else { dom.NONE }
+        // Out of every element that ends here.
+        while next.is_none() {
+            if inside {
+                let s = styles.list[styles.of[at.at()].to_u64()]
+                r.leave(at.ix, s, is_spaced(doc, at, s))
+            }
+            next = doc.flat_next(at)
+            if !next.is_none() { break }
+            at = doc.flat_parent(at)
+            if at.is_none() || at == dom.DOCUMENT { break }
+            inside = true
+        }
+        at = next
+    }
+    let Reader { out, .. } = move r
+    out
+}
+
+priv fn is_blank(all: str) -> bool {
+    let b: [u8] = all
+    for c in b { if !(c == 32u8 || c >= 9u8 && c <= 13u8) { return false } }
+    true
+}
+
+/// Elements that show something of their own in the place of text. What is in a field isn't part of the page's text.
+priv fn is_object(doc: dom.Document, id: dom.NodeId) -> bool {
+    let n = doc.node(id)
+    if n.space == .Svg { return true }
+    match doc.names.text(n.name) { "img" | "input" | "textarea" | "select" | "video" | "audio" | "canvas" | "iframe" | "embed" | "object" | "progress" | "meter" => n.space == .Html, _ => false }
+}
+
+/// Whether browsers leave an empty line behind a block: paragraphs and headings with a margin of at least half their letters.
+priv fn is_spaced(doc: dom.Document, id: dom.NodeId, c: css.Computed) -> bool {
+    match doc.names.text(doc.node(id).name) { "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => if c.margin[2] is .Some(m) { m.px * 2.0 >= c.text.font_size } else { false }, _ => false }
+}
+
+/// Whether a box begins and ends a line.
+priv fn is_block(d: css.Display) -> bool { d is .Block | .FlowRoot | .ListItem | .Flex | .Grid | .Table | .TableCaption }
+
+fn Reader.enter(mut r: Reader, node: u32, c: css.Computed) {
+    if c.user_select == .All && r.whole == 0 { r.whole = node + 1 }
+    if is_block(c.display) { r.owe(1) } else if c.display == .TableRow {
+        r.owe(1)
+        r.rows.push(Row { cells: 0, lines: r.lines, mark: r.out.text.len() })
+    } else if c.display == .TableCell {
+        let n = r.rows.len()
+        if n == 0 { r.owe(1); return }
+        let row = r.rows[n - 1]
+        r.end_line()
+        if row.cells > 0 {
+            // Cells of a row are apart by a tab, whatever blocks are in them.
+            r.lines = if r.out.text.len() == row.mark { row.lines } else { 0 }
+            r.tabs += 1
+        }
+        r.rows[n - 1].cells += 1
+        r.fresh = true
+    }
+}
+
+fn Reader.leave(mut r: Reader, node: u32, c: css.Computed, spaced: bool) {
+    if r.whole == node + 1 { r.whole = 0 }
+    if is_block(c.display) { r.owe(if spaced { 2 } else { 1 }) } else if c.display == .TableRow {
+        let _ = r.rows.try_pop()
+        r.tabs = 0
+        r.fresh = false
+        r.owe(1)
+    } else if c.display == .TableCell { r.fresh = false }
+}
+
+/// The next character comes on another line, at least so many further down.
+priv fn Reader.owe(mut r: Reader, lines: u32) {
+    r.end_line()
+    if !r.fresh { r.lines = std.num.max(r.lines, lines) }
+}
+
+priv fn Reader.end_line(mut r: Reader) {
+    r.space = .None
+    r.bare = true
+}
+
+/// Puts what is owed before the next character.
+priv fn Reader.settle(mut r: Reader) {
+    let lines = if r.broken { r.lines.saturating_sub(1) } else { r.lines }
+    if r.out.text.is_empty() { lines = 0 }
+    if lines > 0 || r.tabs > 0 {
+        r.out.gaps.push(Gap { at: r.out.text.len().to_u32(), lines, tabs: r.tabs })
+        r.out.text.push("\n")
+    }
+    r.lines = 0
+    r.tabs = 0
+    r.fresh = false
+    r.broken = false
+    if r.space is .Some(s) { r.push(s.node.ix, s.byte, " ") }
+    r.space = .None
+}
+
+/// `<br>`
+priv fn Reader.break_line(mut r: Reader) {
+    r.space = .None
+    r.settle()
+    r.out.gaps.push(Gap { at: r.out.text.len().to_u32(), lines: 1, tabs: 0 })
+    r.out.text.push("\n")
+    r.bare = true
+    r.broken = true
+}
+
+/// A picture or a field in the line. It has no text, but spaces around it show.
+priv fn Reader.object(mut r: Reader) {
+    if r.space is .Some(_) { r.settle() }
+    r.bare = false
+}
+
+/// Adds bytes of a node as they are.
+priv fn Reader.push(mut r: Reader, node: u32, byte: u32, bytes: view str) {
+    let from = r.out.text.len().to_u32()
+    let n = r.out.pieces.len()
+    let len = bytes.len().to_u32()
+    if n > 0 && r.out.pieces[n - 1].node == node && r.out.pieces[n - 1].byte + r.out.pieces[n - 1].len == byte && r.out.pieces[n - 1].from + r.out.pieces[n - 1].len == from { r.out.pieces[n - 1].len += len } else {
+        if r.out.firsts[node.to_u64()] == NIL { r.out.firsts[node.to_u64()] = n.to_u32() }
+        r.out.counts[node.to_u64()] += 1
+        r.out.pieces.push(Piece { from, len, node, byte, selectable: r.selectable, shape: r.shape, whole: r.whole })
+    }
+    r.out.text.push(bytes)
+}
+
+/// Adds a text node with its white space collapsed as its style says (CSS Text 3, section 4.1).
+fn Reader.add(mut r: Reader, node: u32, all: str, space: css.WhiteSpace) {
+    let b: [u8] = all
+    let keeps = space is .Pre | .PreWrap | .BreakSpaces
+    let at: u64 = 0
+    while at < b.len() {
+        let c = b[at]
+        let is_space = c == 32u8 || c >= 9u8 && c <= 13u8
+        if c == 10u8 && (keeps || space == .PreLine) {
+            r.space = .None
+            r.settle()
+            r.push(node, at.to_u32(), "\n")
+            r.bare = true
+            r.broken = true
+            at += 1
+        } else if is_space && !keeps {
+            if !r.bare && r.space is .None { r.space = .Some(Place { node: dom.NodeId { ix: node }, byte: at.to_u32() }) }
+            at += 1
+        } else {
+            let end = at + 1
+            while end < b.len() && b[end] != 10u8 && (keeps || !(b[end] == 32u8 || b[end] >= 9u8 && b[end] <= 13u8)) { end += 1 }
+            r.settle()
+            r.push(node, at.to_u32(), all[at..end])
+            r.bare = false
+            at = end
+        }
+    }
+}
+
+/// The byte of `text` for a place, or `None` when its node isn't shown.
+pub fn Reading.offset(r: Reading, p: Place) -> Option<u64> {
+    if p.node.at() >= r.entries.len() || r.entries[p.node.at()] == NIL { return .None }
+    let first = r.firsts[p.node.at()]
+    if first == NIL { return .Some(std.num.min(r.entries[p.node.at()].to_u64(), r.text.len())) }
+    // The last piece of the node that begins at or before the byte.
+    let lo = first.to_u64()
+    let hi = lo + r.counts[p.node.at()].to_u64()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if r.pieces[mid].byte <= p.byte { lo = mid } else { hi = mid }
+    }
+    let k = r.pieces[lo]
+    .Some(r.text.floor_char_boundary((k.from + std.num.min(p.byte.saturating_sub(k.byte), k.len)).to_u64()))
+}
+
+/// The place for a byte of `text`. Between two texts it is the start of the next one, or with `upstream` the end of the one before.
+pub fn Reading.place(r: Reading, offset: u64, upstream: bool = false) -> Option<Place> {
+    if r.pieces.is_empty() { return .None }
+    let at = offset.to_u32()
+    let lo: u64 = 0
+    let hi = r.pieces.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if r.pieces[mid].from <= at { lo = mid } else { hi = mid }
+    }
+    let k = r.pieces[lo]
+    if upstream && at == k.from && lo > 0 { k = r.pieces[lo - 1] } else if !upstream && at >= k.from + k.len && lo + 1 < r.pieces.len() { k = r.pieces[lo + 1] }
+    .Some(Place { node: dom.NodeId { ix: k.node }, byte: k.byte + std.num.min(at.saturating_sub(k.from), k.len) })
+}
+
+/// The selection as bytes of `text`, the smaller one first. `None` when it is empty or not in the page any more.
+pub fn Reading.range(r: Reading, s: Selection) -> Option<(u64, u64)> {
+    let .Some(a) = r.offset(s.from) else { return .None }
+    let .Some(b) = r.offset(s.to) else { return .None }
+    if a == b { .None } else { .Some((std.num.min(a, b), std.num.max(a, b))) }
+}
+
+/// Whether a click at a place may begin a selection.
+pub fn Reading.can_select(r: Reading, p: Place) -> bool {
+    if p.node.at() >= r.firsts.len() || r.firsts[p.node.at()] == NIL { return false }
+    r.pieces[r.firsts[p.node.at()].to_u64()].selectable
+}
+
+/// Selects from where the mouse went down to where it is now, by characters, whole words or whole paragraphs. For a single click `from` and `to` are the same.
+pub fn Reading.select(r: Reading, from: Place, to: Place, unit: Unit) -> Option<Selection> {
+    let .Some(a) = r.offset(from) else { return .None }
+    let .Some(b) = r.offset(to) else { return .None }
+    let c = Cursor {}
+    c.press(r.text, Caret { at: a }, match unit { .Character => 1, .Word => 2, .Paragraph => 3 }, false, false)
+    if a != b { c.drag(r.text, Caret { at: b }, false) }
+    r.of_cursor(c, a != b)
+}
+
+/// The selection after a key with Shift. `lines` are those of `Reading.lines`.
+pub fn Reading.extend(r: Reading, s: Selection, m: Motion, lines: Lines) -> Selection {
+    let .Some(a) = r.offset(s.from) else { return s }
+    let .Some(b) = r.offset(s.to) else { return s }
+    let c = Cursor { caret: Caret { at: b, upstream: b > a }, anchor: a, directed: s.directed, column: s.column }
+    if lines.fits(r.text) { c.go(r.text, lines, m, true, false) } else { c.go(r.text, Lines.plain(r.text), m, true, false) }
+    r.of_cursor(c, true) ?? s
+}
+
+/// Brings a selection back to the document. Its ends keep close to the text in it, and never cut an element that is only selected as a whole.
+priv fn Reading.of_cursor(r: Reading, c: Cursor, directed: bool) -> Option<Selection> {
+    let (from, to) = (r.widened(c.from(), false), r.widened(c.to(), true))
+    let .Some(low) = r.place(from, false) else { return .None }
+    let .Some(high) = r.place(to, !c.is_empty()) else { return .None }
+    let back = c.caret.at < c.anchor
+    .Some(Selection { from: if back { high } else { low }, to: if back { low } else { high }, column: c.column, directed })
+}
+
+/// The edge of the element around a byte that has `user-select: all`.
+priv fn Reading.widened(r: Reading, at: u64, up: bool) -> u64 {
+    let .Some(p) = r.place(at, up) else { return at }
+    let i = r.firsts[p.node.at()].to_u64()
+    let whole = r.pieces[i].whole
+    if whole == 0 { return at }
+    if up {
+        while i + 1 < r.pieces.len() && r.pieces[i + 1].whole == whole { i += 1 }
+        (r.pieces[i].from + r.pieces[i].len).to_u64()
+    } else {
+        while i > 0 && r.pieces[i - 1].whole == whole { i -= 1 }
+        r.pieces[i].from.to_u64()
+    }
+}
+
+/// Everything in the page that can be selected.
+pub fn Reading.everything(r: Reading) -> Option<Selection> {
+    let .Some(first) = r.pieces.find_index({ p => p.selectable }) else { return .None }
+    let last = r.pieces.len() - 1
+    while !r.pieces[last].selectable { last -= 1 }
+    let (a, b) = (r.pieces[first], r.pieces[last])
+    .Some(Selection { from: Place { node: dom.NodeId { ix: a.node }, byte: a.byte }, to: Place { node: dom.NodeId { ix: b.node }, byte: b.byte + b.len } })
+}
+
+/// The first piece that ends after a byte.
+priv fn Reading.piece_after(r: Reading, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = r.pieces.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if (r.pieces[mid].from + r.pieces[mid].len).to_u64() <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The selected bytes of each text node, in the order of the page, to mark them. Text that can't be selected isn't among them.
+pub fn Reading.parts(r: Reading, s: Selection) -> Vec<(dom.NodeId, u32, u32)> {
+    let out: Vec<(dom.NodeId, u32, u32)> = []
+    let .Some((from, to)) = r.range(s) else { return out }
+    for i in r.piece_after(from)..r.pieces.len() {
+        let p = r.pieces[i]
+        if p.from.to_u64() >= to { break }
+        if !p.selectable { continue }
+        let a = p.byte + from.to_u32().saturating_sub(p.from)
+        let b = p.byte + std.num.min(to.to_u32() - p.from, p.len)
+        let last = out.len()
+        // The spaces that a node has between its pieces are collapsed, but they belong to the selection.
+        if last > 0 && out[last - 1].0.ix == p.node { out[last - 1].2 = b } else { out.push((dom.NodeId { ix: p.node }, a, b)) }
+    }
+    out
+}
+
+/// The selection as plain text, as browsers copy it: a line for each block, an empty one behind paragraphs, tabs between the cells of a table, and letters in the case in which they are shown.
+pub fn Reading.copied(r: Reading, s: Selection) -> str {
+    let out = ""
+    let .Some((from, to)) = r.range(s) else { return out }
+    // What stands between the last text that was copied and the next one.
+    let (lines, tabs) = (0u32, 0u32)
+    let (more_lines, more_tabs) = (0u32, 0u32)
+    let gap: u64 = 0
+    for i in r.piece_after(from)..r.pieces.len() {
+        let p = r.pieces[i]
+        if p.from.to_u64() >= to { break }
+        while gap < r.gaps.len() && r.gaps[gap].at < p.from {
+            if r.gaps[gap].at.to_u64() >= from {
+                more_lines += r.gaps[gap].lines
+                more_tabs += r.gaps[gap].tabs
+            }
+            gap += 1
+        }
+        // Around text that is left out the larger distance counts, not both.
+        lines = std.num.max(lines, more_lines)
+        tabs = std.num.max(tabs, more_tabs)
+        more_lines = 0
+        more_tabs = 0
+        if !p.selectable { continue }
+        if !out.is_empty() {
+            for _ in 0..lines { out.push("\n") }
+            for _ in 0..tabs { out.push("\t") }
+        }
+        lines = 0
+        tabs = 0
+        let a = std.num.max(p.from.to_u64(), from)
+        let b = std.num.min((p.from + p.len).to_u64(), to)
+        out.push(shaped(r.text[r.text.floor_char_boundary(a)..r.text.floor_char_boundary(b)], p.shape))
+    }
+    out.replace("\u{A0}", " ")
+}
+
+/// `text-transform`
+priv fn shaped(all: view str, how: css.TextTransform) -> str {
+    match how {
+        .None => all.to_owned()
+        // `std` maps one letter to one. Of those that become two, only this one is common.
+        .Uppercase => std.text.upper(all).replace("ß", "SS")
+        .Lowercase => std.text.lower(all)
+        .Capitalize => {
+            let out = ""
+            for w in text.split_words(all) {
+                let word = all[w.start.to_u64()..w.end.to_u64()]
+                if w.is_word {
+                    let first = std.text.next_grapheme(word, 0)
+                    out.push(std.text.upper(word[0..first]))
+                    out.push(word[first..])
+                } else { out.push(word) }
+            }
+            out
+        }
+    }
+}
+
+/// The lines of the page's text, for Shift with the arrow keys. It is worth making them only when such a key comes.
+pub fn Reading.lines(r: Reading, tree: layout.Tree) -> Lines {
+    let strips: Vec<Strip> = []
+    for f in tree.fragments {
+        let content = f.content
+        if f.part != .Itself || f.node.at() >= r.firsts.len() || r.firsts[f.node.at()] == NIL { continue }
+        if content is .Text { runs, start, end, .. } && end > start {
+            let cells = cells_of(r.text, runs, f.rect.x) { byte => r.offset(Place { node: f.node, byte }) ?? 0 }
+            if !cells.is_empty() { strips.push(strip_of(move cells, f.rect)) }
+        }
+    }
+    strips.sort_by { a, b => a.start.cmp(b.start) }
+    Lines.build(r.text, move strips, base.Rect {}, false)
+}
