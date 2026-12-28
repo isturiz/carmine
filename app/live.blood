@@ -1,0 +1,165 @@
+/// The real window over invented pages, to try mouse and keyboard with.
+/// `blood run app.live.main -- SECONDS [ADDRESS...]` says what reaches the state and the pages, and closes by itself.
+/// `blood run app.live.main -- hand` lets events of its own do what a hand does and checks each time what came of it. That takes three seconds, during which the window is in front and the mouse should rest.
+namespace app.live
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, ui.WindowHost, mac.AppKit, mac.Events, mac.Windows.Live, mac.Hand.Live, app.Desk.Mac, app.Pages.Drawn, app.Loader.Drawn, app.Store.Memory(app.Kept {}) } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "hand" { return try_all()? }
+        let seconds = if args.is_empty() { 0 } else { try { std.num.parse_u64(args[0])? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } }
+        if seconds == 0 { std.sys.Stdio.eprintln("the seconds are missing"); return 2 }
+        watch(seconds, args)?
+    }
+    0
+}
+
+priv fn watch(seconds: u64, args: Vec<str>) needs { ui.WindowHost, app.Pages, app.Pages.Log, app.Loader, app.Store, app.Desk, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let b = app.Browser.start()
+    for i in 1..args.len() { app.open_first(mut b, args[i], i == 1) }
+    let r = ui.app.Runner.open<shell.WindowId, look.Msg>()
+    defer r.close()
+    let pixels: Vec<u8> = []
+    let begun = std.sys.Clock.now()
+    let before = ""
+    let heard: u64 = 0
+    while std.sys.Clock.now() - begun < seconds * 1_000_000_000 {
+        if !app.turn(mut b, mut r, mut pixels) { break }
+        let ms = (std.sys.Clock.now() - begun) / 1_000_000
+        let now = described(b.state)
+        if now != before { std.sys.Stdio.write_out("$ms $now\n")?; before = now }
+        let sent = app.Pages.Log.sent()
+        for i in heard..sent.len() { if sent[i].1 is .Input { event } && !(event is .Move { .. }) { std.sys.Stdio.write_out("$ms   page ${sent[i].0.n} hears $event\n")? } }
+        heard = sent.len()
+    }
+    b.finish()
+}
+
+/// The tabs of every window, with a star before the one in front, and what is typed in its address bar.
+priv fn described(s: shell.State) -> str {
+    let out = ""
+    for w in s.windows {
+        out.push("window ${w.id.n}, ${w.focus}:")
+        for t in w.tabs { out.push(" ${if t.id == w.active { "*" } else { "" }}${if t.url.is_empty() { "-" } else { shell.short_site(t.url) }}") }
+        if w.tab().typed is .Some(text) { out.push("  typed \"$text\"") }
+        out.push("; ")
+    }
+    out
+}
+
+/// What the hand does, one after the other.
+@derive(Copy, Eq, Show)
+priv enum Try { ClickTab, DragTab, ClickPlus, TypeAddress, Enter, ClickPage, TypeInPage, CommandT, CommandW }
+priv const TRIES: [Try; 9] = [.ClickTab, .DragTab, .ClickPlus, .TypeAddress, .Enter, .ClickPage, .TypeInPage, .CommandT, .CommandW]
+/// How long something may take to have an effect, in nanoseconds.
+priv const PATIENCE: u64 = 1_000_000_000
+
+/// `ñaú@` on the American layout, where the accents are dead keys behind Option. The input method puts them together.
+priv fn strokes() -> Vec<mac.Stroke> {
+    [
+        mac.Stroke { code: 45, plain: "n", option: true }, mac.Stroke { code: 45, types: "n", plain: "n" }
+        mac.Stroke { code: 0, types: "a", plain: "a" }
+        mac.Stroke { code: 14, plain: "e", option: true }, mac.Stroke { code: 32, types: "u", plain: "u" }
+        mac.Stroke { code: 19, types: "@", plain: "2", shift: true }
+    ]
+}
+
+priv fn try_all() -> u8 needs { ui.WindowHost, app.Pages, app.Pages.Log, app.Loader, app.Store, app.Desk, mac.Hand, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let b = app.Browser.start()
+    for site in ["a.test", "b.test", "c.test"] { app.open_first(mut b, site, site == "a.test") }
+    let r = ui.app.Runner.open<shell.WindowId, look.Msg>()
+    defer r.close()
+    let pixels: Vec<u8> = []
+    let begun = std.sys.Clock.now()
+    // Until the window has its size, which other programs may change at first.
+    while std.sys.Clock.now() - begun < 900_000_000 { if !app.turn(mut b, mut r, mut pixels) { return 2 } }
+    let wrong: u8 = 0
+    for t in TRIES {
+        let sent = app.Pages.Log.sent().len()
+        do_it(b, t)
+        let from = std.sys.Clock.now()
+        while !came_true(b, t, sent) && std.sys.Clock.now() - from < PATIENCE { if !app.turn(mut b, mut r, mut pixels) { return 2 } }
+        let well = came_true(b, t, sent)
+        if !well { wrong += 1 }
+        std.sys.Stdio.write_out("${if well { "ok   " } else { "WRONG" }} $t  ${(std.sys.Clock.now() - from) / 1_000_000} ms  ${described(b.state)}${if well { "" } else { "${heard_since(sent)}" }}\n")?
+    }
+    b.finish()
+    wrong
+}
+
+priv fn heard_since(sent: u64) -> Vec<ipc.Input> needs { app.Pages.Log } {
+    let all = app.Pages.Log.sent()
+    let out: Vec<ipc.Input> = []
+    for i in sent..all.len() { if all[i].1 is .Input { event } { out.push(event.clone()) } }
+    out
+}
+
+/// The middle of the tab at `at`, or of the button after the last one.
+priv fn tab_at(b: app.Browser, at: u64) -> (f64, f64) {
+    let w = b.state.windows[0]
+    let l = b.look(w)
+    let p = l.places(b.state, w, ui.Size { w: b.views[0].info.w, h: b.views[0].info.h })
+    let z = l.size
+    let x = z.window_buttons + at.to_f32() * (p.tab + z.tab_gap) + if at < w.tabs.len() { p.tab / 2.0 } else { z.button / 2.0 }
+    (x.to_f64(), (z.strip / 2.0).to_f64())
+}
+
+/// Where the hand presses the page, in points from the page's own corner.
+priv const IN_PAGE: (f32, f32) = (120.0, 200.0)
+
+priv fn page_spot(b: app.Browser) -> (f64, f64) {
+    let w = b.state.windows[0]
+    let page = b.look(w).places(b.state, w, ui.Size { w: b.views[0].info.w, h: b.views[0].info.h }).page
+    ((page.x + IN_PAGE.0).to_f64(), (page.y + IN_PAGE.1).to_f64())
+}
+
+priv fn click(b: app.Browser, at: (f64, f64)) needs { mac.Hand } { for what in [mac.Button.Move, mac.Button.Down, mac.Button.Up] { point(b, what, at) } }
+
+/// AppKit counts from below.
+priv fn point(b: app.Browser, what: mac.Button, at: (f64, f64)) needs { mac.Hand } { let _ = mac.Hand.mouse(what, at.0, b.views[0].info.h.to_f64() - at.1) }
+
+priv fn do_it(b: app.Browser, t: Try) needs { mac.Hand } {
+    match t {
+        .ClickTab => click(b, tab_at(b, 0))
+        .DragTab => {
+            let (from, to) = (tab_at(b, 0), tab_at(b, 1))
+            point(b, .Move, from)
+            point(b, .Down, from)
+            for i in 1..11u64 { point(b, .Drag, (from.0 + (to.0 + 20.0 - from.0) * i.to_f64() / 10.0, from.1)) }
+            point(b, .Up, (to.0 + 20.0, to.1))
+        }
+        .ClickPlus => click(b, tab_at(b, 3))
+        .TypeAddress | .TypeInPage => for s in strokes() { let _ = mac.Hand.press(s) }
+        .Enter => {
+            let _ = mac.Hand.press(mac.Stroke { code: 0, types: "a", plain: "a", command: true })
+            for (code, letter) in [(2u16, "d"), (47u16, "."), (17u16, "t"), (14u16, "e"), (1u16, "s"), (17u16, "t"), (36u16, "\r")] { let _ = mac.Hand.press(mac.Stroke { code, types: letter.clone(), plain: letter.clone() }) }
+        }
+        .ClickPage => click(b, page_spot(b))
+        .CommandT => { let _ = mac.Hand.press(mac.Stroke { code: 17, types: "t", plain: "t", command: true }) }
+        .CommandW => { let _ = mac.Hand.press(mac.Stroke { code: 13, types: "w", plain: "w", command: true }) }
+    }
+}
+
+priv fn came_true(b: app.Browser, t: Try, sent: u64) -> bool needs { app.Pages.Log } {
+    if b.state.windows.is_empty() { return false }
+    let w = b.state.windows[0]
+    let sites = [shell.short_site(t.url) for t in w.tabs]
+    let front = w.front()
+    match t {
+        .ClickTab => front == 0 && sites == ["a.test", "b.test", "c.test"]
+        .DragTab => front == 1 && sites == ["b.test", "a.test", "c.test"]
+        .ClickPlus => front == 3 && w.tabs.len() == 4 && w.focus is .Address
+        .TypeAddress => w.tab().typed == .Some("ñaú@")
+        .Enter => sites == ["b.test", "a.test", "c.test", "d.test"] && w.focus is .Page && !w.tab().is_loading()
+        .ClickPage => heard_since(sent).any({ e => e is .Down { x, y, button: 0, clicks: 1, .. } && (x, y) == IN_PAGE })
+        .TypeInPage => typed_text(heard_since(sent)) == "ñaú@"
+        .CommandT => w.tabs.len() == 5 && w.focus is .Address
+        .CommandW => w.tabs.len() == 4
+    }
+}
+
+priv fn typed_text(events: Vec<ipc.Input>) -> str {
+    let out = ""
+    for e in events { match e { .KeyDown { text, .. } | .Insert { text } => out.push(text), _ => () } }
+    out
+}

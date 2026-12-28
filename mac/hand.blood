@@ -1,0 +1,80 @@
+/// A hand at the mouse and the keys of this process's own window, for programs that try it out. The events lie in the app's queue as those of the system do, need no permission and reach no other program.
+namespace mac
+
+/// From the left and the bottom edge of the window, as AppKit counts.
+@derive(Copy) @repr(C)
+struct Spot { x: f64, y: f64 }
+
+@target(os: "macos")
+pub extern service Events {
+    @objc_class("NSApplication") priv fn hand_app() -> Object
+    @objc("sharedApplication") priv fn hand_shared(class: Object) -> Object
+    @objc("windows") priv fn hand_windows(app: Object) -> Object
+    @objc("count") priv fn hand_count(list: Object) -> u64
+    @objc("objectAtIndex:") priv fn hand_at(list: Object, index: u64) -> Object
+    @objc("isVisible") priv fn is_visible(window: Object) -> bool
+    @objc("windowNumber") priv fn window_number(window: Object) -> i64
+    @objc_class("NSProcessInfo") priv fn process_info() -> Object
+    @objc("processInfo") priv fn this_process(class: Object) -> Object
+    @objc("systemUptime") priv fn uptime(process: Object) -> f64
+    @objc_class("NSString") priv fn strings() -> Object
+    @objc("stringWithUTF8String:") priv fn text(class: Object, from: std.ffi.CStr) -> Object
+    @objc_class("NSEvent") priv fn events() -> Object
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+    priv fn mouse_event(class: Object, kind: u64, move at: Spot, keys: u64, time: f64, window: i64, context: Option<Object>, number: i64, clicks: i64, pressure: f32) -> Object
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+    priv fn key_event(class: Object, kind: u64, move at: Spot, keys: u64, time: f64, window: i64, context: Option<Object>, characters: Object, plain: Object, again: bool, code: u16) -> Object
+    @objc("postEvent:atStart:") priv fn post(app: Object, event: Object, first: bool)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Button { Move, Down, Drag, Up }
+
+/// A key of the keyboard by its number, with what it types and what it would type without modifiers.
+@derive(Eq, Show)
+pub struct Stroke { pub code: u16, pub types: str = "", pub plain: str = "", pub shift: bool = false, pub option: bool = false, pub command: bool = false }
+
+pub service Hand {
+    /// Says `false` when there is no window. `x` and `y` are points from the left and the bottom edge of it.
+    fn mouse(what: Button, x: f64, y: f64) -> bool
+    /// Presses the key and lets it go.
+    fn press(stroke: Stroke) -> bool
+}
+
+pub layer Hand.Live: Hand needs { Events } {
+    fn mouse(what: Button, x: f64, y: f64) -> bool {
+        let .Some(window) = own_window() else { return false }
+        let kind: u64 = match what { .Down => 1, .Up => 2, .Move => 5, .Drag => 6 }
+        let e = Events.mouse_event(Events.events(), kind, Spot { x, y }, 0, now(), window, .None, 0, if what is .Move { 0 } else { 1 }, if what is .Down | .Drag { 1.0 } else { 0.0 })
+        Events.post(app(), e, false)
+        true
+    }
+
+    fn press(stroke: Stroke) -> bool {
+        let .Some(window) = own_window() else { return false }
+        // The bits of NSEventModifierFlags.
+        let keys = if stroke.shift { 1u64 << 17 } else { 0 } + if stroke.option { 1u64 << 19 } else { 0 } + if stroke.command { 1u64 << 20 } else { 0 }
+        provide { std.mem.Arena } {
+            let types = std.ffi.CStr.from_str(stroke.types) catch { std.Malformed { .. } => return false }
+            let plain = std.ffi.CStr.from_str(stroke.plain) catch { std.Malformed { .. } => return false }
+            for kind in [10u64, 11u64] {
+                let e = Events.key_event(Events.events(), kind, Spot { x: 0.0, y: 0.0 }, keys, now(), window, .None, Events.text(Events.strings(), types), Events.text(Events.strings(), plain), false, stroke.code)
+                Events.post(app(), e, false)
+            }
+        }
+        true
+    }
+}
+
+priv fn app() -> Object needs { Events } { Events.hand_shared(Events.hand_app()) }
+priv fn now() -> f64 needs { Events } { Events.uptime(Events.this_process(Events.process_info())) }
+
+/// The number of the first window that can be seen.
+priv fn own_window() -> Option<i64> needs { Events } {
+    let list = Events.hand_windows(app())
+    for i in 0..Events.hand_count(list) {
+        let w = Events.hand_at(list, i)
+        if Events.is_visible(w) { return .Some(Events.window_number(w)) }
+    }
+    .None
+}

@@ -24,7 +24,7 @@ priv fn declare(b: Browser, mut sh: ui.app.Shell<shell.WindowId, look.Msg>) {
 /// Opens `addresses`, each in a tab, and runs until the last window has closed. Answers 2 when no window could be opened.
 pub fn run(addresses: Vec<str>) -> u8 needs { ui.WindowHost, Pages, Loader, Store, Desk } {
     let b = Browser.start()
-    for i in 0..addresses.len() { b.open_first(addresses[i], i == 0) }
+    for i in 0..addresses.len() { open_first(mut b, addresses[i], i == 0) }
     let r = ui.app.Runner.open<shell.WindowId, look.Msg>()
     defer r.close()
     let pixels: Vec<u8> = []

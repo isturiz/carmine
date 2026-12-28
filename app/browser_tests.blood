@@ -288,8 +288,8 @@ test "what sites leave is saved after a while, and settled at the end" {
 test "what the program is started with opens in tabs, the first in the empty one" {
     provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
         let b = Browser.start()
-        b.open_first("a.test", true)
-        b.open_first("https://b.test/x", false)
+        open_first(mut b, "a.test", true)
+        open_first(mut b, "https://b.test/x", false)
         let _ = settle(mut b)
         assert [t.url.clone() for t in b.state.windows[0].tabs] == ["https://a.test", "https://b.test/x"]
     }
