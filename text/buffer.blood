@@ -1,0 +1,59 @@
+/// The glyphs of a word while they are shaped, in the order of the text.
+namespace text
+
+/// What a mark or a cursive glyph hangs on.
+@derive(Copy, Eq) enum Hold { None, Mark { to: u32 }, Cursive { to: u32 } }
+
+@derive(Copy)
+struct Slot {
+    glyph: u32
+    /// The first character it stands for.
+    ch: u32
+    cluster: u32
+    /// Which features apply to it, as `MASK_` bits.
+    mask: u32
+    /// From `GDEF`: 1 base, 2 ligature, 3 mark, 4 part of a ligature, 0 unknown.
+    class: u8
+    attach_class: u8
+    /// A character without a picture of its own, such as a joiner.
+    hidden: bool = false
+    /// Which ligature it is, or for a mark which one it came out of.
+    ligature: u32 = 0
+    /// How many parts a ligature has, or for a mark which part it belongs to, from 1.
+    part: u8 = 0
+    advance: f32 = 0.0
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    hold: Hold = Hold.None
+}
+
+struct Buffer {
+    slots: Vec<Slot>
+    ligatures: u32
+    /// What is left of the work a word may cost. At 0 it stays as it is.
+    steps: u64
+}
+
+fn Buffer.new() -> Buffer { Buffer { slots: [], ligatures: 0, steps: 0 } }
+
+/// Takes from the budget; false when nothing is left.
+@inline
+fn Buffer.spend(mut b: Buffer, steps: u64) -> bool {
+    if b.steps < steps {
+        b.steps = 0
+        false
+    } else {
+        b.steps -= steps
+        true
+    }
+}
+
+priv const MASK_ALWAYS: u32 = 1
+priv const MASK_ISOLATED: u32 = 2
+priv const MASK_FINAL: u32 = 4
+priv const MASK_MEDIAL: u32 = 8
+priv const MASK_INITIAL: u32 = 16
+
+/// Zero width joiner and non-joiner.
+priv const ZWNJ: u32 = 0x200C
+priv const ZWJ: u32 = 0x200D

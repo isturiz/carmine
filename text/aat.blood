@@ -1,0 +1,307 @@
+/// Apple's own layout tables, which Helvetica, Times, Menlo, Geeza Pro and Apple Color Emoji have instead of `GSUB` and `GPOS`: `morx`, `kerx`, `kern` and `trak` (Apple's TrueType Reference Manual, chapter 6).
+namespace text
+
+/// A glyph that a table took away.
+priv const GONE: u32 = 0xFFFF
+
+/// The value of a glyph in one of Apple's lookup tables.
+priv fn looked_up(t: [u8], glyph: u32) -> Option<u64> {
+    let g = glyph.to_u64()
+    let format = u16_at(t, 0)
+    match format {
+        0 => if 2 + g * 2 + 2 <= t.len() { .Some(u16_at(t, 2 + g * 2)) } else { .None }
+        2 | 4 | 6 => {
+            let size = u16_at(t, 2)
+            if size < 4 { return .None }
+            let lo: u64 = 0
+            let hi = u16_at(t, 4)
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let at = 12 + mid * size
+                let last = u16_at(t, at)
+                let first = if format == 6 { last } else { u16_at(t, at + 2) }
+                if g > last { lo = mid + 1 } else if g < first { hi = mid } else {
+                    if last == 0xFFFF && first == 0xFFFF { return .None }
+                    return .Some(match format {
+                        2 => u16_at(t, at + 4)
+                        4 => u16_at(t, u16_at(t, at + 4) + (g - first) * 2)
+                        _ => u16_at(t, at + 2)
+                    })
+                }
+            }
+            .None
+        }
+        8 => if g >= u16_at(t, 2) && g - u16_at(t, 2) < u16_at(t, 4) { .Some(u16_at(t, 6 + (g - u16_at(t, 2)) * 2)) } else { .None }
+        10 => {
+            let size = u16_at(t, 2)
+            let first = u16_at(t, 4)
+            if g < first || g - first >= u16_at(t, 6) { return .None }
+            let at = 8 + (g - first) * size
+            .Some(if size == 1 { u8_at(t, at) } else if size == 2 { u16_at(t, at) } else { u32_at(t, at) })
+        }
+        _ => .None
+    }
+}
+
+/// A state machine over the glyphs of a word: a table of states by classes, whose entries say what to do.
+@derive(Copy) struct Machine { t: [u8], classes: u64, class_table: [u8], states: u64, entries: u64, entry_size: u64 }
+
+priv fn machine(t: [u8], entry_size: u64) -> Machine { Machine { t, classes: u32_at(t, 0), class_table: follow_long(t, 4), states: u32_at(t, 8), entries: u32_at(t, 12), entry_size } }
+
+/// The entry for a glyph in a state, as its place in the table. Class 0 is the end of the text, 1 a glyph without a class, 2 a deleted one.
+fn Machine.entry(m: Machine, state: u64, glyph: Option<u32>) -> u64 {
+    let class = if glyph is .Some(g) { if g == GONE { 2 } else { looked_up(m.class_table, g) ?? 1 } } else { 0 }
+    if class >= m.classes { class = 1 }
+    m.entries + u16_at(m.t, m.states + (state * m.classes + class) * 2) * m.entry_size
+}
+
+/// Runs the chains of `morx`.
+fn Font.morph(f: Font, data: [u8], mut b: Buffer, ligatures: bool, rtl: bool) {
+    let t = f.tables.morx.of(data)
+    let chain: u64 = 8
+    for _ in 0..std.num.min(u32_at(t, 4), 32) {
+        let length = u32_at(t, chain + 4)
+        if length < 16 { return }
+        let flags = u32_at(t, chain)
+        let count = u32_at(t, chain + 8)
+        for i in 0..std.num.min(count, 256) {
+            // Feature 1 is ligatures, and its setting 3 turns the common ones off.
+            let at = chain + 16 + i * 12
+            if !ligatures && u16_at(t, at) == 1 && u16_at(t, at + 2) == 3 { flags = (flags & u32_at(t, at + 8)) | u32_at(t, at + 4) }
+        }
+        let at = chain + 16 + std.num.min(count, 65536) * 12
+        for _ in 0..std.num.min(u32_at(t, chain + 12), 512) {
+            let size = u32_at(t, at)
+            if size < 12 || at >= t.len() { break }
+            let how = u32_at(t, at + 4)
+            let vertical = how & 0x8000_0000 != 0 && how & 0x2000_0000 == 0
+            if !vertical && u32_at(t, at + 8) & flags != 0 && b.steps > 0 {
+                let body = part(t, at + 12, size - 12)
+                // Tables are in the order of sight, unless bit 28 says that they are in the order of the text.
+                let backward = how & 0x4000_0000 != 0
+                let turn = if how & 0x1000_0000 != 0 { backward } else { backward != rtl }
+                if turn { b.slots.reverse() }
+                match how & 0xFF {
+                    1 => contextual(body, mut b)
+                    2 => ligate(body, mut b)
+                    4 => for i in 0..b.slots.len() { if looked_up(body, b.slots[i].glyph) is .Some(g) { b.slots[i].glyph = g.to_u32() } }
+                    5 => insert(body, mut b)
+                    // 0 changes the order of glyphs, for Indic scripts.
+                    _ => {}
+                }
+                if turn { b.slots.reverse() }
+            }
+            at += size
+        }
+        chain += length
+    }
+    b.slots.retain { s => s.glyph != GONE }
+}
+
+/// Changes glyphs by the ones around them.
+priv fn contextual(t: [u8], mut b: Buffer) {
+    let m = machine(t, 8)
+    let tables = follow_long(t, 16)
+    let state: u64 = 0
+    let mark: Option<u64> = .None
+    let i: u64 = 0
+    while i <= b.slots.len() && b.spend(1) {
+        let n = b.slots.len()
+        let e = m.entry(state, if i < n { .Some(b.slots[i].glyph) } else { .None })
+        let flags = u16_at(t, e + 2)
+        if (i < n || mark is .Some(_)) && n > 0 {
+            for (index, place) in [(u16_at(t, e + 4), mark), (u16_at(t, e + 6), Option.Some(std.num.min(i, n - 1)))] {
+                if index != 0xFFFF && place is .Some(p) {
+                    if looked_up(after(tables, u32_at(tables, index * 4)), b.slots[p].glyph) is .Some(g) { b.slots[p].glyph = g.to_u32() }
+                }
+            }
+        }
+        if flags & 0x8000 != 0 { mark = .Some(i) }
+        if mark is .Some(p) && p >= n { mark = .None }
+        state = u16_at(t, e)
+        if i == n { break }
+        if flags & 0x4000 == 0 { i += 1 }
+    }
+}
+
+/// Makes one glyph of several.
+priv fn ligate(t: [u8], mut b: Buffer) {
+    let m = machine(t, 6)
+    let actions = follow_long(t, 16)
+    let components = follow_long(t, 20)
+    let glyphs = follow_long(t, 24)
+    let state: u64 = 0
+    let stack: Vec<u64> = []
+    let i: u64 = 0
+    while i <= b.slots.len() && b.spend(1) {
+        let n = b.slots.len()
+        let e = m.entry(state, if i < n { .Some(b.slots[i].glyph) } else { .None })
+        let flags = u16_at(t, e + 2)
+        if flags & 0x8000 != 0 && i < n {
+            if stack.is_empty() || stack[stack.len() - 1] != i { stack.push(i) }
+            if stack.len() > MAX_CONTEXT { let _ = stack.remove(0) ?? 0 }
+        }
+        if flags & 0x2000 != 0 {
+            let sum: u64 = 0
+            let taken: Vec<u64> = []
+            let action = u16_at(t, e + 4)
+            while !stack.is_empty() && b.spend(1) {
+                let place = stack[stack.len() - 1]
+                stack.truncate(stack.len() - 1)
+                let a = u32_at(actions, action * 4)
+                action += 1
+                // The low 30 bits are a number with a sign, counted from the glyph.
+                let offset = (a & 0x3FFF_FFFF).to_i64()
+                if offset >= 0x2000_0000 { offset -= 0x4000_0000 }
+                let row = b.slots[place].glyph.to_i64() + offset
+                if row >= 0 { sum += u16_at(components, row.to_u64() * 2) }
+                let last = a & 0x8000_0000 != 0
+                if last || a & 0x4000_0000 != 0 {
+                    b.slots[place].glyph = u16_at(glyphs, sum * 2).to_u32()
+                    b.slots[place].hidden = false
+                    let cluster = b.slots[place].cluster
+                    for p in taken {
+                        cluster = std.num.min(cluster, b.slots[p].cluster)
+                        b.slots[p].glyph = GONE
+                    }
+                    b.slots[place].cluster = cluster
+                    for p in taken { b.slots[p].cluster = cluster }
+                    taken.clear()
+                    if !last { sum = 0 }
+                    // The ligature itself may be a part of the next one.
+                    if !last { stack.push(place) }
+                } else { taken.push(place) }
+                if last { break }
+            }
+            stack.clear()
+        }
+        state = u16_at(t, e)
+        if i == n { break }
+        if flags & 0x4000 == 0 { i += 1 }
+    }
+}
+
+/// Puts glyphs beside others.
+priv fn insert(t: [u8], mut b: Buffer) {
+    let m = machine(t, 8)
+    let glyphs = follow_long(t, 16)
+    let state: u64 = 0
+    let mark: u64 = 0
+    let i: u64 = 0
+    while i <= b.slots.len() && b.spend(1) {
+        let n = b.slots.len()
+        let e = m.entry(state, if i < n { .Some(b.slots[i].glyph) } else { .None })
+        let flags = u16_at(t, e + 2)
+        let here = i
+        for (index, count, place, first) in [(u16_at(t, e + 6), flags & 31, mark, flags & 0x400 != 0), (u16_at(t, e + 4), (flags >> 5) & 31, i, flags & 0x800 != 0)] {
+            if index == 0xFFFF || count == 0 || b.slots.is_empty() || b.slots.len() + count > MAX_SLOTS { continue }
+            let near = std.num.min(place, b.slots.len() - 1)
+            let to = if first { near } else { near + 1 }
+            for k in 0..count {
+                let s = b.slots[if near < b.slots.len() { near } else { 0 }]
+                s.glyph = u16_at(glyphs, (index + k) * 2).to_u32()
+                s.hidden = false
+                b.slots.insert(to + k, s) ?? ()
+            }
+            if to <= here { here += count }
+        }
+        if flags & 0x8000 != 0 { mark = here }
+        if i == n { break }
+        i = here
+        state = u16_at(t, e)
+        if flags & 0x4000 == 0 { i += 1 }
+    }
+}
+
+/// The distance that a pair of glyphs has less or more, from a list of pairs in order.
+priv fn pair_value(t: [u8], count: u64, first: u64, left: u32, right: u32) -> f32 {
+    let key = (left.to_u64() << 16) | right.to_u64()
+    let lo: u64 = 0
+    let hi = std.num.min(count, t.len() / 6)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = first + mid * 6
+        let v = u32_at(t, at)
+        if v == key { return i16_at(t, at + 4).to_f32() }
+        if v < key { lo = mid + 1 } else { hi = mid }
+    }
+    0.0
+}
+
+/// The sum of what the tables `kerx` or `kern` say about two glyphs, the left one first.
+fn Font.kerning(f: Font, data: [u8], left: u32, right: u32) -> f32 {
+    let sum: f32 = 0.0
+    if left > 0xFFFF || right > 0xFFFF { return sum }
+    if f.tables.kerx.is_there() {
+        let t = f.tables.kerx.of(data)
+        let at: u64 = 8
+        for _ in 0..std.num.min(u32_at(t, 4), 64) {
+            let size = u32_at(t, at)
+            let how = u32_at(t, at + 4)
+            if size < 12 { break }
+            let body = part(t, at, size)
+            // Neither vertical nor across the line.
+            if how & 0xC000_0000 == 0 {
+                match how & 0xFF {
+                    0 => sum += pair_value(body, u32_at(body, 12), 28, left, right)
+                    2 => {
+                        let l = looked_up(follow_long(body, 16), left) ?? 0
+                        let r = looked_up(follow_long(body, 20), right) ?? 0
+                        sum += i16_at(body, u32_at(body, 24) + l + r).to_f32()
+                    }
+                    // 1, 4 and 6 are state machines and rare matrices.
+                    _ => {}
+                }
+            }
+            at += size
+        }
+        return sum
+    }
+    let t = f.tables.kern.of(data)
+    let apple = u16_at(t, 0) == 1
+    let count = if apple { u32_at(t, 4) } else { u16_at(t, 2) }
+    let at: u64 = if apple { 8 } else { 4 }
+    for _ in 0..std.num.min(count, 64) {
+        let (size, how, format, head) = if apple { (u32_at(t, at), u16_at(t, at + 4), u16_at(t, at + 4) & 0xFF, 8u64) } else { (u16_at(t, at + 2), u16_at(t, at + 4), u16_at(t, at + 4) >> 8, 6u64) }
+        // Large lists overflow the 16 bits of their length. The only table of a file goes to its end anyway.
+        let body = if count == 1 { after(t, at) } else { part(t, at, size) }
+        let plain = if apple { how & 0xC000 == 0 } else { how & 7 == 1 }
+        if plain && format == 0 { sum += pair_value(body, u16_at(body, head), head + 8, left, right) }
+        if plain && format == 2 {
+            let row = kern_class(after(body, u16_at(body, head + 2)), left)
+            let column = kern_class(after(body, u16_at(body, head + 4)), right)
+            if row > 0 { sum += i16_at(body, row + column).to_f32() }
+        }
+        if size < head { break }
+        at += size
+    }
+    sum
+}
+
+priv fn kern_class(t: [u8], glyph: u32) -> u64 {
+    let first = u16_at(t, 0)
+    let g = glyph.to_u64()
+    if g >= first && g - first < u16_at(t, 2) { u16_at(t, 4 + (g - first) * 2) } else { 0 }
+}
+
+/// What the table `trak` adds to every glyph at a size, in font units. The system's fonts are drawn for large text and set wider in small.
+fn Font.tracking(f: Font, data: [u8], size: f32) -> f32 {
+    let t = f.tables.trak.of(data)
+    let track = follow(t, 6)
+    let sizes = u16_at(track, 2)
+    if sizes == 0 || u16_at(track, 0) == 0 { return 0.0 }
+    // The normal track is 0. A font without it has only one.
+    let row: u64 = 8
+    for i in 0..std.num.min(u16_at(track, 0), 32) { if u32_at(track, 8 + i * 8) == 0 { row = 8 + i * 8 } }
+    let list = after(t, u32_at(track, 4))
+    let values = after(t, u16_at(track, row + 6))
+    for s in 0..sizes {
+        let here = fixed_at(list, s * 4)
+        if here < size { continue }
+        if s == 0 || here == size { return i16_at(values, s * 2).to_f32() }
+        let before = fixed_at(list, s * 4 - 4)
+        let a = i16_at(values, s * 2 - 2).to_f32()
+        return a + (i16_at(values, s * 2).to_f32() - a) * (size - before) / std.num.max(here - before, 0.001)
+    }
+    i16_at(values, (sizes - 1) * 2).to_f32()
+}

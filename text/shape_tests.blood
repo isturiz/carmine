@@ -1,0 +1,181 @@
+namespace text
+
+/// Fonts with these files of the system.
+priv fn with(files: str) -> Fonts needs { std.sys.Fs } fails { std.sys.IoError, FontError } {
+    let f = Fonts.new()
+    for name in files.split("|") { let _ = f.add_all(std.sys.Fs.read("/System/Library/Fonts/$name")?)? }
+    f
+}
+
+priv fn asks(family: str) -> Query { Query { families: [family.clone()] } }
+
+priv fn width(runs: Vec<Run>) -> f32 {
+    let w: f32 = 0.0
+    for r in runs {
+        let sum: f32 = 0.0
+        for g in r.glyphs { sum += g.advance }
+        assert std.f32.abs(sum - r.width) < 0.01
+        w += sum
+    }
+    w
+}
+
+priv fn ids(runs: Vec<Run>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for r in runs { for g in r.glyphs { out.push(g.id) } }
+    out
+}
+
+priv fn clusters(runs: Vec<Run>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for r in runs { for g in r.glyphs { out.push(g.cluster) } }
+    out
+}
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+
+/// The numbers are CoreText's for the same strings: `CTLineGetTypographicBounds`.
+test "lines are as wide as macOS makes them" {
+    provide { std.sys.Host } {
+        let line = "Hamburgefonstiv AVATAR Ta. To, \"Wo\" 1.234,56 office fluffy"
+        let f = with("Helvetica.ttc|HelveticaNeue.ttc|Times.ttc|Menlo.ttc|SFNS.ttf|Avenir Next.ttc|Supplemental/Arial.ttf|Supplemental/Georgia.ttf|Supplemental/Times New Roman.ttf|Supplemental/Charter.ttc")?
+        for (family, want) in [("Helvetica", 421.719f32), ("Helvetica Neue", 424.032), ("Times", 400.758), ("Menlo", 558.703), ("system-ui", 434.023), ("Avenir Next", 429.888), ("Arial", 421.359), ("Georgia", 433.469), ("Times New Roman", 402.164), ("Charter", 418.609)] {
+            let got = width(f.shape(line, asks(family), 16.0))
+            if !near(got, want) { dbg("$family $got $want") }
+            assert near(got, want)
+        }
+        // The optical size and the tracking of the system's font follow the size.
+        assert near(width(f.shape(line, asks("system-ui"), 12.0)), 339.111)
+        assert near(width(f.shape(line, asks("system-ui"), 24.0)), 613.075)
+        assert near(width(f.shape(line, asks("system-ui"), 40.0)), 1010.879)
+        assert near(width(f.shape(line, Query { families: ["system-ui"], weight: 700 }, 16.0)), 468.469)
+        assert near(width(f.shape("Ελληνικά Кириллица Ђорђе", asks("system-ui"), 16.0)), 208.367)
+    }
+}
+
+test "ligatures keep the first byte, and letter spacing turns them off" {
+    provide { std.sys.Host } {
+        let f = with("Helvetica.ttc")?
+        let runs = f.shape("office", asks("Helvetica"), 32.0)
+        // Glyph 192 is `fi`.
+        assert ids(runs) == [82, 73, 192, 70, 72]
+        assert clusters(runs) == [0, 1, 2, 4, 5]
+        assert runs[0].start == 0 && runs[0].end == 6
+        let wide = f.shape("office", asks("Helvetica"), 32.0, Spacing { letter: 2.0 })
+        assert clusters(wide) == [0, 1, 2, 3, 4, 5]
+        assert wide[0].glyphs[0].advance == runs[0].glyphs[0].advance + 2.0
+    }
+}
+
+test "word spacing goes to spaces only" {
+    provide { std.sys.Host } {
+        let f = with("Helvetica.ttc")?
+        let plain = width(f.shape("a b\u{A0}c", asks("Helvetica"), 16.0))
+        assert near(width(f.shape("a b\u{A0}c", asks("Helvetica"), 16.0, Spacing { word: 5.0 })), plain + 10.0)
+    }
+}
+
+test "words from the cache are the same as new ones" {
+    provide { std.sys.Host } {
+        let f = with("Helvetica.ttc|SFNS.ttf")?
+        let text = "The quick brown fox. The quick brown fox"
+        for family in ["Helvetica", "system-ui"] {
+            let first = f.shape(text, asks(family), 16.0)
+            assert f.shape(text, asks(family), 16.0) == first
+            let fresh = with("Helvetica.ttc|SFNS.ttf")?
+            assert fresh.shape(text, asks(family), 16.0)[0].glyphs == first[0].glyphs
+        }
+    }
+}
+
+test "Arabic letters join, and their marks sit on them" {
+    provide { std.sys.Host } {
+        let f = with("Supplemental/Arial.ttf|Supplemental/Times New Roman.ttf|SFArabic.ttf")?
+        // The same letter alone, at the start, in the middle and at the end of a word.
+        let forms = ids(f.shape("ه ههه", asks("Arial"), 16.0, Spacing {}, true))
+        assert forms.len() == 5
+        for i in 0..5 { for j in 0..i { assert forms[i] != forms[j] } }
+        // Painted from left to right, so the last letter comes first.
+        assert clusters(f.shape("ه ههه", asks("Arial"), 16.0, Spacing {}, true)) == [7, 5, 3, 2, 0]
+        assert near(width(f.shape("السلام عليكم ورحمة الله", asks("Arial"), 16.0, Spacing {}, true)), 119.016)
+        assert near(width(f.shape("السَّلَامُ عَلَيْكُمْ", asks("Arial"), 16.0, Spacing {}, true)), 61.922)
+        // The non-joiner keeps letters apart and shows nothing.
+        let apart = ids(f.shape("ه\u{200C}ه", asks("Arial"), 16.0, Spacing {}, true))
+        assert apart == [forms[4], forms[4]]
+        // Letter spacing would tear the letters apart.
+        assert near(width(f.shape("ببب", asks("Arial"), 16.0, Spacing { letter: 5.0 }, true)), width(f.shape("ببب", asks("Arial"), 16.0, Spacing {}, true)))
+        let marked = f.shape("بَ", asks("Arial"), 16.0, Spacing {}, true)
+        assert marked[0].glyphs.len() == 2
+        assert marked[0].glyphs[0].advance == 0.0
+    }
+}
+
+test "accents join their letter, or sit on it" {
+    provide { std.sys.Host } {
+        let f = with("Supplemental/Times New Roman.ttf|SFNS.ttf")?
+        // One glyph where the font has the letter with its accent.
+        assert ids(f.shape("e\u{301}", asks("Times New Roman"), 16.0)) == ids(f.shape("é", asks("Times New Roman"), 16.0))
+        let x = f.shape("x\u{301}", asks("Times New Roman"), 16.0)
+        assert x[0].glyphs.len() == 2
+        assert x[0].glyphs[1].advance == 0.0 && x[0].glyphs[1].cluster == 0
+        assert near(x[0].width, 8.0)
+    }
+}
+
+test "emoji sequences are one picture" {
+    provide { std.sys.Host } {
+        let f = with("Helvetica.ttc|Apple Color Emoji.ttc")?
+        for sequence in ["👩‍💻", "👨‍👩‍👧‍👦", "🇪🇸", "👍🏽", "❤️", "1️⃣", "🏴‍☠️"] {
+            let runs = f.shape("a$sequence b", asks("Helvetica"), 16.0)
+            assert runs.len() == 3
+            assert runs[1].glyphs.len() == 1
+            assert runs[1].glyphs[0].advance == 21.0
+            assert runs[1].start == 1 && runs[1].end.to_u64() == 1 + sequence.len()
+        }
+        // Text style where the page asks for it, or where the character has it by itself.
+        assert f.shape("a1", asks("Helvetica"), 16.0).len() == 1
+        let heart = f.shape("😀", asks("Helvetica"), 16.0)
+        let mask = f.mask(heart[0].face, heart[0].glyphs[0].id, 16.0, 0u8)
+        assert mask.w == 20 && mask.h == 20 && mask.top == 16 && mask.rgba.len() == 1600
+    }
+}
+
+test "characters that a font lacks come from another" {
+    provide { std.sys.Host } {
+        let f = with("Helvetica.ttc|SFNS.ttf|Supplemental/Arial.ttf|ヒラギノ角ゴシック W3.ttc|ヒラギノ角ゴシック W6.ttc")?
+        let runs = f.shape("ab 日本 שלום", asks("Helvetica"), 16.0)
+        // The spaces stay in the first font.
+        assert [(r.start, r.end) for r in runs] == [(0, 3), (3, 9), (9, 10), (10, 18)]
+        for r in runs { for g in r.glyphs { assert g.id != 0 } }
+        assert f.take_missing().is_empty()
+        // The bold text gets the bold ideographs.
+        let bold = f.shape("日", Query { families: ["Helvetica"], weight: 700 }, 16.0)
+        assert bold[0].face != runs[1].face
+        let nobody = f.shape("ก", asks("Helvetica"), 16.0)
+        assert nobody[0].glyphs[0].id == 0
+        assert f.take_missing() == [0xE01]
+        assert f.take_missing().is_empty()
+    }
+}
+
+test "empty and strange requests have an answer" {
+    let f = Fonts.new()
+    assert f.shape("a", asks("Helvetica"), 16.0).is_empty()
+    assert f.pick(asks("Helvetica")) is .None
+    provide { std.sys.Host } {
+        let g = with("SFNSMono.ttf")?
+        assert g.shape("", asks("x"), 16.0).is_empty()
+        assert g.shape("a", asks("x"), 0.0).is_empty()
+        assert g.shape("a", asks("x"), std.f32.NAN).is_empty()
+        assert g.shape("a", asks("x"), -3.0).is_empty()
+        // A word without end, and a letter with thousands of accents.
+        let long = ""
+        for _ in 0..20000 { long.push("a") }
+        assert g.shape(long, asks("x"), 16.0)[0].glyphs.len() == 20000
+        let pile = "e"
+        for _ in 0..5000 { pile.push("\u{301}\u{323}") }
+        assert g.shape(pile, asks("x"), 16.0).len() > 0
+        let empty = g.mask(Face { ix: 999 }, 5, 16.0, 0u8)
+        assert empty.w == 0
+    }
+}

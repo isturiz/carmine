@@ -147,5 +147,7 @@ fn Fonts.open_pick(mut f: Fonts, p: Pick, weight: u16, size: f32) -> u32 {
             optical = if s <= 32.0 { std.f32.round(s) } else { std.f32.round(s / 4.0) * 4.0 }.to_u16()
         }
     }
+    // Emoji have a size of their own at each size of small text.
+    if f.fonts[p.font.to_u64()].apple_emoji && size > 0.0 { optical = std.num.clamp(std.f32.round(size), 1.0, 24.0).to_u16() }
     f.open(p.font, Wanted { weight: w, optical, bold: p.bold, slant: p.slant, italic })
 }

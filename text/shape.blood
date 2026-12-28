@@ -1,4 +1,4 @@
-/// From text to glyphs.
+/// From text to glyphs. A text is cut into words, words that were seen before come from a cache, and others are cut again where the font or the script changes.
 namespace text
 
 @derive(Copy, Eq, Show)
@@ -11,33 +11,443 @@ pub struct Glyph {
     pub dy: f32 = 0.0
 }
 
-/// Glyphs of one face, size and direction, in the order they are painted.
+/// Glyphs of one face, size and direction, in the order they are painted. `start` and `end` are the bytes they come from.
 @derive(Eq, Show)
 pub struct Run { pub face: Face, pub size: f32, pub rtl: bool, pub glyphs: Vec<Glyph>, pub width: f32, pub start: u32, pub end: u32 }
 
 @derive(Copy, Eq, Show)
 pub struct Spacing { pub letter: f32 = 0.0, pub word: f32 = 0.0 }
 
+/// Words longer than this many bytes are cut, so that what a word costs has a limit.
+priv const MAX_WORD: u64 = 768
+
+priv const FLAG_RTL: u32 = 1
+priv const FLAG_NO_LIGATURES: u32 = 2
+
 /// Shapes `text`, which has no line breaks in it, and falls back to other faces for characters the query's face lacks.
+///
+/// All of it runs in one direction: cut it at the runs of `Levels.line` before. Runs come in the order they are painted, from left to right, so with `rtl` the end of the text comes first. A glyph that stands for several characters has the byte of the first one as its cluster, and characters without a picture, like joiners, have no glyph. `spacing.letter` goes after each character that a reader would count, except inside Arabic and other scripts whose letters join, and turns ligatures off.
 pub fn Fonts.shape(mut f: Fonts, text: str, q: Query, size: f32, spacing: Spacing = Spacing {}, rtl: bool = false) -> Vec<Run> {
-    let _ = (spacing, rtl)
+    let out: Vec<Run> = []
+    if f.fonts.is_empty() || text.is_empty() || !(size > 0.0 && size < 100000.0) { return out }
     let style = f.style(q)
-    let pick = f.styles[style.to_u64()].picks[0]
-    let face = f.open_pick(pick, q.weight, size)
-    let from = f.instances[face.to_u64()]
-    let font = f.fonts[from.font.to_u64()]
-    let data = f.files[font.file.to_u64()].view_of()
-    let glyphs: Vec<Glyph> = []
-    let width: f32 = 0.0
+    let flags = (if rtl { FLAG_RTL } else { 0 }) | (if spacing.letter != 0.0 { FLAG_NO_LIGATURES } else { 0 })
     let b: [u8] = text
+    if rtl {
+        let starts: Vec<u64> = []
+        let at: u64 = 0
+        while at < b.len() {
+            starts.push(at)
+            at = word_end(text, at)
+        }
+        let end = b.len()
+        while !starts.is_empty() {
+            let start = starts[starts.len() - 1]
+            starts.truncate(starts.len() - 1)
+            f.add_word(mut out, text, start, end, style, size, flags, spacing)
+            end = start
+        }
+    } else {
+        let at: u64 = 0
+        while at < b.len() {
+            let end = word_end(text, at)
+            f.add_word(mut out, text, at, end, style, size, flags, spacing)
+            at = end
+        }
+    }
+    out
+}
+
+/// Where the word that starts at `at` ends. Spaces and ideographs are words of their own.
+priv fn word_end(text: str, at: u64) -> u64 {
+    let b: [u8] = text
+    if b[at] == 0x20u8 { return at + 1 }
+    if is_ideographic(b[at]) { return std.num.min(std.text.next_grapheme(text, at), text.floor_char_boundary(at + MAX_WORD)) }
+    let end = at + 1
+    while end < b.len() && b[end] != 0x20u8 && !is_ideographic(b[end]) {
+        if end - at >= MAX_WORD { return text.floor_char_boundary(end) }
+        end += 1
+    }
+    // A mark from a script that starts a word belongs to what it stands on.
+    if end < b.len() && b[end] != 0x20u8 && is_mark(unicode(decode(b, end).0)) { return std.num.min(std.text.next_grapheme(text, end), text.floor_char_boundary(at + MAX_WORD + 64)) }
+    end
+}
+
+/// U+3000 to U+9FFF: kana, ideographs and their punctuation.
+@inline
+priv fn is_ideographic(b: u8) -> bool { b >= 0xE3u8 && b <= 0xE9u8 }
+
+/// Adds the word from `start` to `end` to the runs.
+priv fn Fonts.add_word(mut f: Fonts, mut out: Vec<Run>, text: str, start: u64, end: u64, style: u32, size: f32, flags: u32, spacing: Spacing) {
+    let b: [u8] = text
+    let bytes = b[start..end]
+    let set = word_set(bytes, style, size.to_bits(), flags)
+    let at = f.words.find(set, bytes, style, size.to_bits(), flags) ?? f.make_word(set, text[start..end], style, size, flags)
+    let rtl = flags & FLAG_RTL != 0
+    let is_space = end - start == 1 && b[start] == 0x20u8
+    // The space moves along with a letter it makes a pair with.
+    let nudge: f32 = 0.0
+    let last = out.len()
+    if last > 0 && !out[last - 1].glyphs.is_empty() && !f.words.slots[at].parts.is_empty() {
+        let part = f.words.slots[at].parts[0]
+        let near = if rtl { out[last - 1].start.to_u64() } else { out[last - 1].end.to_u64() - 1 }
+        if part.count > 0 && part.face == out[last - 1].face.ix && (is_space || b[near] == 0x20u8) {
+            let mine = f.words.slots[at].glyphs[0].id
+            let there = out[last - 1].glyphs.len() - 1
+            let other = out[last - 1].glyphs[there].id
+            let seam = if rtl { f.seam(part.face, part.script, mine, other) } else { f.seam(part.face, part.script, other, mine) }
+            let scale = size / f.fonts[f.instances[part.face.to_u64()].font.to_u64()].units
+            let before = (if rtl { seam.second } else { seam.first }) * scale
+            nudge = (if rtl { seam.first } else { seam.second }) * scale
+            out[last - 1].glyphs[there].advance += before
+            out[last - 1].width += before
+        }
+    }
+    let word = f.words.slots[at]
+    let first: u64 = 0
+    for part in word.parts {
+        let last = out.len()
+        let from = start.to_u32() + part.from
+        let to = start.to_u32() + part.to
+        if last == 0 || out[last - 1].face.ix != part.face {
+            out.push(Run { face: Face { ix: part.face }, size, rtl, glyphs: [], width: 0.0, start: from, end: to })
+            last += 1
+        }
+        let run = std.mem.replace(mut out[last - 1].glyphs, [])
+        let width = out[last - 1].width
+        let end_glyph = first + part.count.to_u64()
+        for i in first..end_glyph {
+            let g = word.glyphs[i]
+            if i == 0 { g.advance += nudge }
+            if spacing.letter != 0.0 && !is_joining(part.script) && (i + 1 == end_glyph || word.glyphs[i + 1].cluster != g.cluster) { g.advance += spacing.letter }
+            if spacing.word != 0.0 && is_word_space(bytes, g.cluster.to_u64()) { g.advance += spacing.word }
+            g.cluster += start.to_u32()
+            width += g.advance
+            run.push(g)
+        }
+        out[last - 1].glyphs = move run
+        out[last - 1].width = width
+        out[last - 1].start = std.num.min(out[last - 1].start, from)
+        out[last - 1].end = std.num.max(out[last - 1].end, to)
+        first = end_glyph
+    }
+}
+
+/// The distance that the font has for two glyphs that belong to different words, in font units.
+priv fn Fonts.seam(mut f: Fonts, face: u32, script: u64, a: u32, b: u32) -> Seam {
+    if f.seams.is_empty() { f.seams = Vec.filled<Seam>(SEAMS, Seam { face: 0, script: 0, a: 0, b: 0, first: 0.0, second: 0.0 }) }
+    let at = seam_place(face, script.to_u32(), a, b)
+    let known = f.seams[at]
+    if known.face == face + 1 && known.a == a && known.b == b && known.script == script.to_u32() { return known }
+    let plan = f.plan(face, script, 0, true)
+    let instance = f.instances[face.to_u64()]
+    let font = f.fonts[instance.font.to_u64()]
+    let data = f.files[font.file.to_u64()].view_of()
+    let buffer = Buffer { slots: [], ligatures: 0, steps: 20_000 }
+    let gpos = font.layout(data, instance.layout_shares, true)
+    for g in [a, b] {
+        let s = Slot { glyph: g, ch: 0, cluster: 0, mask: MASK_ALWAYS, class: 1, attach_class: 0 }
+        gpos.classify(mut s)
+        buffer.slots.push(s)
+    }
+    for step in f.plans[plan].positions { gpos.run(mut buffer, step) }
+    let seam = Seam { face: face + 1, script: script.to_u32(), a, b, first: buffer.slots[0].advance, second: buffer.slots[1].advance }
+    // Those tables name the glyphs as they are seen, which in Hebrew and Arabic is the other way around. Rare enough to do without.
+    if !f.plans[plan].kerns && (script < SC_HEBREW || script > SC_NKO) { seam.first += font.kerning(data, a, b) }
+    f.seams[at] = seam
+    seam
+}
+
+/// Space and no-break space.
+priv fn is_word_space(b: [u8], at: u64) -> bool { b[at] == 0x20u8 || b[at] == 0xC2u8 && at + 1 < b.len() && b[at + 1] == 0xA0u8 }
+
+@derive(Copy) struct Letter { ch: u32, at: u32, info: u64 }
+
+/// Letters of a word that share a font and a script.
+@derive(Copy) struct Segment { from: u64, to: u64, pick: Pick, script: u64 }
+
+/// Shapes a word and puts it into the cache.
+priv fn Fonts.make_word(mut f: Fonts, set: u64, text: str, style: u32, size: f32, flags: u32) -> u64 {
+    let b: [u8] = text
+    let letters: Vec<Letter> = []
     let at: u64 = 0
     while at < b.len() {
         let (ch, len) = decode(b, at)
-        let id = font.glyph(data, ch)
-        let advance = (font.usual_advance(data, id) + font.advance_change(data, from.advance_shares, id)) * size / font.units
-        glyphs.push(Glyph { id, cluster: at.to_u32(), advance })
-        width += advance
+        letters.push(Letter { ch, at: at.to_u32(), info: unicode(ch) })
         at += len
     }
-    [Run { face: Face { ix: face }, size, rtl, glyphs: move glyphs, width, start: 0, end: b.len().to_u32() }]
+    let segments: Vec<Segment> = []
+    let from: u64 = 0
+    while from < letters.len() {
+        // Letters that a reader sees as one stay in one font.
+        let end = std.text.next_grapheme(text, letters[from].at.to_u64())
+        let to = from + 1
+        while to < letters.len() && letters[to].at.to_u64() < end { to += 1 }
+        let script = script_of(letters[from].info)
+        let pick = f.font_for(style, letters.view_of()[from..to])
+        let last = segments.len()
+        // Punctuation takes the script of the letters around it.
+        if last > 0 && segments[last - 1].pick == pick && (script <= SC_INHERITED || segments[last - 1].script <= SC_INHERITED || script == segments[last - 1].script) {
+            segments[last - 1].to = to
+            if segments[last - 1].script <= SC_INHERITED { segments[last - 1].script = script }
+        } else {
+            segments.push(Segment { from, to, pick, script })
+        }
+        // Accents belong to their letter's cluster.
+        for i in from + 1..to { letters[i].at = letters[from].at }
+        from = to
+    }
+    let rtl = flags & FLAG_RTL != 0
+    if rtl { segments.reverse() }
+    let word = Word { text: text.clone(), style, size: size.to_bits(), flags, used: 0, glyphs: [], parts: [] }
+    let weight = f.styles[style.to_u64()].weight
+    let lang = language(f.styles[style.to_u64()].lang)
+    let forms = joining_forms(letters)
+    let buffer = std.mem.replace(mut f.buffer, Buffer.new())
+    for s in segments {
+        let face = f.open_pick(s.pick, weight, size)
+        let plan = f.plan(face, s.script, lang, flags & FLAG_NO_LIGATURES == 0)
+        let instance = f.instances[face.to_u64()]
+        let font = f.fonts[instance.font.to_u64()]
+        let data = f.files[font.file.to_u64()].view_of()
+        let first = word.glyphs.len()
+        fill(font, data, letters.view_of()[s.from..s.to], forms, s.from, rtl, mut buffer)
+        shape_segment(font, data, instance, f.plans[plan], size, rtl, mut buffer)
+        settle(font, buffer, size, rtl, mut word.glyphs)
+        word.parts.push(Part { face, count: (word.glyphs.len() - first).to_u32(), script: s.script, from: letters[s.from].at, to: if s.to < letters.len() { letters[s.to].at } else { b.len().to_u32() } })
+    }
+    f.buffer = move buffer
+    f.words.keep(set, move word)
+}
+
+/// Puts the letters of a segment into the buffer as glyphs. A letter and its accent become one character where the font has it, and come apart where it has only the pieces.
+priv fn fill(font: Font, data: [u8], letters: [Letter], forms: Vec<u32>, first: u64, rtl: bool, mut b: Buffer) {
+    b.slots.clear()
+    b.ligatures = 0
+    b.steps = 20_000 + letters.len() * 4_000
+    for i in 0..letters.len() {
+        let l = letters[i]
+        let ch = l.ch
+        if rtl && has_mirror(l.info) { ch = mirrored(ch) }
+        let last = b.slots.len()
+        if last > 0 && is_mark(l.info) {
+            let s = b.slots[last - 1]
+            if joined(s.ch, ch) is .Some(whole) && s.glyph != 0 {
+                let g = font.glyph(data, whole)
+                if g != 0 {
+                    b.slots[last - 1].glyph = g
+                    b.slots[last - 1].ch = whole
+                    continue
+                }
+            }
+        }
+        if last > 0 && is_selector(ch) && font.cmap.variant(data, b.slots[last - 1].ch, ch) is .Some(g) {
+            b.slots[last - 1].glyph = g
+            continue
+        }
+        let slot = Slot {
+            glyph: font.glyph(data, ch)
+            ch
+            cluster: l.at
+            mask: MASK_ALWAYS | (if first + i < forms.len() { forms[first + i] } else { 0 }) | (if rtl { MASK_RTL } else { 0 })
+            class: if is_nonspacing(l.info) { 3 } else { 1 }
+            attach_class: 0
+            hidden: is_ignorable(l.info) || ch < 0x20 || ch >= 0x7F && ch < 0xA0
+        }
+        if slot.glyph == 0 && !slot.hidden && taken_apart(ch) is .Some((a, z)) {
+            // Two steps are enough for every letter with accents: Vietnamese has two.
+            let (a1, a2) = if font.glyph(data, a) == 0 { taken_apart(a) ?? (a, 0u32) } else { (a, 0u32) }
+            if font.glyph(data, a1) != 0 && (a2 == 0 || font.glyph(data, a2) != 0) && (z == 0 || font.glyph(data, z) != 0) {
+                for piece in [a1, a2, z] {
+                    if piece == 0 { continue }
+                    b.slots.push(Slot { glyph: font.glyph(data, piece), ch: piece, class: if is_nonspacing(unicode(piece)) { 3 } else { 1 }, ..slot })
+                }
+                continue
+            }
+        }
+        // Similar characters for some that many fonts lack.
+        if slot.glyph == 0 { slot.glyph = font.glyph(data, if ch == 0x2011 { 0x2010 } else if ch == 0x2010 || ch == 0x2212 { 0x2D } else if ch == 0xA0 || ch >= 0x2000 && ch <= 0x200A || ch == 0x202F || ch == 0x09 { 0x20 } else { ch }) }
+        b.slots.push(slot)
+    }
+}
+
+/// Variation selectors.
+priv fn is_selector(ch: u32) -> bool { ch >= 0xFE00 && ch <= 0xFE0F || ch >= 0xE0100 && ch <= 0xE01EF }
+
+/// The lookups that a font applies to text of one script and language.
+struct Plan {
+    face: u32
+    script: u64
+    lang: u32
+    ligatures: bool
+    substitutions: Vec<Step>
+    positions: Vec<Step>
+    /// Whether pairs have their distances in `GPOS`, and not in an older table.
+    kerns: bool
+}
+
+priv const MAX_PLANS: u64 = 1024
+
+/// The place of a plan in `plans`.
+priv fn Fonts.plan(mut f: Fonts, face: u32, script: u64, lang: u32, ligatures: bool) -> u64 {
+    for i in 0..f.plans.len() {
+        let p = f.plans[i]
+        if p.face == face && p.script == script && p.lang == lang && p.ligatures == ligatures { return i }
+    }
+    if f.plans.len() >= MAX_PLANS { f.plans.clear() }
+    let instance = f.instances[face.to_u64()]
+    let font = f.fonts[instance.font.to_u64()]
+    let data = f.files[font.file.to_u64()].view_of()
+    let (substitutions, _) = font.layout(data, instance.layout_shares, false).steps(instance.coords, script, lang, features(script, ligatures, false))
+    let (positions, kerns) = font.layout(data, instance.layout_shares, true).steps(instance.coords, script, lang, features(script, ligatures, true))
+    f.plans.push(Plan { face, script, lang, ligatures, substitutions: move substitutions, positions: move positions, kerns })
+    f.plans.len() - 1
+}
+
+/// Runs the font's tables over the buffer and gives every glyph its advance and place.
+priv fn shape_segment(font: Font, data: [u8], instance: Instance, plan: Plan, size: f32, rtl: bool, mut b: Buffer) {
+    let gsub = font.layout(data, instance.layout_shares, false)
+    if gsub.classes.len() > 0 {
+        for i in 0..b.slots.len() {
+            let s = b.slots[i]
+            gsub.classify(mut s)
+            b.slots[i] = s
+        }
+    }
+    if font.tables.gsub.is_there() || !font.tables.morx.is_there() { for step in plan.substitutions { gsub.run(mut b, step) } } else { font.morph(data, mut b, plan.ligatures, rtl) }
+    for i in 0..b.slots.len() {
+        let g = b.slots[i].glyph
+        let advance = font.usual_advance(data, g)
+        if instance.advance_shares.len() > 0 { advance += font.advance_change(data, instance.advance_shares, g) }
+        b.slots[i].advance = advance
+    }
+    let gpos = font.layout(data, instance.layout_shares, true)
+    for step in plan.positions { gpos.run(mut b, step) }
+    if !plan.kerns && (font.tables.kern.is_there() || font.tables.kerx.is_there()) { kern(font, data, rtl, mut b) }
+    let tracking = if font.tables.trak.is_there() { font.tracking(data, size) } else { 0.0 }
+    for i in 0..b.slots.len() {
+        let s = b.slots[i]
+        b.slots[i].advance = if s.class == 3u8 { 0.0 } else if font.apple_emoji && s.advance > 0.0 {
+            // Whole pixels, as CoreText has them.
+            std.f32.floor(emoji_size(size) + tracking * size / font.units + 0.7) * font.units / size
+        } else { s.advance + tracking }
+    }
+}
+
+/// Distances of pairs from the older tables, which name the left glyph first.
+priv fn kern(font: Font, data: [u8], rtl: bool, mut b: Buffer) {
+    let before: Option<u64> = .None
+    for i in 0..b.slots.len() {
+        if b.slots[i].class == 3u8 || b.slots[i].hidden { continue }
+        if before is .Some(p) {
+            if rtl { b.slots[i].advance += font.kerning(data, b.slots[i].glyph, b.slots[p].glyph) } else { b.slots[p].advance += font.kerning(data, b.slots[p].glyph, b.slots[i].glyph) }
+        }
+        before = .Some(i)
+    }
+}
+
+/// Turns the buffer into glyphs in the order they are painted, in pixels.
+priv fn settle(font: Font, b: Buffer, size: f32, rtl: bool, mut out: Vec<Glyph>) {
+    let n = b.slots.len()
+    let scale = size / font.units
+    // Where each glyph's origin is, before its own offset.
+    let pens = Vec.filled<f32>(n, 0.0)
+    let pen: f32 = 0.0
+    for k in 0..n {
+        let i = if rtl { n - 1 - k } else { k }
+        pens[i] = pen
+        if !b.slots[i].hidden { pen += b.slots[i].advance }
+    }
+    for k in 0..n {
+        let i = if rtl { n - 1 - k } else { k }
+        let s = b.slots[i]
+        if s.hidden { continue }
+        let dx = s.dx
+        let dy = s.dy
+        // What a glyph hangs on may hang on something itself.
+        let on = s.hold
+        let from = i
+        for _ in 0..32 {
+            match on {
+                .None => break
+                .Mark { to } => {
+                    let t = to.to_u64()
+                    if t >= n { break }
+                    dx += pens[t] - pens[from] + b.slots[t].dx
+                    dy += b.slots[t].dy
+                    from = t
+                    on = b.slots[t].hold
+                }
+                .Cursive { to } => {
+                    let t = to.to_u64()
+                    if t >= n { break }
+                    dy += b.slots[t].dy
+                    from = t
+                    on = b.slots[t].hold
+                    // Only marks move sideways with what they hang on.
+                    if on is .Mark { .. } { break }
+                }
+            }
+        }
+        out.push(Glyph { id: s.glyph, cluster: s.cluster, advance: s.advance * scale, dx: dx * scale, dy: dy * scale })
+    }
+}
+
+/// Which form each letter of a joining script takes, as `MASK_` bits (Unicode, section 9.2). Empty when there is none.
+priv fn joining_forms(letters: [Letter]) -> Vec<u32> {
+    let any = false
+    for l in letters { if is_joining(script_of(l.info)) { any = true } }
+    if !any { return [] }
+    let out = Vec.filled<u32>(letters.len(), 0)
+    let before: Option<u64> = .None
+    for i in 0..letters.len() {
+        let kind = joining_of(letters[i].info)
+        // Marks don't come between letters.
+        if kind == JOIN_SKIP { continue }
+        let reaches_back = kind == JOIN_DUAL || kind == JOIN_RIGHT || kind == JOIN_CAUSING
+        out[i] = MASK_ISOLATED
+        if before is .Some(p) {
+            let last = joining_of(letters[p].info)
+            if reaches_back && (last == JOIN_DUAL || last == JOIN_LEFT || last == JOIN_CAUSING) {
+                out[i] = MASK_FINAL
+                out[p] = if out[p] == MASK_FINAL { MASK_MEDIAL } else { MASK_INITIAL }
+            }
+        }
+        before = .Some(i)
+    }
+    out
+}
+
+/// OpenType's tag for a language, for those whose letters some fonts draw differently.
+priv fn language(lang: str) -> u32 {
+    if lang.is_empty() { return 0 }
+    let whole = folded_name(lang)
+    let main = whole.split("-")[0].clone()
+    let name = match main {
+        "tr" => "TRK "
+        "az" => "AZE "
+        "crh" => "CRT "
+        "ro" => "ROM "
+        "mo" => "MOL "
+        "nl" => "NLD "
+        "ca" => "CAT "
+        "pl" => "PLK "
+        "sr" => "SRB "
+        "bg" => "BGR "
+        "mk" => "MKD "
+        "vi" => "VIT "
+        "de" => "DEU "
+        "lt" => "LTH "
+        "mt" => "MTS "
+        "ur" => "URD "
+        "fa" => "FAR "
+        "sd" => "SND "
+        "ks" => "KSH "
+        "ku" => "KUR "
+        "ja" => "JAN "
+        "ko" => "KOR "
+        "zh" => if whole.contains("hant") || whole.contains("-tw") { "ZHT " } else if whole.contains("-hk") || whole.contains("-mo") { "ZHH " } else { "ZHS " }
+        _ => return 0
+    }
+    tag(name)
 }

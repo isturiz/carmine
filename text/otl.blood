@@ -1,0 +1,420 @@
+/// What `GSUB` and `GPOS` have in common: scripts, features, lookups, and matching of glyphs around a place (OpenType, "OpenType Layout common table formats").
+namespace text
+
+/// One of the two tables, with what its lookups refer to.
+struct Layout {
+    table: [u8]
+    /// Classes of glyphs, classes of marks, and sets of marks, from `GDEF`.
+    classes: [u8]
+    attach_classes: [u8]
+    mark_sets: [u8]
+    /// The variation data that positions refer to, and the instance's shares.
+    store: [u8]
+    shares: [f32]
+    positions: bool
+}
+
+fn Font.layout(f: Font, data: [u8], shares: [f32], positions: bool) -> Layout {
+    let gdef = f.tables.gdef.of(data)
+    Layout {
+        table: if positions { f.tables.gpos.of(data) } else { f.tables.gsub.of(data) }
+        classes: follow(gdef, 4)
+        attach_classes: follow(gdef, 10)
+        mark_sets: if u16_at(gdef, 2) >= 2 { follow(gdef, 12) } else { gdef[0..0] }
+        store: if u16_at(gdef, 2) >= 3 { follow_long(gdef, 14) } else { gdef[0..0] }
+        shares
+        positions
+    }
+}
+
+/// The place of a glyph in a coverage table.
+priv fn coverage(t: [u8], glyph: u32) -> Option<u64> {
+    let g = glyph.to_u64()
+    let format = u16_at(t, 0)
+    let lo: u64 = 0
+    let hi = u16_at(t, 2)
+    if format == 1 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let v = u16_at(t, 4 + mid * 2)
+            if v == g { return .Some(mid) }
+            if v < g { lo = mid + 1 } else { hi = mid }
+        }
+    } else if format == 2 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let at = 4 + mid * 6
+            if g > u16_at(t, at + 2) { lo = mid + 1 } else if g < u16_at(t, at) { hi = mid } else { return .Some(u16_at(t, at + 4) + (g - u16_at(t, at))) }
+        }
+    }
+    .None
+}
+
+/// The class of a glyph; 0 when the table doesn't name it.
+priv fn class_of(t: [u8], glyph: u32) -> u64 {
+    let g = glyph.to_u64()
+    let format = u16_at(t, 0)
+    if format == 1 {
+        let first = u16_at(t, 2)
+        return if g >= first && g - first < u16_at(t, 4) { u16_at(t, 6 + (g - first) * 2) } else { 0 }
+    }
+    if format != 2 { return 0 }
+    let lo: u64 = 0
+    let hi = u16_at(t, 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = 4 + mid * 6
+        if g > u16_at(t, at + 2) { lo = mid + 1 } else if g < u16_at(t, at) { hi = mid } else { return u16_at(t, at + 4) }
+    }
+    0
+}
+
+/// A filter that says quickly that a lookup does nothing for a glyph: glyphs share bits, so it may only say so when it is sure.
+@derive(Copy) struct Digest { low: u64 = 0, high: u64 = 0 }
+
+@inline fn Digest.may_have(d: Digest, glyph: u32) -> bool { (d.low >> (glyph.to_u64() & 63)) & 1 == 1 && (d.high >> ((glyph.to_u64() >> 6) & 63)) & 1 == 1 }
+
+fn Digest.add(mut d: Digest, first: u64, last: u64) {
+    if last < first { return }
+    if last - first >= 63 { d.low = std.u64.MAX } else { for g in first..=last { d.low |= 1u64 << (g & 63) } }
+    let a = first >> 6
+    let b = last >> 6
+    if b - a >= 63 { d.high = std.u64.MAX } else { for g in a..=b { d.high |= 1u64 << (g & 63) } }
+}
+
+fn Digest.add_coverage(mut d: Digest, t: [u8]) {
+    let format = u16_at(t, 0)
+    for i in 0..u16_at(t, 2) {
+        if d.low == std.u64.MAX && d.high == std.u64.MAX || 4 + i * 2 >= t.len() { return }
+        if format == 1 { d.add(u16_at(t, 4 + i * 2), u16_at(t, 4 + i * 2)) } else if format == 2 { d.add(u16_at(t, 4 + i * 6), u16_at(t, 6 + i * 6)) }
+    }
+}
+
+/// One lookup: what kind it is, which glyphs it doesn't see, and its parts.
+@derive(Copy) struct Lookup { at: u64, kind: u64, flag: u64, set: u64, count: u64 }
+
+fn Layout.lookup(l: Layout, index: u64) -> Lookup {
+    let list = u16_at(l.table, 8)
+    if index >= u16_at(l.table, list) { return Lookup { at: 0, kind: 0, flag: 0, set: 0, count: 0 } }
+    let at = list + u16_at(l.table, list + 2 + index * 2)
+    let flag = u16_at(l.table, at + 2)
+    let count = u16_at(l.table, at + 4)
+    Lookup { at, kind: u16_at(l.table, at), flag, set: if flag & 0x10 != 0 { u16_at(l.table, at + 6 + count * 2) } else { 0 }, count }
+}
+
+/// Part `i` of a lookup with its real kind: an extension only points further away.
+fn Layout.subtable(l: Layout, k: Lookup, i: u64) -> (u64, [u8]) {
+    let t = after(l.table, k.at + u16_at(l.table, k.at + 6 + i * 2))
+    if k.kind == (if l.positions { 9 } else { 7 }) { (u16_at(t, 2), follow_long(t, 4)) } else { (k.kind, t) }
+}
+
+/// Where the glyphs are that a lookup may start with.
+fn Layout.digest(l: Layout, index: u64) -> Digest {
+    let k = l.lookup(index)
+    let d = Digest {}
+    for i in 0..k.count {
+        if d.low == std.u64.MAX && d.high == std.u64.MAX { break }
+        let (kind, t) = l.subtable(k, i)
+        // In the third format of contexts the coverages stand in the table itself.
+        let context = kind == (if l.positions { 7 } else { 5 })
+        let chained = kind == (if l.positions { 8 } else { 6 })
+        if u16_at(t, 0) == 3 && context { d.add_coverage(follow(t, 6)) } else if u16_at(t, 0) == 3 && chained { d.add_coverage(follow(t, 6 + u16_at(t, 2) * 2)) } else { d.add_coverage(follow(t, 2)) }
+    }
+    d
+}
+
+/// Whether the lookup passes over a glyph.
+@inline
+fn Layout.skips(l: Layout, s: Slot, k: Lookup) -> bool {
+    if k.flag & 0xFF1E == 0 { return false }
+    match s.class {
+        1 => k.flag & 2 != 0
+        2 => k.flag & 4 != 0
+        3 => k.flag & 8 != 0 || k.flag & 0x10 != 0 && (k.set >= u16_at(l.mark_sets, 2) || coverage(follow_long(l.mark_sets, 4 + k.set * 4), s.glyph) is .None) || k.flag & 0x10 == 0 && k.flag & 0xFF00 != 0 && s.attach_class.to_u64() != k.flag >> 8
+        _ => false
+    }
+}
+
+/// How the entries of a rule name glyphs: by number, by class, or by coverage.
+@derive(Copy, Eq) enum Naming { Glyph, Class, Coverage }
+
+@inline
+priv fn fits(naming: Naming, t: [u8], value: u64, glyph: u32) -> bool {
+    match naming {
+        .Glyph => value == glyph.to_u64()
+        .Class => class_of(t, glyph) == value
+        .Coverage => value != 0 && coverage(after(t, value), glyph) is .Some(_)
+    }
+}
+
+/// The next glyph after `i`, or before it, that the lookup sees, if it is the one that is asked for. Characters without a picture don't stand in the way, except that a non-joiner does where glyphs would melt together.
+fn Layout.next(l: Layout, mut b: Buffer, i: u64, forward: bool, k: Lookup, context: bool, naming: Naming, t: [u8], value: u64) -> Option<u64> {
+    let at = i
+    while true {
+        if forward { at += 1 } else {
+            if at == 0 { return .None }
+            at -= 1
+        }
+        if at >= b.slots.len() || !b.spend(1) { return .None }
+        let s = b.slots[at]
+        if l.skips(s, k) { continue }
+        if fits(naming, t, value, s.glyph) { return .Some(at) }
+        if !s.hidden || s.ch == ZWNJ && !context { return .None }
+    }
+    .None
+}
+
+/// The longest input a rule may have.
+priv const MAX_CONTEXT: u64 = 64
+priv const MAX_LOOKUP_DEPTH: u32 = 6
+
+/// A rule of a context: arrays of 16-bit values with their places, and tables for the classes.
+struct Rule {
+    naming: Naming
+    /// Holds the arrays.
+    t: [u8]
+    back: u64, back_at: u64, back_table: [u8]
+    input: u64, input_at: u64, input_table: [u8]
+    ahead: u64, ahead_at: u64, ahead_table: [u8]
+    records: u64, records_at: u64
+}
+
+/// Applies a rule at `i`, whose own glyph is known to fit. Returns the place after its input.
+fn Layout.rule(l: Layout, mut b: Buffer, i: u64, k: Lookup, r: Rule, depth: u32) -> Option<u64> {
+    if r.input == 0 || r.input > MAX_CONTEXT || r.back > MAX_CONTEXT || r.ahead > MAX_CONTEXT { return .None }
+    let places: Vec<u64> = [i]
+    let at = i
+    for n in 0..r.input - 1 {
+        let .Some(next) = l.next(mut b, at, true, k, false, r.naming, r.input_table, u16_at(r.t, r.input_at + n * 2)) else { return .None }
+        places.push(next)
+        at = next
+    }
+    let end = at + 1
+    for n in 0..r.ahead {
+        let .Some(next) = l.next(mut b, at, true, k, true, r.naming, r.ahead_table, u16_at(r.t, r.ahead_at + n * 2)) else { return .None }
+        at = next
+    }
+    at = i
+    for n in 0..r.back {
+        let .Some(next) = l.next(mut b, at, false, k, true, r.naming, r.back_table, u16_at(r.t, r.back_at + n * 2)) else { return .None }
+        at = next
+    }
+    for n in 0..std.num.min(r.records, MAX_CONTEXT) {
+        let which = u16_at(r.t, r.records_at + n * 4)
+        if which >= places.len() || depth >= MAX_LOOKUP_DEPTH { continue }
+        let before = b.slots.len()
+        let _ = l.apply(mut b, u16_at(r.t, r.records_at + n * 4 + 2), places[which], depth + 1)
+        let now = b.slots.len()
+        if now > before {
+            // The new glyphs belong to the input, after the one they came from.
+            let more = now - before
+            end += more
+            for p in which + 1..places.len() { places[p] += more }
+            for m in 0..more { if places.len() < MAX_CONTEXT * 4 { places.insert(which + 1 + m, places[which] + 1 + m) ?? () } }
+        } else if now < before {
+            let gone = before - now
+            end = std.num.max(end, i + gone) - gone
+            for _ in 0..gone { if which + 1 < places.len() { let _ = places.remove(which + 1) ?? 0 } }
+            for p in which + 1..places.len() { places[p] = std.num.max(places[p], gone) - gone }
+        }
+        // A place that is gone can't be changed again.
+        places.retain { p => p < b.slots.len() }
+        if places.is_empty() { break }
+    }
+    .Some(std.num.max(std.num.min(end, b.slots.len()), i))
+}
+
+/// Contexts with (`chained`) or without glyphs before and after them.
+fn Layout.context(l: Layout, mut b: Buffer, i: u64, k: Lookup, t: [u8], chained: bool, depth: u32) -> Option<u64> {
+    let format = u16_at(t, 0)
+    let glyph = b.slots[i].glyph
+    if format == 3 {
+        let r = if chained {
+            let back = u16_at(t, 2)
+            let input = u16_at(t, 4 + back * 2)
+            let ahead_at = 6 + (back + input) * 2
+            let ahead = u16_at(t, ahead_at)
+            let records_at = ahead_at + 2 + ahead * 2
+            let first = u16_at(t, 6 + back * 2)
+            if !fits(.Coverage, t, first, glyph) { return .None }
+            Rule { naming: .Coverage, t, back, back_at: 4, back_table: t, input, input_at: 8 + back * 2, input_table: t, ahead, ahead_at: ahead_at + 2, ahead_table: t, records: u16_at(t, records_at), records_at: records_at + 2 }
+        } else {
+            if !fits(.Coverage, t, u16_at(t, 6), glyph) { return .None }
+            let input = u16_at(t, 2)
+            Rule { naming: .Coverage, t, back: 0, back_at: 0, back_table: t, input, input_at: 8, input_table: t, ahead: 0, ahead_at: 0, ahead_table: t, records: u16_at(t, 4), records_at: 6 + input * 2 }
+        }
+        return l.rule(mut b, i, k, r, depth)
+    }
+    if format != 1 && format != 2 { return .None }
+    let .Some(place) = coverage(follow(t, 2), glyph) else { return .None }
+    let classes = format == 2
+    let empty = t[0..0]
+    let back_table = if classes && chained { follow(t, 4) } else { empty }
+    let input_table = if !classes { empty } else if chained { follow(t, 6) } else { follow(t, 4) }
+    let ahead_table = if classes && chained { follow(t, 8) } else { empty }
+    let sets_at: u64 = if !classes { 4 } else if chained { 10 } else { 6 }
+    let row = if classes { class_of(input_table, glyph) } else { place }
+    if row >= u16_at(t, sets_at) { return .None }
+    let rules = follow(t, sets_at + 2 + row * 2)
+    let naming = if classes { Naming.Class } else { Naming.Glyph }
+    for n in 0..u16_at(rules, 0) {
+        if !b.spend(1) { return .None }
+        let rule = follow(rules, 2 + n * 2)
+        let r = if chained {
+            let back = u16_at(rule, 0)
+            let input_at = 2 + back * 2
+            let input = u16_at(rule, input_at)
+            let ahead_at = input_at + 2 + (std.num.max(input, 1) - 1) * 2
+            let ahead = u16_at(rule, ahead_at)
+            let records_at = ahead_at + 2 + ahead * 2
+            Rule { naming, t: rule, back, back_at: 2, back_table, input, input_at: input_at + 2, input_table, ahead, ahead_at: ahead_at + 2, ahead_table, records: u16_at(rule, records_at), records_at: records_at + 2 }
+        } else {
+            let input = u16_at(rule, 0)
+            Rule { naming, t: rule, back: 0, back_at: 0, back_table, input, input_at: 4, input_table, ahead: 0, ahead_at: 0, ahead_table, records: u16_at(rule, 2), records_at: 4 + (std.num.max(input, 1) - 1) * 2 }
+        }
+        if l.rule(mut b, i, k, r, depth) is .Some(end) { return .Some(end) }
+    }
+    .None
+}
+
+/// Applies one lookup at one place, and returns where to go on.
+fn Layout.apply(l: Layout, mut b: Buffer, index: u64, i: u64, depth: u32) -> Option<u64> {
+    let k = l.lookup(index)
+    for n in 0..k.count {
+        if i >= b.slots.len() || !b.spend(4) { return .None }
+        let (kind, t) = l.subtable(k, n)
+        let done = if l.positions { l.position(mut b, i, k, kind, t, depth) } else { l.substitute(mut b, i, k, kind, t, depth) }
+        if done is .Some(next) { return .Some(next) }
+    }
+    .None
+}
+
+/// Applies one lookup along the whole word.
+fn Layout.run(l: Layout, mut b: Buffer, step: Step) {
+    let k = l.lookup(step.lookup.to_u64())
+    if !(b.slots.any { s => step.digest.may_have(s.glyph) && s.mask & step.mask != 0 }) { return }
+    if !l.positions && k.count > 0 && l.subtable(k, 0).0 == 8 {
+        // This kind goes from the end to the start.
+        let at = b.slots.len()
+        while at > 0 {
+            at -= 1
+            if b.slots[at].mask & step.mask != 0 && !l.skips(b.slots[at], k) { let _ = l.apply(mut b, step.lookup.to_u64(), at, 0) }
+        }
+        return
+    }
+    let at: u64 = 0
+    while at < b.slots.len() && b.steps > 0 {
+        let s = b.slots[at]
+        if step.digest.may_have(s.glyph) && s.mask & step.mask != 0 && !l.skips(s, k) {
+            let before = b.slots.len()
+            if l.apply(mut b, step.lookup.to_u64(), at, 0) is .Some(next) {
+                // Without a glyph less, going on at the same place would never end.
+                at = if next > at || b.slots.len() < before { next } else { at + 1 }
+                continue
+            }
+        }
+        at += 1
+    }
+}
+
+/// A lookup that a plan applies, to the glyphs that have one of the bits of `mask`.
+@derive(Copy) struct Step { stage: u32, lookup: u32, mask: u32, digest: Digest }
+
+@derive(Copy) struct Feature { tag: u32, stage: u32, mask: u32 }
+
+priv fn feature(name: str, stage: u32, mask: u32) -> Feature { Feature { tag: tag(name), stage, mask } }
+
+/// The features that CSS turns on by default. Arabic letters take their forms one after the other, before the ligatures.
+priv fn features(script: u64, ligatures: bool, positions: bool) -> Vec<Feature> {
+    if positions { return [feature("kern", 0, 1), feature("mark", 0, 1), feature("mkmk", 0, 1), feature("curs", 0, 1), feature("dist", 0, 1), feature("abvm", 0, 1), feature("blwm", 0, 1)] }
+    let out: Vec<Feature> = [feature("rvrn", 0, 1), feature("ccmp", 1, 1), feature("locl", 1, 1)]
+    let joins = is_joining(script)
+    let late: u32 = if joins { 8 } else { 1 }
+    if joins {
+        out.push(feature("isol", 2, MASK_ISOLATED))
+        out.push(feature("fina", 3, MASK_FINAL))
+        out.push(feature("medi", 4, MASK_MEDIAL))
+        out.push(feature("init", 5, MASK_INITIAL))
+    }
+    out.push(feature("rlig", if joins { 6 } else { 1 }, 1))
+    out.push(feature("calt", if joins { 7 } else { 1 }, 1))
+    out.push(feature("rclt", late, 1))
+    if ligatures {
+        out.push(feature("liga", late, 1))
+        out.push(feature("clig", late, 1))
+    }
+    out
+}
+
+/// Scripts whose letters join.
+priv fn is_joining(script: u64) -> bool { script == SC_ARABIC || script == SC_SYRIAC || script == SC_NKO || script == SC_MONGOLIAN }
+
+/// The record of a tag in a list of tags with offsets.
+priv fn tagged(t: [u8], at: u64, count: u64, want: u32) -> [u8] {
+    for i in 0..std.num.min(count, 512) { if u32_at(t, at + i * 6).to_u32() == want { return follow(t, at + i * 6 + 4) } }
+    t[0..0]
+}
+
+/// The lookups of a table for a script and language, in the order they are applied, and whether there is a feature `kern`.
+fn Layout.steps(l: Layout, coords: [f32], script: u64, lang: u32, wanted: [Feature]) -> (Vec<Step>, bool) {
+    let t = l.table
+    if t.len() < 10 { return ([], false) }
+    let scripts = follow(t, 4)
+    let count = u16_at(scripts, 0)
+    let names: [u8] = SCRIPT_TAGS
+    let own = if script * 4 < names.len() { u32_at(names, script * 4).to_u32() } else { tag("DFLT") }
+    let chosen = tagged(scripts, 2, count, own)
+    for name in [tag("DFLT"), tag("dflt"), tag("latn")] { if chosen.len() == 0 { chosen = tagged(scripts, 2, count, name) } }
+    let system = if lang == 0 { t[0..0] } else { tagged(chosen, 4, u16_at(chosen, 2), lang) }
+    if system.len() == 0 { system = follow(chosen, 0) }
+    let list = follow(t, 6)
+    let swaps = l.feature_swaps(coords)
+    let out: Vec<Step> = []
+    let kerns = false
+    let required = u16_at(system, 2)
+    for n in 0..std.num.min(u16_at(system, 4), 1024) + 1 {
+        // The one that the language always needs comes first.
+        let index = if n == 0 { required } else { u16_at(system, 6 + (n - 1) * 2) }
+        if index >= u16_at(list, 0) || n == 0 && required == 0xFFFF { continue }
+        let name = u32_at(list, 2 + index * 6).to_u32()
+        let found: Option<Feature> = if n == 0 { .Some(Feature { tag: name, stage: 1, mask: MASK_ALWAYS }) } else { .None }
+        for w in wanted { if w.tag == name { found = .Some(w) } }
+        let .Some(f) = found else { continue }
+        if name == tag("kern") { kerns = true }
+        let body = follow(list, 2 + index * 6 + 4)
+        for i in 0..std.num.min(u16_at(swaps, 4), 1024) { if u16_at(swaps, 6 + i * 6) == index { body = follow_long(swaps, 8 + i * 6) } }
+        for i in 0..std.num.min(u16_at(body, 2), 1024) {
+            if out.len() >= 2048 { break }
+            out.push(Step { stage: f.stage, lookup: u16_at(body, 4 + i * 2).to_u32(), mask: f.mask, digest: Digest {} })
+        }
+    }
+    out.sort_by { a, b => if a.stage != b.stage { a.stage.cmp(b.stage) } else { a.lookup.cmp(b.lookup) } }
+    // Two features may share a lookup, which still runs once.
+    let steps: Vec<Step> = []
+    for s in out {
+        let last = steps.len()
+        if last > 0 && steps[last - 1].stage == s.stage && steps[last - 1].lookup == s.lookup { steps[last - 1].mask |= s.mask } else {
+            steps.push(Step { digest: l.digest(s.lookup.to_u64()), ..s })
+        }
+    }
+    (steps, kerns)
+}
+
+/// `FeatureVariations`: other lookups for a feature at some places of the axes. Returns the table of the first set of conditions that holds.
+priv fn Layout.feature_swaps(l: Layout, coords: [f32]) -> [u8] {
+    let t = l.table
+    if u16_at(t, 2) == 0 || coords.len() == 0 { return t[0..0] }
+    let v = follow_long(t, 10)
+    for i in 0..std.num.min(u32_at(v, 4), 256) {
+        let conditions = follow_long(v, 8 + i * 8)
+        let holds = true
+        for c in 0..std.num.min(u16_at(conditions, 0), 64) {
+            let one = follow_long(conditions, 2 + c * 4)
+            let axis = u16_at(one, 2)
+            let at = if axis < coords.len() { coords[axis] } else { 0.0 }
+            if u16_at(one, 0) != 1 || at < f2dot14_at(one, 4) || at > f2dot14_at(one, 6) { holds = false }
+        }
+        if holds { return follow_long(v, 12 + i * 8) }
+    }
+    t[0..0]
+}

@@ -37,6 +37,8 @@ struct Font {
     /// Names of its family, in lower case.
     families: Vec<str>
     axes: Vec<Axis>
+    /// Apple's emoji, which follow rules of their own.
+    apple_emoji: bool
     cmap: Cmap
     /// The glyphs of the characters below `LOW_CHARS`.
     low: Vec<u32>
@@ -119,11 +121,13 @@ priv fn read_font(data: [u8], file: u32, start: u64) -> Font fails { FontError }
         italic: mac_style & 2 != 0 || selection & 0x201 != 0
         families: read_families(t.name.of(data))
         axes: read_axes(t.fvar.of(data))
+        apple_emoji: false
         cmap
         low: [cmap.find(data, ch) for ch in 0..LOW_CHARS]
         tables: move t
     }
     f.metrics = f.read_metrics(data)
+    f.apple_emoji = f.families.contains("apple color emoji")
     f
 }
 

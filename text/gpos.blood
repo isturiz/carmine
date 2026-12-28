@@ -1,0 +1,183 @@
+/// `GPOS`: glyphs that move, closer to a neighbour or onto it.
+namespace text
+
+/// A value of a position with its change at the instance's place on the axes.
+priv fn Layout.varied(l: Layout, t: [u8], at: u64, device: u64) -> f32 {
+    let v = i16_at(t, at).to_f32()
+    if l.shares.len() == 0 { return v }
+    let d = follow(t, device)
+    // Other formats are corrections for single pixel sizes, from before variable fonts.
+    if u16_at(d, 4) != 0x8000 { v } else { v + store_change(l.store, l.shares, u16_at(d, 0), u16_at(d, 2)) }
+}
+
+/// Applies a value record, whose fields are the bits of `format`. Offsets in it count from the start of `t`.
+priv fn Layout.move_by(l: Layout, mut s: Slot, t: [u8], start: u64, format: u64) {
+    let at = start
+    let devices = start + (format & 15).popcount() * 2
+    for bit in 0u64..4 {
+        let device: u64 = 0
+        if format & (16u64 << bit) != 0 {
+            device = devices
+            devices += 2
+        }
+        if format & (1u64 << bit) == 0 { continue }
+        let v = if device == 0 { i16_at(t, at).to_f32() } else { l.varied(t, at, device) }
+        at += 2
+        if bit == 0 { s.dx += v } else if bit == 1 { s.dy += v } else if bit == 2 { s.advance += v }
+    }
+}
+
+priv fn value_size(format: u64) -> u64 { (format & 0xFF).popcount() * 2 }
+
+/// Where glyphs meet.
+priv fn Layout.anchor(l: Layout, t: [u8]) -> (f32, f32) {
+    if u16_at(t, 0) == 3 { (l.varied(t, 2, 6), l.varied(t, 4, 8)) } else { (i16_at(t, 2).to_f32(), i16_at(t, 4).to_f32()) }
+}
+
+fn Layout.position(l: Layout, mut b: Buffer, i: u64, k: Lookup, kind: u64, t: [u8], depth: u32) -> Option<u64> {
+    let glyph = b.slots[i].glyph
+    if kind == 7 || kind == 8 { return l.context(mut b, i, k, t, kind == 8, depth) }
+    let .Some(place) = coverage(follow(t, 2), glyph) else { return .None }
+    let format = u16_at(t, 0)
+    match kind {
+        1 => {
+            let fields = u16_at(t, 4)
+            let at = if format == 1 { 6 } else if place < u16_at(t, 6) { 8 + place * value_size(fields) } else { return .None }
+            let s = b.slots[i]
+            l.move_by(mut s, t, at, fields)
+            b.slots[i] = s
+            .Some(i + 1)
+        }
+        2 => l.pair(mut b, i, k, t, format, place)
+        3 => l.cursive(mut b, i, k, t, place)
+        4 | 5 | 6 => l.hang(mut b, i, k, kind, t, place)
+        _ => .None
+    }
+}
+
+priv fn Layout.pair(l: Layout, mut b: Buffer, i: u64, k: Lookup, t: [u8], format: u64, place: u64) -> Option<u64> {
+    // The next glyph the lookup sees, whichever it is.
+    let j = i + 1
+    while j < b.slots.len() && (l.skips(b.slots[j], k) || b.slots[j].hidden) { j += 1 }
+    if j >= b.slots.len() || !b.spend(j - i) { return .None }
+    let second = b.slots[j].glyph
+    let f1 = u16_at(t, 4)
+    let f2 = u16_at(t, 6)
+    let size = value_size(f1) + value_size(f2)
+    let base = t
+    let at: u64 = 0
+    if format == 1 {
+        if place >= u16_at(t, 8) { return .None }
+        let set = follow(t, 10 + place * 2)
+        let row = 2 + size
+        let lo: u64 = 0
+        let hi = u16_at(set, 0)
+        let found = false
+        while lo < hi && !found {
+            let mid = (lo + hi) / 2
+            let g = u16_at(set, 2 + mid * row)
+            if g == second.to_u64() {
+                found = true
+                at = 4 + mid * row
+            } else if g < second.to_u64() { lo = mid + 1 } else { hi = mid }
+        }
+        if !found { return .None }
+        base = set
+    } else if format == 2 {
+        let c1 = class_of(follow(t, 8), b.slots[i].glyph)
+        let c2 = class_of(follow(t, 10), second)
+        if c1 >= u16_at(t, 12) || c2 >= u16_at(t, 14) { return .None }
+        at = 16 + (c1 * u16_at(t, 14) + c2) * size
+    } else { return .None }
+    let s = b.slots[i]
+    l.move_by(mut s, base, at, f1)
+    b.slots[i] = s
+    if f2 == 0 { return .Some(j) }
+    s = b.slots[j]
+    l.move_by(mut s, base, at + value_size(f1), f2)
+    b.slots[j] = s
+    .Some(j + 1)
+}
+
+/// Joins the exit of a glyph to the entry of the next one, as in Nastaliq.
+priv fn Layout.cursive(l: Layout, mut b: Buffer, i: u64, k: Lookup, t: [u8], place: u64) -> Option<u64> {
+    if place >= u16_at(t, 4) { return .None }
+    let entry = follow(t, 6 + place * 4)
+    if entry.len() == 0 || i == 0 { return .None }
+    let j = i - 1
+    while l.skips(b.slots[j], k) || b.slots[j].hidden {
+        if j == 0 || !b.spend(1) { return .None }
+        j -= 1
+    }
+    let .Some(before) = coverage(follow(t, 2), b.slots[j].glyph) else { return .None }
+    let exit = if before < u16_at(t, 4) { follow(t, 8 + before * 4) } else { t[0..0] }
+    if exit.len() == 0 { return .None }
+    let (ex, ey) = l.anchor(exit)
+    let (nx, ny) = l.anchor(entry)
+    // Glyphs follow each other in the text's order here; `Buffer.settle` turns them around later. In text from right to left the earlier glyph is the one on the right.
+    if b.slots[i].mask & MASK_RTL != 0 {
+        let d = ex + b.slots[j].dx
+        b.slots[j].advance -= d
+        b.slots[j].dx -= d
+        b.slots[i].advance = nx + b.slots[i].dx
+    } else {
+        b.slots[j].advance = ex + b.slots[j].dx
+        let d = nx + b.slots[i].dx
+        b.slots[i].advance -= d
+        b.slots[i].dx -= d
+    }
+    // Bit 0: the last glyph stays on the line and the ones before it follow.
+    if k.flag & 1 != 0 {
+        b.slots[j].hold = Hold.Cursive { to: i.to_u32() }
+        b.slots[j].dy = ny - ey
+    } else {
+        b.slots[i].hold = Hold.Cursive { to: j.to_u32() }
+        b.slots[i].dy = ey - ny
+    }
+    .Some(i + 1)
+}
+
+/// Text from right to left, for the few places where the order matters.
+priv const MASK_RTL: u32 = 0x8000_0000
+
+/// Puts a mark onto a base (kind 4), a part of a ligature (5) or another mark (6).
+priv fn Layout.hang(l: Layout, mut b: Buffer, i: u64, k: Lookup, kind: u64, t: [u8], place: u64) -> Option<u64> {
+    let mark = b.slots[i]
+    let j = i
+    while true {
+        if j == 0 || !b.spend(1) { return .None }
+        j -= 1
+        let s = b.slots[j]
+        if kind == 6 { if s.hidden || l.skips(s, Lookup { flag: k.flag & 0xFFF1, ..k }) { continue } } else if s.class == 3u8 || s.hidden { continue }
+        break
+    }
+    let to = b.slots[j]
+    if kind == 6 {
+        if to.class != 3u8 { return .None }
+        // Both marks sit on the same letter, or on the same part of a ligature.
+        let same = if mark.ligature == to.ligature { mark.ligature == 0 || mark.part == to.part } else { mark.ligature > 0 && mark.part == 0u8 || to.ligature > 0 && to.part == 0u8 }
+        if !same { return .None }
+    }
+    let .Some(under) = coverage(follow(t, 4), to.glyph) else { return .None }
+    let classes = u16_at(t, 6)
+    let marks = follow(t, 8)
+    let bases = follow(t, 10)
+    if place >= u16_at(marks, 0) || under >= u16_at(bases, 0) { return .None }
+    let class = u16_at(marks, 2 + place * 4)
+    if class >= classes { return .None }
+    let (table, at) = if kind == 5 {
+        let parts = follow(bases, 2 + under * 2)
+        let count = u16_at(parts, 0)
+        if count == 0 { return .None }
+        let part = if mark.ligature > 0 && mark.ligature == to.ligature && mark.part > 0u8 { std.num.min(mark.part.to_u64(), count) } else { count }
+        (parts, 2 + ((part - 1) * classes + class) * 2)
+    } else { (bases, 2 + (under * classes + class) * 2) }
+    let there = follow(table, at)
+    if there.len() == 0 { return .None }
+    let (bx, by) = l.anchor(there)
+    let (mx, my) = l.anchor(follow(marks, 4 + place * 4))
+    b.slots[i].dx = bx - mx
+    b.slots[i].dy = by - my
+    b.slots[i].hold = Hold.Mark { to: j.to_u32() }
+    .Some(i + 1)
+}

@@ -33,6 +33,9 @@ struct Instance {
     /// The shares of the regions in `HVAR` and `GDEF`.
     advance_shares: Vec<f32>
     layout_shares: Vec<f32>
+    /// How much larger than asked its pictures are, and how far they go below the baseline, as a part of their height.
+    zoom: f32 = 1.0
+    drop: f32 = 0.0
 }
 
 @derive(Copy, Eq) struct Wanted { weight: u16, optical: u16, bold: bool, slant: bool, italic: bool }
@@ -46,6 +49,12 @@ pub struct Fonts {
     priv web: Vec<Option<WebFace>>
     priv instances: Vec<Instance>
     priv styles: Vec<Style>
+    priv plans: Vec<Plan>
+    priv known: Vec<Known>
+    priv missing: Vec<u32>
+    priv words: WordCache
+    priv seams: Vec<Seam>
+    priv buffer: Buffer
     priv masks: MaskCache
     priv canvas: Canvas
 }
@@ -54,7 +63,7 @@ priv const MAX_FILE: u64 = 256 * 1024 * 1024
 priv const MAX_FONTS: u64 = 4096
 priv const MAX_INSTANCES: u64 = 4096
 
-pub fn Fonts.new() -> Fonts { Fonts { files: [], fonts: [], web: [], instances: [], styles: [], masks: MaskCache.new(), canvas: Canvas.new() } }
+pub fn Fonts.new() -> Fonts { Fonts { files: [], fonts: [], web: [], instances: [], styles: [], plans: [], known: [], missing: [], words: WordCache.new(), seams: [], buffer: Buffer.new(), masks: MaskCache.new(), canvas: Canvas.new() } }
 
 /// Adds the face `at` of a font file under its own family name, or under `family` for `@font-face`. The file may be TrueType, OpenType, a collection, WOFF or WOFF2.
 pub fn Fonts.add(mut f: Fonts, move file: Vec<u8>, at: u32 = 0, family: Option<str> = .None) -> Face fails { FontError } {
@@ -108,7 +117,11 @@ priv fn Fonts.insert(mut f: Fonts, move font: Font, move web: Option<WebFace>) -
     Face { ix: f.open(ix, Wanted { weight: 0, optical: 0, bold: false, slant: false, italic: false }) }
 }
 
-fn Fonts.forget(mut f: Fonts) { f.styles.clear() }
+fn Fonts.forget(mut f: Fonts) {
+    f.styles.clear()
+    f.known.clear()
+    f.words.clear()
+}
 
 /// The instance of a font at a place of its axes. A weight or optical size of 0 is the font's usual one.
 fn Fonts.open(mut f: Fonts, font: u32, wanted: Wanted) -> u32 {
@@ -134,9 +147,19 @@ fn Fonts.open(mut f: Fonts, font: u32, wanted: Wanted) -> u32 {
     let advance_shares = region_shares(follow_long(from.tables.hvar.of(data), 4), coords)
     let gdef = from.tables.gdef.of(data)
     let layout_shares = if u16_at(gdef, 2) >= 3 { region_shares(follow_long(gdef, 14), coords) } else { [] }
-    f.instances.push(Instance { font, wanted, coords: move coords, advance_shares: move advance_shares, layout_shares: move layout_shares })
+    let instance = Instance { font, wanted, coords: move coords, advance_shares: move advance_shares, layout_shares: move layout_shares }
+    if from.apple_emoji {
+        let size = if wanted.optical > 0 { wanted.optical.to_f32() } else { 24.0 }
+        let shown = emoji_size(size)
+        instance.zoom = shown / size
+        instance.drop = (size * 0.125 + (shown - size) / 2.0) / shown
+    }
+    f.instances.push(move instance)
     (f.instances.len() - 1).to_u32()
 }
+
+/// macOS shows its emoji larger than the text around them when that is small: a quarter up to 16 pixels, then less, and nothing from 24 on. Measured with CoreText.
+fn emoji_size(size: f32) -> f32 { if size <= 16.0 { size * 1.25 } else if size < 24.0 { 12.0 + size / 2.0 } else { size } }
 
 /// The best face for a query. There is always one once a face has been added.
 pub fn Fonts.pick(mut f: Fonts, q: Query) -> Option<Face> {
@@ -190,7 +213,11 @@ priv fn Fonts.draw_mask(mut f: Fonts, key: MaskKey, size: f32) -> u64 {
 
 priv fn drawn(font: Font, from: Instance, data: [u8], key: MaskKey, size: f32, mut canvas: Canvas) -> Mask {
     let shift = key.quarter.to_f32() / 4.0
-    if font.tables.sbix.is_there() { return font.bitmap(data, key.glyph, size, shift) ?? Mask.empty() }
+    if font.tables.sbix.is_there() {
+        let picture = font.bitmap(data, key.glyph, size * from.zoom, shift) ?? Mask.empty()
+        picture.top -= std.f32.round(from.drop * size * from.zoom).to_i32()
+        return picture
+    }
     let scale = size / font.units
     if font.tables.colr.is_there() {
         if font.layered(data, from.coords, key.glyph, scale, shift, mut canvas) is .Some(m) { return m }
