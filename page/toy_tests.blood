@@ -52,11 +52,11 @@ layer Engine.Toy: Engine, Toy {
     }
     fn hit(_l: paint.List, tree: layout.Tree, scrolls: paint.Scrolls, at: base.Point) -> Option<paint.Hit> { bench.with { mut b => toy_hit(tree, b.parents, scrolls, at) } }
     /// `PIC 30 20` is a picture of 30 by 20.
-    fn picture(bytes: [u8]) -> Option<image.Image> {
+    fn picture(bytes: [u8]) -> Option<Picture> {
         let words = std.text.from_utf8_lossy(bytes).split(" ")
         if words.len() != 3 || words[0] != "PIC" { return .None }
         let (w, h) = ((std.num.parse_u64(words[1]) ?? 0).to_u32(), (std.num.parse_u64(words[2]) ?? 0).to_u32())
-        .Some(image.Image { w, h, pixels: Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 9) })
+        .Some(.Pixels { of: image.Image { w, h, pixels: Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 9) } })
     }
     fn calls() -> Vec<str> { bench.with { mut b => std.mem.take(mut b.log) } }
     fn sheets() -> Vec<str> { bench.with { mut b => b.sheets.clone() } }

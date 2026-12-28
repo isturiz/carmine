@@ -199,6 +199,21 @@ test "data needs no answer from outside" {
     assert data_of("data:nothing").is_none()
 }
 
+test "SVG files are shown as they are, and masks and markers are loaded" {
+    provide { Wire.Taped, Engine.Live, Scripts.None } {
+        let p = opened("<html><body style=\"margin:0\"><img src=\"a.svg\"><img src=\"a.svg\" width=\"10\"><i style=\"mask:url(m.svg)\">x</i><ul style=\"list-style-image:url(d.png)\"><li>y</li></ul></body></html>")
+        let asked = fetches(Desk.sent())
+        assert [f.1.clone() for f in asked] == ["https://a.test/dir/a.svg", "https://a.test/dir/m.svg", "https://a.test/dir/d.png"]
+        for f in asked { p.take(answer(f.0, "<svg viewBox=\"0 0 40 20\" height=\"30\"></svg>")) }
+        p.turn()
+        let boxes = [f.rect for f in p.tree.fragments if p.doc.is(f.node, "img")]
+        assert boxes[0].w == 60.0 && boxes[0].h == 30.0 && boxes[1].w == 10.0 && boxes[1].h == 5.0
+        assert p.loading.pictures.vectors_by_node.len() == 2 && p.loading.pictures.vectors_by_url.len() == 2
+    }
+    assert vector_size(paint.Natural { ratio: .Some(4.0) }) == base.Size { w: 300.0, h: 75.0 }
+    assert vector_size(paint.Natural {}) == base.Size { w: 300.0, h: 150.0 }
+}
+
 test "the sharpest picture that the screen needs is taken" {
     let doc = toy_parse("<picture><source type=\"image/avif\" srcset=\"a.avif\"><source type=\"image/webp\" srcset=\"s.webp 400w, m.webp 800w, l.webp 1600w\" sizes=\"(max-width: 9px) 10px, 50vw\"><img src=\"x.jpg\"></picture><img src=\"y.jpg\" srcset=\"y1.jpg, y2.jpg 2x\"><img srcset=\"\" src=\" \">", base.fixed_key())
     let images = [dom.NodeId { ix: n.to_u32() } for n in 0..doc.nodes.len() if doc.is(dom.NodeId { ix: n.to_u32() }, "img")]

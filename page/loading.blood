@@ -23,9 +23,6 @@ enum Use {
     Icon { is_usual: bool }
 }
 
-/// The elements that show a picture, and how many of its pixels make a CSS pixel for each.
-priv struct PictureFile { nodes: Vec<(dom.NodeId, f32)>, size: Option<base.Size> }
-
 priv struct ScriptFile { node: dom.NodeId, url: str, source: Option<str>, is_failed: bool = false }
 
 struct Loading {
@@ -39,6 +36,7 @@ struct Loading {
     tops: Vec<(u64, dom.NodeId)>
     parsed: Vec<css.Sheet>
     files: std.SecureMap<str, PictureFile>
+    /// The addresses of all pictures that styles name.
     backgrounds: std.SecureMap<str, bool>
     /// Pictures that are only wanted when they come near the window (`loading=lazy`).
     lazy: Vec<(dom.NodeId, str, f32)>
@@ -224,75 +222,6 @@ fn Page.collect(mut p: Page) needs { Wire, Engine, Scripts } {
     }
 }
 
-/// An element that shows a picture: asks for it, unless it is far away and the page says that it can wait.
-priv fn Page.want_picture(mut p: Page, node: dom.NodeId) needs { Wire, Engine, Scripts } {
-    let .Some((address, density)) = picture_source(p.doc, node, p.base, p.media(Scripts.on())) else { return }
-    // The same file under two names is one file. Data may have a `#` that belongs to it.
-    let url = if address.starts_with("data:") { address } else { without_fragment(address) }
-    if std.text.eq_ignore_ascii_case(attribute(p.doc, node, "loading"), "lazy") {
-        if !p.loading.lazy.any({ l => l.0 == node }) { p.loading.lazy.push((node, url, density)) }
-        return
-    }
-    p.fetch_picture(node, url, density)
-}
-
-/// Pictures that wait to come near are asked for when they are less than two windows away.
-fn Page.want_near(mut p: Page) needs { Wire, Engine } {
-    if p.loading.lazy.is_empty() { return }
-    let end = p.scroll.y + p.view().h * 3.0
-    let near = [l.clone() for l in p.loading.lazy if p.box_of(l.0) is .Some(r) && r.y < end]
-    if near.is_empty() { return }
-    p.loading.lazy.retain({ l => !near.any({ n => n.0 == l.0 }) })
-    for l in near { p.fetch_picture(l.0, l.1, l.2) }
-}
-
-priv fn Page.fetch_picture(mut p: Page, node: dom.NodeId, url: str, density: f32) needs { Wire, Engine } {
-    if p.loading.files.index_of_str_opt(url) is .Some(at) {
-        if p.loading.files.values_view()[at].nodes.any({ n => n.0 == node }) { return }
-        // The others have it already, so there is a copy.
-        let first = p.loading.files.values_view()[at].nodes[0].0
-        p.loading.files.with_value_mut(at) { mut f => f.nodes.push((node, density)) }
-        if p.loading.pictures.by_node.get_cloned(first.ix) is .Some(picture) { p.place_picture(node, density, picture) }
-        return
-    }
-    p.loading.files.insert(url.clone(), PictureFile { nodes: [(node, density)], size: .None })
-    if data_of(url) is .Some(data) { p.picture_came(url, data.1); return }
-    let _ = p.ask(url, .Image, .Picture { url: url.clone() })
-}
-
-priv fn Page.picture_came(mut p: Page, url: str, bytes: [u8]) needs { Engine } {
-    let .Some(at) = p.loading.files.index_of_str_opt(url) else { return }
-    let .Some(picture) = Engine.picture(bytes) else { return }
-    let nodes = p.loading.files.values_view()[at].nodes.clone()
-    for n in nodes { p.place_picture(n.0, n.1, picture) }
-}
-
-/// Gives an element its picture. The page is laid out again only when that changes a size.
-priv fn Page.place_picture(mut p: Page, node: dom.NodeId, density: f32, picture: image.Image) {
-    let size = base.Size { w: picture.w.to_f32() / density, h: picture.h.to_f32() / density }
-    p.loading.images.sizes.insert(node.ix, size)
-    p.loading.pictures.by_node.insert(node.ix, picture.clone())
-    p.mark(.Layout)
-}
-
-/// Asks for the backgrounds of the present styles.
-fn Page.want_backgrounds(mut p: Page) needs { Wire, Engine } {
-    let urls: Vec<str> = []
-    for c in p.styles().list {
-        for b in c.backgrounds { if b.image is .Url { href } && !p.loading.backgrounds.contains_str(href) { urls.push(href.clone()) } }
-    }
-    for href in urls {
-        if p.loading.backgrounds.contains_str(href) { continue }
-        p.loading.backgrounds.insert(href.clone(), true)
-        let .Some(url) = join(p.base, href) else { continue }
-        if data_of(url) is .Some(data) {
-            if Engine.picture(data.1) is .Some(picture) { p.loading.pictures.by_url.insert(href.clone(), picture) }
-            continue
-        }
-        let _ = p.ask(url, .Image, .Background { url: href.clone() })
-    }
-}
-
 /// An answer. One that nobody waits for any more, or that comes twice, is left alone.
 fn Page.fetched(mut p: Page, id: u64, move reply: Option<ipc.Reply>) needs { Wire, Engine } {
     let .Some(use_of) = p.loading.waiting.remove(id) else { return }
@@ -304,12 +233,7 @@ fn Page.fetched(mut p: Page, id: u64, move reply: Option<ipc.Reply>) needs { Wir
             p.sheet_came(serial, if good && move reply is .Some(r) { .Some(std.text.from_utf8_lossy(r.body)) } else { .None })
         }
         .Picture { url } => if good && move reply is .Some(r) { p.picture_came(url, r.body) }
-        .Background { url } => if good && move reply is .Some(r) {
-            if Engine.picture(r.body) is .Some(picture) {
-                p.loading.pictures.by_url.insert(url.clone(), picture)
-                p.screen.spoil()
-            }
-        }
+        .Background { url } => if good && move reply is .Some(r) { p.background_came(url, r.body) }
         .Font { at, url } => p.font_came(at, url, if good && move reply is .Some(r) { r.body.clone() } else { [] })
         .Icon { is_usual } => p.icon_came(if good && move reply is .Some(r) { r.body.clone() } else { [] }, is_usual)
         .Script { at } => if at < p.loading.scripts.len() {

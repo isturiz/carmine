@@ -1,0 +1,122 @@
+/// Pictures of elements, and those that styles name: backgrounds, masks, list markers and generated content.
+namespace page
+
+/// A picture that can be shown. An SVG file stays as it came, because it's drawn at the size it is shown.
+enum Picture {
+    Pixels { of: image.Image }
+    Vector { file: Vec<u8>, size: base.Size }
+}
+
+/// The most pixels of one picture: a photograph of 100 megapixels fits and takes 400 MB.
+priv const IMAGE_PIXELS: u64 = 100_000_000
+
+/// Reads a picture in its first frame. `None` when it is broken or of a kind that we don't know.
+fn read_picture(bytes: [u8]) -> Option<Picture> {
+    let head = std.num.min(bytes.len, 4_096)
+    if std.bytes.find(bytes, 0, head, "<svg") < head {
+        let n = paint.natural_size(bytes.to_vec())
+        return .Some(.Vector { file: bytes.to_vec(), size: vector_size(n) })
+    }
+    let read = try image.decode(bytes, image.Caps { max_pixels: IMAGE_PIXELS })
+    if move read is .Ok(picture) { .Some(.Pixels { of: move picture }) } else { .None }
+}
+
+/// What an SVG file leaves open comes from its shape, or from the 300 by 150 that everything without a size has (CSS Images 3, 5.3).
+priv fn vector_size(n: paint.Natural) -> base.Size {
+    let shape: Option<f32> = if n.ratio is .Some(r) && r > 0.0 && r.is_finite() { .Some(r) } else { .None }
+    match (n.w, n.h) {
+        (.Some(w), .Some(h)) => base.Size { w, h }
+        (.Some(w), .None) => base.Size { w, h: if shape is .Some(r) { w / r } else { 150.0 } }
+        (.None, .Some(h)) => base.Size { w: if shape is .Some(r) { h * r } else { 300.0 }, h }
+        _ => if shape is .Some(r) { if r > 2.0 { base.Size { w: 300.0, h: 300.0 / r } } else { base.Size { w: 150.0 * r, h: 150.0 } } } else { base.Size { w: 300.0, h: 150.0 } }
+    }
+}
+
+/// The elements that show a file, and how many of its pixels make a CSS pixel for each.
+struct PictureFile { nodes: Vec<(dom.NodeId, f32)>, shown: Option<Picture> = .None }
+
+/// An element that shows a picture: asks for it, unless it is far away and the page says that it can wait.
+fn Page.want_picture(mut p: Page, node: dom.NodeId) needs { Wire, Engine, Scripts } {
+    let .Some((address, density)) = picture_source(p.doc, node, p.base, p.media(Scripts.on())) else { return }
+    // The same file under two names is one file. Data may have a `#` that belongs to it.
+    let url = if address.starts_with("data:") { address } else { without_fragment(address) }
+    if std.text.eq_ignore_ascii_case(attribute(p.doc, node, "loading"), "lazy") {
+        if !p.loading.lazy.any({ l => l.0 == node }) { p.loading.lazy.push((node, url, density)) }
+        return
+    }
+    p.fetch_picture(node, url, density)
+}
+
+/// Pictures that wait to come near are asked for when they are less than two windows away.
+fn Page.want_near(mut p: Page) needs { Wire, Engine } {
+    if p.loading.lazy.is_empty() { return }
+    let end = p.scroll.y + p.view().h * 3.0
+    let near = [l.clone() for l in p.loading.lazy if p.box_of(l.0) is .Some(r) && r.y < end]
+    if near.is_empty() { return }
+    p.loading.lazy.retain({ l => !near.any({ n => n.0 == l.0 }) })
+    for l in near { p.fetch_picture(l.0, l.1, l.2) }
+}
+
+priv fn Page.fetch_picture(mut p: Page, node: dom.NodeId, url: str, density: f32) needs { Wire, Engine } {
+    if p.loading.files.index_of_str_opt(url) is .Some(at) {
+        if p.loading.files.values_view()[at].nodes.any({ n => n.0 == node }) { return }
+        p.loading.files.with_value_mut(at) { mut f => f.nodes.push((node, density)) }
+        let there = if p.loading.files.values_view()[at].shown is .Some(s) { Option.Some(s.clone()) } else { Option<Picture>.None }
+        if there is .Some(picture) { p.place_picture(node, density, picture) }
+        return
+    }
+    p.loading.files.insert(url.clone(), PictureFile { nodes: [(node, density)] })
+    if data_of(url) is .Some(data) { p.picture_came(url, data.1); return }
+    let _ = p.ask(url, .Image, .Picture { url: url.clone() })
+}
+
+fn Page.picture_came(mut p: Page, url: str, bytes: [u8]) needs { Engine } {
+    let .Some(at) = p.loading.files.index_of_str_opt(url) else { return }
+    let .Some(picture) = Engine.picture(bytes) else { return }
+    let nodes = p.loading.files.values_view()[at].nodes.clone()
+    for n in nodes { p.place_picture(n.0, n.1, picture) }
+    p.loading.files.with_value_mut(at) { mut f => f.shown = .Some(picture.clone()) }
+}
+
+/// Gives an element its picture. The page is laid out again for the size.
+fn Page.place_picture(mut p: Page, node: dom.NodeId, density: f32, picture: Picture) {
+    match picture {
+        .Pixels { of } => {
+            p.loading.images.sizes.insert(node.ix, base.Size { w: of.w.to_f32() / density, h: of.h.to_f32() / density })
+            p.loading.pictures.by_node.insert(node.ix, of.clone())
+        }
+        .Vector { file, size } => {
+            p.loading.images.sizes.insert(node.ix, base.Size { w: size.w / density, h: size.h / density })
+            p.loading.pictures.vectors_by_node.insert(node.ix, file.clone())
+        }
+    }
+    p.mark(.Layout)
+}
+
+/// Asks for the pictures that the present styles name.
+fn Page.want_backgrounds(mut p: Page) needs { Wire, Engine } {
+    let urls: Vec<str> = []
+    for c in p.styles().list {
+        for b in c.backgrounds { if b.image is .Url { href } && !p.loading.backgrounds.contains_str(href) { urls.push(href.clone()) } }
+        for m in c.masks { if m.image is .Url { href } && !p.loading.backgrounds.contains_str(href) { urls.push(href.clone()) } }
+        if c.text.marker_image is .Some(href) && !p.loading.backgrounds.contains_str(href) { urls.push(href.clone()) }
+        if c.content_image is .Some(href) && !p.loading.backgrounds.contains_str(href) { urls.push(href.clone()) }
+    }
+    for href in urls {
+        if p.loading.backgrounds.contains_str(href) { continue }
+        p.loading.backgrounds.insert(href.clone(), true)
+        let .Some(url) = join(p.base, href) else { continue }
+        if data_of(url) is .Some(data) { p.background_came(href, data.1); continue }
+        let _ = p.ask(url, .Image, .Background { url: href.clone() })
+    }
+}
+
+/// None of these changes the size of a box.
+fn Page.background_came(mut p: Page, href: str, bytes: [u8]) needs { Engine } {
+    let .Some(picture) = Engine.picture(bytes) else { return }
+    match picture {
+        .Pixels { of } => p.loading.pictures.by_url.insert(href.clone(), of.clone()),
+        .Vector { file, .. } => p.loading.pictures.vectors_by_url.insert(href.clone(), file.clone()),
+    }
+    p.screen.spoil()
+}
