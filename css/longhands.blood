@@ -16,6 +16,7 @@ pub fn Store.size(mut s: Store, mut i: In, range: Range, share: bool) -> Option<
     let d = if n.dim is .Of { v, unit } && unit == .Number { Dim.px(v) } else { n.dim }
     // Only a plain number out of range is an error; the result of math is moved into range later (css-values-4, 10.12).
     if range == .NotNegative && d is .Of { v, .. } && v < 0.0 { if i.kind() == .Function { d = Dim.px(0.0) } else { return .None } }
+    if range == .NotNegative && d is .Calc { at } { s.calcs.push(.One { op: .Positive, a: at }); d = .Calc { at: s.calcs.len().to_u32() - 1 } }
     i.at = j.at
     .Some(d)
 }
@@ -148,7 +149,7 @@ pub fn Store.longhand(mut s: Store, p: Prop, mut i: In) -> Option<Val> {
         .GridRowStart | .GridColumnStart | .GridRowEnd | .GridColumnEnd => { let of = s.grid_line(mut i)?; .Some(s.put(.Line { of })) }
         .Content => s.content(mut i)
         .CounterReset | .CounterIncrement | .CounterSet => s.counters(p, mut i)
-        .AnimationName => s.animation_names(mut i), .WillChange | .ContainerName => { if i.eat(.None) || i.eat(.Auto) { return .Some(.Word { w: .None }) }; let of = names(mut i)?; .Some(s.put(.Names { of })) }
+        .AnimationName => s.animation_names(mut i), .WillChange | .ContainerName => { let none = if p == .WillChange { Word.Auto } else { Word.None }; if i.eat(none) { return .Some(.Word { w: none }) }; let of = names(mut i)?; .Some(s.put(.Names { of })) }
         .Contain => { let of = words(mut i) { w => w is .None | .Strict | .Content | .Size | .InlineSize | .Layout | .Paint | .Style }?; .Some(s.put(.Words { of })) }
         .AnimationFillMode => words(mut i) { w => w is .None | .Forwards | .Backwards | .Both }.map { move of => s.put(.Words { of }) }
         .AnimationIterationCount => { let of: Vec<bool> = []; while true { if i.eat(.Infinite) { of.push(false) } else { let _ = s.plain_number(mut i)?; of.push(true) }; if !i.eat_kind(.Comma) { break } }; .Some(s.put(.Flags { of })) }

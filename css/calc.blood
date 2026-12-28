@@ -6,7 +6,8 @@ namespace css
 enum Dim { Of { v: f32, unit: Unit }, Calc { at: u32 } }
 
 @derive(Copy, Eq, Show)
-enum Op { Add, Times, Over, Neg, Min, Max, Round, RoundUp, RoundDown, RoundToZero, Mod, Rem, Abs, Sign, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Pow, Sqrt, Hypot, Log, Exp }
+/// `Positive` stands around the math of a property that takes nothing below zero. Its value is moved into range where it's used.
+enum Op { Positive, Add, Times, Over, Neg, Min, Max, Round, RoundUp, RoundDown, RoundToZero, Mod, Rem, Abs, Sign, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Pow, Sqrt, Hypot, Log, Exp }
 
 @derive(Copy, Eq, Show)
 enum Calc { Leaf { v: f32, unit: Unit }, One { op: Op, a: u32 }, Two { op: Op, a: u32, b: u32 } }
@@ -245,7 +246,7 @@ pub fn Store.work(s: Store, at: u32, m: Metrics) -> Length {
                 .Add => x.plus(y, guess)
                 .Times => x.times(y.px)
                 .Over => if y.percent != 0.0 { Length { px: x.percent / y.percent } } else if is_line(x) && x.percent == 0.0 { Length { px: x.px / y.px } } else { x.times(1.0 / y.px) }
-                .Min => x.min(y, guess), .Max => x.max(y, guess)
+                .Min => if x.is_broken() || y.is_broken() { Length { px: std.f32.NAN } } else { x.min(y, guess) }, .Max => if x.is_broken() || y.is_broken() { Length { px: std.f32.NAN } } else { x.max(y, guess) }
                 _ => {
                     // The rest needs one number for each side. A percentage alone is one; mixed with a length it takes the guess.
                     let share = x.px == 0.0 && y.px == 0.0 && is_line(x) && is_line(y) && x.percent != 0.0
@@ -274,6 +275,8 @@ pub fn Store.length(s: Store, d: Dim, m: Metrics) -> Length {
         .Of { v, unit } => if unit == .Percent { Length { percent: v } } else { Length { px: if unit == .Px { v } else { m.px(Quantity { v, unit }) } } }
         .Calc { at } => {
             let l = s.work(at, m)
+            // What isn't a number counts as zero, with all that it was part of (css-values-4, 10.9.1).
+            if l.is_broken() { return Length {} }
             if !l.has_percent() { Length { px: tidy(l.resolve(0.0)) } } else { Length { px: tidy(l.px), percent: tidy(l.percent), low: l.low, high: l.high } }
         }
     }

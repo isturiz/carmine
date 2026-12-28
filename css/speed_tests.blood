@@ -82,3 +82,16 @@ test "a large page is styled and shares its styles" {
     assert s[0].rules.len() >= 5000
     assert r.list.len() < 4000
 }
+
+/// A script that asks a hundred elements for four values each, as libraries do that measure and move things.
+pub fn bench_ask_for_values(mut b: std.perf.Bencher) -> u64 {
+    let doc = page_of(large_page(5000))
+    let sheets: Vec<Sheet> = [parse_sheet(large_sheet(5000), .Page, mut doc.names)]
+    let s = Styler.new(doc, sheets, Media { width: 1200.0, height: 800.0 })
+    s.style(doc, sheets, Interaction {})
+    let n: u64 = 0
+    while b.step() {
+        for k in 0..100 { let id = dom.NodeId { ix: (k * 37 + 10).to_u32() }; for p in ["display", "color", "margin-top", "--space"] { n += s.value(doc, sheets, id, "", p, .None).len() } }
+    }
+    n
+}

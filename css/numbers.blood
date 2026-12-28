@@ -88,9 +88,15 @@ priv fn scaled(b: Bound, by: f32) -> Bound { Bound { px: b.px * by, percent: b.p
 priv fn line(l: Length) -> Bound { Bound { px: l.px, percent: l.percent } }
 priv fn is_line(l: Length) -> bool { l.low == NO_LOW && l.high == NO_HIGH }
 
-/// The limits in order, so that turning the sign around keeps the value.
+pub fn Length.is_broken(l: Length) -> bool { std.f32.is_nan(l.px) || std.f32.is_nan(l.percent) || std.f32.is_nan(l.low.px) || std.f32.is_nan(l.low.percent) || std.f32.is_nan(l.high.px) || std.f32.is_nan(l.high.percent) }
+
+/// The limits in order, so that turning the sign around keeps the value. A limit that never counts is left out, and one that always does is the value.
 priv fn limited(at: Bound, low: Bound, high: Bound) -> Length {
-    Length { px: at.px, percent: at.percent, low, high: if at_most(high, low) ?? false { low } else { high } }
+    let top = if at_most(high, low) ?? false { low } else { high }
+    let (over, under) = (at_most(at, top), at_most(low, at))
+    if over == .Some(false) { return Length { px: top.px, percent: top.percent } }
+    if under == .Some(false) { return Length { px: low.px, percent: low.percent } }
+    Length { px: at.px, percent: at.percent, low: if under == .Some(true) { NO_LOW } else { low }, high: if over == .Some(true) { NO_HIGH } else { top } }
 }
 
 pub fn Length.neg(l: Length) -> Length { Length { px: -l.px, percent: -l.percent, low: l.high.neg(), high: l.low.neg() } }

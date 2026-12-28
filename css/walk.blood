@@ -40,8 +40,11 @@ pub fn Run.text_style(mut r: Run, parent: u32) -> u32 {
     at
 }
 
-/// Styles one element and its marker, placeholder and selection. Its hits for `::before` and `::after` stay in `r.others`.
-pub fn Run.element(mut r: Run, e: Env, node: u32, parent: u32, filter: [u64]) -> u32 {
+/// Styles one element. Its hits for the boxes that it makes stay in `r.others`.
+pub fn Run.element(mut r: Run, e: Env, node: u32, parent: u32, filter: [u64]) -> u32 { r.matched(e, node, filter); r.styled(e, node, parent, .None) }
+
+/// Finds all declarations for an element, attributes included, and puts them in order.
+pub fn Run.matched(mut r: Run, e: Env, node: u32, filter: [u64]) {
     r.collect(e, node, filter)
     let h = std.mem.take(mut r.hits)
     r.sort_hits(mut h)
@@ -50,7 +53,6 @@ pub fn Run.element(mut r: Run, e: Env, node: u32, parent: u32, filter: [u64]) ->
     let inline = r.inline_block(e, node)
     if inline != NOWHERE { h.push(Hit { key: INLINE_KEY, block: inline }) }
     r.hits = move h
-    r.styled(e, node, parent, .None)
 }
 
 /// The style of a box that the element makes, or `NOWHERE` when no rule speaks of it.
@@ -286,8 +288,12 @@ pub struct Styler {
     within: Vec<u32> = []
     /// `Document.era` then: later, the places of nodes may belong to others.
     era: u32 = 0
-    /// How many styles there were after the last time that everything was styled.
+    /// What was gathered from the document, and its revision then.
+    facts: Facts = Facts { class_from: [], classes: [], ids: [], folded: [], quirks: false }
+    facts_at: u64 = 0xffff_ffff_ffff_ffff
+    /// How many styles, and declarations of the cascade's own, there were after the last time that everything was styled.
     fresh: u64 = 0
+    fresh_decls: u64 = 0
     run: Run
 }
 
@@ -332,7 +338,7 @@ pub fn Styler.restyle(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, at: 
 pub fn Styler.roots(s: Styler, doc: dom.Document, at: Interaction, changed: Vec<dom.NodeId>) -> Option<Vec<dom.NodeId>> {
     let t = s.program.traits
     // `:has()` reaches upwards. Long use also leaves styles behind that nobody has any more.
-    if t.has || s.run.out.list.len() > s.fresh * 4 + 4000 { return .None }
+    if t.has || s.run.out.list.len() > s.fresh * 4 + 4000 || s.run.mine.decls.len() > s.fresh_decls * 4 + 40_000 { return .None }
     let from: Vec<dom.NodeId> = [c for c in changed]
     if t.hover { moved(s.hover, chain(doc, at.hover), mut from) }
     if t.active { moved(s.active, chain(doc, at.active), mut from) }
@@ -371,57 +377,72 @@ pub fn Styler.run_over(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, at:
     if s.era != doc.era { part = .None }
     s.era = doc.era
     let roots = if part is .Some(c) { s.roots(doc, at, c) } else { Option<Vec<dom.NodeId>>.None }
+    s.at = at
+    s.hover = chain(doc, at.hover)
+    s.active = chain(doc, at.active)
+    s.within = chain(doc, at.focus)
+    let whole = roots.is_none()
+    s.enter(doc, sheets, if whole { .Afresh } else { .Change }) { mut r, e =>
+        if roots is .Some(of) { r.walk_parts(e, of) } else {
+            let frames: Vec<Frame> = [Frame { node: 0, style: 0 }]
+            let filters: Vec<u64> = Vec.filled<u64>(FILTER, 0)
+            r.out.of[0] = 0
+            r.walk(e, e.doc.node(dom.DOCUMENT).first, mut frames, mut filters, false)
+        }
+        r.number(e)
+    }
+    if whole { s.fresh = s.run.out.list.len(); s.fresh_decls = s.run.mine.decls.len() }
+    std.mem.take(mut s.run.dirty)
+}
+
+/// Whether nothing is kept of earlier styles, some of them may change, or they are only looked at.
+@derive(Copy, Eq) enum Reason { Afresh, Change, Look }
+
+/// Gets everything ready that a walk through the document needs, and hands it to `f`.
+pub fn Styler.enter(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, how: Reason, f: |mut Run, Env| -> ()) {
     let layers: Vec<Layer> = []
     let units = units_of(s.own, sheets, s.media, mut layers)
-    let facts = gather(doc, s.used)
-    s.at = at
-    if roots.is_none() { let r = new_run(doc.nodes.len(), units, s.program); s.run = move r }
-    else { s.run.memo = new_memo(s.program.sel); while s.run.out.of.len() < doc.nodes.len() { s.run.out.of.push(HIDDEN) } }
+    let same = s.facts_at == doc.revision
+    if !same { s.facts = gather(doc, s.used); s.facts_at = doc.revision }
+    if how == .Afresh { let r = new_run(doc.nodes.len(), units, s.program); s.run = move r }
+    else if how == .Look && same { s.run.memo.left = MATCH_STEPS }
+    else { s.run.memo = new_memo(s.program.sel); s.run.unseen.clear(); while s.run.out.of.len() < doc.nodes.len() { s.run.out.of.push(HIDDEN) } }
     s.run.dirty = []
-    let (hover, active, within) = (chain(doc, at.hover), chain(doc, at.active), chain(doc, at.focus))
     let hinting: Vec<bool> = []
     for h in HINTS { if doc.names.find(h) is .Some(a) { while hinting.len() <= a.ix.to_u64() { hinting.push(false) }; hinting[a.ix.to_u64()] = true } }
-    let matcher = Matcher { doc, sel: s.program.sel, facts, hover, active, within, at }
+    let matcher = Matcher { doc, sel: s.program.sel, facts: s.facts, hover: s.hover, active: s.active, within: s.within, at: s.at }
     let root = NOWHERE
     let c = doc.node(dom.DOCUMENT).first
     while !c.is_none() { if doc.node(c).kind == .Element { root = c.ix; break }; c = doc.node(c).next }
     let e = Env { doc, units, program: s.program, matcher, media: s.media, root, hinting, style: if doc.names.find("style") is .Some(a) { a.ix } else { NOWHERE } }
-    if roots is .Some(of) {
-        for x in of {
-            let above = doc.flat_parent(x)
-            let up = if above.is_none() { [] } else { chain(doc, above) }
-            // Not shown in any slot, or taken out of the document with what is around it.
-            if above.is_none() || (above != dom.DOCUMENT && (up.is_empty() || up[up.len() - 1] != root)) { s.run.hide(e, [x], true); continue }
-            let frames: Vec<Frame> = [Frame { node: 0, style: 0 }]
-            let filters: Vec<u64> = Vec.filled<u64>(FILTER, 0)
-            let shown = true
-            for n in 0..up.len() {
-                let node = up[up.len() - 1 - n]
-                let style = s.run.out.of[node.to_u64()]
-                if s.run.out.list[style.to_u64()].display == .None { shown = false; break }
-                frames.push(Frame { node, style })
-                let from = filters.len() - FILTER
-                for w in 0..FILTER { filters.push(filters[from + w]) }
-                add_names(mut filters, facts, node, doc.nodes[node.to_u64()].name.ix)
-            }
-            if shown { s.run.walk(e, x, mut frames, mut filters, true) }
-        }
-        // A slot that changed may have let go of a child of the host, which no walk comes to any more.
-        let lost: Vec<dom.NodeId> = []
-        for h in doc.shadows { for c in left_out(doc, h.host) { if s.run.out.of[c.at()] != HIDDEN { lost.push(c) } } }
-        if !lost.is_empty() { s.run.hide(e, move lost, true) }
-    } else {
+    f(mut s.run, e)
+}
+
+/// Styles the elements `of` with all that is in them, each below its ancestors as they are.
+pub fn Run.walk_parts(mut r: Run, e: Env, of: Vec<dom.NodeId>) {
+    for x in of {
+        let above = e.doc.flat_parent(x)
+        let up = if above.is_none() { [] } else { chain(e.doc, above) }
+        // Not shown in any slot, or taken out of the document with what is around it.
+        if above.is_none() || (above != dom.DOCUMENT && (up.is_empty() || up[up.len() - 1] != e.root)) { r.hide(e, [x], true); continue }
         let frames: Vec<Frame> = [Frame { node: 0, style: 0 }]
         let filters: Vec<u64> = Vec.filled<u64>(FILTER, 0)
-        s.run.out.of[0] = 0
-        s.run.walk(e, doc.node(dom.DOCUMENT).first, mut frames, mut filters, false)
-        s.fresh = s.run.out.list.len()
+        let shown = true
+        for n in 0..up.len() {
+            let node = up[up.len() - 1 - n]
+            let style = r.out.of[node.to_u64()]
+            if r.out.list[style.to_u64()].display == .None { shown = false; break }
+            frames.push(Frame { node, style })
+            let from = filters.len() - FILTER
+            for w in 0..FILTER { filters.push(filters[from + w]) }
+            add_names(mut filters, e.matcher.facts, node, e.doc.nodes[node.to_u64()].name.ix)
+        }
+        if shown { r.walk(e, x, mut frames, mut filters, true) }
     }
-    s.run.number(e)
-    s.hover = hover.clone()
-    s.active = active.clone()
-    s.within = within.clone()
-    std.mem.take(mut s.run.dirty)
+    // A slot that changed may have let go of a child of the host, which no walk comes to any more.
+    let lost: Vec<dom.NodeId> = []
+    for h in e.doc.shadows { for c in left_out(e.doc, h.host) { if r.out.of[c.at()] != HIDDEN { lost.push(c) } } }
+    if !lost.is_empty() { r.hide(e, move lost, true) }
 }
 
 pub fn Styler.styles(s: Styler) -> view Styles { s.run.out }

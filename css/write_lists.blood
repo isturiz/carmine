@@ -47,7 +47,7 @@ pub fn Writer.put_rich(w: Writer, mut out: str, p: Prop, r: Rich) {
                 between(mut out, n, ", ")
                 match of[n] {
                     .Auto => out.push("auto"), .Cover => out.push("cover"), .Contain => out.push("contain")
-                    .Set { w: a, h: b } => { if a is .Some(d) { w.put_dim(mut out, d) } else { out.push("auto") }; if b is .Some(d) { out.push(" "); w.put_dim(mut out, d) } }
+                    .Set { w: a, h: b } => { if a is .Some(d) { w.put_dim(mut out, d) } else { out.push("auto") }; out.push(" "); if b is .Some(d) { w.put_dim(mut out, d) } else { out.push("auto") } }
                 }
             }
         }
@@ -129,10 +129,10 @@ pub fn Writer.put_image(w: Writer, mut out: str, i: ImageSpec) {
 
 pub fn Writer.put_moves(w: Writer, mut out: str, p: Prop, of: Vec<Move>) {
     if p == .Transform && w.worth is .Some(x) {
-        // The computed list is shown as one matrix. Percentages of the box count nothing here: layout knows the box.
+        // The computed list is shown as one matrix (css-transforms-1, 16).
         let t = Transform {}
         x.moves(mut t, of)
-        out.push(matrix_text(t, 0.0, 0.0))
+        out.push(matrix_text(t, w.width, w.height))
         return
     }
     for n in 0..of.len() {

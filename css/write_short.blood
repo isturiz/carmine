@@ -5,8 +5,8 @@ namespace css
 priv fn initial_text(p: Prop) -> str {
     match p {
         .Color => "canvastext", .FontFamily => "serif", .FontSize => "medium", .FontWeight => "400", .FontStretch => "100%", .TabSize => "8", .CaptionSide => "top", .EmptyCells => "show", .Direction => "ltr", .WritingMode => "horizontal-tb"
-        .FontStyle | .FontVariantCaps | .FontFeatureSettings | .FontVariantNumeric | .LineHeight | .LetterSpacing | .WordSpacing | .OverflowWrap | .WordBreak | .ColorScheme | .RowGap | .ColumnGap | .JustifyContent | .AlignContent | .AlignItems | .UnicodeBidi | .MixBlendMode | .ContainerType => "normal"
-        .JustifyItems => "legacy", .TextIndent => "0px", .TextAlign => "start", .WhiteSpaceCollapse => "collapse", .TextWrapMode => "wrap", .Hyphens => "manual", .Visibility => "visible", .ListStyleType => "disc", .ListStylePosition => "outside"
+        .FontStyle | .FontVariantCaps | .FontFeatureSettings | .FontVariantNumeric | .LineHeight | .LetterSpacing | .OverflowWrap | .WordBreak | .ColorScheme | .RowGap | .ColumnGap | .JustifyContent | .AlignContent | .AlignItems | .UnicodeBidi | .MixBlendMode | .ContainerType => "normal"
+        .JustifyItems => "legacy", .TextIndent | .WordSpacing => "0px", .TextAlign => "start", .WhiteSpaceCollapse => "collapse", .TextWrapMode => "wrap", .Hyphens => "manual", .Visibility => "visible", .ListStyleType => "disc", .ListStylePosition => "outside"
         .BorderSpacing => "0px", .BorderCollapse => "separate", .Fill => "rgb(0, 0, 0)", .StrokeWidth => "1px", .TextFill => "currentcolor", .Display => "inline", .Position => "static", .BoxSizing => "content-box"
         .TextTransform | .ListStyleImage | .TextShadow | .Stroke | .Float | .Clear | .MaxWidth | .MaxHeight | .MaxInlineSize | .MaxBlockSize | .BackgroundImage | .BoxShadow | .OutlineStyle | .Transform | .Translate | .Rotate | .Scale | .TextDecorationLine | .LineClamp
             | .GridTemplateColumns | .GridTemplateRows | .GridTemplateAreas | .CounterReset | .CounterIncrement | .CounterSet | .ColumnRuleStyle | .ColumnSpan | .ClipPath | .Filter | .BackdropFilter | .Contain | .ContainerName | .Appearance | .Resize | .MaskImage | .AnimationName | .AnimationFillMode => "none"
@@ -39,18 +39,20 @@ priv fn telling(of: Vec<Prop>, t: Vec<str>, fallback: str) -> str {
     if out.is_empty() { owned(fallback) } else { std.text.join(out, " ") }
 }
 
-/// The text of a shorthand, given those of `parts_of(p)`. `None` when no value of the shorthand says all of them.
-priv fn short_text(p: Prop, t: Vec<str>) -> Option<str> {
+/// The text of a shorthand, given those of `parts_of(p)`. `None` when no value of the shorthand says all of them. Browsers write the width,
+/// style and colour of a computed line even when they are initial: that is `whole`.
+priv fn short_text(p: Prop, t: Vec<str>, whole: bool = false) -> Option<str> {
     let of = parts_of(p)
     if t.len() != of.len() || t.is_empty() || t.any({ x => x.is_empty() }) { return .None }
     match p {
         .Margin | .Padding | .Inset | .ScrollMargin | .ScrollPadding | .BorderWidth | .BorderStyle | .BorderColor => .Some(four_text(t))
         .MarginInline | .MarginBlock | .PaddingInline | .PaddingBlock | .InsetInline | .InsetBlock | .BorderInlineWidth | .BorderInlineStyle | .BorderInlineColor | .BorderBlockWidth | .BorderBlockStyle | .BorderBlockColor | .Overflow | .Gap | .PlaceContent | .PlaceItems | .PlaceSelf =>
             .Some(if t[0] == t[1] { t[0].clone() } else { "${t[0]} ${t[1]}" })
+        .BorderTop | .BorderRight | .BorderBottom | .BorderLeft | .BorderInlineStart | .BorderInlineEnd | .BorderBlockStart | .BorderBlockEnd | .Outline | .ColumnRule if whole => .Some(std.text.join(t, " "))
         .BorderTop | .BorderRight | .BorderBottom | .BorderLeft | .BorderInlineStart | .BorderInlineEnd | .BorderBlockStart | .BorderBlockEnd | .Outline | .ColumnRule => .Some(telling(of, t, "medium"))
         .Border | .BorderInline | .BorderBlock => {
             for n in 3..t.len() { if t[n] != t[n % 3] { return .None } }
-            .Some(telling(of.slice(0, 3), t.slice(0, 3), "medium"))
+            .Some(if whole { std.text.join(t.slice(0, 3), " ") } else { telling(of.slice(0, 3), t.slice(0, 3), "medium") })
         }
         .TextDecoration | .ListStyle => .Some(telling(of, t, if p == .TextDecoration { "none" } else { "outside" }))
         .FlexFlow => .Some(telling(of, t, "row"))

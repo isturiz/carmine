@@ -301,7 +301,7 @@ pub fn Run.finish(r: Run, e: Env, mut c: Computed, mut x: Extra, node: u32, pare
     if c.display == .Contents && x.grid == 0 { x.grid = handed.grid }
     // The old flexible box: as a box of clamped lines it is an ordinary block, and else its children lie as `-webkit-box-orient` says.
     if r.given(.Display) is .Some(g) && g.val is .Word { w: .WebkitBox | .WebkitInlineBox } {
-        let upright = r.given(.BoxOrient) is .Some(o) && o.val is .Word { w: .Vertical }
+        let upright = r.given(.BoxOrient) is .Some(o) && o.val is .Word { w: .Vertical | .BlockAxis }
         if upright && c.line_clamp.is_some() { c.display = if g.val is .Word { w: .WebkitInlineBox } && !handed.blocks { .InlineBlock } else { .FlowRoot }; x.blocks = false } else if upright { c.flex_direction = .Column }
     } else if c.line_clamp.is_some() && !(c.display is .Block | .FlowRoot | .InlineBlock | .ListItem) { c.line_clamp = .None }
     for n in 0..4 { if c.border[n].style is .None | .Hidden { c.border[n].width = 0.0 } }

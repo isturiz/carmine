@@ -1,0 +1,203 @@
+/// What `getComputedStyle` shows (cssom-1, 9): the value of any property of an element or of a box that it makes, as text. The cascade runs
+/// again for the one element, because `Computed` holds what drawing needs and not what was said.
+namespace css
+
+/// What layout made of a box, in pixels: the size of its content, and four edges each from the top clockwise. `inset` are the distances that
+/// `top`, `right`, `bottom` and `left` ended up as.
+@derive(Copy, Eq, Show)
+pub struct Used { pub width: f32 = 0.0, pub height: f32 = 0.0, pub margin: [f32; 4] = [0f32, 0.0, 0.0, 0.0], pub padding: [f32; 4] = [0f32, 0.0, 0.0, 0.0], pub inset: [f32; 4] = [0f32, 0.0, 0.0, 0.0] }
+
+/// Whether the value of a property for scripts depends on layout (cssom-1, 9), so that `Styler.value` needs to know about the box.
+pub fn wants_layout(name: str) -> bool {
+    find_prop(name) is .Some(p) && parts_of(p).any({ x =>
+        let i = x.index()
+        x is .Width | .Height | .InlineSize | .BlockSize | .Transform | .TransformOrigin || (i >= Prop.MarginTop.index() && i <= Prop.PaddingLeft.index()) || (i >= Prop.Top.index() && i <= Prop.Left.index()) || (i >= Prop.MarginBlockStart.index() && i <= Prop.InsetInlineStart.index())
+    })
+}
+
+/// The value of a property for a script. `pseudo` is the second argument of `getComputedStyle`, and empty for the element itself. `used` is
+/// the element's box when it has one, and is only looked at when `wants_layout(name)`. Shorthands and custom properties have values too. The answer is empty for what doesn't exist: the property, the box, or an element
+/// that isn't in the document. The styles have to be up to date, so call `restyle` first.
+pub fn Styler.value(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, node: dom.NodeId, pseudo: str, name: str, used: Option<Used>) -> str from {} {
+    let of: Vec<Prop> = if name.starts_with("--") { [] } else if find_prop(name) is .Some(p) { parts_of(p) } else { return "" }
+    if of.is_empty() && !name.starts_with("--") { return "" }
+    let kind = box_named(pseudo) ?? return ""
+    if node.at() >= s.run.out.of.len() || doc.node(node).kind != .Element { return "" }
+    let out = ""
+    s.enter(doc, sheets, .Look) { mut r, e =>
+        let path = r.path_to(e, node, kind)
+        if !path.is_empty() {
+            if of.is_empty() { out = r.custom_text(e, r.extra[path[0].style.to_u64()].scope, name) } else {
+                let texts = r.look(e, path, kind, of.clone(), used)
+                let p = find_prop(name) ?? .Color
+                out = if p.is_shorthand() { short_text(p, texts, true) ?? "" } else { texts[0].clone() }
+            }
+        }
+    }
+    out
+}
+
+priv fn box_named(text: str) -> Option<Pseudo> {
+    if !text.starts_with(":") { return .Some(.None) }
+    match lower(text) { ":before" | "::before" => .Some(.Before), ":after" | "::after" => .Some(.After), "::marker" => .Some(.Marker), "::placeholder" => .Some(.Placeholder), "::selection" => .Some(.Selection), _ => .None }
+}
+
+/// The element and what is around it in the flat tree, up to the root, each with its style; for a box the box first. Empty for what isn't in
+/// the document. Elements that aren't shown have no style yet and get one here.
+pub fn Run.path_to(mut r: Run, e: Env, node: dom.NodeId, kind: Pseudo) -> Vec<Frame> {
+    let up = chain(e.doc, node)
+    if up.is_empty() || up[up.len() - 1] != e.root { return [] }
+    let out: Vec<Frame> = []
+    let above: u32 = 0
+    for n in 0..up.len() {
+        let at = up[up.len() - 1 - n]
+        let style = r.out.of[at.to_u64()]
+        if style == HIDDEN { style = r.unseen.lookup(at) ?? HIDDEN }
+        if style == HIDDEN { r.gather_hits(e, at); style = r.styled(e, at, above, .None); r.unseen.insert(at, style) }
+        out.push(Frame { node: at, style })
+        above = style
+    }
+    if kind != .None { r.gather_hits(e, node.ix); r.box_hits(kind); out.push(Frame { node: node.ix, style: r.styled(e, node.ix, above, kind) }) }
+    out.reverse()
+    out
+}
+
+/// All that matches an element, in order, without a filter of its ancestors.
+pub fn Run.gather_hits(mut r: Run, e: Env, node: u32) { let all: [u64; 16] = [0xffff_ffff_ffff_ffffu64; 16]; r.matched(e, node, all) }
+
+/// Leaves only the hits of a box that the element makes.
+pub fn Run.box_hits(mut r: Run, kind: Pseudo) {
+    let h = [o.1 for o in r.others if o.0 == kind]
+    r.sort_hits(mut h)
+    r.hits = move h
+}
+
+/// The texts of longhands. What an element takes from its parent is looked up there, and so on upwards.
+pub fn Run.look(mut r: Run, e: Env, path: Vec<Frame>, kind: Pseudo, move of: Vec<Prop>, used: Option<Used>) -> Vec<str> {
+    let out: Vec<Option<str>> = [Option<str>.None for _ in of]
+    let own = color_text(r.out.list[path[0].style.to_u64()].text.color)
+    for n in 0..path.len() {
+        if !out.any({ t => t.is_none() }) { break }
+        let f = path[n]
+        let what = if n == 0 { kind } else { Pseudo.None }
+        let parent = if n + 1 < path.len() { path[n + 1].style } else { 0 }
+        r.gather_hits(e, f.node)
+        if what != .None { r.box_hits(what) }
+        r.cascade(e, parent)
+        r.finish_animations(e, parent)
+        r.settle(e, r.extra[f.style.to_u64()].scope)
+        for k in 0..of.len() {
+            if out[k].is_some() { continue }
+            if n == 0 {
+                if of[k].is_logical() { of[k] = r.physical(e, of[k], parent) }
+                if what == .None && used is .Some(u) { out[k] = used_text(r.out.list[f.style.to_u64()], e.doc, f.node, of[k], u) }
+                if out[k].is_some() { continue }
+            }
+            let size = if n == 0 && what == .None && used is .Some(u) { border_box(r.out.list[f.style.to_u64()], u) } else { (0f32, 0f32) }
+            match r.told(e, f, what, of[k], size) {
+                .Text { of: t } => { out[k] = .Some(t) }
+                // `currentcolor` is inherited as itself, and means the colour of the one who asks (css-color-4, 9.3).
+                .Colour if n > 0 && of[k].inherits() => { out[k] = .Some(own.clone()) }
+                .Colour => {
+                    // The colour of the text stands for the property from here on.
+                    of[k] = .Color
+                    if r.told(e, f, what, .Color, (0.0, 0.0)) is .Text { of: t } { out[k] = .Some(t) }
+                }
+                .Parent => ()
+            }
+        }
+    }
+    // What nobody declared up to the root is initial.
+    [out[k].clone() ?? (if of[k] == .Color { color_text(r.out.list[0].text.color) } else if of[k] is .TextFill | .CaretColor { own.clone() } else { owned(initial_text(of[k])) }) for k in 0..of.len()]
+}
+
+/// Where the value of a property is: here, in `color`, or with the parent.
+priv enum Told { Text { of: str }, Colour, Parent }
+
+/// `size` is what percentages in `transform` are of.
+pub fn Run.told(r: Run, e: Env, f: Frame, kind: Pseudo, p: Prop, size: (f32, f32)) -> Told {
+    let c = r.out.list[f.style.to_u64()]
+    let given = r.given(p)
+    let wide = if given is .Some(g) { wide_for(p, g.val) } else { Option<Wide>.None }
+    let word: Option<Word> = if given is .Some(Got { val: .Word { w }, .. }) { .Some(w) } else { .None }
+    // What other properties, or the parent, have a say in.
+    match p {
+        .Display => return .Text { of: if word is .Some(w) && display_of(w) == .Some(c.display) { word_text(w) } else { display_text(c.display) } }
+        .Float if c.float == .None => return .Text { of: "none" }
+        .FontSize => return .Text { of: px_text(c.text.font_size) }
+        .FontWeight => return .Text { of: "${c.text.font_weight}" }
+        .LineHeight => return .Text { of: if c.text.line_height is .Px { to } { px_text(to) } else { "normal" } }
+        .OverflowX => return .Text { of: overflow_text(c.overflow_x) }, .OverflowY => return .Text { of: overflow_text(c.overflow_y) }
+        .BorderTopWidth | .BorderRightWidth | .BorderBottomWidth | .BorderLeftWidth => return .Text { of: px_text(c.border[p.index() - Prop.BorderTopWidth.index()].width) }
+        .OutlineWidth => return .Text { of: px_text(c.outline.width) }, .ColumnRuleWidth => return .Text { of: px_text(c.column_rule.width) }
+        .TextAlign if word is .Some(.InternalCenter | .MatchParent) => return .Text { of: match c.text.text_align { .Start => "start", .End => "end", .Left => "left", .Right => "right", .Center => "center", .Justify => "justify" } }
+        // A box of generated text that doesn't exist has none, and an element's own text is normal (css-content-3, 2).
+        .Content if kind is .Before | .After && (given.is_none() || wide.is_some() || word == .Some(.Normal)) => return .Text { of: "none" }
+        // `legacy` alone, which is initial, asks whether the parent has `legacy` with a side. That isn't read here (css-align-3, 6.1).
+        .JustifyItems if given.is_none() || wide == .Some(.Initial) || word == .Some(.Legacy) => return .Text { of: "normal" }
+        // Zero and `normal` are one value, which each of the two calls differently (css-text-3, 8).
+        .WordSpacing if word == .Some(.Normal) => return .Text { of: "0px" }
+        .Color if wide == .Some(.Initial) => return .Text { of: color_text(c.text.color) }
+        _ => ()
+    }
+    let .Some(g) = given else { return if p.inherits() { .Parent } else { untold(p) } }
+    if wide is .Some(w) { return if w == .Inherit { .Parent } else { untold(p) } }
+    let s = store_of(e.units, r.mine, g.unit)
+    if s.is_current(g.val) { return if p == .Color { .Parent } else { .Colour } }
+    if p is .CaretColor && word == .Some(.Auto) { return .Colour }
+    let palette = Palette { current: c.text.color, dark: c.text.dark }
+    let out = ""
+    Writer { store: s, worth: .Some(Worth { store: s, m: r.metrics(e, c), palette, rtl: c.text.direction == .Rtl }), width: size.0, height: size.1 }.put(mut out, p, g.val)
+    .Text { of: if p == .LetterSpacing && out == "0px" { "normal" } else { out } }
+}
+
+/// The initial value, where it isn't `currentcolor`.
+priv fn untold(p: Prop) -> Told { let t = initial_text(p); if t == "currentcolor" || p == .CaretColor { .Colour } else { .Text { of: owned(if t == "transparent" { "rgba(0, 0, 0, 0)" } else { t }) } } }
+
+/// What layout says, for the properties whose resolved value is the used one.
+priv fn used_text(c: Computed, doc: dom.Document, node: u32, p: Prop, u: Used) -> Option<str> {
+    if c.display is .None | .Contents { return .None }
+    let (w, h) = border_box(c, u)
+    let i = p.index()
+    match p {
+        // They don't apply to a line of text.
+        .Width | .Height if c.display == .Inline && !is_replaced(doc, node) => .None
+        .Width => .Some(px_text(if c.sizing == .Border { w } else { u.width })), .Height => .Some(px_text(if c.sizing == .Border { h } else { u.height }))
+        .MarginTop | .MarginRight | .MarginBottom | .MarginLeft => .Some(px_text(u.margin[i - Prop.MarginTop.index()]))
+        .PaddingTop | .PaddingRight | .PaddingBottom | .PaddingLeft => .Some(px_text(u.padding[i - Prop.PaddingTop.index()]))
+        .Top | .Right | .Bottom | .Left if c.position != .Static => .Some(px_text(u.inset[i - Prop.Top.index()]))
+        .TransformOrigin => .Some("${px_text(c.origin_x.resolve(w))} ${px_text(c.origin_y.resolve(h))}")
+        _ => .None
+    }
+}
+
+/// The size of a box with its padding and border.
+priv fn border_box(c: Computed, u: Used) -> (f32, f32) { (u.width + u.padding[1] + u.padding[3] + c.border[1].width + c.border[3].width, u.height + u.padding[0] + u.padding[2] + c.border[0].width + c.border[2].width) }
+
+/// A length as scripts see it.
+pub fn px_text(v: f32) -> str { let out = ""; put_number(mut out, v); out.push("px"); out }
+
+priv fn overflow_text(v: Overflow) -> str { match v { .Visible => "visible", .Hidden => "hidden", .Clip => "clip", .Scroll => "scroll", .Auto => "auto" } }
+
+priv fn display_text(d: Display) -> str {
+    match d {
+        .None => "none", .Contents => "contents", .Block => "block", .Inline => "inline", .InlineBlock => "inline-block", .FlowRoot => "flow-root", .ListItem => "list-item", .Flex => "flex", .InlineFlex => "inline-flex", .Grid => "grid", .InlineGrid => "inline-grid"
+        .Table => "table", .InlineTable => "inline-table", .TableRowGroup => "table-row-group", .TableHeaderGroup => "table-header-group", .TableFooterGroup => "table-footer-group", .TableRow => "table-row", .TableCell => "table-cell"
+        .TableColumn => "table-column", .TableColumnGroup => "table-column-group", .TableCaption => "table-caption"
+    }
+}
+
+/// The value of a custom property in a scope. Empty when it has none.
+pub fn Run.custom_text(mut r: Run, e: Env, scope: u32, name: str) -> str {
+    let atom = if e.doc.names.find(name) is .Some(a) { a.ix } else if r.names.find_index({ n => n.0 == name }) is .Some(n) { r.names[n].1 } else { return "" }
+    let .Some(at) = r.scopes.find(scope, atom) else {
+        if r.scopes.rule(atom) is .Some(p) && e.units[p.unit.to_u64()].sheet.registered[p.at.to_u64()].initial is .Some(k) { return tokens_text(k.read()) }
+        return ""
+    }
+    if !r.scopes.settle(e.units, r.mine, at, r.scopes.home(at, scope)) { return "" }
+    let v = r.scopes.vars[at.to_u64()]
+    match v.state {
+        .Plain => { let c = store_of(e.units, r.mine, v.unit).custom[v.at.to_u64()]; if c.raw_len > 0 { owned(c.raw()) } else { tokens_text(c.value.read()) } }
+        .Made { at: n } => tokens_text(r.scopes.values[n.to_u64()].read()), _ => ""
+    }
+}
