@@ -64,7 +64,12 @@ fn Fonts.style(mut f: Fonts, q: Query) -> u32 {
         let name = folded_name(q.families[i])
         let found = f.choose(name, q.weight, q.italic, mut picks)
         if !found {
-            for other in generic(name) { if !found { found = f.choose(other, q.weight, q.italic, mut picks) } }
+            f.want_family(name)
+            for other in generic(name) {
+                if found { break }
+                found = f.choose(other, q.weight, q.italic, mut picks)
+                if !found { f.want_family(other) }
+            }
             let twin = stand_in(name)
             if !found && !twin.is_empty() { let _ = f.choose(twin, q.weight, q.italic, mut picks) }
         }

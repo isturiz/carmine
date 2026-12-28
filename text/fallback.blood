@@ -5,7 +5,6 @@ namespace text
 @derive(Copy) struct Known { style: u32, ch: u32, emoji: bool, pick: Pick }
 
 priv const KNOWN: u64 = 1024
-priv const MAX_MISSING: u64 = 256
 
 /// Whether a cluster asks for a picture in colour (UTS #51, section 4).
 priv fn wants_emoji(letters: [Letter]) -> bool {
@@ -74,6 +73,8 @@ priv fn Fonts.search(mut f: Fonts, style: u32, letters: [Letter], emoji: bool) -
     if emoji {
         for p in s.picks { if f.fonts[p.font.to_u64()].is_colored() && f.covers(p.font, letters) { return p } }
         for i in 0..f.fonts.len() { if f.web[i] is .None && f.fonts[i].is_colored() && f.covers(i.to_u32(), letters) { return f.pick_of(i.to_u32(), s.weight, s.italic) } }
+        // Others may have it in black and white until the emoji are there.
+        f.want_for(0x1F600, "")
     }
     for p in s.picks { if f.covers(p.font, letters) { return p } }
     let script = script_of(letters[0].info)
@@ -93,7 +94,8 @@ priv fn Fonts.search(mut f: Fonts, style: u32, letters: [Letter], emoji: bool) -
     let first = letters[0]
     if letters.len() > 1 { for p in s.picks { if f.covers(p.font, [first]) { return p } } }
     let pick = s.picks[0]
-    if !is_ignorable(first.info) && first.ch >= 0x20 && f.missing.len() < MAX_MISSING && !f.missing.contains(first.ch) { f.missing.push(first.ch) }
+    let lang = s.lang.clone()
+    if !is_ignorable(first.info) && first.ch >= 0x20 { f.want_for(first.ch, lang) }
     pick
 }
 
@@ -111,6 +113,3 @@ priv fn Fonts.best_with(f: Fonts, name: str, weight: u16, italic: bool, letters:
     }
     found
 }
-
-/// Characters that no font has, since the last call. `file_for` says which of the system's files would help.
-pub fn Fonts.take_missing(mut f: Fonts) -> Vec<u32> { std.mem.replace(mut f.missing, []) }

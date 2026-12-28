@@ -1,0 +1,223 @@
+/// The font files of macOS that a page gets, and when. The browser process reads them, because a page can't open files. All of them come with the system itself, and none is one that macOS downloads later.
+namespace text
+
+/// A file of the system. `families` are the names a style sheet may call it by, in lower case, and `covers` the scripts it is for, both separated by `|`.
+pub struct SystemFont {
+    pub path: str
+    /// Hand it to every page before it starts. The others wait until `Fonts.take_wanted` names them.
+    pub at_start: bool
+    pub families: str
+    pub covers: str = ""
+    pub why: str
+}
+
+/// In the order in which a missing character looks for a font. The ones at the start are 25 MB together, and take 3 ms to read when the system has them in memory.
+pub fn system_fonts() -> Vec<SystemFont> {
+    let all: Vec<SystemFont> = [
+        SystemFont { path: "/System/Library/Fonts/Helvetica.ttc", at_start: true, families: "helvetica", why: "sans-serif, and the look of most pages that name no font of their own" }
+        SystemFont { path: "/System/Library/Fonts/Times.ttc", at_start: true, families: "times", why: "serif, and what text is in without any style" }
+        SystemFont { path: "/System/Library/Fonts/Menlo.ttc", at_start: true, families: "menlo", why: "monospace" }
+        SystemFont { path: "/System/Library/Fonts/SFNS.ttf", at_start: true, families: ".sf ns", why: "system-ui and -apple-system, first in the lists of GitHub and many others; Greek and Cyrillic for the rest" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Arial.ttf", at_start: true, families: "arial", why: "the most common name in font lists; also Hebrew and Arabic" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Arial Bold.ttf", at_start: true, families: "arial", why: "headings in Arial" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Arial Italic.ttf", at_start: true, families: "arial", why: "emphasis in Arial" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf", at_start: true, families: "arial", why: "completes Arial" }
+        SystemFont { path: "/System/Library/Fonts/HelveticaNeue.ttc", at_start: true, families: "helvetica neue", why: "first or second in many lists, before Helvetica and Arial" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Georgia.ttf", at_start: true, families: "georgia", why: "the usual serif of articles; also headings on Wikipedia" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Georgia Bold.ttf", at_start: true, families: "georgia", why: "headings in Georgia" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Georgia Italic.ttf", at_start: true, families: "georgia", why: "emphasis in Georgia" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Georgia Bold Italic.ttf", at_start: true, families: "georgia", why: "completes Georgia" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Times New Roman.ttf", at_start: true, families: "times new roman", why: "the usual name for serif text; also Hebrew and Arabic with serifs" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf", at_start: true, families: "times new roman", why: "headings in Times New Roman" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Times New Roman Italic.ttf", at_start: true, families: "times new roman", why: "emphasis in Times New Roman" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Times New Roman Bold Italic.ttf", at_start: true, families: "times new roman", why: "completes Times New Roman" }
+
+        SystemFont { path: "/System/Library/Fonts/Apple Color Emoji.ttc", at_start: false, families: "apple color emoji", covers: "emoji", why: "emoji; 192 MB, so pass it through `slim_emoji` first" }
+        SystemFont { path: "/System/Library/Fonts/Apple Symbols.ttf", at_start: false, families: "apple symbols", covers: "symbols", why: "arrows, mathematics and signs that text fonts lack" }
+        SystemFont { path: "/System/Library/Fonts/ZapfDingbats.ttf", at_start: false, families: "zapf dingbats", covers: "symbols", why: "check marks, stars and pointers" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/STIXTwoMath.otf", at_start: false, families: "stix two math", covers: "symbols", why: "math, and the letters of mathematics" }
+
+        SystemFont { path: "/System/Library/Fonts/SFNSItalic.ttf", at_start: false, families: ".sf ns", covers: "", why: "italics of system-ui; without it they are slanted" }
+        SystemFont { path: "/System/Library/Fonts/SFNSMono.ttf", at_start: false, families: ".sf ns mono|sf mono", why: "ui-monospace" }
+        SystemFont { path: "/System/Library/Fonts/SFNSMonoItalic.ttf", at_start: false, families: ".sf ns mono|sf mono", why: "italics of ui-monospace" }
+        SystemFont { path: "/System/Library/Fonts/SFNSRounded.ttf", at_start: false, families: ".sf ns rounded", why: "ui-rounded" }
+        SystemFont { path: "/System/Library/Fonts/NewYork.ttf", at_start: false, families: ".new york|new york", why: "ui-serif" }
+        SystemFont { path: "/System/Library/Fonts/NewYorkItalic.ttf", at_start: false, families: ".new york|new york", why: "italics of ui-serif" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Verdana.ttf", at_start: false, families: "verdana", why: "Hacker News and other sites of its age" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Verdana Bold.ttf", at_start: false, families: "verdana", why: "completes Verdana" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Verdana Italic.ttf", at_start: false, families: "verdana", why: "completes Verdana" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Verdana Bold Italic.ttf", at_start: false, families: "verdana", why: "completes Verdana" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Trebuchet MS.ttf", at_start: false, families: "trebuchet ms", why: "a common name in lists" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Trebuchet MS Bold.ttf", at_start: false, families: "trebuchet ms", why: "completes Trebuchet MS" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Trebuchet MS Italic.ttf", at_start: false, families: "trebuchet ms", why: "completes Trebuchet MS" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Trebuchet MS Bold Italic.ttf", at_start: false, families: "trebuchet ms", why: "completes Trebuchet MS" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Tahoma.ttf", at_start: false, families: "tahoma", why: "a common name in lists" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Tahoma Bold.ttf", at_start: false, families: "tahoma", why: "completes Tahoma" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Courier New.ttf", at_start: false, families: "courier new", why: "code on older sites" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Courier New Bold.ttf", at_start: false, families: "courier new", why: "completes Courier New" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Courier New Italic.ttf", at_start: false, families: "courier new", why: "completes Courier New" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Courier New Bold Italic.ttf", at_start: false, families: "courier new", why: "completes Courier New" }
+        SystemFont { path: "/System/Library/Fonts/Courier.ttc", at_start: false, families: "courier", why: "code on older sites" }
+        SystemFont { path: "/System/Library/Fonts/Monaco.ttf", at_start: false, families: "monaco", why: "in many lists for code" }
+        SystemFont { path: "/System/Library/Fonts/LucidaGrande.ttc", at_start: false, families: "lucida grande", why: "the system's font of older Macs, still in lists" }
+        SystemFont { path: "/System/Library/Fonts/Geneva.ttf", at_start: false, families: "geneva", why: "an old name in lists" }
+        SystemFont { path: "/System/Library/Fonts/Avenir.ttc", at_start: false, families: "avenir", why: "named by newer designs" }
+        SystemFont { path: "/System/Library/Fonts/Avenir Next.ttc", at_start: false, families: "avenir next", why: "named by newer designs" }
+        SystemFont { path: "/System/Library/Fonts/Palatino.ttc", at_start: false, families: "palatino", why: "a common name for book text" }
+        SystemFont { path: "/System/Library/Fonts/Optima.ttc", at_start: false, families: "optima", why: "named by some designs" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Charter.ttc", at_start: false, families: "charter", why: "book text, as on Medium" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Iowan Old Style.ttc", at_start: false, families: "iowan old style", why: "book text in newer lists" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Baskerville.ttc", at_start: false, families: "baskerville", why: "named by some designs" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Hoefler Text.ttc", at_start: false, families: "hoefler text", why: "named by some designs" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Didot.ttc", at_start: false, families: "didot", why: "named by some designs" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Futura.ttc", at_start: false, families: "futura", why: "named by some designs" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/GillSans.ttc", at_start: false, families: "gill sans", why: "named by some designs" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Seravek.ttc", at_start: false, families: "seravek", why: "in newer lists of system fonts" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Rockwell.ttc", at_start: false, families: "rockwell", why: "in newer lists of system fonts" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/AmericanTypewriter.ttc", at_start: false, families: "american typewriter", why: "named by some designs" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Impact.ttf", at_start: false, families: "impact", why: "headlines and captions on pictures" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Arial Black.ttf", at_start: false, families: "arial black", why: "headlines" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Arial Narrow.ttf", at_start: false, families: "arial narrow", why: "tables" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Arial Narrow Bold.ttf", at_start: false, families: "arial narrow", why: "completes Arial Narrow" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Comic Sans MS.ttf", at_start: false, families: "comic sans ms", why: "people name it" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Comic Sans MS Bold.ttf", at_start: false, families: "comic sans ms", why: "completes Comic Sans MS" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Andale Mono.ttf", at_start: false, families: "andale mono", why: "in older lists for code" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Apple Chancery.ttf", at_start: false, families: "apple chancery", why: "cursive" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Papyrus.ttc", at_start: false, families: "papyrus", why: "fantasy" }
+
+        SystemFont { path: "/System/Library/Fonts/Hiragino Sans GB.ttc", at_start: false, families: "hiragino sans gb", covers: "hans", why: "Chinese in simplified characters" }
+        SystemFont { path: "/System/Library/Fonts/STHeiti Medium.ttc", at_start: false, families: "heiti tc|heiti sc", covers: "hant", why: "Chinese in traditional characters" }
+        SystemFont { path: "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", at_start: false, families: "hiragino sans|hiragino kaku gothic pron", covers: "jpan", why: "Japanese" }
+        SystemFont { path: "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc", at_start: false, families: "hiragino sans|hiragino kaku gothic pron", covers: "jpan", why: "Japanese headings" }
+        SystemFont { path: "/System/Library/Fonts/ヒラギノ明朝 ProN.ttc", at_start: false, families: "hiragino mincho pron", why: "Japanese with serifs, where a page names it" }
+        SystemFont { path: "/System/Library/Fonts/AppleSDGothicNeo.ttc", at_start: false, families: "apple sd gothic neo", covers: "kore", why: "Korean" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Songti.ttc", at_start: false, families: "songti sc|songti tc|stsong", why: "Chinese with serifs, where a page names it" }
+        SystemFont { path: "/System/Library/Fonts/SFHebrew.ttf", at_start: false, families: ".sf hebrew", covers: "hebr", why: "Hebrew letters that Arial lacks" }
+        SystemFont { path: "/System/Library/Fonts/SFArabic.ttf", at_start: false, families: ".sf arabic", covers: "arab", why: "Arabic letters that Arial lacks, such as those of Urdu and Pashto" }
+        SystemFont { path: "/System/Library/Fonts/NotoNastaliq.ttc", at_start: false, families: "noto nastaliq urdu", why: "Urdu, where a page names it" }
+        SystemFont { path: "/System/Library/Fonts/SFArmenian.ttf", at_start: false, families: ".sf armenian", covers: "armn", why: "Armenian" }
+        SystemFont { path: "/System/Library/Fonts/SFGeorgian.ttf", at_start: false, families: ".sf georgian", covers: "geor", why: "Georgian" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Thonburi.ttc", at_start: false, families: "thonburi", covers: "thai", why: "Thai" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Lao Sangam MN.ttf", at_start: false, families: "lao sangam mn", covers: "lao ", why: "Lao" }
+        SystemFont { path: "/System/Library/Fonts/Kohinoor.ttc", at_start: false, families: "kohinoor devanagari", covers: "deva", why: "Hindi, Marathi and Nepali" }
+        SystemFont { path: "/System/Library/Fonts/KohinoorBangla.ttc", at_start: false, families: "kohinoor bangla", covers: "beng", why: "Bengali" }
+        SystemFont { path: "/System/Library/Fonts/MuktaMahee.ttc", at_start: false, families: "mukta mahee", covers: "guru", why: "Punjabi" }
+        SystemFont { path: "/System/Library/Fonts/KohinoorGujarati.ttc", at_start: false, families: "kohinoor gujarati", covers: "gujr", why: "Gujarati" }
+        SystemFont { path: "/System/Library/Fonts/NotoSansOriya.ttc", at_start: false, families: "noto sans oriya", covers: "orya", why: "Odia" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Tamil Sangam MN.ttc", at_start: false, families: "tamil sangam mn", covers: "taml", why: "Tamil" }
+        SystemFont { path: "/System/Library/Fonts/KohinoorTelugu.ttc", at_start: false, families: "kohinoor telugu", covers: "telu", why: "Telugu" }
+        SystemFont { path: "/System/Library/Fonts/NotoSansKannada.ttc", at_start: false, families: "noto sans kannada", covers: "knda", why: "Kannada" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Malayalam Sangam MN.ttc", at_start: false, families: "malayalam sangam mn", covers: "mlym", why: "Malayalam" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Sinhala Sangam MN.ttc", at_start: false, families: "sinhala sangam mn", covers: "sinh", why: "Sinhala" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Kailasa.ttc", at_start: false, families: "kailasa", covers: "tibt", why: "Tibetan" }
+        SystemFont { path: "/System/Library/Fonts/NotoSansMyanmar.ttc", at_start: false, families: "noto sans myanmar", covers: "mymr", why: "Burmese" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Khmer Sangam MN.ttf", at_start: false, families: "khmer sangam mn", covers: "khmr", why: "Khmer" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/KefaIII.ttf", at_start: false, families: "kefa iii", covers: "ethi", why: "Amharic" }
+        SystemFont { path: "/System/Library/Fonts/Supplemental/Arial Unicode.ttf", at_start: false, families: "arial unicode ms", covers: "symbols|other", why: "23 MB with something for most scripts; the last to ask" }
+    ]
+    all
+}
+
+/// The place in `text.SCRIPT_TAGS`' order, for scripts that have no tag there.
+priv const LATER_TAGS: str = "mlymsinhtibtmymrkhmrethimongchercopttfng"
+
+/// What a character needs, as `SystemFont.covers` calls it.
+priv fn need_of(ch: u32, lang: str) -> str {
+    let u = unicode(ch)
+    let script = script_of(u)
+    if shows_as_emoji(u) || line_class(u) == LB_RI { return "emoji" }
+    if script == SC_HAN || script == SC_BOPOMOFO {
+        let l = folded_name(lang)
+        return if l.starts_with("ja") { "jpan" } else if l.starts_with("ko") { "kore" } else if l.starts_with("zh") && (l.contains("hant") || l.contains("tw") || l.contains("hk") || l.contains("mo")) { "hant" } else { "hans" }
+    }
+    if script == SC_HIRAGANA || script == SC_KATAKANA || ch >= 0x3000 && ch < 0x3040 || ch >= 0xFF00 && ch < 0xFFF0 { return "jpan" }
+    if script == SC_HANGUL { return "kore" }
+    if script <= SC_INHERITED { return "symbols" }
+    if script == SC_OTHER { return "other" }
+    let names: [u8] = SCRIPT_TAGS
+    let at = script * 4
+    let name = if at < names.len() { part(names, at, 4) } else { part(LATER_TAGS, at - names.len(), 4) }
+    std.text.from_utf8_lossy(name)
+}
+
+/// Notes the first file that may have a character and wasn't asked for yet.
+fn Fonts.want_for(mut f: Fonts, ch: u32, lang: str) {
+    let need = need_of(ch, lang)
+    // Whoever has only some ideographs or no such script leaves the rest to the others.
+    let order = match need {
+        "hans" => ["hans", "hant", "jpan", "other"]
+        "hant" => ["hant", "hans", "jpan", "other"]
+        "jpan" => ["jpan", "hans", "hant", "other"]
+        "kore" => ["kore", "hans", "hant", "other"]
+        "emoji" => ["emoji", "symbols", "other", "other"]
+        _ => [need.clone(), "other", "symbols", "other"]
+    }
+    let all = system_fonts()
+    f.prepare_asked(all)
+    for kind in order {
+        for i in 0..all.len() {
+            if f.asked[i] || !all[i].covers.split("|").contains(kind) { continue }
+            // The weights of a family go together.
+            for j in i..all.len() { if all[j].covers == all[i].covers && all[j].families == all[i].families { f.ask(all, j) } }
+            return
+        }
+    }
+}
+
+/// Notes the files of a family that a style names.
+fn Fonts.want_family(mut f: Fonts, name: str) {
+    let all = system_fonts()
+    f.prepare_asked(all)
+    for i in 0..all.len() { if all[i].families.split("|").contains(name) { f.ask(all, i) } }
+}
+
+priv fn Fonts.prepare_asked(mut f: Fonts, all: Vec<SystemFont>) { if f.asked.is_empty() { f.asked = [s.at_start for s in all] } }
+
+priv fn Fonts.ask(mut f: Fonts, all: Vec<SystemFont>, i: u64) {
+    if f.asked[i] { return }
+    f.asked[i] = true
+    f.wanted.push(all[i].path.clone())
+}
+
+/// Paths of system files that the text shaped so far could use: a family that a style named, or a script that no font has. Each comes once. Ask the browser process for them, add them with `add_all`, and lay out again. The browser process has to look the path up in `system_fonts`, since a page's word for it isn't enough.
+pub fn Fonts.take_wanted(mut f: Fonts) -> Vec<str> { std.mem.replace(mut f.wanted, []) }
+
+/// The emoji font with pictures of one size only: the smallest that has `pixels`, or the largest. With 48, which is right for text of up to 24 pixels on a screen with two device pixels to one, 192 MB become 14 MB.
+pub fn slim_emoji(file: [u8], pixels: u32) -> Vec<u8> fails { FontError } {
+    let t = find_tables(file, face_starts(file)[0])
+    let sbix = t.sbix.of(file)
+    let glyphs = u16_at(t.maxp.of(file), 4)
+    if sbix.len() == 0 || glyphs == 0 { fail FontError.Unsupported }
+    let best = sbix[0..0]
+    let best_ppem: u64 = 0
+    for i in 0..std.num.min(u32_at(sbix, 4), 64) {
+        let strike = follow_long(sbix, 8 + i * 4)
+        let ppem = u16_at(strike, 0)
+        if ppem > best_ppem && best_ppem < pixels.to_u64() || ppem >= pixels.to_u64() && ppem < best_ppem {
+            best = strike
+            best_ppem = ppem
+        }
+    }
+    let size = u32_at(best, 4 + glyphs * 4)
+    if best_ppem == 0 || size > best.len() { fail FontError.Malformed }
+    let pictures: Vec<u8> = Vec.with_capacity_u8(size + 12)
+    pictures.push_u16_be(1)
+    pictures.push_u16_be(u16_at(sbix, 2).to_u16())
+    pictures.push_u32_be(1)
+    pictures.push_u32_be(12)
+    pictures.push_bytes(best[..size])
+    let tables: Vec<Unpacked> = [
+        Unpacked { tag: tag("head"), bytes: t.head.of(file).to_vec() }
+        Unpacked { tag: tag("hhea"), bytes: t.hhea.of(file).to_vec() }
+        Unpacked { tag: tag("hmtx"), bytes: t.hmtx.of(file).to_vec() }
+        Unpacked { tag: tag("maxp"), bytes: t.maxp.of(file).to_vec() }
+        Unpacked { tag: tag("OS/2"), bytes: t.os2.of(file).to_vec() }
+        Unpacked { tag: tag("name"), bytes: t.name.of(file).to_vec() }
+        Unpacked { tag: tag("cmap"), bytes: t.cmap.of(file).to_vec() }
+        Unpacked { tag: tag("morx"), bytes: t.morx.of(file).to_vec() }
+        Unpacked { tag: tag("trak"), bytes: t.trak.of(file).to_vec() }
+        Unpacked { tag: tag("sbix"), bytes: move pictures }
+    ]
+    let all = [i for i in 0u64..10]
+    build_file(tables, [(0x10000, move all)])
+}

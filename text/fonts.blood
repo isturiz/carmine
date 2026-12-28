@@ -51,7 +51,9 @@ pub struct Fonts {
     priv styles: Vec<Style>
     priv plans: Vec<Plan>
     priv known: Vec<Known>
-    priv missing: Vec<u32>
+    /// The system's files that would help, and which of `system_fonts` were asked for already.
+    priv wanted: Vec<str>
+    priv asked: Vec<bool>
     priv words: WordCache
     priv seams: Vec<Seam>
     priv buffer: Buffer
@@ -63,7 +65,7 @@ priv const MAX_FILE: u64 = 256 * 1024 * 1024
 priv const MAX_FONTS: u64 = 4096
 priv const MAX_INSTANCES: u64 = 4096
 
-pub fn Fonts.new() -> Fonts { Fonts { files: [], fonts: [], web: [], instances: [], styles: [], plans: [], known: [], missing: [], words: WordCache.new(), seams: [], buffer: Buffer.new(), masks: MaskCache.new(), canvas: Canvas.new() } }
+pub fn Fonts.new() -> Fonts { Fonts { files: [], fonts: [], web: [], instances: [], styles: [], plans: [], known: [], wanted: [], asked: [], words: WordCache.new(), seams: [], buffer: Buffer.new(), masks: MaskCache.new(), canvas: Canvas.new() } }
 
 /// Adds the face `at` of a font file under its own family name, or under `family` for `@font-face`. The file may be TrueType, OpenType, a collection, WOFF or WOFF2.
 pub fn Fonts.add(mut f: Fonts, move file: Vec<u8>, at: u32 = 0, family: Option<str> = .None) -> Face fails { FontError } {

@@ -147,14 +147,16 @@ test "characters that a font lacks come from another" {
         // The spaces stay in the first font.
         assert [(r.start, r.end) for r in runs] == [(0, 3), (3, 9), (9, 10), (10, 18)]
         for r in runs { for g in r.glyphs { assert g.id != 0 } }
-        assert f.take_missing().is_empty()
+        assert f.take_wanted().is_empty()
         // The bold text gets the bold ideographs.
         let bold = f.shape("日", Query { families: ["Helvetica"], weight: 700 }, 16.0)
         assert bold[0].face != runs[1].face
         let nobody = f.shape("ก", asks("Helvetica"), 16.0)
         assert nobody[0].glyphs[0].id == 0
-        assert f.take_missing() == [0xE01]
-        assert f.take_missing().is_empty()
+        assert f.take_wanted() == ["/System/Library/Fonts/Supplemental/Thonburi.ttc"]
+        // Each file is asked for once, whether it came or not.
+        let _ = f.shape("ข", asks("Helvetica"), 16.0)
+        assert !f.take_wanted().contains("/System/Library/Fonts/Supplemental/Thonburi.ttc")
     }
 }
 
