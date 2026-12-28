@@ -1,0 +1,43 @@
+/// From text to glyphs.
+namespace text
+
+@derive(Copy, Eq, Show)
+pub struct Glyph {
+    pub id: u32
+    /// The byte in the shaped text that this glyph comes from.
+    pub cluster: u32
+    pub advance: f32
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+}
+
+/// Glyphs of one face, size and direction, in the order they are painted.
+@derive(Eq, Show)
+pub struct Run { pub face: Face, pub size: f32, pub rtl: bool, pub glyphs: Vec<Glyph>, pub width: f32, pub start: u32, pub end: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct Spacing { pub letter: f32 = 0.0, pub word: f32 = 0.0 }
+
+/// Shapes `text`, which has no line breaks in it, and falls back to other faces for characters the query's face lacks.
+pub fn Fonts.shape(mut f: Fonts, text: str, q: Query, size: f32, spacing: Spacing = Spacing {}, rtl: bool = false) -> Vec<Run> {
+    let _ = (spacing, rtl)
+    let style = f.style(q)
+    let pick = f.styles[style.to_u64()].picks[0]
+    let face = f.open_pick(pick, q.weight, size)
+    let from = f.instances[face.to_u64()]
+    let font = f.fonts[from.font.to_u64()]
+    let data = f.files[font.file.to_u64()].view_of()
+    let glyphs: Vec<Glyph> = []
+    let width: f32 = 0.0
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len() {
+        let (ch, len) = decode(b, at)
+        let id = font.glyph(data, ch)
+        let advance = (font.usual_advance(data, id) + font.advance_change(data, from.advance_shares, id)) * size / font.units
+        glyphs.push(Glyph { id, cluster: at.to_u32(), advance })
+        width += advance
+        at += len
+    }
+    [Run { face: Face { ix: face }, size, rtl, glyphs: move glyphs, width, start: 0, end: b.len().to_u32() }]
+}

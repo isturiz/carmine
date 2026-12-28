@@ -1,0 +1,177 @@
+/// Pictures of glyphs, and the cache that keeps them.
+namespace text
+
+/// What a picture depends on.
+@derive(Copy, Eq) struct MaskKey { face: u32, glyph: u32, size: u32, quarter: u32 }
+
+/// `used` is 0 for a place without a picture.
+struct MaskSlot { key: MaskKey, used: u64, mask: Mask }
+
+/// Pictures in sets of four places. A set that is full loses the picture that was asked for longest ago, so a page can only make its own text slower, however it picks its glyphs and sizes.
+struct MaskCache {
+    slots: Vec<MaskSlot>
+    clock: u64
+    bytes: u64
+}
+
+priv const MASK_WAYS: u64 = 4
+priv const MASK_SETS: u64 = 2048
+priv const MAX_MASK_BYTES: u64 = 32 * 1024 * 1024
+
+fn MaskCache.new() -> MaskCache { MaskCache { slots: [], clock: 0, bytes: 0 } }
+
+@overflow(wrap)
+priv fn mixed(v: u64) -> u64 {
+    let h = (v ^ (v >> 32)) * 0x9E37_79B9_7F4A_7C15
+    h ^ (h >> 29)
+}
+
+@overflow(wrap)
+priv fn mask_set(k: MaskKey) -> u64 { mixed(mixed((k.face.to_u64() << 32) | k.glyph.to_u64()) + ((k.size.to_u64() << 2) | k.quarter.to_u64())) % MASK_SETS * MASK_WAYS }
+
+fn MaskCache.find(mut c: MaskCache, key: MaskKey) -> Option<u64> {
+    if c.slots.is_empty() { return .None }
+    let first = mask_set(key)
+    for i in first..first + MASK_WAYS {
+        if c.slots[i].key == key && c.slots[i].used > 0 {
+            c.clock += 1
+            c.slots[i].used = c.clock
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Puts a picture into the cache and says where it is.
+fn MaskCache.keep(mut c: MaskCache, key: MaskKey, move mask: Mask) -> u64 {
+    let size = mask.coverage.len() + mask.rgba.len()
+    if c.slots.is_empty() || c.bytes + size > MAX_MASK_BYTES {
+        c.slots = []
+        for _ in 0..MASK_SETS * MASK_WAYS { c.slots.push(MaskSlot { key, used: 0, mask: Mask.empty() }) }
+        c.bytes = 0
+    }
+    let first = mask_set(key)
+    let best = first
+    let oldest = std.u64.MAX
+    for i in first..first + MASK_WAYS {
+        if c.slots[i].used < oldest {
+            oldest = c.slots[i].used
+            best = i
+        }
+    }
+    c.bytes = c.bytes + size - c.slots[best].mask.coverage.len() - c.slots[best].mask.rgba.len()
+    c.clock += 1
+    c.slots[best] = MaskSlot { key, used: c.clock, mask: move mask }
+    best
+}
+
+/// `sbix`: a picture of the glyph from the smallest set that is large enough, brought to `size` pixels.
+fn Font.bitmap(f: Font, data: [u8], glyph: u32, size: f32, shift: f32) -> Option<Mask> {
+    let t = f.tables.sbix.of(data)
+    let best = t[0..0]
+    let best_ppem: f32 = 0.0
+    for i in 0..std.num.min(u32_at(t, 4), 64) {
+        let strike = follow_long(t, 8 + i * 4)
+        let ppem = u16_at(strike, 0).to_f32()
+        if ppem > best_ppem && best_ppem < size || ppem >= size && ppem < best_ppem {
+            best = strike
+            best_ppem = ppem
+        }
+    }
+    if best_ppem == 0.0 || size > MAX_SIDE { return .None }
+    let g = glyph.to_u64()
+    // A `dupe` stands for the picture of another glyph.
+    for _ in 0..4 {
+        if g >= f.glyphs.to_u64() { return .None }
+        let from = u32_at(best, 4 + g * 4)
+        let to = u32_at(best, 8 + g * 4)
+        if to <= from + 8 { return .None }
+        let here = part(best, from, to - from)
+        if part(here, 4, 4) == b"dupe" {
+            g = u16_at(here, 8)
+            continue
+        }
+        if part(here, 4, 4) != b"png " { return .None }
+        let caps = image.Caps { max_pixels: 1024 * 1024 }
+        let picture = try { image.decode(after(here, 8), caps)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+        let scale = size / best_ppem
+        let w = std.num.max(std.f32.round(picture.w.to_f32() * scale), 1.0).to_u32()
+        let h = std.num.max(std.f32.round(picture.h.to_f32() * scale), 1.0).to_u32()
+        if w.to_f32() > MAX_SIDE || h.to_f32() > MAX_SIDE { return .None }
+        let small = try { image.resample(picture, w, h, .Bilinear)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+        let left = std.f32.round(i16_at(here, 0).to_f32() * scale + shift)
+        let bottom = std.f32.round(i16_at(here, 2).to_f32() * scale)
+        return .Some(Mask { left: left.to_i32(), top: bottom.to_i32() + h.to_i32(), w, h, coverage: [], rgba: move small.pixels })
+    }
+    .None
+}
+
+priv const MAX_LAYERS: u64 = 256
+
+/// `COLR` version 0: shapes in the colours of the font's first palette, one over the other. A layer in the colour of the text is black, since the colour isn't known here.
+fn Font.layered(f: Font, data: [u8], coords: [f32], glyph: u32, scale: f32, shift: f32, mut canvas: Canvas) -> Option<Mask> {
+    let t = f.tables.colr.of(data)
+    let bases = follow_long(t, 4)
+    let lo: u64 = 0
+    let hi = u16_at(t, 2)
+    let row = hi
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let g = u16_at(bases, mid * 6)
+        if g == glyph.to_u64() {
+            row = mid
+            break
+        }
+        if g < glyph.to_u64() { lo = mid + 1 } else { hi = mid }
+    }
+    if row >= u16_at(t, 2) { return .None }
+    let first = u16_at(bases, row * 6 + 2)
+    let layers: Vec<(Mask, u32)> = []
+    let left: i32 = std.i32.MAX
+    let top: i32 = std.i32.MIN
+    let right: i32 = std.i32.MIN
+    let bottom: i32 = std.i32.MAX
+    let palette = f.tables.cpal.of(data)
+    for i in 0..std.num.min(u16_at(bases, row * 6 + 4), MAX_LAYERS) {
+        let layer = after(follow_long(t, 8), (first + i) * 4)
+        let shape = f.outline(data, coords, u16_at(layer, 0).to_u32())
+        let m = canvas.draw(shape, scale, shift)
+        if m.w == 0 { continue }
+        let entry = u16_at(layer, 2)
+        // Blue first in the file.
+        let color = if entry == 0xFFFF { 0xFF } else { u32_at(follow_long(palette, 8), (u16_at(palette, 12) + entry) * 4).to_u32() }
+        left = std.num.min(left, m.left)
+        top = std.num.max(top, m.top)
+        right = std.num.max(right, m.left + m.w.to_i32())
+        bottom = std.num.min(bottom, m.top - m.h.to_i32())
+        layers.push((move m, color))
+    }
+    if layers.is_empty() || (right - left).to_f32() > MAX_SIDE || (top - bottom).to_f32() > MAX_SIDE { return .None }
+    let w = (right - left).to_u64()
+    let h = (top - bottom).to_u64()
+    let rgba = Vec.filled<u8>(w * h * 4, 0u8)
+    for (m, color) in layers {
+        for y in 0..m.h.to_u64() {
+            for x in 0..m.w.to_u64() {
+                let cover = m.coverage[y * m.w.to_u64() + x].to_u32() * (color & 0xFF) / 255
+                if cover == 0 { continue }
+                let at = ((y + (top - m.top).to_u64()) * w + x + (m.left - left).to_u64()) * 4
+                over(mut rgba, at, color, cover)
+            }
+        }
+    }
+    .Some(Mask { left, top, w: w.to_u32(), h: h.to_u32(), coverage: [], rgba: move rgba })
+}
+
+/// Puts a colour over a pixel whose colour isn't multiplied with its alpha.
+priv fn over(mut rgba: Vec<u8>, at: u64, bgra: u32, cover: u32) {
+    let old = rgba[at + 3].to_u32()
+    let rest = old * (255 - cover) / 255
+    let alpha = cover + rest
+    if alpha == 0 { return }
+    for (i, shift) in [(0u64, 8u32), (1, 16), (2, 24)] {
+        let new = (bgra >> shift) & 0xFF
+        rgba[at + i] = ((new * cover + rgba[at + i].to_u32() * rest + alpha / 2) / alpha).to_u8()
+    }
+    rgba[at + 3] = alpha.to_u8()
+}

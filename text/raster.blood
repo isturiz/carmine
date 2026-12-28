@@ -1,0 +1,180 @@
+/// From shapes to coverage: how much of each pixel a glyph covers, computed as an exact area, without hinting.
+///
+/// Every edge adds to its row what changes from one pixel to the next, so a running sum along the row gives the area left over by all edges. Where contours overlap the sum passes 1 and is cut there, which is right inside of a glyph and slightly too dark on a pixel that two edges share.
+namespace text
+
+/// A picture of a glyph: `w` by `h` coverage values, `left` and `top` from the pen position in device pixels, `top` upwards. A colour glyph has four bytes a pixel in `rgba` instead.
+@derive(Eq, Show)
+pub struct Mask { pub left: i32, pub top: i32, pub w: u32, pub h: u32, pub coverage: Vec<u8>, pub rgba: Vec<u8> = [] }
+
+fn Mask.empty() -> Mask { Mask { left: 0, top: 0, w: 0, h: 0, coverage: [] } }
+
+/// A glyph is at most this many pixels wide or high.
+priv const MAX_SIDE: f32 = 4096.0
+/// Curves become lines that stray from them by less than this part of a pixel.
+priv const FLATNESS: f32 = 0.05
+
+/// Rows of changes, kept from one glyph to the next so that the memory is taken once.
+struct Canvas { stride: u64, h: u64, cells: Vec<f32> }
+
+fn Canvas.new() -> Canvas { Canvas { stride: 0, h: 0, cells: [] } }
+
+@derive(Copy) struct Spot { x: f32, y: f32 }
+
+/// Draws a shape at `scale` pixels to a font unit, moved right by `shift` pixels.
+fn Canvas.draw(mut c: Canvas, o: Outline, scale: f32, shift: f32) -> Mask {
+    if o.dots.is_empty() { return Mask.empty() }
+    let min_x: f32 = 1.0e30
+    let min_y: f32 = 1.0e30
+    let max_x: f32 = -1.0e30
+    let max_y: f32 = -1.0e30
+    for d in o.dots {
+        min_x = std.num.min(min_x, d.x)
+        max_x = std.num.max(max_x, d.x)
+        min_y = std.num.min(min_y, d.y)
+        max_y = std.num.max(max_y, d.y)
+    }
+    let left = std.f32.floor(min_x * scale + shift)
+    let top = std.f32.ceil(max_y * scale)
+    let w = std.f32.ceil(max_x * scale + shift) - left
+    let h = top - std.f32.floor(min_y * scale)
+    if !(w > 0.0 && h > 0.0 && w <= MAX_SIDE && h <= MAX_SIDE && std.f32.abs(left) < 1.0e6 && std.f32.abs(top) < 1.0e6) { return Mask.empty() }
+    // An edge at the right border still changes the pixel after it.
+    c.stride = w.to_u64() + 2
+    c.h = h.to_u64()
+    c.cells.clear()
+    c.cells.append_copy(Vec.filled<f32>(c.stride * c.h, 0.0))
+    let dots = [Dot { x: d.x * scale + shift - left, y: top - d.y * scale, kind: d.kind } for d in o.dots]
+    let start: u64 = 0
+    for end in o.ends {
+        c.contour(dots.view_of()[start..end.to_u64()])
+        start = end.to_u64()
+    }
+    let coverage: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * c.h)
+    for y in 0..c.h {
+        let sum: f32 = 0.0
+        for x in 0..w.to_u64() {
+            sum += c.cells[y * c.stride + x]
+            coverage.push((std.num.min(std.f32.abs(sum), 1.0) * 255.0 + 0.5).to_u8())
+        }
+    }
+    Mask { left: left.to_i32(), top: top.to_i32(), w: w.to_u32(), h: h.to_u32(), coverage: move coverage }
+}
+
+/// Follows one closed contour. Between two control points of a TrueType curve lies a point on the curve that the file leaves out.
+priv fn Canvas.contour(mut c: Canvas, dots: [Dot]) {
+    let n = dots.len()
+    let first: u64 = 0
+    while first < n && dots[first].kind != .On { first += 1 }
+    let start = if first < n { spot(dots, first) } else {
+        first = 0
+        halfway(spot(dots, n - 1), spot(dots, 0))
+    }
+    let steps = if dots[first].kind == .On { n } else { n + 1 }
+    let at = start
+    let k: u64 = if dots[first].kind == .On { 1 } else { 0 }
+    while k < steps {
+        let i = first + k
+        match dots[i % n].kind {
+            .On => {
+                let to = spot(dots, i)
+                c.line(at, to)
+                at = to
+                k += 1
+            }
+            .Quad => {
+                let to = if k + 1 >= steps { start } else if dots[(i + 1) % n].kind == .On { spot(dots, i + 1) } else { halfway(spot(dots, i), spot(dots, i + 1)) }
+                c.quad(at, spot(dots, i), to)
+                at = to
+                k += if k + 1 < steps && dots[(i + 1) % n].kind == .On { 2 } else { 1 }
+            }
+            .Cubic => {
+                let to = if k + 2 >= steps { start } else { spot(dots, i + 2) }
+                c.cubic(at, spot(dots, i), spot(dots, i + 1), to)
+                at = to
+                k += 3
+            }
+        }
+    }
+    c.line(at, start)
+}
+
+priv fn spot(dots: [Dot], i: u64) -> Spot {
+    let d = dots[i % dots.len()]
+    Spot { x: d.x, y: d.y }
+}
+
+priv fn halfway(a: Spot, b: Spot) -> Spot { Spot { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 } }
+
+priv fn Canvas.quad(mut c: Canvas, a: Spot, b: Spot, d: Spot) {
+    let bend = length(a.x - 2.0 * b.x + d.x, a.y - 2.0 * b.y + d.y)
+    let n = std.num.clamp(std.f32.ceil(std.f32.sqrt(bend / (4.0 * FLATNESS))), 1.0, 100.0)
+    let from = a
+    for i in 1..n.to_u64() + 1 {
+        let t = i.to_f32() / n
+        let s = 1.0 - t
+        let to = if i.to_f32() == n { d } else { Spot { x: s * s * a.x + 2.0 * s * t * b.x + t * t * d.x, y: s * s * a.y + 2.0 * s * t * b.y + t * t * d.y } }
+        c.line(from, to)
+        from = to
+    }
+}
+
+priv fn Canvas.cubic(mut c: Canvas, a: Spot, b: Spot, e: Spot, d: Spot) {
+    let bend = std.num.max(length(a.x - 2.0 * b.x + e.x, a.y - 2.0 * b.y + e.y), length(b.x - 2.0 * e.x + d.x, b.y - 2.0 * e.y + d.y))
+    let n = std.num.clamp(std.f32.ceil(std.f32.sqrt(bend * 0.75 / FLATNESS)), 1.0, 100.0)
+    let from = a
+    for i in 1..n.to_u64() + 1 {
+        let t = i.to_f32() / n
+        let s = 1.0 - t
+        let to = if i.to_f32() == n { d } else {
+            Spot { x: s * s * s * a.x + 3.0 * s * s * t * b.x + 3.0 * s * t * t * e.x + t * t * t * d.x, y: s * s * s * a.y + 3.0 * s * s * t * b.y + 3.0 * s * t * t * e.y + t * t * t * d.y }
+        }
+        c.line(from, to)
+        from = to
+    }
+}
+
+priv fn length(x: f32, y: f32) -> f32 { std.f32.sqrt(x * x + y * y) }
+
+/// The area between an edge and the right side of its row, pixel by pixel.
+priv fn Canvas.line(mut c: Canvas, a: Spot, b: Spot) {
+    if a.y == b.y { return }
+    let sign: f32 = if a.y < b.y { 1.0 } else { -1.0 }
+    let (from, to) = if a.y < b.y { (a, b) } else { (b, a) }
+    let slope = (to.x - from.x) / (to.y - from.y)
+    let limit = (c.stride - 2).to_f32()
+    let x = from.x
+    let y = std.num.max(from.y, 0.0)
+    for row in y.to_u64()..std.num.min(std.f32.ceil(to.y).to_u64(), c.h) {
+        let next_y = std.num.min((row + 1).to_f32(), to.y)
+        let next_x = std.num.clamp(from.x + (next_y - from.y) * slope, 0.0, limit)
+        let height = (next_y - y) * sign
+        let base = row * c.stride
+        let (x0, x1) = if x < next_x { (std.num.clamp(x, 0.0, limit), next_x) } else { (next_x, std.num.clamp(x, 0.0, limit)) }
+        let first = x0.to_u64()
+        if x1 <= (first + 1).to_f32() {
+            // The edge stays in one pixel: a trapezoid.
+            let share = height * ((first + 1).to_f32() - (x0 + x1) / 2.0)
+            c.cells[base + first] += share
+            c.cells[base + first + 1] += height - share
+        } else {
+            let before: f32 = 0.0
+            let width = x1 - x0
+            let i = first
+            while i.to_f32() < x1 {
+                let edge = (i + 1).to_f32()
+                let covered = (ramp(edge - x0) - ramp(edge - x1)) / width
+                c.cells[base + i] += height * (covered - before)
+                before = covered
+                i += 1
+            }
+            c.cells[base + i] += height * (1.0 - before)
+        }
+        x = next_x
+        y = next_y
+    }
+}
+
+/// The integral of a value that rises from 0 to 1 over one pixel and stays there.
+@inline
+priv fn ramp(t: f32) -> f32 { if t <= 0.0 { 0.0 } else if t < 1.0 { t * t / 2.0 } else { t - 0.5 } }

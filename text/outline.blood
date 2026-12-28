@@ -1,0 +1,99 @@
+/// The shapes of glyphs, in font units with y upwards.
+namespace text
+
+/// What a point of a contour is.
+@derive(Copy, Eq, Show) enum Kind { On, Quad, Cubic }
+
+@derive(Copy) struct Dot { x: f32, y: f32, kind: Kind }
+
+/// Closed contours. `ends` has the place after the last point of each.
+struct Outline { dots: Vec<Dot>, ends: Vec<u32> }
+
+/// How much work one glyph may cost. A hostile font can ask for far more than its size.
+@derive(Copy) struct Budget { steps: u64 = 4_000_000, parts: u64 = 512 }
+
+priv const MAX_DOTS: u64 = 200_000
+priv const MAX_NESTING: u32 = 8
+
+fn Outline.new() -> Outline { Outline { dots: [], ends: [] } }
+
+fn Budget.spend(mut b: Budget, steps: u64) -> bool {
+    if steps > b.steps {
+        b.steps = 0
+        false
+    } else {
+        b.steps -= steps
+        true
+    }
+}
+
+fn Outline.end_contour(mut o: Outline) {
+    let from = if o.ends.is_empty() { 0 } else { o.ends[o.ends.len() - 1].to_u64() }
+    if o.dots.len() > from { o.ends.push(o.dots.len().to_u32()) }
+}
+
+/// The shape of a glyph. A broken or missing one is empty, or ends where it breaks.
+fn Font.outline(f: Font, data: [u8], coords: [f32], glyph: u32) -> Outline {
+    let out = Outline.new()
+    let budget = Budget {}
+    if f.tables.glyf.is_there() {
+        f.add_glyf(data, coords, glyph, mut out, mut budget, 0)
+    } else if f.tables.cff.is_there() || f.tables.cff2.is_there() {
+        f.add_charstring(data, coords, glyph, mut out)
+    }
+    for d in out.dots { if !std.f32.is_finite(d.x) || !std.f32.is_finite(d.y) { return Outline.new() } }
+    out
+}
+
+/// Leans the shape to the right, for an italic that the family doesn't have.
+fn Outline.lean(mut o: Outline) { for i in 0..o.dots.len() { o.dots[i].x += o.dots[i].y * 0.25 } }
+
+/// Makes strokes thicker by `by` units, for a bold that the family doesn't have. Each point moves away from the ink between its neighbours.
+fn Outline.embolden(mut o: Outline, by: f32) {
+    let half = by / 2.0
+    let start: u64 = 0
+    // Filled contours run clockwise in one kind of file and counterclockwise in the other; the sum of all areas tells which.
+    let area: f32 = 0.0
+    for end in o.ends {
+        for i in start..end.to_u64() {
+            let a = o.dots[i]
+            let b = o.dots[if i + 1 < end.to_u64() { i + 1 } else { start }]
+            area += a.x * b.y - b.x * a.y
+        }
+        start = end.to_u64()
+    }
+    let side: f32 = if area > 0.0 { half } else { -half }
+    start = 0
+    for c in 0..o.ends.len() {
+        let end = o.ends[c].to_u64()
+        let old = [o.dots[i] for i in start..end]
+        let n = old.len()
+        for i in 0..n {
+            let p = old[i]
+            let (ax, ay) = direction_from(old, i, false)
+            let (cx, cy) = direction_from(old, i, true)
+            if ax == 0.0 && ay == 0.0 && cx == 0.0 && cy == 0.0 { continue }
+            // Half the angle between the two sides, but no spikes at sharp corners.
+            let nx = ay + cy
+            let ny = -(ax + cx)
+            let dot = std.num.max(1.0 + ax * cx + ay * cy, 0.25)
+            o.dots[start + i] = Dot { x: p.x + nx / dot * side, y: p.y + ny / dot * side, kind: p.kind }
+        }
+        start = end
+    }
+}
+
+/// The unit vector of the contour into (`forward` false) or out of a point.
+priv fn direction_from(dots: [Dot], i: u64, forward: bool) -> (f32, f32) {
+    let n = dots.len()
+    let p = dots[i]
+    // Points on the same spot have no direction. Looking at a few is enough.
+    for k in 1..std.num.min(n, 5) {
+        let q = dots[if forward { (i + k) % n } else { (i + n - k) % n }]
+        let dx = if forward { q.x - p.x } else { p.x - q.x }
+        let dy = if forward { q.y - p.y } else { p.y - q.y }
+        let len = std.f32.sqrt(dx * dx + dy * dy)
+        if len > 0.001 { return (dx / len, dy / len) }
+    }
+    (0.0, 0.0)
+}

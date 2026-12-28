@@ -1,0 +1,108 @@
+/// Variable fonts: from the values of the axes to changes of numbers in other tables (OpenType, "Font variations common table formats").
+namespace text
+
+/// Where an instance is on each axis: from -1 for the least over 0 for the usual to 1 for the most, bent by `avar`. Empty when every axis is at its usual value.
+fn Font.position(f: Font, data: [u8], wanted: [(u32, f32)]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let bend = f.tables.avar.of(data)
+    let at: u64 = 8
+    let moved = false
+    for axis in f.axes {
+        let value = axis.usual
+        for w in wanted { if w.0 == axis.tag { value = std.num.min(std.num.max(w.1, axis.min), axis.max) } }
+        let c = if value < axis.usual { (value - axis.usual) / (axis.usual - axis.min) } else if value > axis.usual { (value - axis.usual) / (axis.max - axis.usual) } else { 0.0 }
+        // `avar` has a list of steps for each axis.
+        let steps = u16_at(bend, at)
+        if u16_at(bend, 0) == 1 && steps > 0 { c = bent(part(bend, at + 2, steps * 4), c) }
+        at += 2 + steps * 4
+        if c != 0.0 { moved = true }
+        out.push(c)
+    }
+    if moved { out } else { [] }
+}
+
+/// `c` moved along the line through the steps around it.
+priv fn bent(steps: [u8], c: f32) -> f32 {
+    let from: f32 = -1.0
+    let to: f32 = -1.0
+    for i in 0..steps.len() / 4 {
+        let a = f2dot14_at(steps, i * 4)
+        let b = f2dot14_at(steps, i * 4 + 2)
+        if c == a { return b }
+        if c < a { return if a > from { to + (c - from) * (b - to) / (a - from) } else { b } }
+        from = a
+        to = b
+    }
+    c
+}
+
+/// How much a tuple counts at `coords`: 1 at its peak, 0 outside of its range.
+priv fn axis_share(c: f32, start: f32, peak: f32, end: f32) -> f32 {
+    if peak == 0.0 || start > peak || peak > end || start < 0.0 && end > 0.0 || c == peak { return 1.0 }
+    if c <= start || c >= end { return 0.0 }
+    if c < peak { (c - start) / (peak - start) } else { (end - c) / (end - peak) }
+}
+
+/// The share of every region of an item variation store, once for an instance.
+priv fn region_shares(store: [u8], coords: [f32]) -> Vec<f32> {
+    if coords.len() == 0 || u16_at(store, 0) != 1 { return [] }
+    let list = follow_long(store, 2)
+    let axes = u16_at(list, 0)
+    if axes == 0 || axes > MAX_AXES { return [] }
+    let out: Vec<f32> = []
+    for r in 0..std.num.min(u16_at(list, 2), list.len() / (axes * 6)) {
+        let share: f32 = 1.0
+        for a in 0..axes {
+            let at = 4 + (r * axes + a) * 6
+            share = share * axis_share(if a < coords.len() { coords[a] } else { 0.0 }, f2dot14_at(list, at), f2dot14_at(list, at + 2), f2dot14_at(list, at + 4))
+        }
+        out.push(share)
+    }
+    out
+}
+
+/// The change of one number, which a table names by `outer` and `inner`.
+priv fn store_change(store: [u8], shares: [f32], outer: u64, inner: u64) -> f32 {
+    if shares.len() == 0 || outer >= u16_at(store, 6) { return 0.0 }
+    let t = follow_long(store, 8 + outer * 4)
+    if inner >= u16_at(t, 0) { return 0.0 }
+    let words = u16_at(t, 2) & 0x7FFF
+    let long = u16_at(t, 2) & 0x8000 != 0
+    let regions = u16_at(t, 4)
+    let (big, small): (u64, u64) = if long { (4, 2) } else { (2, 1) }
+    let wide = std.num.min(words, regions)
+    let row = 6 + regions * 2 + inner * (wide * big + (regions - wide) * small)
+    let sum: f32 = 0.0
+    // A row that is cut off reads as zeros, but the loop shouldn't run for nothing.
+    if row >= t.len() { return 0.0 }
+    for i in 0..regions {
+        let place = u16_at(t, 6 + i * 2)
+        let share = if place < shares.len() { shares[place] } else { 0.0 }
+        if share == 0.0 { continue }
+        let at = if i < wide { row + i * big } else { row + wide * big + (i - wide) * small }
+        let size = if i < wide { big } else { small }
+        sum += share * (if size == 1 { u8_at(t, at).to_u8().to_i8().to_f32() } else if size == 2 { i16_at(t, at).to_f32() } else { u32_at(t, at).to_u32().to_i32().to_f32() })
+    }
+    sum
+}
+
+/// The change of an advance (`HVAR`).
+fn Font.advance_change(f: Font, data: [u8], shares: [f32], glyph: u32) -> f32 {
+    let t = f.tables.hvar.of(data)
+    let map = follow_long(t, 8)
+    let (outer, inner) = if map.len() == 0 { (0u64, glyph.to_u64()) } else { mapped_index(map, glyph.to_u64()) }
+    store_change(follow_long(t, 4), shares, outer, inner)
+}
+
+/// A `DeltaSetIndexMap`. Its last entry holds for all later ones.
+priv fn mapped_index(map: [u8], i: u64) -> (u64, u64) {
+    let format = u8_at(map, 1)
+    let count = if u8_at(map, 0) == 0 { u16_at(map, 2) } else { u32_at(map, 2) }
+    if count == 0 { return (0, i) }
+    let size = ((format >> 4) & 3) + 1
+    let at = (if u8_at(map, 0) == 0 { 4 } else { 6 }) + std.num.min(i, count - 1) * size
+    let v: u64 = 0
+    for k in 0..size { v = (v << 8) | u8_at(map, at + k) }
+    let bits = (format & 15) + 1
+    (v >> bits, v & ((1 << bits) - 1))
+}

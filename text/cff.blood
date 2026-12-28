@@ -1,0 +1,461 @@
+/// PostScript shapes: `CFF ` (Adobe Technical Notes 5176 and 5177) and `CFF2`.
+namespace text
+
+/// A list of byte strings. `first` is where its offsets start.
+@derive(Copy) struct Index { count: u64, size: u64, first: u64 }
+
+priv fn read_index(t: [u8], at: u64, long: bool) -> Index {
+    let count = if long { u32_at(t, at) } else { u16_at(t, at) }
+    let head: u64 = if long { 4 } else { 2 }
+    let size = u8_at(t, at + head)
+    Index { count: if size == 0 || size > 4 { 0 } else { std.num.min(count, t.len() / size) }, size, first: at + head + 1 }
+}
+
+priv fn Index.offset(x: Index, t: [u8], i: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..x.size { v = (v << 8) | u8_at(t, x.first + i * x.size + k) }
+    v
+}
+
+priv fn Index.item(x: Index, t: [u8], i: u64) -> [u8] {
+    if i >= x.count { return t[0..0] }
+    let base = x.first + (x.count + 1) * x.size - 1
+    let from = x.offset(t, i)
+    let to = x.offset(t, i + 1)
+    if to <= from { t[0..0] } else { part(t, base + from, to - from) }
+}
+
+/// Where the list ends.
+priv fn Index.end(x: Index, t: [u8]) -> u64 { if x.count == 0 { x.first - 1 } else { x.first + (x.count + 1) * x.size - 1 + x.offset(t, x.count) } }
+
+/// The first two numbers of an entry of a dictionary; 12 and a second byte count as 1200 and more.
+priv fn dict_entry(d: [u8], key: u64) -> Option<(f64, f64)> {
+    let at: u64 = 0
+    let stack: Vec<f64> = []
+    while at < d.len() {
+        let b = u8_at(d, at)
+        at += 1
+        if b <= 24 && b != 22 && b != 23 {
+            let op = if b == 12 { 1200 + u8_at(d, at) } else { b }
+            if b == 12 { at += 1 }
+            if op == key { return .Some((if stack.len() > 0 { stack[0] } else { 0.0 }, if stack.len() > 1 { stack[1] } else { 0.0 })) }
+            stack.clear()
+        } else if b == 22 || b == 23 {
+            // `vsindex` and `blend`: the values asked for here don't blend.
+            if b == key { return .Some((if stack.len() > 0 { stack[0] } else { 0.0 }, 0.0)) }
+            stack.clear()
+        } else {
+            let v: f64 = 0.0
+            if b == 28 {
+                v = i16_at(d, at).to_f64()
+                at += 2
+            } else if b == 29 {
+                v = u32_at(d, at).to_u32().to_i32().to_f64()
+                at += 4
+            } else if b == 30 {
+                // A real number, half a byte for each digit. None of the entries needed here is one.
+                while at < d.len() && d[at] & 15u8 != 15u8 && d[at] >> 4 != 15u8 { at += 1 }
+                at += 1
+            } else if b >= 32 && b <= 246 {
+                v = b.to_f64() - 139.0
+            } else if b >= 247 && b <= 250 {
+                v = ((b - 247) * 256 + u8_at(d, at) + 108).to_f64()
+                at += 1
+            } else if b >= 251 && b <= 254 {
+                v = -((b - 251) * 256 + u8_at(d, at) + 108).to_f64()
+                at += 1
+            }
+            if stack.len() < 64 { stack.push(v) }
+        }
+    }
+    .None
+}
+
+priv fn dict_offset(d: [u8], key: u64) -> u64 { if dict_entry(d, key) is .Some((v, _)) { std.num.max(v, 0.0).to_u64() } else { 0 } }
+
+/// The machine that draws a glyph from its charstring.
+struct Pen {
+    /// Subroutines for the whole font, and for this part of it.
+    global: Index
+    local: Index
+    stack: Vec<f32>
+    kept: Vec<f32>
+    x: f32
+    y: f32
+    stems: u64
+    /// Whether the glyph's advance, which may come first, is out of the way.
+    started: bool
+    done: bool
+    steps: u64
+    /// For CFF2: the shares of the regions that `blend` mixes, by the font's variation data.
+    shares: Vec<f32>
+    long: bool
+}
+
+priv const MAX_STACK: u64 = 513
+priv const MAX_STEPS: u64 = 400_000
+priv const MAX_CALLS: u32 = 10
+
+fn Font.add_charstring(f: Font, data: [u8], coords: [f32], glyph: u32, mut out: Outline) {
+    let long = f.tables.cff2.is_there()
+    let t = if long { f.tables.cff2.of(data) } else { f.tables.cff.of(data) }
+    let head = u8_at(t, 2)
+    let names = read_index(t, head, false)
+    let tops = read_index(t, names.end(t), false)
+    let top = if long { part(t, head, u16_at(t, 3)) } else { tops.item(t, 0) }
+    let global = if long { read_index(t, head + u16_at(t, 3), true) } else { read_index(t, read_index(t, tops.end(t), false).end(t), false) }
+    let glyphs = read_index(t, dict_offset(top, 17), long)
+    let code = glyphs.item(t, glyph.to_u64())
+    if code.len() == 0 { return }
+    // A font in parts says for each glyph which part it is in.
+    let parts_at = dict_offset(top, 1236)
+    let private = if parts_at > 0 {
+        let select = dict_offset(top, 1237)
+        read_index(t, parts_at, long).item(t, if select > 0 { part_of(after(t, select), glyph.to_u64()) } else { 0 })
+    } else { top }
+    let (size, at) = dict_entry(private, 18) ?? (0.0, 0.0)
+    let start = std.num.max(at, 0.0).to_u64()
+    let dict = part(t, start, std.num.max(size, 0.0).to_u64())
+    let locals = dict_offset(dict, 19)
+    let pen = Pen {
+        global
+        local: if locals > 0 { read_index(t, start + locals, long) } else { Index { count: 0, size: 1, first: 1 } }
+        stack: [], kept: [], x: 0.0, y: 0.0, stems: 0, started: long, done: false, steps: 0, shares: [], long
+    }
+    if long {
+        let store = after(t, dict_offset(top, 24) + 2)
+        if dict_offset(top, 24) > 0 { pen.shares = data_shares(store, coords, dict_offset(dict, 22)) }
+    }
+    pen.run(t, code, mut out, 0)
+    out.end_contour()
+}
+
+/// The shares of the regions that one block of variation data names, in its order.
+priv fn data_shares(store: [u8], coords: [f32], which: u64) -> Vec<f32> {
+    let all = region_shares(store, coords)
+    let t = follow_long(store, 8 + which * 4)
+    if which >= u16_at(store, 6) { return [] }
+    let out: Vec<f32> = []
+    for i in 0..std.num.min(u16_at(t, 4), MAX_STACK) {
+        let r = u16_at(t, 6 + i * 2)
+        out.push(if r < all.len() { all[r] } else { 0.0 })
+    }
+    out
+}
+
+/// `FDSelect`: the part of the font that a glyph belongs to.
+priv fn part_of(t: [u8], glyph: u64) -> u64 {
+    let format = u8_at(t, 0)
+    if format == 0 { return u8_at(t, 1 + glyph) }
+    let wide = format == 4
+    if format != 3 && !wide { return 0 }
+    let row: u64 = if wide { 6 } else { 3 }
+    let first: u64 = if wide { 5 } else { 3 }
+    let lo: u64 = 0
+    let hi = std.num.min(if wide { u32_at(t, 1) } else { u16_at(t, 1) }, t.len() / row)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let next = first + (mid + 1) * row
+        if glyph >= (if wide { u32_at(t, next) } else { u16_at(t, next) }) { lo = mid + 1 } else { hi = mid }
+    }
+    if wide { u16_at(t, first + lo * row + 4) } else { u8_at(t, first + lo * row + 2) }
+}
+
+priv fn Pen.arg(p: Pen, i: u64) -> f32 { if i < p.stack.len() { p.stack[i] } else { 0.0 } }
+
+priv fn Pen.take(mut p: Pen) -> f32 {
+    let n = p.stack.len()
+    if n == 0 { return 0.0 }
+    let v = p.stack[n - 1]
+    p.stack.truncate(n - 1)
+    v
+}
+
+priv fn Pen.put(mut p: Pen, v: f32) { if p.stack.len() < MAX_STACK { p.stack.push(v) } }
+
+priv fn Pen.move_by(mut p: Pen, mut out: Outline, dx: f32, dy: f32) {
+    out.end_contour()
+    p.x += dx
+    p.y += dy
+    p.dot(mut out, Kind.On)
+}
+
+priv fn Pen.dot(p: Pen, mut out: Outline, kind: Kind) { if out.dots.len() < MAX_DOTS { out.dots.push(Dot { x: p.x, y: p.y, kind }) } }
+
+priv fn Pen.line(mut p: Pen, mut out: Outline, dx: f32, dy: f32) {
+    p.x += dx
+    p.y += dy
+    p.dot(mut out, Kind.On)
+}
+
+priv fn Pen.curve(mut p: Pen, mut out: Outline, d: [f32; 6]) {
+    if out.dots.len() + 3 > MAX_DOTS { return }
+    for i in 0..3 {
+        p.x += d[i * 2]
+        p.y += d[i * 2 + 1]
+        p.dot(mut out, if i == 2 { Kind.On } else { Kind.Cubic })
+    }
+}
+
+/// The first operator that clears the stack may find the advance under its own arguments.
+priv fn Pen.start(mut p: Pen, extra: bool) {
+    if !p.started && extra && !p.stack.is_empty() { let _ = p.stack.remove(0) ?? 0.0 }
+    p.started = true
+}
+
+priv fn Pen.stem(mut p: Pen) {
+    p.start(p.stack.len() % 2 == 1)
+    p.stems += p.stack.len() / 2
+    p.stack.clear()
+}
+
+priv fn Pen.call(mut p: Pen, t: [u8], global: bool, mut out: Outline, depth: u32) {
+    let list = if global { p.global } else { p.local }
+    let bias = if list.count < 1240 { 107.0 } else if list.count < 33900 { 1131.0 } else { 32768.0 }
+    let i = p.take() + bias
+    if depth >= MAX_CALLS || i < 0.0 { p.done = true } else { p.run(t, list.item(t, i.to_u64()), mut out, depth + 1) }
+}
+
+priv fn Pen.run(mut p: Pen, t: [u8], code: [u8], mut out: Outline, depth: u32) {
+    let at: u64 = 0
+    while at < code.len() && !p.done {
+        p.steps += 1
+        if p.steps > MAX_STEPS {
+            p.done = true
+            return
+        }
+        let b = code[at].to_u64()
+        at += 1
+        if b >= 32 || b == 28 {
+            if b == 28 {
+                p.put(i16_at(code, at).to_f32())
+                at += 2
+            } else if b <= 246 {
+                p.put(b.to_f32() - 139.0)
+            } else if b <= 250 {
+                p.put(((b - 247) * 256 + u8_at(code, at) + 108).to_f32())
+                at += 1
+            } else if b <= 254 {
+                p.put(-((b - 251) * 256 + u8_at(code, at) + 108).to_f32())
+                at += 1
+            } else {
+                p.put(fixed_at(code, at))
+                at += 4
+            }
+            continue
+        }
+        let n = p.stack.len()
+        match b {
+            1 | 3 | 18 | 23 => p.stem()
+            19 | 20 => {
+                p.stem()
+                at += (p.stems + 7) / 8
+            }
+            21 => {
+                p.start(n > 2)
+                p.move_by(mut out, p.arg(0), p.arg(1))
+                p.stack.clear()
+            }
+            22 => {
+                p.start(n > 1)
+                p.move_by(mut out, p.arg(0), 0.0)
+                p.stack.clear()
+            }
+            4 => {
+                p.start(n > 1)
+                p.move_by(mut out, 0.0, p.arg(0))
+                p.stack.clear()
+            }
+            5 => {
+                p.lines(mut out, 0, n)
+                p.stack.clear()
+            }
+            6 | 7 => {
+                for i in 0..n { if (i % 2 == 0) == (b == 6) { p.line(mut out, p.arg(i), 0.0) } else { p.line(mut out, 0.0, p.arg(i)) } }
+                p.stack.clear()
+            }
+            8 => {
+                p.curves(mut out, 0, n)
+                p.stack.clear()
+            }
+            24 => {
+                let curves = std.num.max(n, 2) - 2
+                p.curves(mut out, 0, curves)
+                p.line(mut out, p.arg(curves / 6 * 6), p.arg(curves / 6 * 6 + 1))
+                p.stack.clear()
+            }
+            25 => {
+                let lines = std.num.max(n, 6) - 6
+                p.lines(mut out, 0, lines)
+                p.curves(mut out, lines / 2 * 2, n)
+                p.stack.clear()
+            }
+            26 | 27 => {
+                let i = n % 4
+                let side = if i > 0 { p.arg(0) } else { 0.0 }
+                if i > 1 { i = 1 }
+                while i + 4 <= n {
+                    if b == 26 { p.curve(mut out, [side, p.arg(i), p.arg(i + 1), p.arg(i + 2), 0.0, p.arg(i + 3)]) } else { p.curve(mut out, [p.arg(i), side, p.arg(i + 1), p.arg(i + 2), p.arg(i + 3), 0.0]) }
+                    side = 0.0
+                    i += 4
+                }
+                p.stack.clear()
+            }
+            30 | 31 => {
+                let level = b == 31
+                let i: u64 = 0
+                while i + 4 <= n {
+                    let last = if n - i == 5 { p.arg(i + 4) } else { 0.0 }
+                    if level { p.curve(mut out, [p.arg(i), 0.0, p.arg(i + 1), p.arg(i + 2), last, p.arg(i + 3)]) } else { p.curve(mut out, [0.0, p.arg(i), p.arg(i + 1), p.arg(i + 2), p.arg(i + 3), last]) }
+                    level = !level
+                    i += 4
+                }
+                p.stack.clear()
+            }
+            10 => p.call(t, false, mut out, depth)
+            29 => p.call(t, true, mut out, depth)
+            11 => return
+            14 => p.done = true
+            15 => p.stack.clear()
+            16 => p.blend()
+            12 => {
+                let more = u8_at(code, at)
+                at += 1
+                p.escape(more, mut out)
+            }
+            _ => p.stack.clear()
+        }
+    }
+}
+
+priv fn Pen.lines(mut p: Pen, mut out: Outline, from: u64, to: u64) {
+    let i = from
+    while i + 2 <= to {
+        p.line(mut out, p.arg(i), p.arg(i + 1))
+        i += 2
+    }
+}
+
+priv fn Pen.curves(mut p: Pen, mut out: Outline, from: u64, to: u64) {
+    let i = from
+    while i + 6 <= to {
+        p.curve(mut out, [p.arg(i), p.arg(i + 1), p.arg(i + 2), p.arg(i + 3), p.arg(i + 4), p.arg(i + 5)])
+        i += 6
+    }
+}
+
+/// CFF2: the last number says how many values follow, each with a change for every region after all of them.
+priv fn Pen.blend(mut p: Pen) {
+    let count = std.num.max(p.take(), 0.0).to_u64()
+    let k = p.shares.len()
+    let need = count * (k + 1)
+    if !p.long || need > p.stack.len() { return }
+    let first = p.stack.len() - need
+    for i in 0..count { for r in 0..k { p.stack[first + i] += p.stack[first + count + i * k + r] * p.shares[r] } }
+    p.stack.truncate(first + count)
+}
+
+/// Two-byte operators: flat curves, and arithmetic that old fonts use.
+priv fn Pen.escape(mut p: Pen, op: u64, mut out: Outline) {
+    match op {
+        34 => {
+            p.curve(mut out, [p.arg(0), 0.0, p.arg(1), p.arg(2), p.arg(3), 0.0])
+            p.curve(mut out, [p.arg(4), 0.0, p.arg(5), -p.arg(2), p.arg(6), 0.0])
+            p.stack.clear()
+        }
+        35 => {
+            p.curves(mut out, 0, 12)
+            p.stack.clear()
+        }
+        36 => {
+            let rise = p.arg(1) + p.arg(3) + p.arg(7)
+            p.curve(mut out, [p.arg(0), p.arg(1), p.arg(2), p.arg(3), p.arg(4), 0.0])
+            p.curve(mut out, [p.arg(5), 0.0, p.arg(6), p.arg(7), p.arg(8), -rise])
+            p.stack.clear()
+        }
+        37 => {
+            let dx = p.arg(0) + p.arg(2) + p.arg(4) + p.arg(6) + p.arg(8)
+            let dy = p.arg(1) + p.arg(3) + p.arg(5) + p.arg(7) + p.arg(9)
+            let level = std.f32.abs(dx) > std.f32.abs(dy)
+            p.curves(mut out, 0, 6)
+            p.curve(mut out, [p.arg(6), p.arg(7), p.arg(8), p.arg(9), if level { p.arg(10) } else { -dx }, if level { -dy } else { p.arg(10) }])
+            p.stack.clear()
+        }
+        3 | 4 | 10 | 11 | 12 | 15 | 24 => {
+            let b = p.take()
+            let a = p.take()
+            p.put(match op {
+                3 => if a != 0.0 && b != 0.0 { 1.0 } else { 0.0 }
+                4 => if a != 0.0 || b != 0.0 { 1.0 } else { 0.0 }
+                10 => a + b
+                11 => a - b
+                12 => if b == 0.0 { 0.0 } else { a / b }
+                15 => if a == b { 1.0 } else { 0.0 }
+                _ => a * b
+            })
+        }
+        5 => {
+            let a = p.take()
+            p.put(if a == 0.0 { 1.0 } else { 0.0 })
+        }
+        9 => {
+            let a = p.take()
+            p.put(std.f32.abs(a))
+        }
+        14 => {
+            let a = p.take()
+            p.put(-a)
+        }
+        18 => { let _ = p.take() }
+        20 => {
+            let i = std.num.max(p.take(), 0.0).to_u64()
+            let v = p.take()
+            if p.kept.is_empty() { p.kept = Vec.filled<f32>(32, 0.0) }
+            if i < 32 { p.kept[i] = v }
+        }
+        21 => {
+            let i = std.num.max(p.take(), 0.0).to_u64()
+            p.put(if i < p.kept.len() { p.kept[i] } else { 0.0 })
+        }
+        22 => {
+            let v2 = p.take()
+            let v1 = p.take()
+            let s2 = p.take()
+            let s1 = p.take()
+            p.put(if v1 <= v2 { s1 } else { s2 })
+        }
+        // A font asks for a random number here. Pictures should stay the same, so it is always the same one.
+        23 => p.put(0.5)
+        26 => {
+            let a = p.take()
+            p.put(std.f32.sqrt(std.num.max(a, 0.0)))
+        }
+        27 => {
+            let a = p.take()
+            p.put(a)
+            p.put(a)
+        }
+        28 => {
+            let b = p.take()
+            let a = p.take()
+            p.put(b)
+            p.put(a)
+        }
+        29 => {
+            let i = std.num.max(p.take(), 0.0).to_u64()
+            let n = p.stack.len()
+            p.put(if i < n { p.stack[n - 1 - i] } else { 0.0 })
+        }
+        30 => {
+            let j = p.take().to_i64()
+            let n = std.num.max(p.take(), 0.0).to_u64()
+            let len = p.stack.len()
+            if n > 0 && n <= len {
+                let by = (j % n.to_i64() + n.to_i64()).to_u64() % n
+                let old = [p.stack[len - n + i] for i in 0..n]
+                for i in 0..n { p.stack[len - n + (i + by) % n] = old[i] }
+            }
+        }
+        _ => p.stack.clear()
+    }
+}

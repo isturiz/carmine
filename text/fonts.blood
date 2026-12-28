@@ -1,69 +1,203 @@
 /// The way in to fonts. Files come in as bytes, because this package can't read any.
 namespace text
 
-/// A face in one `Fonts`.
+/// A face in one `Fonts`: a font of a file, at one place of its axes when it is variable. `Fonts.shape` makes new ones as it needs them.
 @derive(Copy, Eq, Hash, Show)
 pub struct Face { pub ix: u32 }
 
 @derive(Copy, Eq, Show) pub enum FontError { Unsupported, Malformed, TooLarge }
 
-/// What a style asks for. Families are in order of preference; generic names such as `serif` count.
-pub struct Query { pub families: Vec<str>, pub weight: u16 = 400, pub italic: bool = false }
+/// What a style asks for. Families are in order of preference; generic names such as `serif` count. `lang` is the element's language (`lang="tr"`), which some fonts write differently.
+pub struct Query { pub families: Vec<str>, pub weight: u16 = 400, pub italic: bool = false, pub lang: str = "" }
 
-/// In CSS pixels for the asked size. `descent` is positive.
+/// In CSS pixels for the asked size. `descent` is positive, `underline_at` is below the baseline. `ascent`, `descent` and `line_gap` are whole pixels, as in other browsers, and their sum is `line-height: normal`.
 @derive(Copy, Eq, Show)
 pub struct Metrics { pub ascent: f32, pub descent: f32, pub line_gap: f32, pub x_height: f32, pub cap_height: f32, pub underline_at: f32, pub underline_width: f32 }
 
-@derive(Copy, Eq, Show)
-pub struct Glyph {
-    pub id: u32
-    /// The byte in the shaped text that this glyph comes from.
-    pub cluster: u32
-    pub advance: f32
-    pub dx: f32 = 0.0
-    pub dy: f32 = 0.0
+/// What an `@font-face` rule says about its file.
+pub struct WebFace {
+    pub family: str
+    /// The lowest and highest `font-weight`; `.None` leaves it to the file.
+    pub weights: Option<(u16, u16)> = .None
+    pub italic: Option<bool> = .None
+    /// First and last characters of `unicode-range`; empty means all.
+    pub ranges: Vec<(u32, u32)> = []
 }
 
-/// Glyphs of one face, size and direction, in the order they are painted.
-@derive(Eq, Show)
-pub struct Run { pub face: Face, pub size: f32, pub rtl: bool, pub glyphs: Vec<Glyph>, pub width: f32, pub start: u32, pub end: u32 }
+/// A font at one place of its axes, and what has to be done to it to look bold or slanted.
+struct Instance {
+    font: u32
+    wanted: Wanted
+    /// See `Font.position`; empty at the usual place.
+    coords: Vec<f32>
+    /// The shares of the regions in `HVAR` and `GDEF`.
+    advance_shares: Vec<f32>
+    layout_shares: Vec<f32>
+}
+
+@derive(Copy, Eq) struct Wanted { weight: u16, optical: u16, bold: bool, slant: bool, italic: bool }
 
 /// All faces a page can use, with their caches.
-pub struct Fonts { priv faces: Vec<Vec<u8>> }
+pub struct Fonts {
+    /// The bytes are copies of this process. Borrowed ones would make every function that takes a `Fonts` a borrower of the files, which the compiler then refuses in ordinary loops.
+    priv files: Vec<Vec<u8>>
+    priv fonts: Vec<Font>
+    /// Beside `fonts`: what `@font-face` says about them.
+    priv web: Vec<Option<WebFace>>
+    priv instances: Vec<Instance>
+    priv styles: Vec<Style>
+    priv masks: MaskCache
+    priv canvas: Canvas
+}
 
-pub fn Fonts.new() -> Fonts { Fonts { faces: [] } }
+priv const MAX_FILE: u64 = 256 * 1024 * 1024
+priv const MAX_FONTS: u64 = 4096
+priv const MAX_INSTANCES: u64 = 4096
 
-/// Adds the face `at` of a font file under its own family name, or under `family` for `@font-face`.
+pub fn Fonts.new() -> Fonts { Fonts { files: [], fonts: [], web: [], instances: [], styles: [], masks: MaskCache.new(), canvas: Canvas.new() } }
+
+/// Adds the face `at` of a font file under its own family name, or under `family` for `@font-face`. The file may be TrueType, OpenType, a collection, WOFF or WOFF2.
 pub fn Fonts.add(mut f: Fonts, move file: Vec<u8>, at: u32 = 0, family: Option<str> = .None) -> Face fails { FontError } {
-    if file.len() < 12 || at > 1000 || family is .Some(n) && n.len() > 1000 { fail FontError.Malformed }
-    f.faces.push(move file)
-    Face { ix: (f.faces.len() - 1).to_u32() }
+    if family is .Some(name) && name.len() > 1000 { fail FontError.Malformed }
+    let bytes = unpacked_font(move file)?
+    let starts = face_starts(bytes)
+    if at.to_u64() >= starts.len() { fail FontError.Malformed }
+    let font = read_font(bytes, f.files.len().to_u32(), starts[at.to_u64()])?
+    f.files.push(move bytes)
+    f.insert(move font, if family is .Some(name) { .Some(WebFace { family: name.clone() }) } else { .None })?
+}
+
+/// Adds a file from an `@font-face` rule. Several with the same family, weight and style complete each other.
+pub fn Fonts.add_web(mut f: Fonts, move file: Vec<u8>, move web: WebFace) -> Face fails { FontError } {
+    let bytes = unpacked_font(move file)?
+    let font = read_font(bytes, f.files.len().to_u32(), face_starts(bytes)[0])?
+    f.files.push(move bytes)
+    f.insert(move font, .Some(web))?
+}
+
+/// Adds every face of a file, such as a collection with all weights of a family. Faces that can't be read are left out.
+pub fn Fonts.add_all(mut f: Fonts, move file: Vec<u8>) -> Vec<Face> fails { FontError } {
+    let bytes = unpacked_font(move file)?
+    let number = f.files.len().to_u32()
+    let found: Vec<Font> = []
+    for start in face_starts(bytes) {
+        let read = try read_font(bytes, number, start)
+        if move read is .Ok(font) { found.push(move font) }
+    }
+    if found.is_empty() { fail FontError.Unsupported }
+    f.files.push(move bytes)
+    let out: Vec<Face> = []
+    for font in move found { out.push(f.insert(move font, .None)?) }
+    out
+}
+
+/// TrueType or OpenType bytes, whatever the file was packed in.
+priv fn unpacked_font(move file: Vec<u8>) -> Vec<u8> fails { FontError } {
+    if file.len() > MAX_FILE { fail FontError.TooLarge }
+    if file.len() < 12 { fail FontError.Malformed }
+    file
+}
+
+priv fn Fonts.insert(mut f: Fonts, move font: Font, move web: Option<WebFace>) -> Face fails { FontError } {
+    if f.fonts.len() >= MAX_FONTS { fail FontError.TooLarge }
+    f.fonts.push(move font)
+    f.web.push(move web)
+    // Styles chose among the fonts there were.
+    f.forget()
+    let ix = (f.fonts.len() - 1).to_u32()
+    Face { ix: f.open(ix, Wanted { weight: 0, optical: 0, bold: false, slant: false, italic: false }) }
+}
+
+fn Fonts.forget(mut f: Fonts) { f.styles.clear() }
+
+/// The instance of a font at a place of its axes. A weight or optical size of 0 is the font's usual one.
+fn Fonts.open(mut f: Fonts, font: u32, wanted: Wanted) -> u32 {
+    let other: Option<u32> = .None
+    for i in 0..f.instances.len() {
+        if f.instances[i].font == font {
+            if f.instances[i].wanted == wanted { return i.to_u32() }
+            other = .Some(i.to_u32())
+        }
+    }
+    // A page that asks for thousands of weights gets the ones it has.
+    if f.instances.len() >= MAX_INSTANCES && other is .Some(i) { return i }
+    let data = f.files[f.fonts[font.to_u64()].file.to_u64()].view_of()
+    let from = f.fonts[font.to_u64()]
+    let axes: Vec<(u32, f32)> = []
+    if wanted.weight > 0 { axes.push((tag("wght"), wanted.weight.to_f32())) }
+    if wanted.optical > 0 { axes.push((tag("opsz"), wanted.optical.to_f32())) }
+    if wanted.italic {
+        axes.push((tag("ital"), 1.0))
+        axes.push((tag("slnt"), -14.0))
+    }
+    let coords = from.position(data, axes)
+    let advance_shares = region_shares(follow_long(from.tables.hvar.of(data), 4), coords)
+    let gdef = from.tables.gdef.of(data)
+    let layout_shares = if u16_at(gdef, 2) >= 3 { region_shares(follow_long(gdef, 14), coords) } else { [] }
+    f.instances.push(Instance { font, wanted, coords: move coords, advance_shares: move advance_shares, layout_shares: move layout_shares })
+    (f.instances.len() - 1).to_u32()
 }
 
 /// The best face for a query. There is always one once a face has been added.
 pub fn Fonts.pick(mut f: Fonts, q: Query) -> Option<Face> {
-    if f.faces.is_empty() || q.weight == 0 { .None } else { .Some(Face { ix: 0 }) }
+    if f.fonts.is_empty() { return .None }
+    let style = f.style(q)
+    let pick = f.styles[style.to_u64()].picks[0]
+    .Some(Face { ix: f.open_pick(pick, q.weight, 0.0) })
 }
 
 pub fn Fonts.metrics(mut f: Fonts, face: Face, size: f32) -> Metrics {
-    let _ = (f.faces.len(), face)
-    Metrics { ascent: size * 0.9, descent: size * 0.2, line_gap: 0.0, x_height: size * 0.5, cap_height: size * 0.7, underline_at: size * 0.1, underline_width: 1.0 }
+    if face.ix.to_u64() >= f.instances.len() || !(size > 0.0) { return Metrics { ascent: 0.0, descent: 0.0, line_gap: 0.0, x_height: 0.0, cap_height: 0.0, underline_at: 0.0, underline_width: 0.0 } }
+    let font = f.fonts[f.instances[face.ix.to_u64()].font.to_u64()]
+    let scale = size / font.units
+    let m = font.metrics
+    let ascent = std.f32.round(m.ascent * scale)
+    let descent = std.f32.round(m.descent * scale)
+    // Browsers on macOS bring these three to the line height of Times New Roman, Arial and Courier New, on which pages rely.
+    if font.families.contains("times") || font.families.contains("helvetica") || font.families.contains("courier") { ascent += std.f32.floor((ascent + descent) * 0.15 + 0.5) }
+    Metrics {
+        ascent
+        descent
+        line_gap: std.f32.round(m.line_gap * scale)
+        x_height: m.x_height * scale
+        cap_height: m.cap_height * scale
+        underline_at: m.underline_at * scale
+        underline_width: m.underline_width * scale
+    }
 }
-
-@derive(Copy, Eq, Show)
-pub struct Spacing { pub letter: f32 = 0.0, pub word: f32 = 0.0 }
-
-/// Shapes `text`, which has no line breaks in it, and falls back to other faces for characters the query's face lacks.
-pub fn Fonts.shape(mut f: Fonts, text: str, q: Query, size: f32, spacing: Spacing = Spacing {}, rtl: bool = false) -> Vec<Run> {
-    let _ = (f.faces.len(), text.len(), q.weight, size, spacing, rtl)
-    []
-}
-
-/// A picture of a glyph: `w` by `h` coverage values, `left` and `top` from the pen position in device pixels, `top` upwards. A colour glyph has four bytes a pixel in `rgba` instead.
-pub struct Mask { pub left: i32, pub top: i32, pub w: u32, pub h: u32, pub coverage: Vec<u8>, pub rgba: Vec<u8> = [] }
 
 /// Draws a glyph at `size` device pixels, moved right by `quarter` quarters of a pixel. Kept in a bounded cache.
-pub fn Fonts.mask(mut f: Fonts, face: Face, glyph: u32, size: f32, quarter: u8) -> Mask {
-    let _ = (f.faces.len(), face, glyph, size, quarter)
-    Mask { left: 0, top: 0, w: 0, h: 0, coverage: [] }
+pub fn Fonts.mask(mut f: Fonts, face: Face, glyph: u32, size: f32, quarter: u8) -> Mask { f.mask_view(face, glyph, size, quarter).to_owned() }
+
+/// Like `mask`, but without a copy of the picture.
+pub fn Fonts.mask_view(mut f: Fonts, face: Face, glyph: u32, size: f32, quarter: u8) -> view Mask from { f } {
+    let key = MaskKey { face: face.ix, glyph, size: size.to_bits(), quarter: (quarter & 3u8).to_u32() }
+    let at = f.masks.find(key) ?? f.draw_mask(key, size)
+    f.masks.slots[at].mask
+}
+
+priv fn Fonts.draw_mask(mut f: Fonts, key: MaskKey, size: f32) -> u64 {
+    if key.face.to_u64() >= f.instances.len() || !(size > 0.0 && size <= MAX_SIDE) { return f.masks.keep(key, Mask.empty()) }
+    // Taken out, because the compiler doesn't see that the views below point elsewhere.
+    let canvas = std.mem.replace(mut f.canvas, Canvas.new())
+    let from = f.instances[key.face.to_u64()]
+    let font = f.fonts[from.font.to_u64()]
+    let data = f.files[font.file.to_u64()].view_of()
+    let mask = drawn(font, from, data, key, size, mut canvas)
+    f.canvas = move canvas
+    f.masks.keep(key, move mask)
+}
+
+priv fn drawn(font: Font, from: Instance, data: [u8], key: MaskKey, size: f32, mut canvas: Canvas) -> Mask {
+    let shift = key.quarter.to_f32() / 4.0
+    if font.tables.sbix.is_there() { return font.bitmap(data, key.glyph, size, shift) ?? Mask.empty() }
+    let scale = size / font.units
+    if font.tables.colr.is_there() {
+        if font.layered(data, from.coords, key.glyph, scale, shift, mut canvas) is .Some(m) { return m }
+    }
+    let shape = font.outline(data, from.coords, key.glyph)
+    // As thick as Skia makes it: a 24th of the size for small text, a 32nd for large.
+    if from.wanted.bold { shape.embolden(font.units / std.num.clamp(24.0 + (size - 9.0) * 8.0 / 27.0, 24.0, 32.0)) }
+    if from.wanted.slant { shape.lean() }
+    canvas.draw(shape, scale, shift)
 }

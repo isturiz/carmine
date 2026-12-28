@@ -1,0 +1,65 @@
+namespace text
+
+/// Numbers that look random and are the same for the same seed.
+@derive(Copy) struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice, below: u64) -> u64 {
+    d.state = d.state + 0x9E37_79B9_7F4A_7C15
+    mixed(d.state * 0xBF58_476D_1CE4_E5B9) % below
+}
+
+/// Small system fonts that between them have every table this package reads: TrueType, PostScript, CFF2 and variable outlines, both kinds of layout tables, and pictures.
+priv const VICTIMS: str = "SFHebrew.ttf SFNSMono.ttf SFArmenian.ttf Symbol.ttf ArialHB.ttc Supplemental/STIXNonUni.otf Supplemental/NotoSansJavanese-Regular.otf Supplemental/Farah.ttc Supplemental/Skia.ttf ThonburiUI.ttc"
+
+/// Changes a few bytes, mostly in the first ones of a table, where the counts and offsets are.
+priv fn damage(mut bytes: Vec<u8>, mut dice: Dice) {
+    let start = face_starts(bytes)[0]
+    let tables = std.num.max(u16_at(bytes, start + 4), 1)
+    for _ in 0..1 + dice.roll(12) {
+        let row = start + 12 + dice.roll(tables) * 16
+        let at = if dice.roll(8) == 0 { row + dice.roll(16) } else { u32_at(bytes, row + 8) + (if dice.roll(3) == 0 { dice.roll(std.num.max(u32_at(bytes, row + 12), 1)) } else { dice.roll(64) }) }
+        if at >= bytes.len() { continue }
+        bytes[at] = match dice.roll(4) {
+            0 => 0xFFu8
+            1 => 0u8
+            2 => bytes[at] ^ (1u8 << dice.roll(8).to_u8())
+            _ => dice.roll(256).to_u8()
+        }
+    }
+    if dice.roll(10) == 0 { bytes.truncate(dice.roll(bytes.len()) + 1) }
+}
+
+/// Everything a page can make a font do.
+priv fn exercise(move bytes: Vec<u8>, mut dice: Dice) {
+    let f = Fonts.new()
+    let added = try f.add_all(move bytes)
+    if added is .Err(_) { return }
+    let q = Query { families: [], weight: (dice.roll(1000) + 1).to_u16(), italic: dice.roll(2) == 0 }
+    let runs = f.shape("Af\u{301}fi שָׁ مرحبا 1/2 ក្ក 👩‍💻", q, 16.0, Spacing {}, dice.roll(2) == 0)
+    for r in runs {
+        assert std.f32.is_finite(r.width)
+        for g in r.glyphs { let _ = f.mask(r.face, g.id, 24.0, 1u8) }
+    }
+    for _ in 0..12 {
+        let m = f.mask(Face { ix: dice.roll(f.instances.len()).to_u32() }, dice.roll(700).to_u32(), 30.0, 0u8)
+        assert m.coverage.len() == m.w.to_u64() * m.h.to_u64() || m.rgba.len() == m.w.to_u64() * m.h.to_u64() * 4
+    }
+    let _ = f.metrics(Face { ix: 0 }, 16.0)
+}
+
+@tag("fuzz")
+@timeout(ms: 120000)
+test "damaged fonts end in a defined result" (seed: u64) {
+    provide { std.sys.Host } {
+        let dice = Dice { state: seed * 1_000_003 }
+        for name in VICTIMS.split(" ") {
+            let whole = std.sys.Fs.read("/System/Library/Fonts/$name")?
+            for _ in 0..20 {
+                let bytes = whole.clone()
+                damage(mut bytes, mut dice)
+                exercise(move bytes, mut dice)
+            }
+        }
+    }
+}

@@ -1,0 +1,141 @@
+/// The table `cmap`: which glyph shows a character.
+namespace text
+
+/// Characters below this have their glyphs looked up once, when the font is added.
+priv const LOW_CHARS: u32 = 0x250
+
+@derive(Copy) enum CmapKind { None, Bytes, Segments, Dense, Groups { shared: bool } }
+
+/// The mapping a font offers that knows most characters.
+@derive(Copy)
+struct Cmap {
+    kind: CmapKind = CmapKind.None
+    /// Where its subtable is in the file, and the one for variation selectors.
+    at: u64 = 0
+    selectors: u64 = 0
+    /// Characters are at U+F000 and up, as in old symbol fonts.
+    symbol: bool = false
+}
+
+priv fn find_cmap(data: [u8], table: Table) -> Cmap {
+    let t = table.of(data)
+    let best = Cmap {}
+    let best_rank: u64 = 0
+    for i in 0..std.num.min(u16_at(t, 2), 64) {
+        let platform = u16_at(t, 4 + i * 8)
+        let encoding = u16_at(t, 6 + i * 8)
+        let offset = u32_at(t, 8 + i * 8)
+        let format = u16_at(t, offset)
+        if format == 14 {
+            best.selectors = table.at + offset
+            continue
+        }
+        let kind = match format {
+            0 => CmapKind.Bytes
+            4 => CmapKind.Segments
+            6 | 10 => CmapKind.Dense
+            12 => CmapKind.Groups { shared: false }
+            13 => CmapKind.Groups { shared: true }
+            _ => continue
+        }
+        let unicode = platform == 0 || platform == 3 && (encoding == 1 || encoding == 10)
+        let rank: u64 = if unicode { if format >= 12 { 5 } else { 4 } } else if platform == 3 && encoding == 0 { 3 } else if platform == 1 && encoding == 0 { 1 } else { 0 }
+        if rank > best_rank {
+            best_rank = rank
+            best = Cmap { kind, at: table.at + offset, selectors: best.selectors, symbol: rank == 3 }
+        }
+    }
+    best
+}
+
+/// The glyph for a character, or 0.
+fn Cmap.find(c: Cmap, data: [u8], ch: u32) -> u32 {
+    let g = c.lookup(data, ch.to_u64())
+    if g == 0 && c.symbol && ch < 0x100 { c.lookup(data, ch.to_u64() + 0xF000) } else { g }
+}
+
+fn Cmap.lookup(c: Cmap, data: [u8], ch: u64) -> u32 {
+    let t = after(data, c.at)
+    match c.kind {
+        .None => 0
+        .Bytes => if ch < 256 { u8_at(t, 6 + ch).to_u32() } else { 0 }
+        .Segments => segment_glyph(t, ch)
+        .Dense => if u16_at(t, 0) == 6 {
+            let first = u16_at(t, 6)
+            if ch >= first && ch - first < u16_at(t, 8) { u16_at(t, 10 + (ch - first) * 2).to_u32() } else { 0 }
+        } else {
+            let first = u32_at(t, 12)
+            if ch >= first && ch - first < u32_at(t, 16) { u16_at(t, 20 + (ch - first) * 2).to_u32() } else { 0 }
+        }
+        .Groups { shared } => {
+            let lo: u64 = 0
+            let hi = std.num.min(u32_at(t, 12), t.len() / 12)
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let at = 16 + mid * 12
+                if ch > u32_at(t, at + 4) { lo = mid + 1 } else if ch < u32_at(t, at) { hi = mid } else {
+                    let first = u32_at(t, at + 8)
+                    return if shared { first.to_u32() } else { (first + (ch - u32_at(t, at))).to_u32() }
+                }
+            }
+            0
+        }
+    }
+}
+
+/// Format 4.
+@overflow(wrap)
+priv fn segment_glyph(t: [u8], ch: u64) -> u32 {
+    if ch > 0xFFFF { return 0 }
+    let width = u16_at(t, 6) & 0xFFFE
+    let lo: u64 = 0
+    let hi = width / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if u16_at(t, 14 + mid * 2) < ch { lo = mid + 1 } else { hi = mid }
+    }
+    if lo * 2 >= width { return 0 }
+    let start = u16_at(t, 16 + width + lo * 2)
+    if ch < start { return 0 }
+    let delta = u16_at(t, 16 + width * 2 + lo * 2)
+    let range_at = 16 + width * 3 + lo * 2
+    let range = u16_at(t, range_at)
+    if range == 0 { return ((ch + delta) & 0xFFFF).to_u32() }
+    let g = u16_at(t, range_at + range + (ch - start) * 2)
+    if g == 0 { 0 } else { ((g + delta) & 0xFFFF).to_u32() }
+}
+
+/// What a variation selector makes of a character (format 14): a glyph, or `.None` when the font doesn't know the pair.
+fn Cmap.variant(c: Cmap, data: [u8], ch: u32, selector: u32) -> Option<u32> {
+    if c.selectors == 0 { return .None }
+    let t = after(data, c.selectors)
+    let key = ch.to_u64()
+    let lo: u64 = 0
+    let hi = std.num.min(u32_at(t, 6), t.len() / 11)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = 10 + mid * 11
+        let s = u24_at(t, at)
+        if s < selector.to_u64() { lo = mid + 1 } else if s > selector.to_u64() { hi = mid } else {
+            // The default list says that the usual glyph is right.
+            let usual = follow_long(t, at + 3)
+            let a: u64 = 0
+            let z = std.num.min(u32_at(usual, 0), usual.len() / 4)
+            while a < z {
+                let m = (a + z) / 2
+                let first = u24_at(usual, 4 + m * 4)
+                if key < first { z = m } else if key > first + u8_at(usual, 7 + m * 4) { a = m + 1 } else { return .Some(c.find(data, ch)) }
+            }
+            let special = follow_long(t, at + 7)
+            a = 0
+            z = std.num.min(u32_at(special, 0), special.len() / 5)
+            while a < z {
+                let m = (a + z) / 2
+                let at_char = u24_at(special, 4 + m * 5)
+                if key < at_char { z = m } else if key > at_char { a = m + 1 } else { return .Some(u16_at(special, 7 + m * 5).to_u32()) }
+            }
+            return .None
+        }
+    }
+    .None
+}
