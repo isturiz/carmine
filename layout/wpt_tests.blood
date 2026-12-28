@@ -364,3 +364,35 @@ test "keep-all gives way when a word has a line for itself and still doesn't fit
     let p = page("<div id=a style='word-break:keep-all;width:40px'>abc de-fg</div>")
     assert p.words("a") == "abc@0,0 | de-@0,20 | fg@0,40"
 }
+
+test "heights in percent inside items of a column that has none itself" {
+    // css-flexbox/percentage-heights-006.html, percentage-heights-020.html
+    let p = page("<div style='display:flex;flex-direction:column'><div style='flex:0 0 100px'><div id=a style='height:100%'></div></div><div style='height:60px'><p style='margin:0'></p><img id=b src=p style='height:100%'></div></div>", .{ images: [("p", 10.0, 10.0)] })
+    assert p.at("a") == "0 0 800 100"
+    assert p.at("b") == "0 100 60 60"
+}
+
+test "a largest height counts for percentages inside" {
+    // css-flexbox/percentage-max-height-005.html
+    let p = page("<div style='height:200px;max-height:100px'><div id=a style='height:100%'></div></div>")
+    assert p.at("a") == "0 0 800 100"
+}
+
+test "a picture whose limit is its content" {
+    // css-sizing/replaced-max-width-min-content.html, intrinsic-contribution-transferred-min-width-001.html
+    let p = page("<img id=a src=p style='width:1000px;height:100px;max-width:min-content'><div id=c style='float:left'><img src=p style='min-height:200px;max-width:max-content'></div>", .{ images: [("p", 10.0, 10.0)] })
+    assert p.fragment("a").rect.w == 100.0
+    assert p.fragment("c").rect.w == 200.0
+}
+
+test "fit-content(100px) wants no more than that" {
+    // css-sizing/fit-content-length-percentage-011.html
+    let p = page("<div id=a style='width:min-content'><div style='width:fit-content(100px)'><div style='display:inline-block;width:60px'></div><div style='display:inline-block;width:60px'></div></div></div>")
+    assert p.fragment("a").rect.w == 100.0
+}
+
+test "a table in a column gives way down to its rows" {
+    // css-flexbox/table-as-item-specified-height.html
+    let p = page("<div style='display:flex;flex-direction:column;width:100px'><div id=a style='display:table;width:100px;height:500px;flex:0 0 100px'></div></div>")
+    assert p.at("a") == "0 0 100 100"
+}

@@ -65,6 +65,7 @@ priv fn layout_table(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     if s.set_h.is_some() { least -= captions.top + captions.bottom }
     let sum: f32 = if t.rows.is_empty() { 0.0 } else { gap.h * (t.rows.len() + 1).to_f32() }
     for h in heights { sum += h }
+    let natural = sum + f.along()
     if least - f.along() > sum { fill_rows(e, t, mut heights, least - f.along() - sum) }
     let ys: Vec<f32> = [f.top() + (if t.rows.is_empty() { 0.0 } else { gap.h })]
     for h in heights { ys.push(ys[ys.len() - 1] + snap(h) + gap.h) }
@@ -84,7 +85,7 @@ priv fn layout_table(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     // Without a line in its first row the baseline is only its own: the boxes around it don't take it over.
     let last: Option<f32> = .None
     for i in 0..t.cells.len() { if t.cells[i].row == 0 && o.frag(pieces[i]).baseline.is_some() { last = first } }
-    let id = o.close(mark, 0.0, 0.0, Frag { box: b, w, h, border: f.border, padding: f.padding, natural: h, baseline: first, last_baseline: last, firm: inner_h.is_some(), leans: true })
+    let id = o.close(mark, 0.0, 0.0, Frag { box: b, w, h, border: f.border, padding: f.padding, natural: natural.min(h), baseline: first, last_baseline: last, firm: inner_h.is_some(), leans: true })
     if t.collapsed() { t.rules(id, xs, ys, mut o.rules) }
     if t.captions.is_empty() { return id }
     // The box around captions and table has no border; it takes the place of the table.
@@ -93,7 +94,7 @@ priv fn layout_table(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     o.stack.push(Link { frag: id, x: 0.0, y: captions.top })
     for c in captions.under { o.stack.push(Link { y: captions.top + h + c.y, ..c }) }
     let all = captions.top + h + captions.bottom
-    o.close(around, 0.0, 0.0, Frag { box: b, w, h: all, natural: all, baseline: below(first, -captions.top), last_baseline: below(last, -captions.top), piece: Piece.Wrapper, leans: true })
+    o.close(around, 0.0, 0.0, Frag { box: b, w, h: all, natural: captions.top + natural.min(h) + captions.bottom, baseline: below(first, -captions.top), last_baseline: below(last, -captions.top), piece: Piece.Wrapper, leans: true })
 }
 
 /// What placing cells needs to know of their table.

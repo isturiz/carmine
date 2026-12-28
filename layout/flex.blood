@@ -20,6 +20,8 @@ struct FlexItem {
     cross: f32 = 0.0
     frag: u32 = NIL
     frozen: bool = false
+    /// Percentages inside may count from its main size: that doesn't depend on the content (9.8).
+    fixed: bool = false
     /// The place of its margin box in both axes.
     at: f32 = 0.0
     off: f32 = 0.0
@@ -227,7 +229,9 @@ priv fn flex_item(e: Env, mut o: Out, c: FlexBox, container: css.Computed, b: u3
         let least = if fixed(st, size, main, frame) is .Some(asked) { content.min(asked) } else { content }
         lo = least.min(hi).max(frame)
     }
-    FlexItem { box: b, m, frame, align, grow: factor(st.grow), shrink: factor(st.shrink), basis: base_size, lo, hi, hypo: within(base_size, lo, hi) }
+    // In a container without a height, an item with one of its own has it for its content too.
+    let own_size = definite.is_some() && (st.basis == .Auto || !(st.grow > 0.0 || st.shrink > 0.0))
+    FlexItem { box: b, fixed: own_size, m, frame, align, grow: factor(st.grow), shrink: factor(st.shrink), basis: base_size, lo, hi, hypo: within(base_size, lo, hi) }
 }
 
 /// A limit in the main axis.
@@ -270,7 +274,7 @@ priv fn main_range(e: Env, mut o: Out, c: FlexBox, b: u32, st: css.Computed, fr:
     }
     if c.row {
         let r = range_with(e, mut o, b, fr)
-        return if transferred is .Some(t) && !(st.aspect_ratio.is_none()) { Range { min: t, max: t } } else { r }
+        return if transferred is .Some(t) && !(st.aspect_ratio.is_none()) { Range { min: t.max(r.min), max: t } } else { r }
     }
     if transferred is .Some(t) { return Range { min: t, max: t } }
     let w = item_width(e, mut o, c, b, st, fr, m, cross)
@@ -414,7 +418,7 @@ priv fn column_piece(e: Env, mut o: Out, c: FlexBox, it: FlexItem, w: f32) -> u3
     // Its height is the one it had when it was measured, most of the time.
     let free = layout(e, mut o, it.box, Space { base_w: c.w, base_h: .None, room: c.w, fit: true, set_w: .Some(w) })
     let g = o.frag(free)
-    let firm = c.base_h.is_some()
+    let firm = c.base_h.is_some() || it.fixed
     if e.box(it.box).kind != .Replaced && (!g.leans || (g.h == it.main && !firm)) { return o.restretch(free, it.main, 0.0) }
     layout(e, mut o, it.box, Space { base_w: c.w, base_h: c.base_h, room: c.w, set_w: .Some(w), set_h: .Some(it.main), firm })
 }

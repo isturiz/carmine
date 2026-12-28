@@ -45,7 +45,13 @@ priv fn given_height(st: css.Computed, fr: Frame, w: f32, base: Option<f32>) -> 
 
 /// The height that percentages of the children count from, if there is one.
 priv fn inside_height(e: Env, b: u32, s: Space, fr: Frame, set: Option<f32>) -> Option<f32> {
-    if set is .Some(h) && (s.set_h.is_none() || s.firm) { return .Some(at_least(h - fr.along(), 0.0)) }
+    if set is .Some(h) && (s.set_h.is_none() || s.firm) {
+        // Limits count as well.
+        let used = if s.set_h.is_none() { clamp_height(e.style(b), fr, h, s.base_h) } else { h }
+        return .Some(at_least(used - fr.along(), 0.0))
+    }
+    // An anonymous block isn't a containing block for percentages (CSS 2.2, 9.2.1.1).
+    if e.box(b).part == .Anonymous && e.box(b).kind == .Block && !e.box(b).alone { return s.base_h }
     // Quirks mode looks further up, through blocks (Quirks Mode Standard, 3.5).
     if e.quirky() && s.set_h.is_none() && looks_up(e, b) { s.base_h } else { .None }
 }
