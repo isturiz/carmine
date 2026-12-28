@@ -2,7 +2,7 @@
 namespace css
 
 /// A rule's declarations: a stretch of `decls` in the store of sheet `unit`.
-@derive(Copy) struct Block { pub unit: u32, pub from: u32, pub to: u32, pub flags: u8, pub origin: Origin }
+@derive(Copy) struct Block { pub unit: u32, pub from: u32, pub to: u32, pub flags: u8, pub origin: Origin, pub scope: u32 = 0 }
 
 /// One selector in a bucket.
 @derive(Copy)
@@ -62,13 +62,15 @@ struct Program {
     /// Whether some rules are for a shadow tree.
     pub split: bool = false
     pub traits: Traits = Traits {}
+    /// The scopes of all sheets, with their lists in `sel`. Place 0 is none.
+    pub scopes: Vec<Bounds> = []
 }
 
 /// A layer of all sheets together. `rank` is its place in the order: the later wins.
 struct Layer { pub up: u32, pub name: str, pub rank: u32 = 0 }
 
 /// A sheet with the conditions that its import adds, in the order of the document.
-struct Loaded { pub sheet: view Sheet, pub on: Vec<bool>, pub layers: Vec<u32>, pub tree: u32 }
+struct Loaded { pub sheet: view Sheet, pub on: Vec<bool>, pub layers: Vec<u32>, pub tree: u32, pub owner: u32 = NOWHERE }
 
 /// How deep sheets may import sheets.
 priv const MAX_IMPORTS: u32 = 16
@@ -89,7 +91,7 @@ priv fn collect_units(sheets: Vec<view Sheet>, media: Media, mut layers: Vec<Lay
     for t in trees {
         let root = layers.len().to_u32()
         layers.push(Layer { up: NOWHERE, name: "" })
-        while n < at.len() && at[n].0 == t { add_units(sheets[at[n].1.to_u64()], media, root, root, 0, t, mut layers, mut out); n += 1 }
+        while n < at.len() && at[n].0 == t { let first = out.len(); let s = sheets[at[n].1.to_u64()]; add_units(s, media, root, root, 0, t, mut layers, mut out); for k in first..out.len() { out[k].owner = s.owner.ix }; n += 1 }
         rank_layers(mut layers, root)
     }
     out
@@ -142,6 +144,10 @@ priv const LAYER_AT: u64 = 47
 priv const WEIGHT_AT: u64 = 23
 priv const LAST_ORDER: u64 = 0x7f_ffff
 priv const LAST_LAYER: u64 = 0xfff
+
+/// Where some rule has a scope, 6 bits of the position say how near its root is: 63 less the steps up to it, and 0 without a scope
+/// (css-cascade-6, 2.6).
+priv const NEAR_AT: u64 = 17
 
 /// The context of a rule as an element sees it (css-cascade-5, 6.1): the tree further out wins. Its own tree is 4, the trees of the slots that
 /// show it 3 to 1 going inwards, and its own shadow tree 0. Trees outside that reach it by `::part()` are 5 to 7.
@@ -260,13 +266,19 @@ priv fn compound_names(s: Selectors, c: Compound, depth: u32, mut found: Vec<(u3
     }
 }
 
+/// What a `<style>` without another word is about: its parent, or the host of the shadow tree that it stands at the top of.
+priv fn around(doc: dom.Document, style: u32) -> u32 { if style.to_u64() < doc.nodes.len() { outer_of(doc, style) } else { NOWHERE } }
+
 /// Puts all rules together whose conditions hold. Selectors that name what the document doesn't have are left out.
 /// `folded` is not empty in quirks mode, where classes and ids have no case: every spelling gets one atom, as in `Facts`.
-priv fn build(units: Vec<Loaded>, layers: Vec<Layer>, names: base.Names, folded: Vec<(str, u32)>) -> Program {
+priv fn build(units: Vec<Loaded>, layers: Vec<Layer>, doc: dom.Document, folded: Vec<(str, u32)>) -> Program {
+    let names = doc.names
     let one = Facts { class_from: [], classes: [], ids: [], folded: folded.clone(), quirks: true }
     let p = Program {}
+    p.scopes.push(Bounds { up: 0 })
     let (ids, classes, tags, attrs): (Vec<(u32, Entry)>, Vec<(u32, Entry)>, Vec<(u32, Entry)>, Vec<(u32, Entry)>) = ([], [], [], [])
     let order: u64 = 0
+    let has_scopes = units.any({ u => u.sheet.scopes.len() > 1 })
     for u in 0..units.len() {
         let s = units[u].sheet
         let level = origin_level(s.origin) << LEVEL_AT
@@ -289,17 +301,22 @@ priv fn build(units: Vec<Loaded>, layers: Vec<Layer>, names: base.Names, folded:
                 }
             }
         }
+        let first_scope = p.scopes.len().to_u32() - 1
+        for n in 1..s.scopes.len() {
+            let b = s.scopes[n]
+            p.scopes.push(Bounds { up: if b.up == 0 { 0 } else { b.up + first_scope }, start: b.start.map { move l => l + lists.to_u32() }, end: b.end.map { move l => l + lists.to_u32() }, owner: around(doc, units[u].owner) })
+        }
         for r in s.rules {
             order += 1
             if !units[u].on[r.cond.to_u64()] { continue }
             let layer = std.num.min(layers[units[u].layers[r.layer.to_u64()].to_u64()].rank.to_u64(), LAST_LAYER)
             let block = p.blocks.len().to_u32()
-            p.blocks.push(Block { unit: u.to_u32(), from: r.from, to: r.to, flags: r.flags, origin: s.origin })
+            p.blocks.push(Block { unit: u.to_u32(), from: r.from, to: r.to, flags: r.flags, origin: s.origin, scope: if r.scope == 0 { 0 } else { r.scope + first_scope } })
             let l = p.sel.lists[lists + r.list.to_u64()]
             for x in l.from..l.to {
                 let sel = p.sel.all[x.to_u64()]
                 if sel.pseudo == .Other { continue }
-                let key = level | (layer << LAYER_AT) | (sel.weight.to_u64() << WEIGHT_AT) | std.num.min(order, LAST_ORDER)
+                let key = level | (layer << LAYER_AT) | (sel.weight.to_u64() << WEIGHT_AT) | std.num.min(order, if has_scopes { (1u64 << NEAR_AT) - 1 } else { LAST_ORDER })
                 let c = p.sel.compounds[sel.from.to_u64()]
                 let e = Entry { key, sel: x, block, need: needs(p.sel, sel), tree }
                 // The contexts of these depend on the element, so `Run.collect` puts them in.
@@ -310,7 +327,7 @@ priv fn build(units: Vec<Loaded>, layers: Vec<Layer>, names: base.Names, folded:
                 e.key = key | (OWN << CONTEXT_AT)
                 let into: Vec<(Home, u32)> = []
                 if !homes(p.sel, sel, 0, mut into) { p.rest.push(e); continue }
-                e.simple = sel.to - sel.from == 1 && c.to - c.from == 1 && !(p.sel.parts[c.from.to_u64()] is .Is | .Attr) && !(p.sel.parts[c.from.to_u64()] is .Tag { name, low } && name != low)
+                e.simple = r.scope == 0 && sel.to - sel.from == 1 && c.to - c.from == 1 && !(p.sel.parts[c.from.to_u64()] is .Is | .Attr) && !(p.sel.parts[c.from.to_u64()] is .Tag { name, low } && name != low)
                 for h in into {
                     if h.1 == NOWHERE { continue }
                     match h.0 { .Id => ids.push((h.1, e)), .Class => classes.push((h.1, e)), .Tag => tags.push((h.1, e)), .Attr => attrs.push((h.1, e)) }

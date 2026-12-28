@@ -315,7 +315,7 @@ pub fn Styler.new(doc: dom.Document, sheets: Vec<Sheet>, media: Media) -> Styler
     let units = units_of(own, sheets, media, mut layers)
     let used: Vec<u32> = []
     for u in units { for p in u.sheet.selectors.parts { if p is .Class { name } | .Id { name } && name != NOWHERE { used.push(name) } } }
-    let program = build(units, layers, doc.names, if doc.quirks == .Yes { folded_names(doc.names, used) } else { [] })
+    let program = build(units, layers, doc, if doc.quirks == .Yes { folded_names(doc.names, used) } else { [] })
     let run = new_run(doc.nodes.len(), units, program)
     Styler { own, program, media, used, missing, run }
 }

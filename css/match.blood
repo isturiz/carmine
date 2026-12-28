@@ -2,6 +2,7 @@
 namespace css
 
 /// What selectors are matched against.
+@derive(Copy)
 struct Matcher {
     pub doc: view dom.Document
     pub sel: view Selectors
@@ -28,6 +29,8 @@ struct Memo {
     /// The tree whose rules are compared, and its host when it's a shadow tree.
     pub tree: u32 = EVERY_TREE
     pub host: u32 = NOWHERE
+    /// The roots that an element has above it in an `@scope`, nearest first. The place of the scope and the node make the key.
+    pub roots: Map<u64, Vec<u32>> = Map.new<u64, Vec<u32>>()
 }
 
 priv const MATCH_STEPS: u64 = 60_000_000

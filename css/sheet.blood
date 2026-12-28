@@ -3,7 +3,11 @@ namespace css
 
 /// A rule: its selectors and a stretch of `Store.decls`.
 @derive(Copy)
-struct Rule { pub list: u32, pub from: u32, pub to: u32, pub cond: u32 = 0, pub layer: u32 = 0, pub flags: u8 = 0 }
+struct Rule { pub list: u32, pub from: u32, pub to: u32, pub cond: u32 = 0, pub layer: u32 = 0, pub flags: u8 = 0, pub scope: u32 = 0 }
+
+/// An `@scope`: the selectors of its roots and of what ends it, and the scope around it. Without `start` its root is the parent of the
+/// `<style>`, or that of the tree where nobody said which one: `owner`. Place 0 is no scope.
+@derive(Copy) struct Bounds { pub up: u32, pub start: Option<u32> = .None, pub end: Option<u32> = .None, pub owner: u32 = NOWHERE }
 
 /// What a stretch of declarations holds, so that the cascade can skip looking.
 priv const HAS_NORMAL: u8 = 1
@@ -53,10 +57,18 @@ priv const MAX_LAYERS: u64 = 4000
 
 /// Where the parser stands.
 @derive(Copy)
-struct Place { pub parent: Option<u32> = .None, pub cond: u32 = 0, pub layer: u32 = 0, pub depth: u32 = 0 }
+struct Place {
+    pub parent: Option<u32> = .None
+    pub cond: u32 = 0
+    pub layer: u32 = 0
+    pub depth: u32 = 0
+    /// The `@scope` that it's in, and whether `parent` is only its root.
+    pub scope: u32 = 0
+    pub scoped: bool = false
+}
 
 priv fn empty_sheet(origin: Origin, quirks: bool) -> Sheet {
-    Sheet { origin, store: Store { quirks }, conds: [Cond { up: 0, query: 0 }], layers: [LayerName { up: 0, name: "" }] }
+    Sheet { origin, store: Store { quirks }, conds: [Cond { up: 0, query: 0 }], layers: [LayerName { up: 0, name: "" }], scopes: [Bounds { up: 0 }] }
 }
 
 /// Reads the text of a sheet. Its names still have to be bound.
@@ -102,9 +114,9 @@ pub fn Sheet.style_rule(mut s: Sheet, mut i: In, at: Place, nested: bool) {
     if prelude(mut i, nested).is_none() { if i.kind() == .Semicolon { i.bump() }; return }
     let head = In { list: i.list, src: i.src, extra: i.extra, at: from, end: i.at }
     head.skip_space()
-    if s.selectors.list(mut head, Around { parent: at.parent }, false) is .Some(list) && at.depth < MAX_NESTING {
+    if s.selectors.list(mut head, Around { parent: at.parent, scoped: at.scoped }, false) is .Some(list) && at.depth < MAX_NESTING {
         let body = i.inside()
-        s.block(mut body, Place { parent: .Some(list), depth: at.depth + 1, ..at })
+        s.block(mut body, Place { parent: .Some(list), depth: at.depth + 1, scoped: false, ..at })
     }
     i.skip()
 }
@@ -137,7 +149,7 @@ pub fn Sheet.close_rule(mut s: Sheet, from: u64, at: Place) {
     let to = s.store.decls.len()
     let .Some(list) = at.parent else { return }
     if to == from { return }
-    s.rules.push(Rule { list, from: from.to_u32(), to: to.to_u32(), cond: at.cond, layer: at.layer, flags: flags_of(s.store, from, to) })
+    s.rules.push(Rule { list, from: from.to_u32(), to: to.to_u32(), cond: at.cond, layer: at.layer, flags: flags_of(s.store, from, to), scope: at.scope })
 }
 
 priv fn flags_of(s: Store, from: u64, to: u64) -> u8 {
@@ -329,6 +341,7 @@ pub fn Sheet.at_rule(mut s: Sheet, name: str, mut i: In, at: Place) {
                 inner.layer = layer
                 if head.done() { s.group(mut body, inner) }
             }
+            "scope" => { if s.scope(mut head, at) is .Some(to) { s.block(mut body, Place { depth: inner.depth, ..to }) } }
             "font-face" => { if s.font_face(mut body) is .Some(f) { s.fonts.push(move f) } }
             "keyframes" | "-webkit-keyframes" => { let of = if head.kind() is .Ident | .Str { owned(head.text(head.token())) } else { "" }; s.keyframes(of, mut body, at.cond) }
             "property" => s.property(head, mut body)
@@ -339,6 +352,35 @@ pub fn Sheet.at_rule(mut s: Sheet, name: str, mut i: In, at: Place) {
         while layer_name(mut head) is .Some(n) { let _ = s.layer_named(n, at.layer); if !head.eat_kind(.Comma) { break } }
     }
     i.skip_rule()
+}
+
+/// `@scope (start) to (end)` (css-cascade-6, 2.5). Inside, selectors stand below the root like nested rules below their parent, and the root
+/// counts nothing in their specificity.
+pub fn Sheet.scope(mut s: Sheet, mut i: In, at: Place) -> Option<Place> {
+    let b = Bounds { up: at.scope }
+    if i.kind() == .OpenRound {
+        let sub = i.inside()
+        b.start = .Some(s.selectors.list(mut sub, Around { parent: at.parent, scoped: at.scoped }, false)?)
+        i.skip()
+    }
+    let part = s.selectors.parts.len().to_u32()
+    s.selectors.parts.push(.State { s: .Scope })
+    let compound = s.selectors.compounds.len().to_u32()
+    s.selectors.compounds.push(Compound { from: part, to: part + 1 })
+    let one = s.selectors.all.len().to_u32()
+    s.selectors.all.push(Selector { from: compound, to: compound + 1 })
+    s.selectors.lists.push(Span { from: one, to: one + 1 })
+    let root = s.selectors.lists.len().to_u32() - 1
+    if i.name().eq_ignore_ascii_case("to") {
+        i.bump()
+        if i.kind() != .OpenRound { return .None }
+        let sub = i.inside()
+        b.end = .Some(s.selectors.list(mut sub, Around { parent: .Some(root), scoped: true }, false)?)
+        i.skip()
+    }
+    if !i.done() || s.scopes.len() > MAX_LAYERS { return .None }
+    s.scopes.push(b)
+    .Some(Place { parent: .Some(root), scope: s.scopes.len().to_u32() - 1, scoped: true, ..at })
 }
 
 /// Goes past the block or semicolon at the end of an at-rule.
