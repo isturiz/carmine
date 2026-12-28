@@ -63,12 +63,22 @@ priv fn fulfil(mut b: Browser, mut r: ui.app.Runner<shell.WindowId, look.Msg>, m
             if b.views[at].screen is .None { learn_screen(mut b, mut r, at, window) }
         }
         .Clear { window } => if b.view(window) is .Some(at) { b.views[at].shown.pictures.page = ui.ImageId.none() }
-        .Icon { window, url } => {
+        .Icon { window, site } => {
             let .Some(at) = b.view(window) else { return }
-            let .Some(have) = b.icon(url) else { return }
-            let image = ui.ImageId.none()
-            let _ = r.with_window(window, |mut sh| { image = sh.upload_image(have, ICON_SIDE.to_u64(), ICON_SIDE.to_u64()) })
-            if !image.is_none() { b.views[at].shown.pictures.icons.insert(url.clone(), image) }
+            let .Some(w) = b.state.window_at(window) else { return }
+            let .Some((have, turn)) = b.icon(w, site) else { return }
+            if b.views[at].icons.len() >= MAX_ICONS {
+                for old in b.views[at].shown.pictures.icons.values() { let _ = r.with_window(window, |mut sh| { sh.release_image(old) }) }
+                b.views[at].shown.pictures.icons.clear()
+                b.views[at].icons.clear()
+            }
+            let before = b.views[at].shown.pictures.icons.get_cloned(site) ?? ui.ImageId.none()
+            let side = ipc.ICON_SIDE.to_u64()
+            let image = before
+            let _ = r.with_window(window, |mut sh| { image = if before.is_none() { sh.upload_image(have, side, side) } else { sh.replace_image(before, have, side, side) } })
+            // Also when the upload failed, so that it isn't tried again at every turn.
+            b.views[at].icons.insert(site.clone(), turn)
+            if !image.is_none() { b.views[at].shown.pictures.icons.insert(site.clone(), image) }
         }
         .Scenery { window, w, h } => {
             let .Some(at) = b.view(window) else { return }

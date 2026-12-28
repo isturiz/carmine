@@ -112,13 +112,13 @@ priv fn tab_icon(mut v: ui.View<Msg>, l: Look, t: shell.Tab, pictures: Pictures,
         .NewTab => icon(mut v, "icon", .Plus, z.site_icon, z.stroke, ink)
         .Settings => icon(mut v, "icon", .Gear, z.site_icon, z.stroke, ink)
         .Ended | .Failed { .. } => icon(mut v, "icon", .Broken, z.site_icon, z.stroke, ink)
-        .Site | .Asleep => site_mark(mut v, l, "icon", t.url, t.icon, pictures, z.site_icon, l.radius.mark, l.letters.mark)
+        .Site | .Asleep => site_mark(mut v, l, "icon", t.url, pictures, z.site_icon, l.radius.mark, l.letters.mark)
     }
 }
 
 /// A site's icon, or the first letter of its name on a colour that is always the same for it.
-fn site_mark(mut v: ui.View<Msg>, l: Look, key: str, url: str, icon_url: str, pictures: Pictures, side: f32, radius: f32, letter: f32) {
-    if pictures.icons.get_view(icon_url) is .Some(image) {
+fn site_mark(mut v: ui.View<Msg>, l: Look, key: str, url: str, pictures: Pictures, side: f32, radius: f32, letter: f32) {
+    if pictures.icons.get_view(shell.site_key(url)) is .Some(image) {
         v.image_styled(key, ui.Size { w: side, h: side }, image.to_owned(), v.style(ui.Style { radius, clip_children: true }))
         v.decorative()
         return

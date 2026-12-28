@@ -72,6 +72,12 @@ pub fn short_site(url: str) -> str {
     if site.starts_with("www.") { site[4..site.len()].clone() } else { site }
 }
 
+/// What belongs to a site as a whole is kept under this: its scheme, host and port. Empty for an address without a site.
+pub fn site_key(url: str) -> str {
+    let .Some(a) = Address.parse(url) else { return "" }
+    if a.host.is_empty() { "" } else { "${a.scheme}://${a.site()}" }
+}
+
 /// The word that people know a site by: `wikipedia` for `en.wikipedia.org`, `bbc` for `www.bbc.co.uk`. A guess without the public suffix list, good enough for a letter in a coloured square.
 pub fn site_word(url: str) -> str {
     let .Some(a) = Address.parse(url) else { return "" }

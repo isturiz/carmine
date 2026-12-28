@@ -40,7 +40,8 @@ pub layer Loader.Net(move config: net.Config): Loader needs { std.sys.Net, std.s
     fn forget_private() { nets.with { mut n => n.forget_private() } }
     fn forget_all() {
         nets.with { mut n =>
-            for all in [n.usual.view_linear(), n.private.view_linear()] { for l in all { l.clear_cookies(.None); l.clear_cache() } }
+            for i in 0..n.usual.len_linear() { n.usual[i].clear_cookies(.None); n.usual[i].clear_cache() }
+            for i in 0..n.private.len_linear() { n.private[i].clear_cookies(.None); n.private[i].clear_cache() }
         }
     }
 }
@@ -95,7 +96,8 @@ priv fn drop_keeper(move a: KeeperArgs) {
 
 priv fn close_nets(move nets: std.sync.Mutex<Nets>) {
     let Nets { usual, private, keeper, .. } = std.sync.Mutex.into_inner<Nets>(move nets)
-    for all in [usual.view_linear(), private.view_linear()] { for l in all { l.stop() } }
+    for i in 0..usual.len_linear() { usual[i].stop() }
+    for i in 0..private.len_linear() { private[i].stop() }
     usual.drain_with { move l => net.Loader.close(move l) }
     private.drain_with { move l => net.Loader.close(move l) }
     let Keeper { orders, made, thread } = keeper
@@ -166,7 +168,7 @@ priv fn Nets.cancel(mut n: Nets, id: u64) {
 
 /// Ends a load of which nobody wants to hear any more.
 priv fn Nets.stop_load(mut n: Nets, o: Open) {
-    for l in if o.private { n.private.view_linear() } else { n.usual.view_linear() } { l.cancel(o.load) }
+    if o.private { if !n.private.is_empty_linear() { n.private[0].cancel(o.load) } } else if !n.usual.is_empty_linear() { n.usual[0].cancel(o.load) }
 }
 
 priv fn Nets.poll(mut n: Nets, mut into: Vec<(u64, Loaded)>) {

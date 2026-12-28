@@ -53,7 +53,7 @@ pub fn State.ended(mut s: State, tab: TabId) {
     s.windows[w].tabs[t].copying = false
 }
 
-/// Takes in a message of the page in `tab`. Frames are for whoever draws, not for here.
+/// Takes in a message of the page in `tab`. Frames and icons are for whoever draws, not for here.
 pub fn State.said(mut s: State, tab: TabId, move message: ipc.FromPage, mut out: Vec<Effect>) {
     let .Some((w, t)) = s.place(tab) else { return }
     if !(s.windows[w].tabs[t].content is .Site) { return }
@@ -66,7 +66,6 @@ pub fn State.said(mut s: State, tab: TabId, move message: ipc.FromPage, mut out:
             if !s.windows[w].private && s.visited.find_index({ v => v.url == url }) is .Some(v) { s.visited[v].title = title.clone() }
             s.windows[w].tabs[t].title = title
         }
-        .Icon { url } => if Address.parse(url) is .Some(a) && !a.host.is_empty() { s.windows[w].tabs[t].icon = url }
         .Scrolled { x, y, width, height } => s.windows[w].tabs[t].scroll = Scroll { x: tame(x), y: tame(y), width: tame(width), height: tame(height) }
         .Pointer { shape } => s.windows[w].tabs[t].pointer = shape
         .Hover { url } => s.windows[w].tabs[t].hover = clean(url, MAX_TITLE)
@@ -80,7 +79,7 @@ pub fn State.said(mut s: State, tab: TabId, move message: ipc.FromPage, mut out:
         .Fetch { id, url, method, headers, body, purpose } => out.push(.Fetch { tab, id, url, method, headers, body, purpose })
         .Cancel { id } => out.push(.CancelFetch { tab, id })
         .Navigate { url, method, body, content_type, new_tab, replace, by_user } => s.follow(w, t, Request { url, method, body, content_type, private: s.windows[w].private, by_user }, new_tab, replace, by_user, mut out)
-        .Ready | .Frame { .. } | .Console { .. } | .Evaluated { .. } => ()
+        .Ready | .Frame { .. } | .Icon { .. } | .IconPixels { .. } | .Console { .. } | .Evaluated { .. } => ()
     }
 }
 

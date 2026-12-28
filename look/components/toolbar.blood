@@ -196,7 +196,7 @@ priv fn suggestion(mut v: ui.View<Msg>, l: Look, s: shell.State, line: shell.Sug
             .Search => icon(mut v, "icon", .Search, z.site_icon, z.stroke, l.ink.dim)
             .Address => icon(mut v, "icon", .Globe, z.site_icon, z.stroke, l.ink.dim)
             .Bookmark => icon(mut v, "icon", .Bookmark, z.site_icon, z.stroke, l.ink.dim)
-            .Tab { .. } | .History => site_mark(mut v, l, "icon", line.url, "", shown.pictures, z.site_icon, l.radius.mark, l.letters.mark)
+            .Tab { .. } | .History => site_mark(mut v, l, "icon", line.url, shown.pictures, z.site_icon, l.radius.mark, l.letters.mark)
         }
         line_of(mut v, "title", title, l.letters.body, ui.FACE_REGULAR, l.ink.text, .Hug)
         line_of(mut v, "note", if note.is_empty() { "" } else { "— $note" }, l.letters.body, ui.FACE_REGULAR, l.ink.dim, .Fill)
@@ -227,7 +227,7 @@ fn bookmarks_bar(mut v: ui.View<Msg>, l: Look, s: shell.State, shown: Shown) {
         for i in 0..s.bookmarks.len() {
             let b = s.bookmarks[i]
             v.row_ix(i, ui.Box { w: .Hug, max_w: z.bookmark_most, h: .Fixed(z.row - z.gap_small), gap: z.gap, align: .Center, style: v.style(row_style(l, false, l.ink.bar)) }) { mut v =>
-                site_mark(mut v, l, "icon", b.url, "", shown.pictures, z.icon_small, l.radius.mark, l.letters.mark - z.edge)
+                site_mark(mut v, l, "icon", b.url, shown.pictures, z.icon_small, l.radius.mark, l.letters.mark - z.edge)
                 line_of(mut v, "title", b.title, l.letters.body - z.edge, ui.FACE_REGULAR, l.ink.text, .Hug)
             }
             v.on_click(l.run(.Open { url: b.url.clone() }))

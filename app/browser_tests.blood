@@ -195,6 +195,37 @@ test "pictures with impossible sizes are given back" {
     }
 }
 
+test "a site's icon comes as pixels from its own page, and private ones go with their windows" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        act(mut b, .Open { url: "https://a.test/" })
+        let _ = settle(mut b)
+        let red = Vec.filled<u8>(ipc.ICON_BYTES, 200)
+        Pages.Log.say(page(b), .IconPixels { pixels: red.clone() })
+        // An address alone does nothing: the window neither loads nor decodes pictures.
+        Pages.Log.say(page(b), .Icon { url: "https://a.test/favicon.ico" })
+        let needs_list = settle(mut b)
+        assert needs_list.any({ n => n is .Icon { site, .. } && site == "https://a.test" })
+        assert Loader.Log.started().len() == 1
+        // It isn't there for another site, and a page can't send them without end.
+        assert b.icon(0, "https://b.test") is .None && b.icon(0, "https://a.test") is .Some(_)
+        let turn = b.icon(0, "https://a.test").map({ move i => i.1 })
+        for _ in 0..20 { Pages.Log.say(page(b), .IconPixels { pixels: red.clone() }) }
+        let _ = settle(mut b)
+        let last = b.icon(0, "https://a.test").map({ move i => i.1 })
+        assert last.unwrap_or(0) - turn.unwrap_or(0) <= MAX_ICONS_OF_PAGE
+        act(mut b, .OpenInWindow { url: "https://secret.test/", private: true })
+        let _ = settle(mut b)
+        let private = b.held[1].page ?? PageId { n: 0 }
+        Pages.Log.say(private, .IconPixels { pixels: red.clone() })
+        let _ = settle(mut b)
+        assert b.icon(1, "https://secret.test") is .Some(_) && b.icon(0, "https://secret.test") is .None
+        act_in(mut b, 1, .CloseWindow)
+        let _ = settle(mut b)
+        assert b.private_icons.len() == 0
+    }
+}
+
 test "settings, bookmarks, history and tabs are kept" {
     provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
         let b = Browser.start()

@@ -11,11 +11,14 @@ priv const SAVE_MS: u64 = 2000
 /// How long after the last sign of life the window keeps asking its pages often, in milliseconds.
 priv const LIVELY_MS: u64 = 600
 
-/// Why something is being loaded.
-@derive(Eq, Show)
-priv enum Reason { Page { tab: shell.TabId, load: u64 }, Part { page: PageId, id: u64 }, Icon { url: str } }
+/// Pixels of an icon, and a number that goes up when another one takes its place.
+priv struct SiteIcon { pixels: Vec<u8>, turn: u64 }
 
-priv struct Job { id: u64, reason: Reason }
+/// Why something is being loaded.
+@derive(Copy, Eq, Show)
+priv enum Reason { Page { tab: shell.TabId, load: u64 }, Part { page: PageId, id: u64 } }
+
+@derive(Copy) priv struct Job { id: u64, reason: Reason }
 
 /// A picture that a page has finished and the window may show.
 @derive(Copy, Eq, Show) pub struct Picture { pub page: PageId, pub slot: u32, pub w: u32, pub h: u32, pub turn: u64 }
@@ -34,7 +37,11 @@ priv struct Held {
     h: u32 = 0
     scale: f32 = 0.0
     dark: bool = false
+    /// How many more icons its page may send. Each one costs the window an upload.
+    icons_left: u64 = MAX_ICONS_OF_PAGE
 }
+
+priv const MAX_ICONS_OF_PAGE: u64 = 4
 
 /// What only the screen can do, for `run` to carry out.
 @derive(Eq, Show)
@@ -43,7 +50,8 @@ pub enum Need {
     Show { window: shell.WindowId, picture: Picture }
     /// The window has no page to show now.
     Clear { window: shell.WindowId }
-    Icon { window: shell.WindowId, url: str }
+    /// The icon of a site, by its `shell.site_key`.
+    Icon { window: shell.WindowId, site: str }
     Scenery { window: shell.WindowId, w: u32, h: u32 }
     Cursor { window: shell.WindowId, shape: ipc.Pointer }
     Copy { text: str }
@@ -64,6 +72,8 @@ pub struct View {
     pub screen: Option<Extent> = .None
     picture: Option<Picture> = .None
     scenery: Option<(u32, u32, look.Ink)> = .None
+    /// The icons that the window has, by site, and which version of each.
+    icons: Map<str, u64>
     cursor: ipc.Pointer = .Default
     over_page: bool = false
     /// Where the mouse last went down on the page, in points of the window. Text is most likely typed there.
@@ -82,8 +92,9 @@ pub struct Browser {
     held: Vec<Held> = []
     jobs: Vec<Job> = []
     next: u64 = 1
-    /// Decoded icons of sites, 32 by 32. Empty for one that is loading or can't be shown.
-    icons: Map<str, Vec<u8>>
+    /// Icons by site, as their pages have sent them. Those of private windows are apart and go with them.
+    icons: Map<str, SiteIcon>
+    private_icons: Map<str, SiteIcon>
     ticks: u64 = 0
     lively_until: u64 = 0
     unsaved_history: bool = false
@@ -108,7 +119,7 @@ pub fn Browser.start() -> Browser needs { Store, Desk } {
     state.settings = kept.settings.clone()
     state.bookmarks = kept.bookmarks.clone()
     state.visited = kept.visited.clone()
-    let b = Browser { state, icons: Map.new(), lang: look.Lang.of(Desk.language()), dark: Desk.is_dark(), ticks: Desk.ticks() }
+    let b = Browser { state, icons: Map.new(), private_icons: Map.new(), lang: look.Lang.of(Desk.language()), dark: Desk.is_dark(), ticks: Desk.ticks() }
     if b.state.settings.start is .LastTabs { b.state.restore(kept.session, mut b.effects) }
     b.match_views()
     b
@@ -128,7 +139,7 @@ fn Browser.match_views(mut b: Browser) {
     b.views.retain { v => b.state.window_at(v.id) is .Some(_) }
     for w in b.state.windows {
         if b.views.any({ v => v.id == w.id }) { continue }
-        b.views.push(View { id: w.id, shown: look.Shown.new(), info: ui.WindowInfo { w: WINDOW_W, h: WINDOW_H, scale: 2.0, focused: true } })
+        b.views.push(View { id: w.id, shown: look.Shown.new(), icons: Map.new(), info: ui.WindowInfo { w: WINDOW_W, h: WINDOW_H, scale: 2.0, focused: true } })
         if w.private { b.had_private = true }
     }
 }
@@ -231,7 +242,8 @@ pub fn Browser.patience(b: Browser) -> u64 {
 
 /// Has every window drawn again at the next turn.
 fn Browser.redraw(mut b: Browser) { b.changed = true }
-fn Browser.icon(b: Browser, url: str) -> Option<Vec<u8>> { b.icons.get_cloned(url) }
+/// The pixels of a site's icon for a window, and their version.
+fn Browser.icon(b: Browser, w: u64, site: str) -> Option<(Vec<u8>, u64)> { if b.icon_of(b.state.windows[w].private, site) is .Some(i) { .Some((i.pixels.clone(), i.turn)) } else { .None } }
 
 /// Whether windows have to be drawn again.
 pub fn Browser.take_changed(mut b: Browser) -> bool { std.mem.replace(mut b.changed, false) }
@@ -253,6 +265,7 @@ fn Browser.hear(mut b: Browser, page: PageId, move event: PageEvent) needs { Pag
             if page == newest { b.close_pages(tab); b.state.ended(tab) }
         }
         .Said { message: .Frame { slot, w, h } } => b.take_frame(at, page, slot, w, h)
+        .Said { message: .IconPixels { pixels } } => if page == newest { b.take_icon(at, move pixels) }
         // After an address has arrived, only the process that got it speaks for the tab.
         .Said { message } => if page == newest { b.changed = true; b.state.said(tab, message, mut b.effects) }
     }
@@ -271,6 +284,26 @@ priv fn Browser.take_frame(mut b: Browser, at: u64, page: PageId, slot: u32, w: 
     b.held[at].picture = .Some(Picture { page, slot, w, h, turn: b.number() })
     b.changed = true
 }
+
+/// Keeps the icon of the site that the tab is at. A page can only speak for its own site, whose address is on record here.
+priv fn Browser.take_icon(mut b: Browser, at: u64, move pixels: Vec<u8>) {
+    let .Some((w, t)) = b.state.place(b.held[at].tab) else { return }
+    let site = shell.site_key(b.state.windows[w].tabs[t].url)
+    if site.is_empty() || pixels.len() != ipc.ICON_BYTES || b.held[at].icons_left == 0 { return }
+    b.held[at].icons_left -= 1
+    let icon = SiteIcon { pixels, turn: b.number() }
+    b.changed = true
+    if b.state.windows[w].private {
+        if b.private_icons.len() >= MAX_ICONS { b.private_icons.clear() }
+        b.private_icons.insert(site, icon)
+    } else {
+        if b.icons.len() >= MAX_ICONS { b.icons.clear() }
+        b.icons.insert(site, icon)
+    }
+}
+
+/// The icon of a site for a window.
+priv fn Browser.icon_of(b: Browser, private: bool, site: str) -> Option<view SiteIcon> { if private { b.private_icons.get_view(site) } else { b.icons.get_view(site) } }
 
 priv fn Browser.number(mut b: Browser) -> u64 { b.next += 1; b.next }
 
@@ -291,7 +324,6 @@ priv fn Browser.take(mut b: Browser, id: u64, move what: Loaded) needs { Pages, 
             let reply: Option<ipc.Reply> = match move what { .Arrived { reply, .. } => .Some(reply), .Failed { .. } => .None }
             Pages.send(page, .Fetched { id: part, reply })
         }
-        .Icon { url } => if move what is .Arrived { reply, .. } && small_icon(reply.body) is .Some(pixels) { b.icons.insert(url.clone(), pixels) }
     }
 }
 
@@ -319,6 +351,7 @@ priv fn Browser.open_page(mut b: Browser, tab: shell.TabId, move reply: ipc.Repl
     let load: ipc.ToPage = .Load { url: url.clone(), status: reply.status, headers: reply.headers.clone(), body: reply.body }
     if b.held[at].page is .Some(page) && shell.same_site(b.held[at].site, url) && b.held[at].private == private {
         b.drop_jobs_of(page)
+        b.held[at].icons_left = MAX_ICONS_OF_PAGE
         Pages.send(page, load)
         return
     }
@@ -398,11 +431,11 @@ priv fn Browser.carry_out(mut b: Browser, mut out: Vec<Need>) needs { Pages, Loa
                 .History => b.unsaved_history = true
                 .Session => b.unsaved_session = true
             }
-            .ForgetSites => { Loader.forget_all(); b.icons.clear() }
+            .ForgetSites => { Loader.forget_all(); b.icons.clear(); b.private_icons.clear() }
             .Fullscreen { .. } | .Quit => ()
         }
     }
-    if b.had_private && !b.state.windows.any({ w => w.private }) { b.had_private = false; Loader.forget_private() }
+    if b.had_private && !b.state.windows.any({ w => w.private }) { b.had_private = false; b.private_icons.clear(); Loader.forget_private() }
 }
 
 priv fn Browser.begin(mut b: Browser, move reason: Reason) -> u64 {
@@ -427,7 +460,7 @@ priv fn Browser.close_pages(mut b: Browser, tab: shell.TabId) needs { Pages } {
 }
 
 /// Finds out what each window has to show that it doesn't show yet.
-priv fn Browser.show(mut b: Browser, mut out: Vec<Need>) needs { Loader } {
+priv fn Browser.show(mut b: Browser, mut out: Vec<Need>) {
     for at in 0..b.views.len() {
         let id = b.views[at].id
         let .Some(w) = b.state.window_at(id) else { continue }
@@ -444,14 +477,8 @@ priv fn Browser.show(mut b: Browser, mut out: Vec<Need>) needs { Loader } {
             let want = (pixels(page.w, 1.0), pixels(page.h, 1.0), l.ink.scene[0])
             if b.views[at].scenery != .Some(want) { b.views[at].scenery = .Some(want); out.push(.Scenery { window: id, w: want.0, h: want.1 }) }
         }
-        for t in b.state.windows[w].tabs {
-            if t.icon.is_empty() || b.views[at].shown.pictures.icons.contains(t.icon) { continue }
-            if b.icons.get_view(t.icon) is .Some(have) { if !have.is_empty() { out.push(.Icon { window: id, url: t.icon.clone() }) }; continue }
-            // An empty entry says that it was asked for, so that a broken icon isn't loaded again and again.
-            if b.icons.len() >= MAX_ICONS { b.icons.clear() }
-            b.icons.insert(t.icon.clone(), [])
-            let job = b.begin(.Icon { url: t.icon.clone() })
-            Loader.start(job, Wanted { url: t.icon.clone(), purpose: .Image, page: t.url.clone(), private: b.state.windows[w].private })
+        for site in b.sites_shown(w) {
+            if b.icon_of(b.state.windows[w].private, site) is .Some(icon) && b.views[at].icons.get_view(site) != .Some(icon.turn) { out.push(.Icon { window: id, site: site.clone() }) }
         }
         let over = b.views[at].over_page && tab.content is .Site && b.state.windows[w].menu is .None
         let cursor: ipc.Pointer = if over { tab.pointer } else { .Default }
@@ -460,7 +487,19 @@ priv fn Browser.show(mut b: Browser, mut out: Vec<Need>) needs { Loader } {
     }
 }
 
-priv const MAX_ICONS: u64 = 300
+const MAX_ICONS: u64 = 300
+
+/// The sites whose icons a window may show now: those of its tabs, and those that people have kept or visit often.
+priv fn Browser.sites_shown(b: Browser, w: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in b.state.windows[w].tabs { out.push(shell.site_key(t.url)) }
+    for m in b.state.bookmarks { out.push(shell.site_key(m.url)) }
+    if !(b.state.windows[w].panel is .None) { for v in b.state.visited { out.push(shell.site_key(v.url)) } }
+    out.sort()
+    out.dedup()
+    out.retain { s => !s.is_empty() }
+    out
+}
 
 /// Opens an address in a new tab of the first window, for programs that drive the browser without anyone in front of it.
 fn open_tab(mut b: Browser, url: str) {

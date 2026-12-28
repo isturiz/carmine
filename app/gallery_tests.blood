@@ -9,7 +9,10 @@ priv fn is_invented(url: str) -> bool {
 test "the published pictures show no site that exists" {
     let seen: u64 = 0
     for shot in shots() {
-        let s = stage(shot).s
+        let on = stage(shot)
+        let s = on.s
+        // Icons are letters that we draw, never the picture of a site.
+        assert on.shown.pictures.icons.len() == 0
         let urls: Vec<str> = []
         for b in s.bookmarks { urls.push(b.url.clone()) }
         for v in s.visited { urls.push(v.url.clone()) }
@@ -20,8 +23,6 @@ test "the published pictures show no site that exists" {
             for stop in t.stops { urls.push(stop.url.clone()) }
             if t.going is .Some(g) { urls.push(g.url.clone()) }
             if t.prompt is .Some(.OpenElsewhere { url, .. }) { urls.push(url.clone()) }
-            // Icons are letters that we draw, never the picture of a site.
-            assert t.icon.is_empty()
         } }
         for u in urls { if !is_invented(u) { let _ = dbg("${shot.name}: $u") }; assert is_invented(u); seen += 1 }
     }

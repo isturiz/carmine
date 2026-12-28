@@ -79,6 +79,18 @@ priv fn answer(id: u64) -> Option<Loaded> needs { Loader, std.sys.Clock } {
     .None
 }
 
+/// The numbers of all loads that are answered in so many milliseconds.
+priv fn answered_within(ms: u64) -> Vec<u64> needs { Loader, std.sys.Clock } {
+    let ids: Vec<u64> = []
+    for _ in 0..ms {
+        let got: Vec<(u64, Loaded)> = []
+        Loader.poll(mut got)
+        for (n, _) in got { ids.push(n) }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    ids
+}
+
 priv fn body(what: Option<Loaded>) -> str { if what is .Some(.Arrived { reply, .. }) { std.text.from_utf8_lossy(reply.body) } else { "$what" } }
 priv fn page_from(url: str, private: bool) -> Wanted { Wanted { url: url.clone(), purpose: .Page, private, by_user: true } }
 
@@ -119,14 +131,7 @@ test "files are refused before they are loaded, and cancelled loads stay silent"
             Loader.start(2, page_from("http://site.test:${server.port}/", false))
             Loader.cancel(2)
             Loader.start(3, page_from("http://site.test:${server.port}/", false))
-            let ids: Vec<u64> = []
-            for _ in 0..300 {
-                let got: Vec<(u64, Loaded)> = []
-                Loader.poll(mut got)
-                for (n, _) in got { ids.push(n) }
-                std.sys.Clock.sleep(std.time.millis(1))
-            }
-            assert ids == [3]
+            assert answered_within(300) == [3]
         }
     }
 }
