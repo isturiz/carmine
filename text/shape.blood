@@ -212,7 +212,7 @@ priv fn Fonts.make_word(mut f: Fonts, set: u64, text: str, style: u32, size: f32
         let font = f.fonts[instance.font.to_u64()]
         let data = f.files[font.file.to_u64()].view_of()
         let first = word.glyphs.len()
-        fill(font, data, letters.view_of()[s.from..s.to], forms, s.from, rtl, mut buffer)
+        fill(font, data, letters.view_of()[s.from..s.to], s.pick.boxes, forms, s.from, rtl, mut buffer)
         shape_segment(font, data, instance, f.plans[plan], size, rtl, mut buffer)
         settle(font, buffer, size, rtl, mut word.glyphs)
         word.parts.push(Part { face, count: (word.glyphs.len() - first).to_u32(), script: s.script, from: letters[s.from].at, to: if s.to < letters.len() { letters[s.to].at } else { b.len().to_u32() } })
@@ -221,8 +221,8 @@ priv fn Fonts.make_word(mut f: Fonts, set: u64, text: str, style: u32, size: f32
     f.words.keep(set, move word)
 }
 
-/// Puts the letters of a segment into the buffer as glyphs. A letter and its accent become one character where the font has it, and come apart where it has only the pieces.
-priv fn fill(font: Font, data: [u8], letters: [Letter], forms: Vec<u32>, first: u64, rtl: bool, mut b: Buffer) {
+/// Puts the letters of a segment into the buffer as glyphs. A letter and its accent become one character where the font has it, and come apart where it has only the pieces. With `boxes`, the font counts as having none of them.
+priv fn fill(font: Font, data: [u8], letters: [Letter], boxes: bool, forms: Vec<u32>, first: u64, rtl: bool, mut b: Buffer) {
     b.slots.clear()
     b.ligatures = 0
     b.steps = 20_000 + letters.len() * 4_000
@@ -247,7 +247,7 @@ priv fn fill(font: Font, data: [u8], letters: [Letter], forms: Vec<u32>, first: 
             continue
         }
         let slot = Slot {
-            glyph: font.glyph(data, ch)
+            glyph: if boxes { 0 } else { font.glyph(data, ch) }
             ch
             cluster: l.at
             mask: MASK_ALWAYS | (if first + i < forms.len() { forms[first + i] } else { 0 }) | (if rtl { MASK_RTL } else { 0 })
@@ -267,7 +267,7 @@ priv fn fill(font: Font, data: [u8], letters: [Letter], forms: Vec<u32>, first: 
             }
         }
         // Similar characters for some that many fonts lack.
-        if slot.glyph == 0 { slot.glyph = font.glyph(data, if ch == 0x2011 { 0x2010 } else if ch == 0x2010 || ch == 0x2212 { 0x2D } else if ch == 0xA0 || ch >= 0x2000 && ch <= 0x200A || ch == 0x202F || ch == 0x09 { 0x20 } else { ch }) }
+        if slot.glyph == 0 && !boxes { slot.glyph = font.glyph(data, if ch == 0x2011 { 0x2010 } else if ch == 0x2010 || ch == 0x2212 { 0x2D } else if ch == 0xA0 || ch >= 0x2000 && ch <= 0x200A || ch == 0x202F || ch == 0x09 { 0x20 } else { ch }) }
         b.slots.push(slot)
     }
 }

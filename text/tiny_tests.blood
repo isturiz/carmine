@@ -59,7 +59,10 @@ priv fn layout_table(lookups: [(str, i64, Vec<u8>)]) -> Vec<u8> {
 }
 
 /// 1,000 units to the em. Its axis `wght` goes from 400 to 900 and makes only the `A` wider, by 100 units at the end.
-priv fn tiny_font() -> Vec<u8> {
+priv fn tiny_font() -> Vec<u8> { tiny_font_of([(0x20, 1), (0x41, 2), (0x56, 3), (0x66, 4), (0x69, 5), (0x6F, 8), (0x301, 7), (0xE000, 8)]) }
+
+/// The same with other characters, in rising order, each with its glyph.
+priv fn tiny_font_of(chars: Vec<(i64, i64)>) -> Vec<u8> {
     let glyf: Vec<u8> = []
     let loca: Vec<u8> = []
     let pair = words_of([-1, 0, 0, 400, 700, 0x23, 4, 0, 0, 0x03, 5, 250, 0])
@@ -76,7 +79,8 @@ priv fn tiny_font() -> Vec<u8> {
     let hhea = Vec.filled<u8>(36, 0u8)
     for (at, v) in [(4u64, 800i64), (6, -200), (8, 0), (34, 9)] { hhea.put_u16_be(at, v.to_u16()) }
 
-    let chars: Vec<(i64, i64)> = [(0x20, 1), (0x41, 2), (0x56, 3), (0x66, 4), (0x69, 5), (0x6F, 8), (0x301, 7), (0xFFFF, 0)]
+    let chars = chars.clone()
+    chars.push((0xFFFF, 0))
     let n = chars.len().to_i64()
     // Format 4 with a segment for each character.
     let cmap = words_of([0, 1, 3, 1, 0, 12, 4, 16 + n * 8, 0, n * 2, 0, 0, 0])
@@ -236,6 +240,25 @@ test "tiny: a page's own font needs no other" {
 }
 
 @tag("fuzz")
+test "tiny: private characters come only from fonts that the page names" {
+    let f = tiny()?
+    assert ids(f.shape("\u{e000}A", thin(400), 100.0)) == [ROUND, A]
+    // Nothing else is there to show the text, and it could show that character too.
+    let other = f.shape("\u{e000}A", Query { families: ["Icons", "sans-serif"], antialiased: true }, 100.0)
+    assert ids(other) == [BOX, A]
+    let _ = f.add_web(tiny_font(), WebFace { family: "Icons" })?
+    let there = f.shape("\u{e000}A", Query { families: ["Icons", "sans-serif"], antialiased: true }, 100.0)
+    assert ids(there) == [ROUND, A] && there.len() == 1
+}
+
+test "tiny: a font without a space isn't asked for a special one" {
+    let f = tiny()?
+    let _ = f.add_web(tiny_font_of([(0x41, 2)]), WebFace { family: "Cut" })?
+    let runs = f.shape("A\u{a0}A", Query { families: ["Cut", "Tiny"], antialiased: true }, 100.0)
+    assert ids(runs) == [A, 1, A] && runs.len() == 3
+    assert near(runs[1].width, 25.0)
+}
+
 test "tiny: damage ends in a defined result" (seed: u64) {
     let dice = Dice { state: seed * 9_176_381 }
     for _ in 0..400 {

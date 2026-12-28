@@ -14,6 +14,20 @@ priv fn wants_emoji(letters: [Letter]) -> bool {
     shows_as_emoji(first) || line_class(first) == LB_RI && letters.len() > 1
 }
 
+/// Characters without a meaning of their own, which every font can use as it likes.
+fn is_private(ch: u32) -> bool { ch >= 0xE000 && ch < 0xF900 || ch >= 0xF0000 }
+
+/// Only a font that the page names says what a private character is (CSS Fonts 4, section 5.3). Fonts of the system have some too: `fl` is at the place where icon fonts keep their magnifying glass.
+priv fn Fonts.private_font(f: Fonts, style: u32, letters: [Letter]) -> Pick {
+    let s = f.styles[style.to_u64()]
+    for p in s.picks {
+        let i = p.font.to_u64()
+        let is_named = s.families.any { name => if f.web[i] is .Some(w) { w.family == folded_name(name) } else { f.fonts[i].families.contains(folded_name(name)) } }
+        if is_named && f.covers(p.font, letters) { return p }
+    }
+    Pick { boxes: true, ..s.picks[0] }
+}
+
 fn Font.is_colored(f: Font) -> bool { f.tables.sbix.is_there() || f.tables.colr.is_there() }
 
 /// Whether a font can show all letters of a cluster.
@@ -37,7 +51,7 @@ fn Fonts.covers(f: Fonts, i: u32, letters: [Letter]) -> bool {
             continue
         }
         if taken_apart(l.ch) is .Some((a, z)) && font.glyph(data, a) != 0 && (z == 0 || font.glyph(data, z) != 0) { continue }
-        if l.ch == 0xA0 || l.ch == 0x2011 || l.ch == 0x202F { continue }
+        if (l.ch == 0xA0 || l.ch == 0x202F) && font.glyph(data, 0x20) != 0 || l.ch == 0x2011 && font.glyph(data, 0x2010) != 0 { continue }
         return false
     }
     true
@@ -54,6 +68,7 @@ priv fn han_families(lang: str) -> Vec<str> {
 
 fn Fonts.font_for(mut f: Fonts, style: u32, letters: [Letter]) -> Pick {
     let emoji = wants_emoji(letters)
+    if is_private(letters[0].ch) { return f.private_font(style, letters) }
     let picks = f.styles[style.to_u64()].picks
     // By far the most common case.
     if !emoji && f.covers(picks[0].font, letters) { return picks[0] }
