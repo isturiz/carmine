@@ -262,3 +262,13 @@ test "a root without a box paints nothing" {
     p.fragments[0].children = []
     assert shot(p).at(5, 5) == SKIN
 }
+
+test "a box cut round doesn't hide what is behind its corners" {
+    let p = Sketch.new(200.0, 200.0)
+    let _ = p.block(1, rect(0.0, 0.0, 200.0, 200.0), plain(rgb(BLUE)))
+    let round = css.Computed { display: .Block, radius: radii(60.0), overflow_x: .Hidden, overflow_y: .Hidden }
+    let a = p.block(1, rect(0.0, 0.0, 200.0, 200.0), move round)
+    let _ = p.block(a, rect(0.0, 0.0, 200.0, 200.0), plain(rgb(LIME)))
+    let s = shot(p)
+    assert s.at(1, 1) == BLUE && s.at(198, 1) == BLUE && s.at(1, 198) == BLUE && s.at(100, 100) == LIME && s.at(100, 1) == LIME
+}
