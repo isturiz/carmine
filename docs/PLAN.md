@@ -30,7 +30,7 @@ Printing and PDF, context menus, all usual macOS shortcuts and menus, settings w
 
 ## 5. Fast
 
-Painting only what has changed, scrolling apart from the page's work, preconnect and preload, memory limits, sleeping tabs.
+Painting only what has changed (done for scrolling and animations; not yet for changes of the document), scrolling apart from the page's work, preconnect and preload, memory limits, sleeping tabs.
 
 **Exit:** scrolling the long Wikipedia article never misses a 120 Hz frame over ten seconds. Median load of the recorded sites, memory with ten tabs and Speedometer are measured against Chrome for Testing on the same Mac and published in `docs/BENCHMARKS.md`, whatever they say.
 

@@ -20,14 +20,15 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 
 ## Next
 
-1. Text that an input method is still working on (an accent before its letter) isn't shown in a page until it is complete.
-2. The engine paints the whole window for each frame. Scrolling at 120 Hz needs less.
-3. Frames, each site in a process of its own (`docs/PLAN.md`, 2). Until then they stay empty.
-4. `localStorage` lasts as long as the page process. The engine hands it over in `SaveCache`; `engine/process/ask.blood` drops that.
+1. Frames, each site in a process of its own (`docs/PLAN.md`, 2). Until then they stay empty, and Cloudflare's check for people, which ten of the sites in `docs/SITES.md` use, can't run.
+2. `localStorage` lasts as long as the page process. The engine hands it over in `SaveCache`; `engine/process/ask.blood` drops that.
+3. Text that an input method is still working on (an accent before its letter) isn't shown in a page until it is complete.
+4. Scrolling at 120 pictures a second. It is at 80 to 90 on most sites, and `docs/SITES.md` says what is in the way.
+5. The workflow `engine` has never run on GitHub. Its first run needs to be looked at.
 
 ## Done
 
-- `engine/page`, `engine/process`: the page process around Blood Browser's engine, with its threads and its lock. `engine/probe` tries to get out of it, for `app/pages_tests.blood`.
+- `engine/page`, `engine/process`: the page process around Blood Browser's engine, with its threads and its lock. It draws only what is new in a page (`screen.blood`), and lays the caret over it (`caret.blood`), which the engine doesn't draw. `engine/probe` tries to get out of it, for `app/pages_tests.blood`.
 - `net`, `profile`: loading, cookies, cache, certificates, history and bookmarks.
 - `shell`, `look` and `app`: the window in both styles, light, dark and private; downloads; the questions of scripts; menus.
 - `tools/vendor`: fetches the engine and moves it to a new version. The workflow `engine` does that daily and opens a pull request.
@@ -48,9 +49,11 @@ Nothing yet.
 - The tests that start page processes need a run outside the sandbox: `blood test app mac net`. They build `engine/probe` first.
 - `build/shot --log --eval SCRIPT PICTURE.png URL` shows the console of a page, what didn't load, and what a script in it gives. `CARMINE_FONT_INDEX` names a file that saves it from looking into the fonts each time.
 - To tell a fault of ours from one of the engine, compare with Blood Browser's own program at the same version. It needs Blood 0.0.21 and builds from a checkout of its own: `BLOOD_TOOLCHAIN=0.0.21 blood build --release app.main`.
-- A page that isn't painted again after a change: `State.marks_now` in `engine/page/screen.blood` decides that. The engine works off what it has marked as changed before we look, so its counts have to show it.
+- A page that isn't painted again after a change: `State.marks_now` in `engine/page/screen.blood` decides whether all of it has to be, and `State.renew` which parts. The engine works off what it has marked as changed before we look, so its counts have to show it.
+- A part of a page that is painted wrongly: compare `State.kept` with a `paint.repaint` from an empty `Kept` after each picture. That was done for 2,000 pictures of 60 sites, and none differed.
+- `build/shot --scroll STEPS` measures how smoothly a page moves. To see where the time goes, build with `--symbols` and use `sample` on the `carmine-page` that is a child of it.
 - The engine always has to get some time in `State.sleeps_until`. A moment in the past starves it.
-- Faults of the engine that sites show, not reported yet: DuckDuckGo's menu lies over the results, pictures of falabella.com.co stay broken, dailymotion.com stays empty.
+- Faults of the engine that sites show, not reported yet: dailymotion.com stays empty. `engine/README.md` says which of our patches should go to them.
 - `mac.System` has to stay `shareable`: the threads of the page process use it.
 - The operations of `Pages`, `Loader` and `Store` are called on the window's thread and must not wait. `app/services.blood` says what each has to do.
 - Revoked certificates are accepted.
