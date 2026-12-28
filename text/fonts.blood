@@ -7,8 +7,12 @@ pub struct Face { pub ix: u32 }
 
 @derive(Copy, Eq, Show) pub enum FontError { Unsupported, Malformed, TooLarge }
 
-/// What a style asks for. Families are in order of preference; generic names such as `serif` count. `lang` is the element's language (`lang="tr"`), which some fonts write differently. `antialiased` is `-webkit-font-smoothing: antialiased`: glyphs without the thickening that macOS gives to text.
-pub struct Query { pub families: Vec<str>, pub weight: u16 = 400, pub italic: bool = false, pub lang: str = "", pub antialiased: bool = false }
+/// A feature of fonts by its OpenType tag, such as `tnum`. The value 0 turns it off, and more than 1 chooses among the glyphs it offers.
+@derive(Copy, Eq, Show)
+pub struct Setting { pub tag: [u8; 4], pub value: u32 = 1 }
+
+/// What a style asks for. Families are in order of preference; generic names such as `serif` count. `lang` is the element's language (`lang="tr"`), which some fonts write differently. `antialiased` is `-webkit-font-smoothing: antialiased`: glyphs without the thickening that macOS gives to text. `features` is `font-feature-settings` with what the longhands of `font-variant` stand for; a later one of the same tag wins.
+pub struct Query { pub families: Vec<str>, pub weight: u16 = 400, pub italic: bool = false, pub lang: str = "", pub antialiased: bool = false, pub features: Vec<Setting> = [] }
 
 /// In CSS pixels for the asked size. `descent` is positive, `underline_at` is below the baseline. `ascent`, `descent` and `line_gap` are whole pixels, as in other browsers, and their sum is `line-height: normal`.
 @derive(Copy, Eq, Show)

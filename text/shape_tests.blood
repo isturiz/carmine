@@ -169,6 +169,16 @@ test "characters that a font lacks come from another" {
 }
 
 @target(os: "macos")
+test "figures of equal width when a style asks for them" {
+    provide { std.sys.Host } {
+        let f = with("SFNS.ttf")?
+        let equal = Query { families: ["system-ui"], features: [Setting { tag: b"tnum" }] }
+        assert width(f.shape("1111", asks("system-ui"), 16.0)) < width(f.shape("8888", asks("system-ui"), 16.0)) - 2.0
+        assert width(f.shape("1111", equal, 16.0)) == width(f.shape("8888", equal, 16.0))
+    }
+}
+
+@target(os: "macos")
 test "empty and strange requests have an answer" {
     let f = Fonts.new()
     assert f.shape("a", asks("Helvetica"), 16.0).is_empty()

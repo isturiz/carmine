@@ -91,7 +91,7 @@ priv fn Fonts.add_word(mut f: Fonts, mut out: Vec<Run>, text: str, start: u64, e
     if last > 0 && !out[last - 1].glyphs.is_empty() && !f.words.slots[at].parts.is_empty() {
         let part = f.words.slots[at].parts[0]
         let near = if rtl { out[last - 1].start.to_u64() } else { out[last - 1].end.to_u64() - 1 }
-        if part.count > 0 && part.face == out[last - 1].face.ix && (is_space || b[near] == 0x20u8) {
+        if part.count > 0 && part.face == out[last - 1].face.ix && !is_off(f.styles[style.to_u64()].features, b"kern") && (is_space || b[near] == 0x20u8) {
             let mine = f.words.slots[at].glyphs[0].id
             let there = out[last - 1].glyphs.len() - 1
             let other = out[last - 1].glyphs[there].id
@@ -139,7 +139,7 @@ priv fn Fonts.seam(mut f: Fonts, face: u32, script: u64, a: u32, b: u32) -> Seam
     let at = seam_place(face, script.to_u32(), a, b)
     let known = f.seams[at]
     if known.face == face + 1 && known.a == a && known.b == b && known.script == script.to_u32() { return known }
-    let plan = f.plan(face, script, 0, true)
+    let plan = f.plan(face, script, 0, true, [])
     let instance = f.instances[face.to_u64()]
     let font = f.fonts[instance.font.to_u64()]
     let data = f.files[font.file.to_u64()].view_of()
@@ -203,11 +203,12 @@ priv fn Fonts.make_word(mut f: Fonts, set: u64, text: str, style: u32, size: f32
     let weight = f.styles[style.to_u64()].weight
     let thin = f.styles[style.to_u64()].antialiased
     let lang = language(f.styles[style.to_u64()].lang)
+    let settings = f.styles[style.to_u64()].features.clone()
     let forms = joining_forms(letters)
     let buffer = std.mem.replace(mut f.buffer, Buffer.new())
     for s in segments {
         let face = f.open_pick(s.pick, weight, size, thin)
-        let plan = f.plan(face, s.script, lang, flags & FLAG_NO_LIGATURES == 0)
+        let plan = f.plan(face, s.script, lang, flags & FLAG_NO_LIGATURES == 0, settings)
         let instance = f.instances[face.to_u64()]
         let font = f.fonts[instance.font.to_u64()]
         let data = f.files[font.file.to_u64()].view_of()
@@ -281,9 +282,10 @@ struct Plan {
     script: u64
     lang: u32
     ligatures: bool
+    settings: Vec<Setting>
     substitutions: Vec<Step>
     positions: Vec<Step>
-    /// Whether pairs have their distances in `GPOS`, and not in an older table.
+    /// Whether pairs have their distances in `GPOS`, or shall have none, so that the older tables don't count.
     kerns: bool
     /// Whether `GPOS` puts marks on letters.
     marks: bool
@@ -292,19 +294,26 @@ struct Plan {
 priv const MAX_PLANS: u64 = 1024
 
 /// The place of a plan in `plans`.
-priv fn Fonts.plan(mut f: Fonts, face: u32, script: u64, lang: u32, ligatures: bool) -> u64 {
+priv fn Fonts.plan(mut f: Fonts, face: u32, script: u64, lang: u32, ligatures: bool, settings: Vec<Setting>) -> u64 {
     for i in 0..f.plans.len() {
         let p = f.plans[i]
-        if p.face == face && p.script == script && p.lang == lang && p.ligatures == ligatures { return i }
+        if p.face == face && p.script == script && p.lang == lang && p.ligatures == ligatures && p.settings == settings { return i }
     }
     if f.plans.len() >= MAX_PLANS { f.plans.clear() }
     let instance = f.instances[face.to_u64()]
     let font = f.fonts[instance.font.to_u64()]
     let data = f.files[font.file.to_u64()].view_of()
-    let (substitutions, _, _) = font.layout(data, instance.layout_shares, false).steps(instance.coords, script, lang, features(script, ligatures, false))
-    let (positions, kerns, marks) = font.layout(data, instance.layout_shares, true).steps(instance.coords, script, lang, features(script, ligatures, true))
-    f.plans.push(Plan { face, script, lang, ligatures, substitutions: move substitutions, positions: move positions, kerns, marks })
+    let (substitutions, _, _) = font.layout(data, instance.layout_shares, false).steps(instance.coords, script, lang, features(script, ligatures, false, settings))
+    let (positions, kerns, marks) = font.layout(data, instance.layout_shares, true).steps(instance.coords, script, lang, features(script, ligatures, true, settings))
+    f.plans.push(Plan { face, script, lang, ligatures, settings: settings.clone(), substitutions: move substitutions, positions: move positions, kerns: kerns || is_off(settings, b"kern"), marks })
     f.plans.len() - 1
+}
+
+/// Whether a style turns a feature off.
+fn is_off(settings: Vec<Setting>, name: [u8; 4]) -> bool {
+    let off = false
+    for s in settings { if s.tag == name { off = s.value == 0 } }
+    off
 }
 
 /// Runs the font's tables over the buffer and gives every glyph its advance and place.
@@ -317,7 +326,7 @@ priv fn shape_segment(font: Font, data: [u8], instance: Instance, plan: Plan, si
             b.slots[i] = s
         }
     }
-    if font.tables.gsub.is_there() || !font.tables.morx.is_there() { for step in plan.substitutions { gsub.run(mut b, step) } } else { font.morph(data, mut b, plan.ligatures, rtl) }
+    if font.tables.gsub.is_there() || !font.tables.morx.is_there() { for step in plan.substitutions { gsub.run(mut b, step) } } else { font.morph(data, mut b, plan.ligatures && !is_off(plan.settings, b"liga"), rtl) }
     for i in 0..b.slots.len() {
         let g = b.slots[i].glyph
         let advance = font.usual_advance(data, g)

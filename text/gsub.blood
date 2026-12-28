@@ -50,8 +50,9 @@ fn Layout.substitute(l: Layout, mut b: Buffer, i: u64, k: Lookup, kind: u64, t: 
         3 => {
             if place >= u16_at(t, 4) { return .None }
             let list = follow(t, 6 + place * 2)
-            if u16_at(list, 0) == 0 { return .None }
-            l.put(mut b, i, u16_at(list, 2))
+            // A choice that the font doesn't offer changes nothing.
+            if b.choice == 0 || b.choice.to_u64() > u16_at(list, 0) { return .None }
+            l.put(mut b, i, u16_at(list, b.choice.to_u64() * 2))
             .Some(i + 1)
         }
         4 => {

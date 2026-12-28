@@ -58,7 +58,8 @@ priv fn layout_table(lookups: [(str, i64, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-/// 1,000 units to the em. Its axis `wght` goes from 400 to 900 and makes only the `A` wider, by 100 units at the end.
+/// 1,000 units to the em. Its feature `salt` offers `V` and `o` for `A`.
+/// Its axis `wght` goes from 400 to 900 and makes only the `A` wider, by 100 units at the end.
 priv fn tiny_font() -> Vec<u8> { tiny_font_of([(0x20, 1), (0x41, 2), (0x56, 3), (0x66, 4), (0x69, 5), (0x6F, 8), (0x301, 7), (0xE000, 8)]) }
 
 /// The same with other characters, in rising order, each with its glyph.
@@ -115,7 +116,7 @@ priv fn tiny_font_of(chars: Vec<(i64, i64)>) -> Vec<u8> {
         Unpacked { tag: tag("glyf"), bytes: move glyf }
         Unpacked { tag: tag("loca"), bytes: move loca }
         Unpacked { tag: tag("GDEF"), bytes: words_of([1, 0, 12, 0, 0, 0, 1, 2, 6, 1, 1, 1, 1, 2, 3]) }
-        Unpacked { tag: tag("GSUB"), bytes: layout_table([("liga", 4, words_of([1, 18, 1, 8, 1, 4, 6, 2, 5, 1, 1, 4]))]) }
+        Unpacked { tag: tag("GSUB"), bytes: layout_table([("liga", 4, words_of([1, 18, 1, 8, 1, 4, 6, 2, 5, 1, 1, 4])), ("salt", 3, words_of([1, 8, 1, 14, 1, 1, 2, 2, 3, 8]))]) }
         Unpacked { tag: tag("GPOS"), bytes: layout_table([("kern", 2, words_of([1, 18, 4, 0, 1, 12, 1, 3, -100, 1, 1, 2])), ("mark", 4, words_of([1, 12, 18, 1, 24, 36, 1, 1, 7, 1, 1, 2, 1, 0, 6, 1, 0, 700, 1, 4, 1, 300, 750]))]) }
         Unpacked { tag: tag("fvar"), bytes: move fvar }
         Unpacked { tag: tag("gvar"), bytes: move gvar }
@@ -150,6 +151,20 @@ test "tiny: letters, pairs, ligatures and accents" {
     assert near(accent.dx, 30.0 - marked[0].glyphs[0].advance) && near(accent.dy, 5.0) && accent.advance == 0.0
     let lacking = f.shape("AZ", thin(400), 100.0)
     assert ids(lacking) == [A, BOX]
+}
+
+test "tiny: a style turns features on and off" {
+    let f = tiny()?
+    for (value, want) in [(0u32, A), (1, V), (2, ROUND), (3, A)] {
+        assert ids(f.shape("A", Query { features: [Setting { tag: b"salt", value }], ..thin(400) }, 100.0)) == [want]
+    }
+    assert ids(f.shape("fi", Query { features: [Setting { tag: b"liga", value: 0 }], ..thin(400) }, 100.0)) == [4, 5]
+    // Space between the letters turns ligatures off, unless the style wants them.
+    assert ids(f.shape("fi", thin(400), 100.0, Spacing { letter: 1.0 })) == [4, 5]
+    assert ids(f.shape("fi", Query { features: [Setting { tag: b"liga" }], ..thin(400) }, 100.0, Spacing { letter: 1.0 })) == [F_I]
+    assert near(width(f.shape("AV", Query { features: [Setting { tag: b"kern", value: 0 }], ..thin(400) }, 100.0)), 110.0)
+    // The last one of a name wins, and nobody minds a name that the font doesn't know.
+    assert ids(f.shape("A", Query { features: [Setting { tag: b"salt", value: 2 }, Setting { tag: b"none" }, Setting { tag: b"salt" }], ..thin(400) }, 100.0)) == [V]
 }
 
 test "tiny: a weight between two others is in the middle" {
@@ -267,7 +282,8 @@ test "tiny: damage ends in a defined result" (seed: u64) {
         let f = Fonts.new()
         let added = try f.add(move bytes)
         if added is .Err(_) { continue }
-        for r in f.shape("AVfio A\u{301}", thin((dice.roll(1000) + 1).to_u16()), 30.0, Spacing {}, dice.roll(2) == 0) {
+        let of: Vec<Setting> = [Setting { tag: b"salt", value: dice.roll(70_000).to_u32() }, Setting { tag: b"kern", value: dice.roll(2).to_u32() }]
+        for r in f.shape("AVfio A\u{301}", Query { features: of, ..thin((dice.roll(1000) + 1).to_u16()) }, 30.0, Spacing {}, dice.roll(2) == 0) {
             assert std.f32.is_finite(r.width)
             for g in r.glyphs { let _ = f.mask(r.face, g.id, 30.0, 2u8) }
         }
