@@ -64,7 +64,8 @@ fn Drawing.draw_backdrop(mut d: Drawing, mut p: Painter, l: List, b: Backdrop, i
         form = Form.Round { at: d.frame.push_round(move round) }
     }
     let vector = b.image.image is .Linear { .. } | .Radial { .. }
-    let once = tile.holds(shown)
+    // By the box and not by what is visible of it, because the two ways round differently, and tiles have to agree.
+    let once = tile.holds(area)
     let small = tile.width().to_i64() * tile.height().to_i64() <= TILE
     if vector && !once && small {
         // One tile as a picture, then copies of it.

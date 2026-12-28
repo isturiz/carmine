@@ -272,3 +272,65 @@ test "a box cut round doesn't hide what is behind its corners" {
     let s = shot(p)
     assert s.at(1, 1) == BLUE && s.at(198, 1) == BLUE && s.at(1, 198) == BLUE && s.at(100, 100) == LIME && s.at(100, 1) == LIME
 }
+
+/// A picture of one row: red 0, red half, white and black, the last two opaque.
+priv fn strip() -> image.Image { image.Image { w: 4, h: 1, pixels: [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 128u8, 255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 255u8] } }
+
+priv fn masked(masks: Vec<css.Background>) -> Shot {
+    let s = scene("", Sketch.new(40.0, 10.0))
+    s.pictures.by_url.insert("strip.png", strip())
+    let st = plain(base.BLACK)
+    st.masks = masks.clone()
+    let _ = s.page.block(1, rect(0.0, 0.0, 40.0, 10.0), move st)
+    shoot(s)
+}
+priv fn strip_mask() -> css.Background { css.Background { image: css.Image.Url { href: "strip.png" } } }
+
+test "a mask lets through what its alpha covers, or its brightness" {
+    let alpha = masked([strip_mask()])
+    assert alpha.at(0, 5) == SKIN && alpha.at(1, 5) == 0x7f7f7f && alpha.at(2, 5) == 0 && alpha.at(3, 5) == 0 && alpha.at(4, 5) == SKIN
+    let light = masked([css.Background { luminance: true, ..strip_mask() }])
+    assert light.at(2, 5) == 0 && light.at(3, 5) == SKIN
+    let red = light.at(1, 5) & 255u32
+    assert red > 220 && red < 235
+}
+
+test "a mask whose picture is missing hides the element, and no mask doesn't" {
+    assert masked([css.Background { image: css.Image.Url { href: "later.svg" } }]).at(5, 5) == SKIN
+    assert masked([css.Background {}]).at(5, 5) == SKIN
+    assert masked([]).at(5, 5) == 0
+}
+
+test "mask layers are put together from the lowest up" {
+    let right = css.Background { image: css.Image.Linear { degrees: 90.0, stops: [stop(rgba(0, 0), percent(50.0)), stop(base.BLACK, percent(50.0))], repeating: false } }
+    let left = css.Background { image: css.Image.Linear { degrees: 270.0, stops: [stop(rgba(0, 0), percent(25.0)), stop(base.BLACK, percent(25.0))], repeating: false } }
+    // `right` covers from 20 on, `left` up to 30.
+    for (op, want) in [(css.Composite.Add, [true, true, true]), (css.Composite.Subtract, [false, false, true]), (css.Composite.Intersect, [false, true, false]), (css.Composite.Exclude, [true, false, true])] {
+        let s = masked([css.Background { composite: op, ..right.clone() }, css.Background { composite: .Intersect, ..left.clone() }])
+        assert (s.at(10, 5) == 0) == want[0] && (s.at(25, 5) == 0) == want[1] && (s.at(35, 5) == 0) == want[2]
+    }
+}
+
+test "a mask covers what is inside of the element, and fades with it" {
+    let p = Sketch.new(40.0, 10.0)
+    let half = css.Computed { display: .Block, opacity: 0.5, masks: [css.Background { image: css.Image.Linear { degrees: 90.0, stops: [stop(rgba(0, 0), percent(50.0)), stop(base.BLACK, percent(50.0))], repeating: false } }] }
+    let a = p.block(1, rect(0.0, 0.0, 40.0, 10.0), move half)
+    let _ = p.block(a, rect(0.0, 0.0, 40.0, 10.0), plain(base.BLACK))
+    let s = shot(p)
+    assert s.at(5, 5) == SKIN && s.at(30, 5) == 0x7f7f7f
+}
+
+test "a fixed box fades with its group, also in a tile that the group's clip leaves out" {
+    let p = Sketch.new(200.0, 20.0)
+    let faded = css.Computed { display: .Block, opacity: 0.5, overflow_x: .Hidden, overflow_y: .Hidden, clip: .Inset { by: [px(0.0), px(0.0), px(0.0), px(0.0)], radius: px(0.0) } }
+    let a = p.block(1, rect(0.0, 0.0, 20.0, 20.0), move faded)
+    let away = plain(base.BLACK); away.position = .Fixed
+    let _ = p.block(a, rect(150.0, 0.0, 20.0, 20.0), move away)
+    let s = scene("", move p)
+    let l = s.page.list()
+    let tile = paint.Surface.new(50, 20)
+    let painter = paint.Painter.new()
+    let hand = Hand.new()
+    painter.draw(s.look(l), mut hand, rect(140.0, 0.0, 50.0, 20.0), 1.0, mut tile)
+    assert tile.pixels[(5 * 50 + 20) * 4] == 127u8
+}

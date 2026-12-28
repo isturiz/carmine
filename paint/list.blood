@@ -83,8 +83,9 @@ enum What {
     Bars { at: u32 }
     /// Everything up to the matching `Close` is drawn as one and then faded.
     /// `lone` when a single `Fill` is all there is in it.
-    Open { opacity: f32, lone: bool }
-    Close
+    Open { opacity: f32, lone: bool, veil: u32 }
+    /// Its mask, as in `Open`: a place in the list's `veils`, or 0 without one.
+    Close { veil: u32 }
 }
 
 @derive(Copy, Eq, Show)
@@ -134,6 +135,8 @@ pub struct List {
     priv glyphs: Vec<text.Glyph> = []
     priv decors: Vec<Decor> = []
     priv scrollers: Vec<Scroller> = []
+    priv veils: Vec<Veil> = []
+    priv veil_parts: Vec<VeilPart> = []
 }
 
 /// The box and what is inside its borders.

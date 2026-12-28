@@ -38,6 +38,7 @@ struct Layer {
     real: bool
     z: i32 = 0
     opacity: f32 = 1.0
+    veil: u32 = 0
     blocks: Vec<u32> = []
     floats: Vec<u32> = []
     lines: Vec<Piece> = []
@@ -114,7 +115,7 @@ enum Hang { Flow, Away, Float { layer: u32 } }
 
 /// Puts the page in painting order (CSS 2.2, appendix E).
 pub fn list(doc: dom.Document, styles: css.Styles, tree: layout.Tree) -> List {
-    let l = List { size: tree.size, spaces: [Space { parent: 0, motion: .Still }, Space { parent: 0, motion: .Window }], clips: [Clip { parent: 0, space: 0, rect: base.Rect {}, corners: 0 }], corners: [Corners { rx: [0.0; 4], ry: [0.0; 4] }], decors: [Decor { parent: 0, under: false, above: false, through: false, color: base.BLACK, style: .Solid, size: 0.0, thickness: .None, offset: .None }] }
+    let l = List { size: tree.size, spaces: [Space { parent: 0, motion: .Still }, Space { parent: 0, motion: .Window }], clips: [Clip { parent: 0, space: 0, rect: base.Rect {}, corners: 0 }], veils: [Veil { from: 0, to: 0 }], corners: [Corners { rx: [0.0; 4], ry: [0.0; 4] }], decors: [Decor { parent: 0, under: false, above: false, through: false, color: base.BLACK, style: .Solid, size: 0.0, thickness: .None, offset: .None }] }
     let n = tree.fragments.len()
     l.items.reserve(n)
     l.regions.reserve(n)
@@ -246,6 +247,7 @@ priv fn sort_one(mut s: Sorter, mut l: List, styles: css.Styles, tree: layout.Tr
     let both = if inline && ends.get_cloned(f.node.ix) is .Some((a, b)) { Ends { left: a == v.f, right: b == v.f } } else { Ends {} }
     let corners = if anonymous { 0u32 } else { l.corners_of(st, f.rect, both) }
     let own = Own { place, corners }
+    if real && begun == 0u32 { s.layers[inside_of.layer.to_u64()].veil = l.veil_of(st, f, corners) }
     if !anonymous {
         if st.outline.width > 0.0 && !(st.outline.style is .None | .Hidden) { s.layers[inside_of.context.to_u64()].last.push(v.f) }
         if st.underline || st.overline || st.line_through {
@@ -381,7 +383,7 @@ priv fn emit(mut l: List, s: Sorter, styles: css.Styles, tree: layout.Tree, canv
                 let y = s.layers[at.to_u64()]
                 if y.opacity == 0.0 { mute += 1 }
                 let f = tree.fragments[y.f.to_u64()]
-                if y.opacity < 1.0 && mute == 0 { l.add(What.Open { opacity: y.opacity, lone: false }, f.rect, s.own[y.f.to_u64()].place, f.node, y.f) }
+                if (y.opacity < 1.0 || y.veil != 0u32) && mute == 0 { l.add(What.Open { opacity: y.opacity, lone: false, veil: y.veil }, f.rect, s.own[y.f.to_u64()].place, f.node, y.f) }
                 l.draw_fragment(s, styles, tree, y.f, canvas, mute > 0)
                 l.draw_body(s, styles, tree, y.f, mute > 0)
                 steps.push(Step.Close { at })
@@ -424,7 +426,7 @@ priv fn emit(mut l: List, s: Sorter, styles: css.Styles, tree: layout.Tree, canv
             .Close { at } => {
                 let y = s.layers[at.to_u64()]
                 if mute == 0 { for f in y.last { l.draw_last(s, styles, tree, f) } }
-                if y.opacity < 1.0 && mute == 0 { let f = tree.fragments[y.f.to_u64()]; l.mark_lone(y.opacity); l.add(What.Close, f.rect, s.own[y.f.to_u64()].place, f.node, y.f) }
+                if (y.opacity < 1.0 || y.veil != 0u32) && mute == 0 { let f = tree.fragments[y.f.to_u64()]; if y.veil == 0u32 { l.mark_lone(y.opacity) }; l.add(What.Close { veil: y.veil }, f.rect, s.own[y.f.to_u64()].place, f.node, y.f) }
                 if y.opacity == 0.0 { mute -= 1 }
             }
         }
@@ -439,7 +441,7 @@ priv fn emit(mut l: List, s: Sorter, styles: css.Styles, tree: layout.Tree, canv
 /// Notes in the last `Open` that only one box in one colour came after it.
 priv fn List.mark_lone(mut l: List, opacity: f32) {
     let n = l.items.len()
-    if n >= 2 && l.items[n - 2].what is .Open { .. } && l.items[n - 1].what is .Fill { .. } { l.items[n - 2].what = What.Open { opacity, lone: true } }
+    if n >= 2 && l.items[n - 2].what is .Open { .. } && l.items[n - 1].what is .Fill { .. } { l.items[n - 2].what = What.Open { opacity, lone: true, veil: 0 } }
 }
 
 /// The collapsed borders of a table, each a line of its own.

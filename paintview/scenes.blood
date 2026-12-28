@@ -7,7 +7,7 @@ pub struct Scene { pub name: str, pub page: Sketch, pub pictures: paint.Pictures
 priv fn scene(name: str, move page: Sketch) -> Scene { Scene { name: name.clone(), page, pictures: no_pictures(), scrolls: no_scrolls(), marks: paint.Marks.new() } }
 
 pub fn all_scenes() -> Vec<Scene> {
-    [borders(), corners(), gradients(), shadows(), pictures(), backdrops(), transforms(), layers(), scrolling(), words(), vectors()]
+    [borders(), corners(), gradients(), shadows(), pictures(), backdrops(), transforms(), layers(), scrolling(), words(), vectors(), masks()]
 }
 
 const LINES: [(css.LineStyle, str); 8] = [(.Solid, "solid"), (.Double, "double"), (.Dashed, "dashed"), (.Dotted, "dotted"), (.Groove, "groove"), (.Ridge, "ridge"), (.Inset, "inset"), (.Outset, "outset")]
@@ -328,5 +328,30 @@ pub fn vectors() -> Scene {
     st.backgrounds[0].size = .Set { w: .Set { to: px(40.0) }, h: .Auto }
     st.background_color = rgb(0xeeeeee)
     let _ = s.page.block(1, rect(x, 10.0, 200.0, 200.0), move st)
+    move s
+}
+
+const HEART: str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 21C6 16 2 12.5 2 8.5 2 5.4 4.4 3 7.5 3c1.8 0 3.4.9 4.5 2.3C13.100 3.900 14.700 3 16.500 3 19.600 3 22 5.400 22 8.500c0 4-4 7.500-10 12.500z"/></svg>"##
+
+pub fn masks() -> Scene {
+    let s = scene("masks", Sketch.new(640.0, 200.0))
+    s.pictures.vectors_by_url.insert("heart.svg", std.bytes.of_str(HEART))
+    s.pictures.by_url.insert("tile.png", checks(4, 10))
+    let heart = css.Background { image: css.Image.Url { href: "heart.svg" }, size: .Contain, repeat_x: false, repeat_y: false, x: percent(50.0), y: percent(50.0) }
+    let x: f32 = 10.0
+    // Icons: a colour, cut by a drawing.
+    for (side, color) in [(16.0f32, 0x3366ccu32), (24.0f32, 0xcc3333u32), (48.0f32, 0x228855u32), (120.0f32, 0x553399u32)] {
+        let st = plain(rgb(color))
+        st.masks = [heart.clone()]
+        let _ = s.page.block(1, rect(x, 10.0, side, side), move st)
+        x += side + 12.0
+    }
+    let fade = css.Computed { display: .Block, masks: [css.Background { image: css.Image.Linear { degrees: 180.0, stops: [stop(base.BLACK, percent(30.0)), stop(rgba(0, 0), percent(100.0))], repeating: false } }] }
+    let at = s.page.block(1, rect(x, 10.0, 180.0, 120.0), move fade)
+    for i in 0..6 { let _ = s.page.words(at, x, 26.0 + 20.0 * i.to_f32(), "Text that fades out", 16.0) }
+    x += 200.0
+    let turned = css.Computed { display: .Block, transform: .Some(turn(20.0)), masks: [css.Background { size: .Set { w: .Set { to: px(30.0) }, h: .Auto }, repeat_x: true, repeat_y: true, ..heart.clone() }] }
+    let t = s.page.block(1, rect(x + 20.0, 30.0, 120.0, 100.0), move turned)
+    let _ = s.page.block(t, rect(x + 20.0, 30.0, 120.0, 100.0), painted(css.Image.Linear { degrees: 90.0, stops: stops([rgb(0xe0323c), rgb(0x2850c8)]), repeating: false }))
     move s
 }

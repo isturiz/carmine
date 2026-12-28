@@ -162,3 +162,24 @@ test "a deep page is drawn without a deep stack" {
     let out = s.draw(1.0)
     assert out.pixels[(20 * 50 + 20) * 4] == 255u8
 }
+
+priv fn shaded(w: f32) -> Scene {
+    let p = Sketch.new(120.0, 80.0)
+    let s = css.Computed { display: .Block, transform: .Some(turn(9.0)), shadows: [css.Shadow { dx: 0.0, dy: 0.0, blur: 2.0, color: base.BLACK }] }
+    let _ = p.block(1, rect(30.0, 20.0, w, 6.0), move s)
+    scene("", move p)
+}
+
+test "a shadow looks the same whatever was drawn before" {
+    // Nearly the same size, so that they share a mask.
+    let (one, other) = (shaded(6.0), shaded(6.05))
+    let l = one.page.list()
+    let fresh = full(one, l, 120, 80, 1.0)
+    let painter = paint.Painter.new()
+    let hand = Hand.new()
+    let out = paint.Surface.new(120, 80)
+    let before = other.page.list()
+    painter.draw(other.look(before), mut hand, rect(0.0, 0.0, 120.0, 80.0), 1.0, mut out)
+    painter.draw(one.look(l), mut hand, rect(0.0, 0.0, 120.0, 80.0), 1.0, mut out)
+    assert out.pixels == fresh.pixels
+}

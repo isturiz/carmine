@@ -31,12 +31,20 @@ struct Blurs { masks: Vec<BlurMask> = [], places: std.BTreeMap<BlurKey, u32> }
 fn Blurs.new() -> Blurs { Blurs { places: std.BTreeMap.new<BlurKey, u32>() } }
 
 priv fn eighths(v: f64) -> i32 { limited(std.f64.floor(v * 8.0 + 0.5)) }
+priv fn from_eighths(v: i32) -> f64 { v.to_f64() / 8.0 }
+/// A deviation as masks have it.
+fn stepped_sigma(v: f64) -> f64 { from_eighths(eighths(v)) }
 
 /// How far a blur reaches beyond the shape. At 3 standard deviations a 700th is left, less than one of 255 levels.
 fn reach(sigma: f64) -> i32 { limited(std.f64.ceil(sigma * 3.0)) }
 
-/// The mask for `shape`, whose place doesn't matter, blurred by `sigma`. Its middle is cut out when that is flat; `Blur` puts it back.
-fn Blurs.get(mut b: Blurs, shape: Round, sigma: f64) -> u32 {
+/// The mask for `given`, whose place doesn't matter, blurred by `wide`. Its middle is cut out when that is flat; `Blur` puts it back.
+///
+/// It is made from the sizes in its key and not from those asked for. Otherwise a shadow would look different after another one of nearly the same size.
+fn Blurs.get(mut b: Blurs, given: Round, wide: f64) -> u32 {
+    let sigma = stepped_sigma(wide)
+    let shape = Round { x0: 0.0, y0: 0.0, x1: from_eighths(eighths(given.x1 - given.x0)), y1: from_eighths(eighths(given.y1 - given.y0)) }
+    for i in 0..4 { shape.rx[i] = from_eighths(eighths(given.rx[i])); shape.ry[i] = from_eighths(eighths(given.ry[i])) }
     let ext = reach(sigma)
     let corner_x = std.f64.max(std.f64.max(shape.rx[0], shape.rx[1]), std.f64.max(shape.rx[2], shape.rx[3]))
     let corner_y = std.f64.max(std.f64.max(shape.ry[0], shape.ry[1]), std.f64.max(shape.ry[2], shape.ry[3]))

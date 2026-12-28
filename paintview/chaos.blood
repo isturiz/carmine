@@ -77,6 +77,10 @@ pub fn Dice.style(mut d: Dice) -> css.Computed {
         b.to_corner = d.one_in(3)
         b.reach = [css.Reach.ClosestSide, css.Reach.FarthestSide, css.Reach.ClosestCorner, css.Reach.FarthestCorner, css.Reach.Set { rx: d.length(50.0), ry: d.length(50.0) }][d.below(5)]
     }
+    if d.one_in(10) {
+        let ways = [css.Composite.Add, css.Composite.Subtract, css.Composite.Intersect, css.Composite.Exclude]
+        s.masks = [css.Background { image: d.image(), x: d.length(40.0), y: d.length(40.0), repeat_x: d.one_in(2), repeat_y: d.one_in(2), size: if d.one_in(2) { .Contain } else { .Set { w: d.extent(), h: d.extent() } }, composite: ways[d.below(4)], luminance: d.one_in(3) } for _ in 0..1 + d.below(3)]
+    }
     if d.one_in(10) { s.decoration_thickness = .Some(d.span(0.0, 8.0)); s.underline_offset = .Some(d.span(-10.0, 10.0)) }
     if d.one_in(6) { s.underline = true; s.line_through = d.one_in(3); s.decoration_style = lines[d.below(10)] }
     s

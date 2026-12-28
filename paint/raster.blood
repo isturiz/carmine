@@ -22,6 +22,7 @@ struct Bench {
     ink: Vec<u8>
     areas: Areas = Areas {}
     mixed: Mixed = Mixed {}
+    veil: VeilRows = VeilRows {}
     cuts: Vec<CutRows> = []
     next: u64 = 0
 }
@@ -31,10 +32,10 @@ priv const CUTS: u64 = 6
 
 /// The place of pixel `x` in a row.
 @inline
-priv fn Bench.col(b: Bench, x: i32) -> u64 { (x - b.x0).to_u64() }
+fn Bench.col(b: Bench, x: i32) -> u64 { (x - b.x0).to_u64() }
 /// The place of the row `y`, in pixels.
 @inline
-priv fn Bench.line(b: Bench, y: i32) -> u64 { (y - b.y0).to_u64() * b.w }
+fn Bench.line(b: Bench, y: i32) -> u64 { (y - b.y0).to_u64() * b.w }
 
 /// Draws the rows `y0..y1` of the page, which `f` has, into `out`, which holds only them.
 fn Frame.raster(f: Frame, s: Sources, y0: i32, y1: i32, mut out: [u8]) {
@@ -59,10 +60,15 @@ fn Frame.raster(f: Frame, s: Sources, y0: i32, y1: i32, mut out: [u8]) {
                 if groups.len() == depth { groups.push(Vec.zeroed_u8(w * rows * 4)) } else { clear(mut groups[depth], r, b) }
                 depth += 1
             }
-            .Close { opacity } => {
+            .Close { opacity, veil } => {
                 depth -= 1
                 let top = std.mem.take(mut groups[depth])
-                if depth == 0 { lay(mut out, top, r, b, opacity) } else { let n = groups[depth - 1].len(); lay(mut groups[depth - 1].slice_mut(0, n), top, r, b, opacity) }
+                if veil != 0u32 {
+                    let rows = std.mem.take(mut b.veil)
+                    f.veil_rows(s, veil, r, mut rows, mut b)
+                    if depth == 0 { lay_veiled(mut out, top, mut rows.cover, r, b, opacity) } else { let n = groups[depth - 1].len(); lay_veiled(mut groups[depth - 1].slice_mut(0, n), top, mut rows.cover, r, b, opacity) }
+                    b.veil = move rows
+                } else if depth == 0 { lay(mut out, top, r, b, opacity) } else { let n = groups[depth - 1].len(); lay(mut groups[depth - 1].slice_mut(0, n), top, r, b, opacity) }
                 groups[depth] = move top
             }
             _ => {
@@ -87,7 +93,7 @@ priv fn Frame.uncovered(f: Frame, s: Sources, band: Pixels) -> Option<u64> {
     found
 }
 
-priv fn clear(mut px: Vec<u8>, r: Pixels, b: Bench) {
+fn clear(mut px: Vec<u8>, r: Pixels, b: Bench) {
     for y in r.y0..r.y1 { let at = b.line(y); fill_row(mut px.slice_mut((at + b.col(r.x0)) * 4, (at + b.col(r.x1)) * 4), 0u32) }
 }
 
@@ -100,7 +106,7 @@ priv fn lay(mut to: [u8], from: Vec<u8>, r: Pixels, b: Bench, opacity: u32) {
     }
 }
 
-priv fn Frame.draw_task(f: Frame, s: Sources, t: Task, r: Pixels, mut out: [u8], mut b: Bench) {
+fn Frame.draw_task(f: Frame, s: Sources, t: Task, r: Pixels, mut out: [u8], mut b: Bench) {
     match t.op {
         .Shape { form, ink } => {
             if form is .Box && t.cut == 0 && ink is .Flat { color } {

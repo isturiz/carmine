@@ -129,8 +129,10 @@ fn Album.vector(mut a: Album, node: u32, url: str, bytes: Vec<u8>, w: u32, h: u3
     if w == 0 || h == 0 || a.bytes > FRAME_BYTES { return .None }
     let k = std.f64.min(1.0, VECTOR_SIDE / std.num.max(w, h).to_f64())
     let (sw, sh) = (std.num.max((w.to_f64() * k).to_u32(), 1), std.num.max((h.to_f64() * k).to_u32(), 1))
-    let scale = std.f64.clamp(unit * k, 1.0e-3, 1.0e3)
-    let key = PictureKey { node, url: url.clone(), w: sw, h: sh, unit: (scale * 1024.0).to_u32() }
+    // The picture is made from what its key says, so that it doesn't matter who asked first.
+    let steps = (std.f64.clamp(unit * k, 1.0e-3, 1.0e3) * 1024.0 + 0.5).to_u32()
+    let scale = steps.to_f64() / 1024.0
+    let key = PictureKey { node, url: url.clone(), w: sw, h: sh, unit: steps }
     if a.places.get_cloned(key) is .Some(at) { return .Some(at) }
     let canvas = try { svg.canvas_try_new(sw.to_u64(), sh.to_u64())? } catch { svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return .None }
     let context = svg.svg_context_new()
