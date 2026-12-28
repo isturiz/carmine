@@ -10,10 +10,10 @@ Phase: 0
 The goal ahead of all phases: a browser a person can open and use for reading. It cuts through phases 0 to 4 and doesn't replace their exit criteria.
 
 - [ ] The window opens in the `classic` style, light and dark: tabs in the title bar, back, forward, reload, bookmark, address bar, menu, new tab page. `side` works too, and changing between them loses nothing. *Built and tested; a person hasn't tried it yet.*
-- [ ] Tabs open, close, change and move. An address loads, and words search with DuckDuckGo. The usual macOS shortcuts work. *Built and tested without a screen; keys and mouse in a live window are still to be tried.*
-- [ ] Pages come over HTTPS with redirects, compression and cookies. A bad certificate is refused with a page that says why. *Works; TLS 1.2 is missing, and a handshake with MDN failed once and then worked.*
+- [ ] Tabs open, close, change and move. An address loads, and words search with DuckDuckGo. The usual macOS shortcuts work. *Built. A test goes through a first session with real pages; a person hasn't tried it yet.*
+- [ ] Pages come over HTTPS with redirects, compression and cookies. A bad certificate is refused with a page that says why. *Works, also with servers that only speak TLS 1.2. The start of a connection to MDN still fails about every other time. Revoked certificates are accepted.*
 - [x] Each page runs in a process that can't open files or sockets, which tests prove. Killing it leaves the window working.
-- [ ] example.com, Hacker News, a long Wikipedia article, the DuckDuckGo results, a GitHub repository page, a BBC article and MDN are readable. *All seven load live and read well; icons (`mask`, inline `<svg>`) and web fonts are missing.*
+- [ ] example.com, Hacker News, a long Wikipedia article, the DuckDuckGo results, a GitHub repository page, a BBC article and MDN are readable. *All seven load live and read well, with their fonts, pictures and icons; MDN not every time.*
 - [ ] Links, scrolling, text fields, buttons and forms work with mouse and keyboard. Text can be selected and copied. *Built in `page`; to be tried live, and to be moved to the models in `page/edit*.blood`.*
 - [ ] Scripts run: the language, the DOM, events, timers and fetch, well enough for simple interactive pages and for sites that need a little script. *The language runs (`js`); nothing connects it to pages yet.*
 - [ ] It is an app that opens from Finder. *`blood run app.bundle.main` builds it.*
@@ -51,7 +51,7 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 | WPT tree construction, scripts on and off | 66e15b9a | 3,890 / 3,898 | 2026-12-27 |
 | WPT tree construction, `scripted_*` | 66e15b9a | 0 / 6 | 2026-12-27 |
 | WPT URL data | 66e15b9a | 3,851 / 4,051 | 2026-12-27 |
-| WPT `css/` tests that need no scripts, of the folders in the checkout | 66e15b9a | 9,516 / 13,865 | 2026-12-27 |
+| WPT `css/` tests that need no scripts, of the folders in the checkout | 66e15b9a | 9,481 / 13,865 | 2026-12-27 |
 | test262 without `intl402` and `staging`, both modes | 3bdf15a6 | 81,293 / 94,307 | 2026-12-27 |
 | Unicode LineBreakTest | 18.0.0 | 19,346 / 19,346 | 2026-12-27 |
 | Unicode BidiCharacterTest | 18.0.0 | 91,707 / 91,707 | 2026-12-27 |
