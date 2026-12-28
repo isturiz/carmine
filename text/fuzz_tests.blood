@@ -50,6 +50,7 @@ priv fn exercise(move bytes: Vec<u8>, mut dice: Dice) {
 
 @tag("fuzz")
 @timeout(ms: 120000)
+@target(os: "macos")
 test "damaged fonts end in a defined result" (seed: u64) {
     provide { std.sys.Host } {
         let dice = Dice { state: seed * 1_000_003 }
@@ -98,6 +99,7 @@ priv fn damaged_woff2(file: Vec<u8>, mut dice: Dice) -> Vec<u8> fails { FontErro
 
 @tag("fuzz")
 @timeout(ms: 120000)
+@target(os: "macos")
 test "damaged web fonts end in a defined result" (seed: u64) {
     provide { std.sys.Host } {
         let dice = Dice { state: seed * 7_368_787 }
@@ -132,6 +134,7 @@ priv fn with_table(file: [u8], name: str, move bytes: Vec<u8>) -> Vec<u8> {
 /// Tables where every count is as large as it can be and every offset leads back to the same few bytes, so that each loop runs into the next.
 @tag("fuzz")
 @timeout(ms: 60000)
+@target(os: "macos")
 test "fonts made to be slow are not" {
     provide { std.sys.Host } {
         let file = std.sys.Fs.read("/System/Library/Fonts/Supplemental/Georgia.ttf")?
@@ -189,6 +192,7 @@ priv fn multiplying_gsub() -> Vec<u8> {
 
 @tag("fuzz")
 @timeout(ms: 60000)
+@target(os: "macos")
 test "lookups that multiply are cut short" {
     provide { std.sys.Host } {
         let file = std.sys.Fs.read("/System/Library/Fonts/Supplemental/Georgia.ttf")?

@@ -20,6 +20,7 @@ priv fn picked(mut f: Fonts, q: Query) -> (str, u16, bool, Wanted) {
     (font.families[0].clone(), font.weight, font.italic, from.wanted)
 }
 
+@target(os: "macos")
 test "families go in order, and generic names and twins count" {
     provide { std.sys.Host } {
         let f = with("Helvetica.ttc|Times.ttc|Menlo.ttc|HelveticaNeue.ttc|SFNS.ttf")?
@@ -35,6 +36,7 @@ test "families go in order, and generic names and twins count" {
     }
 }
 
+@target(os: "macos")
 test "what a family lacks is imitated" {
     provide { std.sys.Host } {
         let f = with("Monaco.ttf|SFNS.ttf")?
@@ -51,6 +53,7 @@ test "what a family lacks is imitated" {
     }
 }
 
+@target(os: "macos")
 test "@font-face rules go before the system's fonts and complete each other" {
     provide { std.sys.Host } {
         let f = with("Helvetica.ttc")?
@@ -71,6 +74,7 @@ test "@font-face rules go before the system's fonts and complete each other" {
 }
 
 /// 18 pixels for these four at 16 is what browsers on macOS are known for; Helvetica, Times and Courier only get there with the extra 15%.
+@target(os: "macos")
 test "line heights are whole pixels, and equal for families that replace each other" {
     provide { std.sys.Host } {
         let f = with("Helvetica.ttc|Times.ttc|Menlo.ttc|Supplemental/Arial.ttf|Supplemental/Times New Roman.ttf")?

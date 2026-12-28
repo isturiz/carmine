@@ -35,6 +35,7 @@ priv fn clusters(runs: Vec<Run>) -> Vec<u32> {
 priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
 
 /// The numbers are CoreText's for the same strings: `CTLineGetTypographicBounds`.
+@target(os: "macos")
 test "lines are as wide as macOS makes them" {
     provide { std.sys.Host } {
         let line = "Hamburgefonstiv AVATAR Ta. To, \"Wo\" 1.234,56 office fluffy"
@@ -53,6 +54,7 @@ test "lines are as wide as macOS makes them" {
     }
 }
 
+@target(os: "macos")
 test "ligatures keep the first byte, and letter spacing turns them off" {
     provide { std.sys.Host } {
         let f = with("Helvetica.ttc")?
@@ -67,6 +69,7 @@ test "ligatures keep the first byte, and letter spacing turns them off" {
     }
 }
 
+@target(os: "macos")
 test "word spacing goes to spaces only" {
     provide { std.sys.Host } {
         let f = with("Helvetica.ttc")?
@@ -75,6 +78,7 @@ test "word spacing goes to spaces only" {
     }
 }
 
+@target(os: "macos")
 test "words from the cache are the same as new ones" {
     provide { std.sys.Host } {
         let f = with("Helvetica.ttc|SFNS.ttf")?
@@ -88,6 +92,7 @@ test "words from the cache are the same as new ones" {
     }
 }
 
+@target(os: "macos")
 test "Arabic letters join, and their marks sit on them" {
     provide { std.sys.Host } {
         let f = with("Supplemental/Arial.ttf|Supplemental/Times New Roman.ttf|SFArabic.ttf")?
@@ -110,6 +115,7 @@ test "Arabic letters join, and their marks sit on them" {
     }
 }
 
+@target(os: "macos")
 test "accents join their letter, or sit on it" {
     provide { std.sys.Host } {
         let f = with("Supplemental/Times New Roman.ttf|SFNS.ttf")?
@@ -122,6 +128,7 @@ test "accents join their letter, or sit on it" {
     }
 }
 
+@target(os: "macos")
 test "emoji sequences are one picture" {
     provide { std.sys.Host } {
         let f = with("Helvetica.ttc|Apple Color Emoji.ttc")?
@@ -140,6 +147,7 @@ test "emoji sequences are one picture" {
     }
 }
 
+@target(os: "macos")
 test "characters that a font lacks come from another" {
     provide { std.sys.Host } {
         let f = with("Helvetica.ttc|SFNS.ttf|Supplemental/Arial.ttf|ヒラギノ角ゴシック W3.ttc|ヒラギノ角ゴシック W6.ttc")?
@@ -160,6 +168,7 @@ test "characters that a font lacks come from another" {
     }
 }
 
+@target(os: "macos")
 test "empty and strange requests have an answer" {
     let f = Fonts.new()
     assert f.shape("a", asks("Helvetica"), 16.0).is_empty()

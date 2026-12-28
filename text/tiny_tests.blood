@@ -1,0 +1,252 @@
+/// Tests with a font that is made here, number by number, so that they run on any machine and what they expect can be worked out on paper.
+namespace text
+
+/// 16-bit numbers, big end first; negative ones wrap.
+priv fn words(mut out: Vec<u8>, values: [i64]) { for v in values { out.push_u16_be(v.to_u16()) } }
+
+priv fn words_of(values: [i64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    words(mut out, values)
+    out
+}
+
+/// The glyphs: a box, a space, `A`, `V`, `f`, `i`, the ligature of the last two, an acute accent, and `o`, which is round.
+priv const BOX: u32 = 0
+priv const A: u32 = 2
+priv const V: u32 = 3
+priv const F_I: u32 = 6
+priv const ACUTE: u32 = 7
+priv const ROUND: u32 = 8
+priv const TINY_GLYPHS: u64 = 9
+
+/// A contour of four points: a rectangle, or without points on the curve the round shape inside of it.
+priv fn four_points(x0: i64, y0: i64, x1: i64, y1: i64, on: bool) -> Vec<u8> {
+    let out = words_of([1, x0, y0, x1, y1, 3, 0])
+    for _ in 0..4 { out.push(if on { 1u8 } else { 0u8 }) }
+    words(mut out, [x0, 0, x1 - x0, 0, y0, y1 - y0, 0, y0 - y1])
+    out
+}
+
+/// `GSUB` or `GPOS` with one lookup for each feature, for every script and language.
+priv fn layout_table(lookups: [(str, i64, Vec<u8>)]) -> Vec<u8> {
+    let n = lookups.len().to_i64()
+    let scripts: Vec<u8> = [0u8, 1u8]
+    scripts.push_bytes(b"DFLT")
+    words(mut scripts, [8, 4, 0, 0, 0xFFFF, n])
+    for i in 0..n { words(mut scripts, [i]) }
+    let features = words_of([n])
+    for i in 0..n {
+        features.push_bytes(std.bytes.of_str(lookups[i.to_u64()].0))
+        words(mut features, [2 + n * 6 + i * 6])
+    }
+    for i in 0..n { words(mut features, [0, 1, i]) }
+    let list = words_of([n])
+    let at = 2 + n * 2
+    for l in lookups {
+        words(mut list, [at])
+        at += 8 + l.2.len().to_i64()
+    }
+    for l in lookups {
+        words(mut list, [l.1, 0, 1, 8])
+        list.push_bytes(l.2)
+    }
+    let first = 10 + scripts.len().to_i64()
+    let out = words_of([1, 0, 10, first, first + features.len().to_i64()])
+    out.append_move(move scripts)
+    out.append_move(move features)
+    out.append_move(move list)
+    out
+}
+
+/// 1,000 units to the em. Its axis `wght` goes from 400 to 900 and makes only the `A` wider, by 100 units at the end.
+priv fn tiny_font() -> Vec<u8> {
+    let glyf: Vec<u8> = []
+    let loca: Vec<u8> = []
+    let pair = words_of([-1, 0, 0, 400, 700, 0x23, 4, 0, 0, 0x03, 5, 250, 0])
+    for shape in [four_points(100, 0, 400, 500, true), [], four_points(50, 0, 550, 700, true), four_points(0, 0, 500, 700, true), four_points(0, 0, 200, 700, true), four_points(50, 0, 150, 500, true), move pair, four_points(-50, 750, 50, 850, true), four_points(0, 0, 600, 600, false)] {
+        loca.push_u32_be(glyf.len().to_u32())
+        glyf.push_bytes(shape)
+        while glyf.len() % 4 != 0 { glyf.push(0u8) }
+    }
+    loca.push_u32_be(glyf.len().to_u32())
+
+    let head = Vec.filled<u8>(54, 0u8)
+    head.put_u16_be(18, 1000)
+    head.put_u16_be(50, 1)
+    let hhea = Vec.filled<u8>(36, 0u8)
+    for (at, v) in [(4u64, 800i64), (6, -200), (8, 0), (34, 9)] { hhea.put_u16_be(at, v.to_u16()) }
+
+    let chars: Vec<(i64, i64)> = [(0x20, 1), (0x41, 2), (0x56, 3), (0x66, 4), (0x69, 5), (0x6F, 8), (0x301, 7), (0xFFFF, 0)]
+    let n = chars.len().to_i64()
+    // Format 4 with a segment for each character.
+    let cmap = words_of([0, 1, 3, 1, 0, 12, 4, 16 + n * 8, 0, n * 2, 0, 0, 0])
+    for c in chars { words(mut cmap, [c.0]) }
+    words(mut cmap, [0])
+    for c in chars { words(mut cmap, [c.0]) }
+    for c in chars { words(mut cmap, [c.1 - c.0]) }
+    for _ in chars { words(mut cmap, [0]) }
+
+    let name = words_of([0, 1, 18, 3, 1, 0x409, 1, 8, 0])
+    for c in std.bytes.of_str("Tiny") { words(mut name, [c.to_i64()]) }
+
+    let fvar = words_of([1, 0, 16, 2, 1, 20, 0, 8])
+    fvar.push_bytes(b"wght")
+    words(mut fvar, [400, 0, 400, 0, 900, 0, 0, 256])
+    // The points 0 and 2 of the `A` have changes of their own; the others follow them.
+    let gvar = words_of([1, 0, 1, 0, 0, 60, TINY_GLYPHS.to_i64(), 1, 0, 60])
+    for g in 0..=TINY_GLYPHS { gvar.push_u32_be(if g > A.to_u64() { 18 } else { 0 }) }
+    words(mut gvar, [1, 10, 8, 0xA000, 0x4000])
+    gvar.push_bytes([2u8, 1u8, 0u8, 2u8, 1u8, 0u8, 100u8, 0x81u8])
+    let hvar = words_of([1, 0, 0, 20, 0, 0, 0, 0, 0, 0])
+    words(mut hvar, [1, 0, 12, 1, 0, 22, 1, 1, 0, 0x4000, 0x4000, TINY_GLYPHS.to_i64(), 1, 1, 0])
+    for g in 0..TINY_GLYPHS { words(mut hvar, [if g == A.to_u64() { 100 } else { 0 }]) }
+
+    let tables: Vec<Unpacked> = [
+        Unpacked { tag: tag("head"), bytes: move head }
+        Unpacked { tag: tag("hhea"), bytes: move hhea }
+        Unpacked { tag: tag("maxp"), bytes: words_of([1, 0, TINY_GLYPHS.to_i64()]) }
+        Unpacked { tag: tag("hmtx"), bytes: words_of([500, 100, 250, 0, 600, 50, 500, 0, 300, 0, 200, 50, 450, 0, 0, -50, 600, 0]) }
+        Unpacked { tag: tag("cmap"), bytes: move cmap }
+        Unpacked { tag: tag("name"), bytes: move name }
+        Unpacked { tag: tag("glyf"), bytes: move glyf }
+        Unpacked { tag: tag("loca"), bytes: move loca }
+        Unpacked { tag: tag("GDEF"), bytes: words_of([1, 0, 12, 0, 0, 0, 1, 2, 6, 1, 1, 1, 1, 2, 3]) }
+        Unpacked { tag: tag("GSUB"), bytes: layout_table([("liga", 4, words_of([1, 18, 1, 8, 1, 4, 6, 2, 5, 1, 1, 4]))]) }
+        Unpacked { tag: tag("GPOS"), bytes: layout_table([("kern", 2, words_of([1, 18, 4, 0, 1, 12, 1, 3, -100, 1, 1, 2])), ("mark", 4, words_of([1, 12, 18, 1, 24, 36, 1, 1, 7, 1, 1, 2, 1, 0, 6, 1, 0, 700, 1, 4, 1, 300, 750]))]) }
+        Unpacked { tag: tag("fvar"), bytes: move fvar }
+        Unpacked { tag: tag("gvar"), bytes: move gvar }
+        Unpacked { tag: tag("HVAR"), bytes: move hvar }
+    ]
+    let all = [i for i in 0..tables.len()]
+    build_file(tables, [(0x10000, move all)])
+}
+
+priv fn tiny() -> Fonts fails { FontError } {
+    let f = Fonts.new()
+    let _ = f.add(tiny_font())?
+    f
+}
+
+priv fn thin(weight: u16) -> Query { Query { families: ["Tiny"], weight, antialiased: true } }
+
+test "tiny: letters, pairs, ligatures and accents" {
+    let f = tiny()?
+    let pair = f.shape("AV", thin(400), 100.0)
+    assert ids(pair) == [A, V]
+    // 60 less the 10 of the pair, and 50.
+    assert near(pair[0].glyphs[0].advance, 50.0) && near(width(pair), 100.0)
+    let both = f.shape("fio", thin(400), 100.0)
+    assert ids(both) == [F_I, ROUND] && clusters(both) == [0, 2]
+    assert near(width(both), 105.0)
+    assert ids(f.shape("fi", thin(400), 100.0, Spacing { letter: 1.0 })) == [4, 5]
+    let marked = f.shape("A\u{301}V", thin(400), 100.0)
+    assert ids(marked) == [A, ACUTE, V] && clusters(marked) == [0, 0, 3]
+    // The accent's own anchor, 70 up, lies on the letter's, 30 right and 75 up.
+    let accent = marked[0].glyphs[1]
+    assert near(accent.dx, 30.0 - marked[0].glyphs[0].advance) && near(accent.dy, 5.0) && accent.advance == 0.0
+    let lacking = f.shape("AZ", thin(400), 100.0)
+    assert ids(lacking) == [A, BOX]
+}
+
+test "tiny: a weight between two others is in the middle" {
+    let f = tiny()?
+    for (weight, advance, right) in [(400u16, 60.0f32, 55.0f32), (650, 65.0, 60.0), (900, 70.0, 65.0), (1000, 70.0, 65.0), (100, 60.0, 55.0)] {
+        let runs = f.shape("A", thin(weight), 100.0)
+        assert near(runs[0].width, advance)
+        let m = f.mask(runs[0].face, A, 100.0, 0u8)
+        // The left edge stays where it is.
+        assert m.left == 5 && m.left + m.w.to_i32() == right.to_i32()
+        // Other glyphs don't change.
+        assert near(width(f.shape("V", thin(weight), 100.0)), 50.0)
+    }
+}
+
+test "tiny: pictures have the area of the shapes" {
+    let f = tiny()?
+    let face = f.pick(thin(400)) ?? Face { ix: 0 }
+    let a = f.mask(face, A, 100.0, 0u8)
+    assert (a.left, a.top, a.w, a.h) == (5, 70, 50, 70)
+    assert a.coverage.all { c => c == 255u8 }
+    // A quarter of a pixel further, both side columns are partly covered.
+    let q = f.mask(face, A, 100.0, 1u8)
+    assert q.w == 51 && q.coverage[0] == 191u8 && q.coverage[50] == 64u8
+    // Four quadratic curves around a square leave a 24th of it out in each corner.
+    let o = f.mask(face, ROUND, 100.0, 0u8)
+    assert std.f32.abs(area(o) - 3600.0 * 5.0 / 6.0) < 6.0
+    // The ligature is made of the other two shapes.
+    assert std.f32.abs(area(f.mask(face, F_I, 100.0, 0u8)) - 20.0 * 70.0 - 10.0 * 50.0) < 0.1
+    // Other text gets thicker: 1.16% would be 1.16 pixels, but 0.595 is the most.
+    let usual = f.pick(Query { families: ["Tiny"] }) ?? Face { ix: 0 }
+    assert std.f32.abs(area(f.mask(usual, A, 100.0, 0u8)) - 50.595 * 70.595) < 2.0
+    let bold = f.outline(face, A, 100.0)
+    assert bold == [PathStep.Move { x: 5.0, y: 0.0 }, PathStep.Line { x: 5.0, y: -70.0 }, PathStep.Line { x: 55.0, y: -70.0 }, PathStep.Line { x: 55.0, y: 0.0 }, PathStep.Close]
+}
+
+/// The font as a WOFF2 file that compresses nothing and rearranges no table.
+priv fn tiny_woff2() -> Vec<u8> {
+    let file = tiny_font()
+    let count = u16_at(file, 4)
+    let list: Vec<u8> = []
+    let data: Vec<u8> = []
+    for i in 0..count {
+        let row = 12 + i * 16
+        let size = u32_at(file, row + 12)
+        // 3 in the upper bits means that `glyf` and `loca` are as they were.
+        let name = u32_at(file, row).to_u32()
+        list.push(if name == tag("glyf") || name == tag("loca") { 0xFFu8 } else { 0x3Fu8 })
+        list.push_u32_be(name)
+        if size >= 128 { list.push((0x80 | (size >> 7)).to_u8()) }
+        list.push((size & 127).to_u8())
+        data.push_bytes(part(file, u32_at(file, row + 8), size))
+    }
+    let packed = stored_brotli(data)
+    let out: Vec<u8> = []
+    out.push_u32_be(tag("wOF2"))
+    out.push_u32_be(0x10000)
+    out.push_u32_be(0)
+    words(mut out, [count.to_i64(), 0, 0, 0])
+    out.push_u32_be(packed.len().to_u32())
+    while out.len() < 48 { out.push(0u8) }
+    out.append_move(move list)
+    out.append_move(move packed)
+    out
+}
+
+test "tiny: both kinds of WOFF give the font back" {
+    let f = tiny()?
+    let plain = f.shape("AVfi o", thin(700), 40.0)
+    for packed in [packed_woff(tiny_font()), tiny_woff2()] {
+        let g = Fonts.new()
+        let _ = g.add(packed.clone())?
+        assert g.fonts[0].families == ["tiny"]
+        let runs = g.shape("AVfi o", thin(700), 40.0)
+        assert runs == plain
+        for glyph in runs[0].glyphs { assert g.mask(runs[0].face, glyph.id, 40.0, 0u8) == f.mask(plain[0].face, glyph.id, 40.0, 0u8) }
+    }
+}
+
+test "tiny: a page's own font needs no other" {
+    let f = Fonts.new()
+    let _ = f.add_web(tiny_font(), WebFace { family: "Mine", ranges: [(0x41, 0x41)] })?
+    let _ = f.add_web(tiny_font(), WebFace { family: "Mine", ranges: [(0x56, 0x56)] })?
+    let runs = f.shape("AV", Query { families: ["mine"] }, 100.0)
+    assert runs.len() == 2 && runs[0].face != runs[1].face
+    let m = f.metrics(runs[0].face, 100.0)
+    assert m.ascent == 80.0 && m.descent == 20.0 && m.line_gap == 0.0
+}
+
+@tag("fuzz")
+test "tiny: damage ends in a defined result" (seed: u64) {
+    let dice = Dice { state: seed * 9_176_381 }
+    for _ in 0..400 {
+        let bytes = if dice.roll(4) == 0 { tiny_woff2() } else { tiny_font() }
+        for _ in 0..1 + dice.roll(8) { bytes[dice.roll(bytes.len())] = match dice.roll(3) { 0 => 0xFFu8, 1 => 0u8, _ => dice.roll(256).to_u8() } }
+        let f = Fonts.new()
+        let added = try f.add(move bytes)
+        if added is .Err(_) { continue }
+        for r in f.shape("AVfio A\u{301}", thin((dice.roll(1000) + 1).to_u16()), 30.0, Spacing {}, dice.roll(2) == 0) {
+            assert std.f32.is_finite(r.width)
+            for g in r.glyphs { let _ = f.mask(r.face, g.id, 30.0, 2u8) }
+        }
+    }
+}
