@@ -68,7 +68,6 @@ priv fn contribution(e: Env, mut o: Out, b: u32) -> Range {
 priv fn outer(e: Env, mut o: Out, b: u32) -> Range {
     let st = e.style(b)
     let across = e.frame(b, 0.0).across()
-    let replaced = e.box(b).kind == .Replaced
     let r = match st.width {
         .Set { to } if !leans(to) => {
             let w = boxed(st, px(to, 0.0), across)
@@ -78,8 +77,7 @@ priv fn outer(e: Env, mut o: Out, b: u32) -> Range {
         }
         .Set { .. } => {
             let r = range(e, mut o, b)
-            // A replaced element with a percentage gives way to its container (CSS Sizing 3, 5.2.2).
-            if replaced || e.box(b).control is .Field | .Area | .Select { Range { min: across, max: r.max } } else { r }
+            if gives_way(e, b) { Range { min: least_given(st, r.min, across), max: r.max } } else { r }
         }
         .MinContent => {
             let r = range(e, mut o, b)
@@ -91,10 +89,25 @@ priv fn outer(e: Env, mut o: Out, b: u32) -> Range {
         }
         _ => if shaped_width(e, mut o, b) is .Some(w) { Range { min: w, max: w } } else { range(e, mut o, b) }
     }
-    if replaced && needs_base(st.max_width) { r.min = across }
+    if gives_way(e, b) { r.min = least_given(st, r.min, across) }
     let hi = simple(e, mut o, b, st.max_width, across) ?? FAR
     let lo = simple(e, mut o, b, st.min_width, across) ?? across
     Range { min: within(r.min, lo, hi), max: within(r.max, lo, hi) }
+}
+
+/// Whether a picture or field has a width or largest width in percent: then it doesn't keep its container from getting narrower (CSS Sizing 3, 5.2.2).
+priv fn gives_way(e: Env, b: u32) -> bool {
+    let x = e.box(b)
+    let st = e.style(b)
+    (x.kind == .Replaced || x.control is .Field | .Area || (x.control == .Select && e.doc.is(x.node, "select"))) && (needs_base(st.width) || needs_base(st.max_width))
+}
+
+/// The least width of something that gives way: with its percentages as 0.
+priv fn least_given(st: css.Computed, least: f32, frame: f32) -> f32 {
+    let w = least
+    if st.width is .Set { to } && leans(to) { w = boxed(st, px(to, 0.0), frame) }
+    if st.max_width is .Set { to } && leans(to) { w = w.min(boxed(st, px(to, 0.0), frame)) }
+    w
 }
 
 /// The width that a shape and a definite height give a box that isn't replaced.

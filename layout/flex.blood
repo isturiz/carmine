@@ -202,8 +202,8 @@ priv fn flex_item(e: Env, mut o: Out, c: FlexBox, container: css.Computed, b: u3
     let hi = limit_of(max, st, main, frame, own) ?? FAR
     let lo = limit_of(min, st, main, frame, own) ?? frame
     if min == .Auto && !scrolls_in(st, c.row) {
-        // 4.5: an item doesn't get smaller than its content, or than the size it asks for.
-        let content = if transferred is .Some(t) && x.kind == .Replaced { own.min.min(t) } else { own.min }
+        // 4.5: an item doesn't get smaller than its content, or than the size it asks for. Pictures and fields with a percentage give way (CSS Sizing 3, 5.2.2).
+        let content = if c.row && gives_way(e, b) { least_given(st, own.min, frame) } else if transferred is .Some(t) && x.kind == .Replaced { own.min.min(t) } else { own.min }
         let least = if fixed(st, size, main, frame) is .Some(asked) { content.min(asked) } else { content }
         lo = least.min(hi).max(frame)
     }
@@ -399,10 +399,15 @@ priv fn column_piece(e: Env, mut o: Out, c: FlexBox, it: FlexItem, w: f32) -> u3
     layout(e, mut o, it.box, Space { base_w: c.w, base_h: c.base_h, room: c.w, set_w: .Some(w), set_h: .Some(it.main), firm })
 }
 
-/// How far the margin box of an item reaches above its baseline.
-priv fn above(o: Out, it: FlexItem) -> f32 {
+/// How far the margin box of an item reaches above its baseline. What scrolls has it inside its border box (CSS Box Alignment 3, 9.1).
+priv fn above(e: Env, o: Out, it: FlexItem) -> f32 {
     let g = o.frag(it.frag)
-    it.m.top + (g.baseline ?? g.h)
+    it.m.top + item_baseline(e, g)
+}
+
+priv fn item_baseline(e: Env, g: Frag) -> f32 {
+    let at = g.baseline ?? g.h
+    if e.box(g.box).scrolls { within(at, 0.0, g.h) } else { at }
 }
 
 /// 9.4, 8: the cross size of a line.
@@ -413,7 +418,7 @@ priv fn line_cross(e: Env, o: Out, c: FlexBox, items: Vec<FlexItem>, mut l: Flex
         let it = items[i]
         let outer = it.cross + c.cross_margin(it.m)
         if c.row && it.align == .Baseline && !has_auto_cross(e.style(it.box), c.row) {
-            let a = above(o, it)
+            let a = above(e, o, it)
             if !any || a > up { up = a }
             if !any || outer - a > down { down = outer - a }
             any = true
@@ -506,7 +511,7 @@ priv fn place_cross(e: Env, o: Out, c: FlexBox, mut items: Vec<FlexItem>, l: Fle
             .End => free
             .Center => snap(free / 2.0)
             // In a container whose lines go upwards the cross axis starts at the bottom.
-            .Baseline => if !c.row { 0.0 } else if c.upwards { l.down - (it.cross + c.cross_margin(it.m) - above(o, it)) } else { l.up - above(o, it) }
+            .Baseline => if !c.row { 0.0 } else if c.upwards { l.down - (it.cross + c.cross_margin(it.m) - above(e, o, it)) } else { l.up - above(e, o, it) }
             _ => 0.0
         }
         items[i].off = l.at + shift

@@ -38,7 +38,8 @@ struct Lines {
 priv fn is_solid(e: Env, p: Paragraph, it: Item) -> bool {
     match it.kind {
         .Atomic | .Newline | .Tab => true
-        .Text => p.trimmed(it, it.start, it.end) > it.start
+        // White space that is preserved counts like text.
+        .Text => it.spaces != .Collapse || p.trimmed(it, it.start, it.end) > it.start
         .Open | .Close => {
             let st = e.style(it.box)
             let f = frame_of(st, 0.0)

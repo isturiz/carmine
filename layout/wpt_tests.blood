@@ -87,3 +87,25 @@ test "transformed boxes reach as far as they are painted, empty ones nowhere" {
     // Twice as large around its middle.
     assert moved_end(css.Transform { a: 2.0, d: 2.0 }, css.Computed {}, r, end) == base.Point { x: 85.0, y: 85.0 }
 }
+
+test "preserved white space makes a line" {
+    // css-text/white-space/white-space-intrinsic-size-021.html
+    let p = page("<div id=a style='white-space:pre;float:left'> </div><div id=b style='white-space:pre-wrap;float:left'> </div><div id=c style='float:left'> </div>")
+    assert p.at("a") == "0 0 10 20"
+    assert p.at("b") == "10 0 0 20"
+    assert p.at("c") == "10 0 0 0"
+}
+
+test "pictures and fields with a percentage give way in a row" {
+    // css-flexbox/flex-item-compressible-001.html
+    let p = page("<div style='display:flex;width:300px'><div style='flex:0 0 200px'></div><input id=a style='width:100%'></div><div style='display:flex;width:100px'><img id=b src=p style='max-width:100%'><div style='flex:0 0 40px'></div></div>", .{ images: [("p", 200.0, 100.0)] })
+    assert p.at("a") == "200 0 100 20"
+    assert p.at("b") == "0 20 60 30"
+}
+
+test "a scroll container has its baseline inside its border" {
+    // css-flexbox/alignment/flex-align-baseline-overflow-001.html
+    let p = page("<div style='display:flex;align-items:baseline;width:300px'><div id=a>x</div><div id=b style='overflow:hidden;width:100px;height:80px'><div style='margin-top:-200px'>y</div></div></div>")
+    assert p.at("a") == "0 0 10 20"
+    assert p.at("b") == "10 16 100 80"
+}
