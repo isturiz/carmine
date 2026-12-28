@@ -17,6 +17,11 @@ fn Shapes.new() -> Shapes { Shapes { names: std.BTreeMap.new<str, u32>() } }
 /// The place of an element's drawing in the list.
 fn List.drawing_of(mut l: List, doc: dom.Document, styles: css.Styles, node: dom.NodeId, mut shapes: Shapes) -> u32 {
     let bytes = svg_file(doc, styles, node, mut shapes)
+    l.keep(move bytes, mut shapes)
+}
+
+/// Adds a drawing, unless an equal one is there.
+fn List.keep(mut l: List, move bytes: Vec<u8>, mut shapes: Shapes) -> u32 {
     let name = "inline:${std.hash.wyhash(bytes, 0)}:${bytes.len()}"
     if shapes.names.get_cloned(name) is .Some(at) { return at }
     l.drawings.push(Drawn { name: name.clone(), bytes })
@@ -173,7 +178,7 @@ priv fn Writer.ink(mut w: Writer, name: str, said: str, color: Option<base.Color
     else if differs { w.attribute(name, if color is .Some(c) { hex(c) } else { "none" }) }
 }
 
-priv fn hex(c: base.Color) -> str {
+fn hex(c: base.Color) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("#")
     for v in [c.r, c.g, c.b, c.a] { out.push_hex(v.to_u64(), 2, .Lower) }

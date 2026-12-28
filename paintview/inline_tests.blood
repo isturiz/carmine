@@ -1,8 +1,10 @@
 /// `<svg>` in a page, from markup to pixels.
 namespace paintview
 
-/// A page of 60 by 40 pixels without a margin.
-priv fn drawn(body: str) -> Shot {
+/// A page of 60 by 40 pixels without a margin, and without a font, so that no text is in the way.
+fn drawn(body: str) -> Shot { drawn_with(body, text.Fonts.new()) }
+
+fn drawn_with(body: str, move fonts: text.Fonts) -> Shot {
     let doc = markup.parse("<!doctype html><style>body { margin: 0 } svg { display: block } .blue { fill: blue; color: lime }</style>$body", markup.Options {}, base.fixed_key())
     let sheets: Vec<css.Sheet> = []
     for i in 0..doc.nodes.len() {
@@ -11,7 +13,6 @@ priv fn drawn(body: str) -> Shot {
     }
     let view = base.Size { w: 60.0, h: 40.0 }
     let styles = css.compute(doc, sheets, css.Media { width: view.w, height: view.h }, css.Interaction {})
-    let fonts = text.Fonts.new()
     let tree = layout.build(doc, styles, mut fonts, layout.Images { sizes: Map.new<u32, base.Size>() }, view)
     let list = paint.list(doc, styles, tree)
     let out = paint.Surface.new(60, 40)
@@ -63,6 +64,12 @@ test "style sheets turn the parts of a drawing, and the box itself only once" {
 test "what is hidden or isn't a shape doesn't show" {
     let s = drawn("<svg width=60 height=40><title>x</title><style>rect { fill: red }</style><rect width=20 height=40 display=none /><g style='display: none'><rect x=20 width=20 height=40 /></g><rect x=40 width=20 height=40 visibility=hidden /></svg>")
     assert s.at(10, 20) == SKIN && s.at(30, 20) == SKIN && s.at(50, 20) == SKIN
+}
+
+test "a full turn leaves everything on its pixels" {
+    let box_ = "<div style='margin-left: 3.4px; width: 13.3px; height: 10px; background: red; transform: rotate(TURN)'></div><svg style='margin-left: 5.4px; transform: rotate(TURN)' width=10 height=10><circle cx=5 cy=5 r=5 /></svg>"
+    let (a, b) = (drawn(box_.replace("TURN", "0deg")), drawn(box_.replace("TURN", "360deg")))
+    assert a.pixels == b.pixels && a.at(5, 5) == RED
 }
 
 test "a deep svg and one with thousands of ids are drawn within limits" {
