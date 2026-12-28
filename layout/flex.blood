@@ -198,7 +198,9 @@ priv fn flex_item(e: Env, mut o: Out, c: FlexBox, container: css.Computed, b: u3
     let size = if c.row { st.width } else { st.height }
     let basis = if st.basis == .Auto { size } else { st.basis }
     let main = if c.row { Option<f32>.Some(c.w) } else { c.base_h }
-    let definite = fixed(st, basis, main, frame)
+    // A percentage of a height that isn't known is `content` (7.2.3). That's what `flex: 1` in a column stands for. Its 0% can't be told from 0 here, but whoever writes 0 seldom lets the item grow.
+    let open = !c.row && c.base_h.is_none() && st.grow > 0.0 && st.basis is .Set { to: zero } && zero == css.Length {}
+    let definite: Option<f32> = if open { .None } else { fixed(st, basis, main, frame) }
     let ratio = if x.kind == .Replaced { shape_of(st, natural_size(e, b)) } else { st.aspect_ratio }
     // The cross size, if it doesn't depend on the content: it may give the main size through the ratio.
     let cross = known_cross(st, fr, m, align, c)
@@ -268,7 +270,7 @@ priv fn main_range(e: Env, mut o: Out, c: FlexBox, b: u32, st: css.Computed, fr:
     }
     if c.row {
         let r = range_with(e, mut o, b, fr)
-        return if transferred is .Some(t) && !(st.aspect_ratio.is_none()) { Range { min: r.min.min(t), max: t } } else { r }
+        return if transferred is .Some(t) && !(st.aspect_ratio.is_none()) { Range { min: t, max: t } } else { r }
     }
     if transferred is .Some(t) { return Range { min: t, max: t } }
     let w = item_width(e, mut o, c, b, st, fr, m, cross)
@@ -607,6 +609,7 @@ priv fn flex_contribution(e: Env, mut o: Out, b: u32) -> Range {
     let m = across(margins_of(st, 0.0))
     let shaped = shaped_width(e, mut o, b)
     let r = if shaped is .Some(w) { Range { min: w, max: w } } else { range(e, mut o, b) }
+    if gives_way(e, b) { r.min = least_given(st, r.min, frame) }
     let asked = fixed(st, st.width, .None, frame)
     let basis = if st.basis == .Auto { asked ?? r.max } else { fixed(st, st.basis, .None, frame) ?? r.max }
     let own = Range { min: r.min.max(asked ?? 0.0), max: r.max.max(asked ?? 0.0) }

@@ -64,6 +64,15 @@ fn Gen.anonymous_style(mut g: Gen, styles: css.Styles, of: u32) -> u32 {
     id
 }
 
+/// The style of text like that in `of`, but on one line.
+fn Gen.unwrapped(mut g: Gen, styles: css.Styles, of: u32) -> u32 {
+    let text = if of < g.styled { styles.list[of.to_u64()].text.clone() } else { g.extra[(of - g.styled).to_u64()].text.clone() }
+    if text.white_space == .Pre { return of }
+    text.white_space = .Pre
+    g.extra.push(css.Computed { text: move text, display: css.Display.Inline })
+    g.styled + g.extra.len().to_u32() - 1
+}
+
 /// An anonymous box for children of `parent`, not attached yet.
 fn Gen.wrapper(mut g: Gen, styles: css.Styles, parent: u32, kind: Kind) -> u32 {
     let p = g.boxes[parent.to_u64()]
@@ -280,6 +289,8 @@ priv fn generate(doc: dom.Document, styles: css.Styles, images: Images) -> Gen {
             if !shown.is_empty() {
                 let like = g.boxes[id.to_u64()]
                 if shows_placeholder(doc, node) && styles.placeholder.get_cloned(node.ix) is .Some(p) { like.style = p; like.shown = p }
+                // Only a text area has lines.
+                if control != .Area { like.style = g.unwrapped(styles, like.style) }
                 let text = g.string(move shown, like)
                 g.attach(id, text)
             }

@@ -305,3 +305,34 @@ test "an ellipsis never takes the place of the first thing on a line" {
     assert p.words("a") == "x@0,0 | \u{2026}@10,0"
     assert p.at("b") == "0 20 30 20"
 }
+
+test "flex: 1 in a column of automatic height is as high as its content" {
+    // Seen on real pages: a scroll container in such a column.
+    let p = page("<div id=c style='display:flex;flex-direction:column'><div id=a style='flex:1 1 0%;overflow:auto'>x</div></div>")
+    assert p.at("c") == "0 0 800 20"
+    assert p.at("a") == "0 0 800 20"
+}
+
+test "a flex item with a shape and a height isn't narrower than that" {
+    // css-sizing/aspect-ratio/flex-aspect-ratio-043.html, and thumbnails on real pages
+    let p = page("<div style='display:flex;width:300px'><div id=a style='aspect-ratio:1;height:60px'></div><div>text that needs more than one line in here</div></div>")
+    assert p.fragment("a").rect.w == 60.0
+}
+
+test "a picture with a percentage in an item as wide as its content" {
+    // Seen on real pages: covers of books and games.
+    let p = page("<div style='display:grid'><a id=a style='justify-self:center'><img id=b src=p style='width:100%;height:100px'></a></div>", .{ images: [("p", 30.0, 50.0)] })
+    assert p.fragment("a").rect.w == 60.0
+    assert p.at("b") == "370 0 60 100"
+}
+
+test "a box shrinks to a picture whose largest width is a percentage" {
+    let p = page("<div id=a style='float:left'><img src=p style='max-width:100%'></div><div id=b style='float:left'><img src=p style='max-width:50%;height:100px'></div>", .{ images: [("p", 30.0, 50.0)] })
+    assert p.fragment("a").rect.w == 30.0
+    assert p.fragment("b").rect.w == 60.0
+}
+
+test "a field shows its value on one line" {
+    let p = page("<input id=a value='some words that are longer than the field' style='width:100px'>")
+    assert p.words("a") == "some words that are longer than the field@0,0"
+}
