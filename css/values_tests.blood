@@ -107,6 +107,9 @@ test "the browser's sheet, attributes and quirks" {
     assert s.at("g").aspect_ratio == .Some(2.0) && s.at("g").ratio_is_fallback && s.at("g").width == .Set { to: len(100.0) }
     let q = styled("<p id=x class=Foo></p><table id=t></table>", ".foo { width: 5; color: 00ff00 } body { color: red; font-size: 20px }", Media { width: 100.0, height: 100.0 }, dom.Quirks.Yes)
     assert q.at("x").width == .Set { to: len(5.0) } && q.at("x").text.color == rgba(0x00ff00ff) && q.at("t").text.font_size == 16.0
+    let v = styled("<svg id=v width=16 height=50% fill=none stroke=currentColor stroke-width=1.5></svg><svg id=w width=5 fill=#f00></svg>", "#w { width: 9px }")
+    assert v.at("v").width == .Set { to: len(16.0) } && v.at("v").height == .Set { to: share(50.0) } && v.at("v").text.fill == .None && v.at("v").text.stroke == .Some(base.BLACK) && v.at("v").text.stroke_width == len(1.5)
+    assert v.at("w").width == .Set { to: len(9.0) } && v.at("w").text.fill == .Some(rgba(0xff0000ff))
     let n = styled("<p id=x class=Foo></p>", ".foo { width: 5px } .Foo { height: 5; margin-top: 5 }")
     assert n.at("x").width == .Auto && n.at("x").height == .Auto
 }

@@ -217,7 +217,7 @@ priv fn attr_value(doc: dom.Document, node: u32, name: u32) -> Option<view str> 
 /// The block of the attributes that are hints, or `NOWHERE`.
 pub fn Run.hint_block(mut r: Run, e: Env, node: u32) -> u32 {
     let n = e.doc.nodes[node.to_u64()]
-    if n.space != .Html { return NOWHERE }
+    if !(n.space is .Html | .Svg) { return NOWHERE }
     let hash = n.name.ix.to_u64()
     let any = false
     for a in n.attrs { if a.name.ix.to_u64() < e.hinting.len() && e.hinting[a.name.ix.to_u64()] { any = true; hash = std.hash.fnv1a_from(std.hash.mix64(hash ^ a.name.ix.to_u64()), a.value) } }

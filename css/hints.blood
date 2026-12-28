@@ -2,10 +2,14 @@
 namespace css
 
 /// Every attribute that some element takes as a hint. An element without one of them needs no closer look.
-priv const HINTS: [str; 38] = [
+priv const HINTS: [str; 44] = [
     "align", "alink", "background", "bgcolor", "border", "bordercolor", "cellpadding", "cellspacing", "clear", "color", "cols", "compact", "dir", "face", "frame", "height", "hspace", "lang", "link", "marginheight", "marginwidth", "noshade", "nowrap"
     "rows", "rules", "size", "start", "text", "type", "valign", "value", "vlink", "vspace", "width", "bottommargin", "leftmargin", "rightmargin", "topmargin"
+    "fill", "stroke", "stroke-width", "opacity", "display", "visibility"
 ]
+
+/// Attributes of SVG that are properties under the same name (svg, 6.6). The others say nothing that boxes or their paint need.
+priv const SVG_HINTS: [str; 9] = ["fill", "stroke", "stroke-width", "color", "opacity", "display", "visibility", "width", "height"]
 
 /// A legacy colour value (html, 2.3.6): it turns nearly every text into some colour.
 priv fn legacy_color(text: str) -> Option<base.Color> {
@@ -83,6 +87,22 @@ priv fn table_of(doc: dom.Document, node: u32) -> u32 {
 pub fn Store.hints(mut s: Store, doc: dom.Document, id: dom.NodeId) {
     let h = Hinted { doc, id }
     let n = doc.node(id)
+    if n.space == .Svg {
+        let outer = doc.names.text(n.name) == "svg"
+        for a in SVG_HINTS {
+            // Only the outer element is a box with a size; elsewhere these are coordinates.
+            if (a is "width" | "height") && !outer { continue }
+            let .Some(v) = h.get(a) else { continue }
+            let t = tokenize(v)
+            let i = read_all(t, v)
+            if find_prop(a) is .Some(p) {
+                s.unitless = true
+                if a is "width" | "height" && s.size(mut i, .NotNegative, true) is .Some(d) { if i.done() { s.add(p, .Dim { d }) } } else if !(a is "width" | "height") { let _ = s.declare(p, mut i, false) }
+                s.unitless = false
+            }
+        }
+        return
+    }
     if n.space != .Html { return }
     match doc.names.text(n.name) {
         "body" => {
