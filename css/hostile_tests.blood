@@ -30,7 +30,7 @@ test "nesting without an end" {
     let n: u64 = 200_000
     for open in ["(", "[", "{", "a{", ":not(", ":is(", "@media x{", "@supports (", "@layer a{", "calc(", "a{b{", "a{width:calc(", "a{color:color-mix(in srgb,", "a{width:min(", "a{background:linear-gradient("] {
         let s = parse_sheet(many(open, n), .Page, mut base.Names.new(base.fixed_key()))
-        assert s.rules.len() < 2
+        assert s.rules.len() < 2 && read_rules(many(open, n)).len() < 2 && !(read_rule(many(open, n)) is .Some(x) && x.rules.len() > 1) && (selector_text(many(open, n)) ?? "").len() < 100
     }
     assert winner(x, "p { width: 1px } ${many("}", n)} p { width: 2px }") == 1.0
     assert winner(x, "p { width: 1px; ${many("(", n)}${many(")", n)}; width: 2px }") == 2.0
@@ -123,10 +123,20 @@ pub fn Dice.pick(mut d: Dice, n: u64) -> u64 { d.state = d.state.wrapping_add(0x
 
 test "any text is a sheet" (seed: u64) {
     let t = Dice { state: seed }
-    for _ in 0..40 { try_any_sheet(mut t) }
+    for _ in 0..40 {
+        let s = try_any_sheet(mut t)
+        // What scripts read of it is the same after another trip.
+        let text = rules_text(read_rules(s))
+        let more = rules_text(read_rules(text))
+        if more != text { dbg(s.clone()); dbg(text.clone()); dbg(more.clone()) }
+        assert more == text
+        let d = Declarations.read(s).text()
+        if Declarations.read(d).text() != d { dbg(s.clone()) }
+        assert Declarations.read(d).text() == d
+    }
 }
 
-priv fn try_any_sheet(mut t: Dice) {
+priv fn try_any_sheet(mut t: Dice) -> str {
     let parts = ["p", ".a", "#x", ":", "::before", "{", "}", ";", "width", "color", "margin", "background", "grid-area", "font", "transform", "content", "var(", "--a", "calc(", "min(", ")", "1px", "50%", "2em", "0", "-1", ",", "/", "+", "-", " ", "\n", "red", "#fff", "rgb(", "url(", "'", "\"", "\\", "!important", "@media", "@layer", "@import", "@supports", "@keyframes"
         "@font-face", "@property", "(", "[", "]", "inherit", "revert", "auto", "none", ":not(", ":has(", ":nth-child(", ":is(", "&", ">", "~", "*", "|", "=", "linear-gradient(", "repeat(", "minmax(", "1fr", "counter(", "attr(", "é", "\0", "<!--", "/*", "*/", "initial", "all", "\\31 "]
     let s = ""
@@ -134,4 +144,5 @@ priv fn try_any_sheet(mut t: Dice) {
     let r = styled("<div class=a><p id=x class='a b' title=t style=\"${s.replace("\"", "")}\">t</p><ul><li>a</li></ul></div>", "$s } p { left: 1px }")
     for c in r.styles.list { assert std.f32.is_finite(c.text.font_size) && c.text.font_size >= 0.0 && c.opacity <= 1.0 }
     for n in r.styles.of { assert n.to_u64() < r.styles.list.len() }
+    s
 }

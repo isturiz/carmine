@@ -56,6 +56,32 @@ priv fn has_var(i: In) -> bool {
     false
 }
 
+/// Whether a value that is kept as it stands can stand in a declaration (css-syntax-3, 7.2): nothing broken, no bracket that closes nothing,
+/// no `!` outside of brackets, and each `var()` with a name and at most a fallback after a comma (css-variables-1, 3).
+priv fn is_any_value(i: In) -> bool {
+    let open: Vec<u32> = []
+    for n in i.at..i.end {
+        let t = i.list[n]
+        match t.kind {
+            .BadStr | .BadUrl => return false
+            .CloseRound | .CloseSquare | .CloseCurly => { let last = open.len(); if last == 0 || open[last - 1].to_u64() != n { return false }; open.truncate(last - 1) }
+            .Delim if t.mark == '!' && open.is_empty() => return false
+            .Function | .OpenRound | .OpenSquare | .OpenCurly => {
+                open.push(t.pair)
+                if t.kind == .Function && t.end - t.start == 3 && i.text(t).eq_ignore_ascii_case("var") {
+                    let start = i.from(n)
+                    let sub = start.inside()
+                    if sub.kind() != .Ident || sub.name().len() < 3 || !sub.name().starts_with("--") { return false }
+                    sub.bump()
+                    if !sub.done() && sub.kind() != .Comma { return false }
+                }
+            }
+            _ => ()
+        }
+    }
+    true
+}
+
 /// Adds what a declaration sets. False, with nothing added, when the value isn't valid for the property.
 pub fn Store.declare(mut s: Store, p: Prop, mut i: In, important: bool) -> bool {
     let mark = s.decls.len()
@@ -64,6 +90,7 @@ pub fn Store.declare(mut s: Store, p: Prop, mut i: In, important: bool) -> bool 
         if p == .All { s.add(.All, .Wide { to }) } else { for x in parts_of(p) { s.add(x, .Wide { to }) } }
         true
     } else if has_var(i) {
+        if !is_any_value(i) { return false }
         s.pending.push(Pending { prop: p, value: keep(i) })
         let at = s.pending.len().to_u32() - 1
         i.at = i.end

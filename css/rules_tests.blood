@@ -1,0 +1,63 @@
+/// Rules as text, there and back.
+namespace css
+
+fn again(text: str) -> str from {} { rules_text(read_rules(text)) }
+
+test "rules are written in their usual form" {
+    let of = [
+        ("a>b,A.x:HOVER{COLOR:RED}", "a > b, A.x:hover { color: red; }"), ("p{}", "p { }"), ("p{color:nonsense}", "p { }"), ("..{color:red} p{top:0}", "p { top: 0px; }")
+        ("@media SCREEN and (MIN-WIDTH:100px),print{p{top:1px}}", "@media screen and (min-width: 100px), print {\n  p { top: 1px; }\n}"), ("@media (width>=10em) and (400px<height<=2em),and x{}", "@media (width >= 10em) and (400px < height <= 2em), not all {\n}"), ("@media (min-aspect-ratio:16/9){}", "@media (min-aspect-ratio: 16 / 9) {\n}"), ("@media (10em<=width<20em){}", "@media (10em <= width < 20em) {\n}")
+        ("@media all and (orientation:landscape){}", "@media (orientation: landscape) {\n}"), ("@supports (display:grid) and (not (a:b)){p{top:1px}}", "@supports (display:grid) and (not (a:b)) {\n  p { top: 1px; }\n}")
+        ("@layer a, b.c; @layer x{p{top:0}} @layer{}", "@layer a, b.c;\n@layer x {\n  p { top: 0px; }\n}\n@layer {\n}"), ("@import 'a.css' layer(x) screen; p{} @import 'b.css';", "@import url(\"a.css\") layer(x) screen;\np { }")
+        ("@font-face{font-family:A;src:url(a.woff2) format('woff2')}", "@font-face { font-family: A; src: url(\"a.woff2\") format(\"woff2\"); }"), ("@charset 'utf-8'; @unknown x{} p{}", "p { }")
+        ("@keyframes a{from,50%{top:1px!important}to{top:0}}", "@keyframes a {\n  0%, 50% { top: 1px; }\n  100% { top: 0px; }\n}"), ("@property --a{syntax:'*';inherits:false}", "@property --a { syntax: \"*\"; inherits: false; }")
+        ("a{top:1px;&:hover{top:2px}>b{top:3px}left:1px;@media print{right:1px}}", "a {\n  top: 1px;\n  &:hover { top: 2px; }\n  & > b { top: 3px; }\n  left: 1px;\n  @media print {\n  right: 1px;\n}\n}")
+    ]
+    for (given, want) in of { assert again(given) == want; assert again(want) == want }
+}
+
+test "selectors are written in their usual form" {
+    let of = [
+        ("a  b", "a b"), ("a+b~c", "a + b ~ c"), ("*", "*"), ("*.a", ".a"), ("a *", "a *"), ("*|a", "*|a"), ("a:BEFORE", "a::before"), ("[a]", "[a]"), ("[ a = b ]", "[a=\"b\"]"), ("[a='b c' I]", "[a=\"b c\" i]"), ("[a|=b]", "[a|=\"b\"]"), ("*|*", "*|*")
+        (":nth-child( ODD )", ":nth-child(2n+1)"), (":nth-child(-n + 3 of a>b)", ":nth-child(-n+3 of a > b)"), (":nth-last-of-type(4)", ":nth-last-of-type(4)"), (":nth-child(1n+0)", ":nth-child(n)"), (":not(a,b)", ":not(a, b)"), (":has(>a)", ":has(> a)"), (":is( .a , #b )", ":is(.a, #b)")
+        ("#\\31 a.\\.b", "#\\31 a.\\.b"), ("::slotted(a)", "::slotted(a)"), (":lang(en,fr)", ":lang(en, fr)"), ("a:hover>b:not(.c)", "a:hover > b:not(.c)")
+    ]
+    for (given, want) in of { assert (selector_text(given) ?? "none") == want && (selector_text(want) ?? "none") == want }
+    for x in ["", "a,", ">a", "a>", "..a", ":nonsense", "a::nonsense", "&&("] { assert selector_text(x).is_none() }
+    assert selector_text(">a", true) == .Some("& > a") && selector_text(".b &", true) == .Some(".b &")
+}
+
+test "one rule at a time" {
+    assert read_rule("p { top: 1px }") == .Some(RuleText { kind: .Style, head: "p", body: "top: 1px;" }) && read_rule("  @media print { }  ").is_some() && read_rule("@import 'a.css';") is .Some(RuleText { kind: .Import, .. })
+    for x in ["", "p", "p {} b {}", "p { top: 1px } x", "top: 1px", "..", "@media print", "@unknown {}"] { assert read_rule(x).is_none() }
+    assert read_rule("> a { top: 1px }", true).is_some() && read_rule("> a { top: 1px }").is_none()
+    assert read_step("from, 50% { top: 1px }") == .Some(RuleText { kind: .Keyframe, head: "0%, 50%", body: "top: 1px;" }) && read_step("120% { }").is_none() && read_step("a").is_none()
+    assert RuleKind.Style.number() == 1 && RuleKind.Media.number() == 4 && RuleKind.Layer.number() == 0
+}
+
+/// A sheet that goes through its rules' texts styles a page as before.
+test "rules mean the same after a trip through text" (seed: u64) {
+    let dice = Dice { state: seed.wrapping_mul(77) }
+    let sel = ["p", ".a", "#x", "div > p", "p + p", ".b .a, li", "p:first-child", "p:nth-child(2n of .a)", ":not(.a)", "[title=t]", "ul li:last-child", "p::before", "*", "& .a", ":is(p, li).b", "> p", "div:has(> .b)"]
+    for _ in 0..12 {
+        let text = ""
+        let open: u64 = 0
+        for _ in 0..dice.pick(24) + 2 {
+            match dice.pick(9) {
+                0 => { text.push(["@media (min-width: 10px) {", "@media print {", "@layer a {", "@layer b, a;", "@supports (top: 1px) {", "@layer {"][dice.pick(6)]); if !text.ends_with(";") { open += 1 } }
+                1 | 2 if open > 0 => { text.push("}"); open -= 1 }
+                3 => { text.push("${sel[dice.pick(sel.len())]} {"); open += 1 }
+                _ => {
+                    text.push("${sel[dice.pick(sel.len())]} {")
+                    for _ in 0..dice.pick(3) + 1 { if std.Variants.at<Prop>(dice.pick(Prop.Custom.index())) is .Some(p) { text.push("${prop_text(p)}: ${PIECES[dice.pick(PIECES.len())]}${if dice.pick(5) == 0 { " !important" } else { "" }};") } }
+                    text.push("--a: ${dice.pick(9)}px }")
+                }
+            }
+            text.push(" ")
+        }
+        let body = "<div class=a><p id=x class='a b' title=t>t</p><p class=b></p><ul><li>a</li><li class=a></li></ul></div>"
+        let (one, two) = (styled(body, text), styled(body, again(text)))
+        let (x, y) = (looks(one.doc, one.styles), looks(two.doc, two.styles))
+        for n in 0..x.len() { if x[n] != y[n] { dbg(text.clone()); dbg(again(text)) }; assert x[n] == y[n] }
+    }
+}
