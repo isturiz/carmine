@@ -12,7 +12,7 @@ struct DecoderData {
     is_past_bom: bool
 }
 
-fn impl_encoding(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+fn impl_encoding(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host } fails { js.Throw } {
     let slot = me & 0xffff_ffff
     match op {
         NEW_TEXT_ENCODER => { let proto = proto_for(mut vm, a.target, I_TEXT_ENCODER)?; vm.new_host_object(proto, I_TEXT_ENCODER, 0, false) }

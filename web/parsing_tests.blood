@@ -1,0 +1,19 @@
+namespace web
+
+test "text becomes a document of its own" {
+    let s = page_of_html(SMALL)
+    assert eval(mut s, "let d = new DOMParser().parseFromString('<title>New</title><p id=x>a<b>b</b><noscript><i>n</i></noscript>', 'text/html'); d !== document && d instanceof Document && d.getElementById('x').textContent === 'abn' && document.getElementById('x') === null") == "true"
+    assert eval(mut s, "[d.title, document.title, d.querySelector('noscript i').localName, d.body.firstChild.ownerDocument === d, d.defaultView].join()") == "New,T,i,true,"
+    // A script in it never runs, and moving a node to the page makes it one of the page's.
+    assert eval(mut s, "let e = new DOMParser().parseFromString('<script>window.ran = 1</'+'script><u>u</u>', 'text/html'); let u = e.querySelector('u'); document.body.appendChild(u); window.ran + '|' + (u.ownerDocument === document) + document.body.lastChild.localName + e.body.childNodes.length") == "undefined|trueu0"
+    assert eval(mut s, "new DOMParser().parseFromString('', 'text/plain')").starts_with("!Uncaught TypeError")
+}
+
+test "XML and back" {
+    let s = page_of_html(SMALL)
+    assert eval(mut s, "let x = new DOMParser().parseFromString('<a:r xmlns:a=\"urn:a\" k=\"1\"><B/>t&amp;</a:r>', 'application/xml'), r = x.documentElement; [r.localName, r.firstChild.tagName, r.getAttribute('k'), r.textContent].join()") == "r,B,1,t&"
+    assert eval(mut s, "new XMLSerializer().serializeToString(x)") == "<a:r xmlns:a=\"urn:a\" k=\"1\"><B/>t&amp;</a:r>"
+    assert eval(mut s, "new XMLSerializer().serializeToString(document.body.firstChild)") == "<p xmlns=\"http://www.w3.org/1999/xhtml\" id=\"a\" class=\"x y\">one<b>two</b></p>"
+    assert eval(mut s, "new DOMParser().parseFromString('<a>', 'text/xml').documentElement.localName") == "parsererror"
+    assert eval(mut s, "new XMLSerializer().serializeToString({})").starts_with("!Uncaught TypeError")
+}

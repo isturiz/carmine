@@ -1,0 +1,21 @@
+/// `DOMParser` and `XMLSerializer`: text to a document, and nodes to text (HTML, section 8.5; DOM Parsing and Serialization, section 3).
+namespace web
+
+fn impl_parsing(mut vm: js.Vm, op: u32, _me: u64, a: js.Args) -> js.Value needs { js.Host } fails { js.Throw } {
+    match op {
+        NEW_DOM_PARSER => { let proto = proto_for(mut vm, a.target, I_DOM_PARSER)?; vm.new_host_object(proto, I_DOM_PARSER, 0, false) }
+        DOM_PARSER_PARSE_FROM_STRING => {
+            let (text, kind) = (text_of(mut vm, vm.arg(a, 0)), text_of(mut vm, vm.arg(a, 1)))
+            // Scripts of such a document never run, so its `<noscript>` holds elements.
+            let id = world(vm) { w => if kind == "text/html" { markup.parse_document(mut w.doc, text, markup.Options { shadow_roots: false }) } else { markup.parse_xml_document(mut w.doc, text) } }
+            wrap(mut vm, id)
+        }
+        NEW_XML_SERIALIZER => { let proto = proto_for(mut vm, a.target, I_XML_SERIALIZER)?; vm.new_host_object(proto, I_XML_SERIALIZER, 0, false) }
+        XML_SERIALIZER_SERIALIZE_TO_STRING => {
+            let id = node_of(vm, vm.arg(a, 0))
+            let s = world(vm) { w => markup.xml_text(w.doc, id) }
+            vm.string(s)
+        }
+        _ => js.UNDEFINED,
+    }
+}
