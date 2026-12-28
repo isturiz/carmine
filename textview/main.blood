@@ -83,6 +83,10 @@ priv fn draw(mut picture: image.Image, mut fonts: text.Fonts, runs: Vec<text.Run
 
 pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, text.FontError, image.Error } {
     let o = options(std.os.args())
+    if o.out.is_empty() || o.texts.is_empty() {
+        std.sys.Stdio.eprintln("what to draw, and where? [OPTIONS] OUT.png TEXT...")
+        return
+    }
     let fonts = text.Fonts.new()
     for path in o.fonts { let _ = fonts.add_all(std.sys.Fs.read(path)?)? }
     if o.fonts.is_empty() { for s in text.system_fonts() { if s.at_start { let _ = fonts.add_all(std.sys.Fs.read(s.path)?)? } } }

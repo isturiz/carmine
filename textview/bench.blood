@@ -50,6 +50,10 @@ priv fn page(mut f: text.Fonts, lines: Vec<str>, q: text.Query) -> Took {
 
 pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, text.FontError } {
     let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("which text file? Its first 50,000 characters are measured. A family may follow.")
+        return
+    }
     let page_lines = lines(std.sys.Fs.read_text(args[0])?)
     let family = if args.len() > 1 { args[1].clone() } else { "Helvetica" }
     let f = text.Fonts.new()
