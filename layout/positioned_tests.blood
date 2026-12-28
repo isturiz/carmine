@@ -1,0 +1,100 @@
+namespace layout
+
+test "relative positions move a box and what's in it, but nothing else" {
+    let p = page("<div id=a style='position:relative;top:10px;left:20px;height:30px'><div id=f style='float:left;width:5px;height:5px'></div><div id=b style='height:10px'>x</div></div><div id=c style='height:10px'></div><div style='height:100px'><div id=d style='position:relative;bottom:10%;right:10%;height:10px'></div></div><p>a<span id=s style='position:relative;top:3px'>b</span></p>")
+    assert p.at("a") == "20 10 800 30"
+    assert p.at("b") == "20 10 800 10"
+    assert p.at("f") == "20 10 5 5"
+    assert p.at("c") == "0 30 800 10"
+    assert p.at("d") == "-80 30 800 10"
+    assert p.at("s") == "10 143 10 20"
+    assert p.words("s") == "b@10,143"
+}
+
+test "absolute boxes count from the padding box of the next positioned one" {
+    let p = page("<div id=o style='position:relative;margin:10px;border:5px;padding:20px;height:100px;width:300px'><div><div id=a style='position:absolute;top:0;left:0;width:10px;height:10px'></div><div id=b style='position:absolute;right:10px;bottom:20px;width:10px;height:10px'></div><div id=c style='position:absolute;inset:10px'></div><div id=d style='position:absolute;width:50%;height:50%;left:10%;top:10%'></div></div></div>")
+    // The padding box is 340 by 140 at 15, 15.
+    assert p.at("o") == "10 10 350 150"
+    assert p.at("a") == "15 15 10 10"
+    assert p.at("b") == "335 125 10 10"
+    assert p.at("c") == "25 25 320 120"
+    assert p.at("d") == "49 29 170 70"
+}
+
+test "the static position is where the box would have been" {
+    let p = page("<div style='padding:10px'><div style='height:20px;margin-bottom:5px'></div><div id=a style='position:absolute;width:10px;height:10px'></div><div style='height:20px'></div></div><p>abc <span id=b style='position:absolute'>de</span> f</p><p>abc <span id=c style='position:absolute;display:block'>de</span></p>")
+    assert p.at("a") == "10 35 10 10"
+    assert p.at("b") == "40 65 20 20"
+    assert p.at("c") == "0 105 20 20"
+}
+
+test "shrink to fit and auto margins of absolute boxes" {
+    let p = page("<div style='position:relative;width:200px;height:100px'><div id=a style='position:absolute;left:150px'>aa bb cc</div><div id=b style='position:absolute;left:0;right:0;width:100px;margin:0 auto;height:10px'></div><div id=c style='position:absolute;inset:0;width:50px;height:50px;margin:auto'></div><div id=d style='position:absolute;right:0;top:0'>xyz</div><div id=e style='position:absolute;left:0;right:0;width:300px;margin:auto'></div></div>")
+    assert p.at("a") == "150 0 50 40"
+    assert p.at("b") == "50 0 100 10"
+    assert p.at("c") == "75 25 50 50"
+    assert p.at("d") == "170 0 30 20"
+    assert p.at("e") == "0 0 300 0"
+}
+
+test "inside right-to-left text the other side gives way" {
+    let p = page("<div style='position:relative;width:200px;height:100px;direction:rtl'><div id=a style='position:absolute;left:10px;right:20px;width:50px'></div><div id=b style='position:absolute;width:50px'></div></div>")
+    assert p.at("a") == "130 0 50 0"
+    assert p.at("b") == "150 0 50 0"
+}
+
+test "fixed boxes belong to the window or to a transformed box" {
+    let p = page("<div style='position:relative;margin:50px;height:10px'><div id=a style='position:fixed;right:0;bottom:0;width:20px;height:10px'></div></div><div style='transform:x;margin:50px;height:100px'><div id=b style='position:fixed;right:0;bottom:0;width:20px;height:10px'></div></div>")
+    assert p.at("a") == "780 590 20 10"
+    assert p.at("b") == "730 200 20 10"
+    let a = p.tree.fragments.find_index({ f => f.node == p.node("a") }) ?? 0
+    assert p.tree.fragments[0].children.contains(a.to_u32())
+}
+
+test "an absolute box is a child of its containing block and has its place in the document" {
+    let p = page("<div id=o style='position:relative;overflow:hidden;height:10px'><div id=x style='overflow:hidden'><div id=a style='position:absolute;width:10px;height:50px'></div></div><div id=y style='position:relative'></div></div>")
+    let o = p.fragment("o")
+    let a = p.tree.fragments.find_index({ f => f.node == p.node("a") }) ?? 0
+    assert o.children.contains(a.to_u32())
+    assert p.fragment("x").order < p.fragment("a").order && p.fragment("a").order < p.fragment("y").order
+    assert o.scroll is .Some(s) && s.h == 50.0
+}
+
+test "absolute boxes in absolute boxes, and inline containing blocks" {
+    let p = page("<div id=a style='position:absolute;left:10px;top:10px;padding:5px'>abc<div id=b style='position:absolute;left:100%;top:100%;width:1px;height:1px'></div></div><p style='margin-top:100px'>ab<span style='position:relative'>cde<i id=c style='position:absolute;right:0;bottom:0;width:5px;height:5px'></i></span></p>")
+    assert p.at("a") == "10 10 40 30"
+    assert p.at("b") == "50 40 1 1"
+    assert p.at("c") == "45 115 5 5"
+}
+
+test "how far content reaches" {
+    let p = page("<div id=a style='overflow:auto;width:100px;height:50px;padding:10px;border:5px'><div style='height:200px;width:150px'></div></div><div id=b style='overflow:hidden;width:100px;height:50px'><div style='height:20px'></div></div><div id=c style='height:10px;width:1000px'><div style='height:700px'></div></div>")
+    // 150 by 200 px with the padding on all sides (css-overflow-3, 2.2).
+    assert p.fragment("a").scroll is .Some(s) && s.w == 170.0 && s.h == 220.0
+    assert p.fragment("b").scroll is .Some(s) && s.w == 100.0 && s.h == 50.0
+    assert p.fragment("c").scroll.is_none()
+    assert p.tree.size.w == 1000.0 && p.tree.size.h == 830.0
+}
+
+test "sticky boxes stay in view inside their container" {
+    let p = page("<div style='height:100px'></div><div id=o style='height:500px'><div id=a style='position:sticky;top:10px;height:50px'></div></div><div style='height:1000px'></div>")
+    assert p.tree.sticky.len() == 1
+    let s = p.tree.sticky[0]
+    assert s.scroller == 0
+    let view = base.Rect { w: 800.0, h: 600.0 }
+    assert s.shift(view).y == 0.0
+    assert s.shift(view.moved(0.0, 90.0)).y == 0.0
+    assert s.shift(view.moved(0.0, 190.0)).y == 100.0
+    // It stops at the bottom of its container, 450 px further down.
+    assert s.shift(view.moved(0.0, 900.0)).y == 450.0
+    let q = page("<div style='height:900px'><div style='height:700px'></div><div style='position:sticky;bottom:0;height:50px'></div></div>")
+    assert q.tree.sticky[0].shift(view).y == -150.0
+    assert q.tree.sticky[0].shift(view.moved(0.0, 500.0)).y == 0.0
+}
+
+test "a sticky box in a scroll container" {
+    let p = page("<div id=o style='overflow:auto;height:100px;padding:10px'><div id=a style='position:sticky;top:0;height:20px'></div><div style='height:500px'></div></div>")
+    let s = p.tree.sticky[0]
+    assert p.tree.fragments[s.scroller.to_u64()].node == p.node("o")
+    assert s.shift(base.Rect { w: 800.0, h: 120.0 }.moved(0.0, 200.0)).y == 190.0
+}

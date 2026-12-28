@@ -73,6 +73,18 @@ fn page(html: str, setup: Setup = Setup {}) -> Page {
     Page { doc: move doc, styles: move styles, tree: move tree }
 }
 
+/// A page without its layout.
+fn build_page(html: str) -> Page {
+    let p = page("")
+    let b = Builder { doc: dom.Document.new(base.fixed_key()), styles: css.Styles { list: [], of: [], before: Map.new<u32, u32>(), after: Map.new<u32, u32>(), marker: Map.new<u32, u32>() } }
+    b.styles.list.push(css.Computed { text: css.Inherited { font_size: 20.0 }, display: css.Display.Block })
+    b.styles.of.push(0)
+    b.parse("<html><body>$html</body></html>")
+    let Builder { doc, styles, .. } = move b
+    let Page { tree, .. } = move p
+    Page { doc: move doc, styles: move styles, tree: move tree }
+}
+
 struct Builder { doc: dom.Document, styles: css.Styles, open: Vec<dom.NodeId> = [dom.DOCUMENT] }
 
 priv fn void_tag(t: str) -> bool { t == "br" || t == "wbr" || t == "img" || t == "input" || t == "col" || t == "hr" }

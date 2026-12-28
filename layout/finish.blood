@@ -2,9 +2,12 @@
 namespace layout
 
 /// Lays out a document with text measured by `m`.
-pub fn build_with<M: Measure>(doc: dom.Document, styles: css.Styles, mut m: M, images: Images, view: base.Size) -> Tree {
+pub fn build_with<M: Measure>(doc: dom.Document, styles: css.Styles, mut m: M, images: Images, view: base.Size) -> Tree { build_counted(doc, styles, mut m, images, view).0 }
+
+/// The same, with the number of times that a box was laid out.
+priv fn build_counted<M: Measure>(doc: dom.Document, styles: css.Styles, mut m: M, images: Images, view: base.Size) -> (Tree, u64) {
     let window = base.Size { w: at_least(snap(view.w), 0.0), h: at_least(snap(view.h), 0.0) }
-    if styles.list.is_empty() || styles.of.len() < doc.nodes.len() { return Tree { fragments: [Fragment { node: dom.DOCUMENT, style: 0, rect: base.Rect { w: window.w, h: window.h } }], size: window } }
+    if styles.list.is_empty() || styles.of.len() < doc.nodes.len() { return (Tree { fragments: [Fragment { node: dom.DOCUMENT, style: 0, rect: base.Rect { w: window.w, h: window.h } }], size: window }, 0) }
     let g = generate(doc, styles, images)
     let lined = g.arrange(doc, styles)
     let Measured { paragraphs, fonts, dots } = measure(mut g, doc, styles, mut m, lined)
@@ -30,7 +33,7 @@ pub fn build_with<M: Measure>(doc: dom.Document, styles: css.Styles, mut m: M, i
         rules.push(Rule { table: at, rect: r.rect.moved(corner.x, corner.y), vertical: r.vertical, border: r.border })
     }
     let Finish { fragments, .. } = move t
-    Tree { fragments: move fragments, size, rules: move rules, sticky: move sticky }
+    (Tree { fragments: move fragments, size, rules: move rules, sticky: move sticky }, o.work)
 }
 
 /// The first and last fragment of a box.
@@ -303,11 +306,11 @@ fn Finish.measure_overflow(mut t: Finish, e: Env, o: Out) {
         let edge = base.Point { x: own.right() - f.border.right, y: own.bottom() - f.border.bottom }
         if x.scrolls && !(g.piece is .Text { .. } | .Dots { .. } | .Hyphen { .. }) {
             let (left, top) = (own.x + f.border.left, own.y + f.border.top)
-            let w = ends[i].x.max(edge.x) - left
-            let h = ends[i].y.max(edge.y).max(own.y + g.natural) - top
-            // What only touches the outer edge of the border doesn't scroll.
-            if ends[i].x <= own.right() { w = edge.x - left }
-            if ends[i].y <= own.bottom() { h = (edge.y - top).max(g.natural - f.border.top) }
+            // `ends` begins with the border box, whose right and bottom border don't scroll.
+            let w = (if ends[i].x > own.right() { ends[i].x } else { edge.x }) - left
+            let h = (if ends[i].y > own.bottom() { ends[i].y } else { edge.y }) - top
+            w = w.max(o.reach_across(e, g) - f.border.left)
+            h = h.max(g.natural - along(f.border))
             t.fragments[i].scroll = .Some(base.Size { w: at_least(w, 0.0), h: at_least(h, 0.0) })
             ends[i] = base.Point { x: own.right(), y: own.bottom() }
         } else if clips(e.style(g.box)) && x.kind != .Text {
@@ -321,6 +324,19 @@ fn Finish.measure_overflow(mut t: Finish, e: Env, o: Out) {
     }
     t.reach_right = ends[0].x
     t.reach_bottom = ends[0].y
+}
+
+/// How far to the right the flow in a scroll container reaches, with the padding there.
+fn Out.reach_across(o: Out, e: Env, g: Frag) -> f32 {
+    let most: f32 = 0.0
+    for i in g.first..g.first + g.count {
+        let l = o.links[i.to_u64()]
+        if !(l.how is .Inside) { continue }
+        let c = o.frag(l.frag)
+        let m = if c.piece is .Box { margin(e.style(c.box), 1, g.w) } else { 0.0 }
+        most = most.max(l.x + c.w + m)
+    }
+    most + g.padding.right
 }
 
 priv fn clips(st: css.Computed) -> bool { st.overflow_x == .Clip && st.overflow_y == .Clip }

@@ -1,0 +1,80 @@
+/// `blood bench -k layout`: a page of 10,000 elements, laid out over and over.
+namespace layout
+
+/// Letters that are all half as wide as the font size, for measuring layout without fonts.
+@derive(Copy)
+pub struct Fixed { pub faces: u32 = 1 }
+
+impl Measure for Fixed {
+    fn pick(mut m: Fixed, q: text.Query) -> Option<text.Face> { if m.faces == 0 || q.weight == 0 { .None } else { .Some(text.Face { ix: 0 }) } }
+    fn metrics(mut m: Fixed, face: text.Face, size: f32) -> text.Metrics {
+        m.faces = std.num.max(m.faces, face.ix)
+        text.Metrics { ascent: size * 0.8, descent: size * 0.2, line_gap: 0.0, x_height: size * 0.5, cap_height: size * 0.7, underline_at: 1.0, underline_width: 1.0 }
+    }
+    fn shape(mut m: Fixed, all: str, from: u64, to: u64, q: text.Query, size: f32, spacing: text.Spacing, rtl: bool) -> Vec<text.Run> {
+        m.faces = std.num.max(m.faces, if q.italic { 1 } else { 0 })
+        let glyphs: Vec<text.Glyph> = Vec.with_capacity<text.Glyph>(to - from)
+        let bytes: [u8] = all
+        let width: f32 = 0.0
+        for at in from..to {
+            if bytes[at] >= 128 && bytes[at] < 192 { continue }
+            let advance = size / 2.0 + spacing.letter + (if bytes[at] == 32 { spacing.word } else { 0.0 })
+            glyphs.push(text.Glyph { id: bytes[at].to_u32(), cluster: (at - from).to_u32(), advance })
+            width += advance
+        }
+        if rtl { glyphs.reverse() }
+        [text.Run { face: text.Face { ix: 0 }, size, rtl, glyphs: move glyphs, width, start: 0, end: (to - from).to_u32() }]
+    }
+    fn breaks(mut m: Fixed, words: str) -> Vec<text.Break> {
+        m.faces = std.num.max(m.faces, 1)
+        let bytes: [u8] = words
+        [text.Break { at: at.to_u32(), must: false } for at in 1..bytes.len() if bytes[at - 1] == 32 && bytes[at] != 32]
+    }
+}
+
+/// Paragraphs with links and lists, 10,000 elements and as many texts.
+priv fn sample() -> (dom.Document, css.Styles) {
+    let doc = dom.Document.new(base.fixed_key())
+    let list: Vec<css.Computed> = [css.Computed { display: .Block }, css.Computed {}, css.Computed { display: .Block, margin: [.Some(css.Length { px: 10.0 }), .Some(css.Length {}), .Some(css.Length { px: 10.0 }), .Some(css.Length {})] }, css.Computed { display: .ListItem }, css.Computed { display: .Block, padding: [css.Length {}, css.Length {}, css.Length {}, css.Length { px: 40.0 }] }]
+    let of: Vec<u32> = [0]
+    let body = add_element(mut doc, mut of, dom.DOCUMENT, "html", 0)
+    for _ in 0..1250u32 {
+        let block = add_element(mut doc, mut of, body, "div", 0)
+        let p = add_element(mut doc, mut of, block, "p", 2)
+        add_words(mut doc, mut of, p, "Lorem ipsum dolor sit amet, ", 2)
+        let b = add_element(mut doc, mut of, p, "b", 1)
+        add_words(mut doc, mut of, b, "consectetur", 1)
+        add_words(mut doc, mut of, p, " adipiscing elit, sed do ", 2)
+        let a = add_element(mut doc, mut of, p, "a", 1)
+        add_words(mut doc, mut of, a, "eiusmod tempor", 1)
+        add_words(mut doc, mut of, p, " incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.", 2)
+        let ul = add_element(mut doc, mut of, block, "ul", 4)
+        for _ in 0..3u32 {
+            let li = add_element(mut doc, mut of, ul, "li", 3)
+            add_words(mut doc, mut of, li, "one item of the list", 3)
+        }
+    }
+    (move doc, css.Styles { list: move list, of: move of, before: Map.new<u32, u32>(), after: Map.new<u32, u32>(), marker: Map.new<u32, u32>() })
+}
+
+priv fn add_element(mut doc: dom.Document, mut of: Vec<u32>, parent: dom.NodeId, name: str, style: u32) -> dom.NodeId {
+    let id = doc.create_element(name)
+    doc.insert(parent, id)
+    of.push(style)
+    id
+}
+
+priv fn add_words(mut doc: dom.Document, mut of: Vec<u32>, parent: dom.NodeId, words: str, style: u32) {
+    let id = doc.create_text(words)
+    doc.insert(parent, id)
+    of.push(style)
+}
+
+pub fn bench_layout_10000_boxes(mut b: std.perf.Bencher) -> u64 {
+    let (doc, styles) = sample()
+    let images = Images { sizes: Map.new<u32, base.Size>() }
+    let m = Fixed {}
+    let count: u64 = 0
+    while b.step() { count = build_with(doc, styles, mut m, images, base.Size { w: 1000.0, h: 800.0 }).fragments.len() }
+    count
+}

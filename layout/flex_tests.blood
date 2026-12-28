@@ -1,0 +1,142 @@
+namespace layout
+
+test "items sit beside each other and stretch" {
+    let p = page("<div id=f style='display:flex'><div id=a style='width:100px;height:50px'></div><div id=b>hi</div><div id=c style='margin:5px'>you</div></div>")
+    assert p.at("f") == "0 0 800 50"
+    assert p.at("a") == "0 0 100 50"
+    assert p.at("b") == "100 0 20 50"
+    assert p.at("c") == "125 5 30 40"
+}
+
+test "flex-grow shares the free space" {
+    let p = page("<div style='display:flex;width:600px'><div id=a style='flex:1'></div><div id=b style='flex:2'></div><div id=c style='width:150px'></div></div><div style='display:flex;width:600px'><div id=d style='flex-grow:0.5;width:100px;height:1px'></div></div>")
+    assert p.at("a") == "0 0 150 0"
+    assert p.at("b") == "150 0 300 0"
+    assert p.at("c") == "450 0 150 0"
+    // A sum of factors below 1 takes only that part.
+    assert p.at("d") == "0 0 350 1"
+}
+
+test "max-width freezes an item and the others take the rest" {
+    let p = page("<div style='display:flex;width:600px'><div id=a style='flex:1;max-width:100px'></div><div id=b style='flex:1'></div><div id=c style='flex:3'></div></div>")
+    assert p.at("a") == "0 0 100 0"
+    assert p.at("b") == "100 0 125 0"
+    assert p.at("c") == "225 0 375 0"
+}
+
+test "flex-shrink counts by the base size, down to the content" {
+    let p = page("<div style='display:flex;width:300px'><div id=a style='width:200px'></div><div id=b style='width:400px'></div></div><div style='display:flex;width:300px'><div id=c style='width:200px;flex-shrink:0'></div><div id=d style='width:200px'></div></div><div style='display:flex;width:100px'><div id=e style='width:100px'>aaaaaaaa</div><div id=f style='width:100px;min-width:0'>b</div></div>")
+    assert p.at("a") == "0 0 100 0"
+    assert p.at("b") == "100 0 200 0"
+    assert p.at("c") == "0 0 200 0"
+    assert p.at("d") == "200 0 100 0"
+    // Its longest word is 80 wide, which leaves 20.
+    assert p.at("e") == "0 0 80 20"
+    assert p.at("f") == "80 0 20 20"
+}
+
+test "padding doesn't shrink" {
+    let p = page("<div style='display:flex;width:200px'><div id=a style='flex:1 1 100px;padding:0 50px'></div><div id=b style='flex:1 1 100px'></div></div>")
+    assert p.at("a") == "0 0 150 0"
+    assert p.at("b") == "150 0 50 0"
+}
+
+test "wrapping, gaps and lines that stretch" {
+    let p = page("<div id=f style='display:flex;flex-wrap:wrap;width:250px;gap:10px 20px;height:200px'><div id=a style='width:100px;height:30px'></div><div id=b style='width:100px'></div><div id=c style='width:100px'></div></div>")
+    assert p.at("a") == "0 0 100 30"
+    // Lines of 30 and 0 share 200 - 10 - 30 = 160.
+    assert p.at("b") == "120 0 100 110"
+    assert p.at("c") == "0 120 100 80"
+}
+
+test "justify-content" {
+    let items = "<div id=a style='width:100px;height:10px'></div><div id=b style='width:100px;height:10px'></div>"
+    for (name, a, b) in [("flex-start", "0", "100"), ("flex-end", "300", "400"), ("center", "150", "250"), ("space-between", "0", "400"), ("space-around", "75", "325"), ("space-evenly", "100", "300")] {
+        let p = page("<div style='display:flex;width:500px;justify-content:$name'>$items</div>")
+        assert (p.at("a"), p.at("b")) == ("$a 0 100 10", "$b 0 100 10")
+    }
+    let p = page("<div style='display:flex;width:100px;justify-content:center'><div id=a style='width:200px;flex-shrink:0;height:1px'></div></div>")
+    assert p.at("a") == "-50 0 200 1"
+}
+
+test "align-items and align-self" {
+    let p = page("<div style='display:flex;height:100px;align-items:center'><div id=a style='width:10px;height:20px'></div><div id=b style='width:10px;height:20px;align-self:flex-end'></div><div id=c style='width:10px;align-self:stretch'></div><div id=d style='align-self:flex-start'>x</div></div>")
+    assert p.at("a") == "0 40 10 20"
+    assert p.at("b") == "10 80 10 20"
+    assert p.at("c") == "20 0 10 100"
+    assert p.at("d") == "30 0 10 20"
+}
+
+test "items align by their baselines" {
+    let p = page("<div id=f style='display:flex;align-items:baseline'><div id=a style='padding-top:10px'>x</div><div id=b style='font-size:40px'>x</div></div>")
+    assert p.at("a") == "0 6 10 30"
+    assert p.at("b") == "10 0 20 40"
+    assert p.at("f") == "0 0 800 40"
+}
+
+test "auto margins take the free space" {
+    let p = page("<div style='display:flex;height:100px;width:400px'><div id=a style='width:50px;height:20px;margin:auto'></div><div id=b style='width:50px;height:20px;margin-left:auto'></div></div>")
+    // 300 px for three margins in the row; 80 for two in the column.
+    assert p.at("a") == "100 40 50 20"
+    assert p.at("b") == "350 0 50 20"
+}
+
+test "columns" {
+    let p = page("<div id=f style='display:flex;flex-direction:column;width:200px'><div id=a>one</div><div id=b style='align-self:flex-start'>two</div><div id=c style='align-self:center;height:30px'>x</div></div><div style='display:flex;flex-direction:column;height:200px'><div id=d style='flex:1'></div><div id=e style='height:50px'></div></div>")
+    assert p.at("f") == "0 0 200 70"
+    assert p.at("a") == "0 0 200 20"
+    assert p.at("b") == "0 20 30 20"
+    assert p.at("c") == "95 40 10 30"
+    assert p.at("d") == "0 70 800 150"
+    assert p.at("e") == "0 220 800 50"
+}
+
+test "a column shrinks to its content, unless it scrolls" {
+    let p = page("<div style='display:flex;flex-direction:column;height:100px'><div id=a style='height:50px;flex-shrink:0'></div><div id=b><div style='height:80px'></div></div></div><div style='display:flex;flex-direction:column;height:100px'><div id=c style='height:50px;flex-shrink:0'></div><div id=d style='overflow:auto'><div style='height:80px'></div></div></div>")
+    assert p.at("b") == "0 50 800 80"
+    assert p.at("d") == "0 150 800 50"
+    assert p.fragment("d").scroll is .Some(s) && s.h == 80.0
+}
+
+test "directions that run backwards" {
+    let items = "<div id=a style='width:100px;height:10px'></div><div id=b style='width:50px;height:20px'></div>"
+    let p = page("<div style='display:flex;flex-direction:row-reverse;width:300px'>$items</div>")
+    assert (p.at("a"), p.at("b")) == ("200 0 100 10", "150 0 50 20")
+    let q = page("<div style='display:flex;flex-direction:column-reverse;width:300px;height:100px'>$items</div>")
+    assert (q.at("a"), q.at("b")) == ("0 90 100 10", "0 70 50 20")
+    let r = page("<div style='display:flex;flex-wrap:wrap-reverse;width:120px'>$items</div>")
+    assert (r.at("a"), r.at("b")) == ("0 20 100 10", "0 0 50 20")
+    let t = page("<div style='display:flex;direction:rtl;width:300px'>$items</div>")
+    assert (t.at("a"), t.at("b")) == ("200 0 100 10", "150 0 50 20")
+}
+
+test "order, text and absolutely positioned children" {
+    let p = page("<div id=f style='display:flex;justify-content:center;align-items:center;width:200px;height:100px;position:relative'><div id=a style='order:1;width:20px;height:10px'></div>text<div id=b style='width:20px;height:10px;order:-1'></div><div id=c style='position:absolute;width:50px;height:20px'></div></div>")
+    // 20 + 40 + 20 px in the middle of 200.
+    assert p.at("b") == "60 45 20 10"
+    assert p.words("f") == "text@80,40"
+    assert p.at("a") == "120 45 20 10"
+    assert p.at("c") == "75 40 50 20"
+    assert p.fragment("b").order < p.fragment("a").order
+}
+
+test "percentages of stretched items and nested containers" {
+    let p = page("<div style='display:flex;height:100px'><div style='width:50px'><div id=a style='height:50%'></div></div><div id=b style='display:flex;flex-direction:column;flex:1'><div id=c style='flex:1'></div><div id=d style='flex:1'></div></div></div>")
+    assert p.at("a") == "0 0 50 50"
+    assert p.at("b") == "50 0 750 100"
+    assert p.at("c") == "50 0 750 50"
+    assert p.at("d") == "50 50 750 50"
+}
+
+test "the size of a flex container by its content" {
+    let p = page("<div id=a style='display:inline-flex;gap:10px;padding:5px'><div>abc</div><div>de</div></div><div style='width:0'><div id=b style='display:flex;width:min-content'><div>aa bbb</div><div>cccc d</div></div></div>")
+    assert p.at("a") == "0 0 70 30"
+    assert p.at("b") == "0 30 70 40"
+}
+
+test "pictures keep their shape in a flex container" {
+    let p = page("<div style='display:flex;align-items:flex-start;width:300px'><img id=a src=x style='width:100px'><img id=b src=x></div><div style='display:flex;flex-direction:column;width:300px;align-items:flex-start'><img id=c src=x style='height:50px'></div>", .{ images: [("x", 400.0, 200.0)] })
+    assert p.at("a") == "0 0 100 50"
+    assert p.at("c") == "0 200 100 50"
+    assert p.at("b") == "100 0 400 200"
+}

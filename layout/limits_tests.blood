@@ -1,0 +1,49 @@
+namespace layout
+
+/// `count` elements with text: blocks with inline boxes in them, a float now and then.
+fn many(count: u64) -> str {
+    let s = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < count {
+        s.push_str("<div style='margin:4px;padding:2px'><p style='margin:10px 0'>Lorem ipsum dolor sit amet, <b>consectetur</b> adipiscing elit, sed do <a>eiusmod tempor</a> incididunt ut labore et dolore magna aliqua.</p><ul><li>one item</li><li>another <i>item</i></li></ul></div>")
+        i += 8
+    }
+    s.to_str() ?? ""
+}
+
+/// `depth` elements inside each other.
+fn nested(depth: u64, open: str, close: str, inside: str) -> str {
+    let s = std.bytes.Bytes.new()
+    for _ in 0..depth { s.push_str(open) }
+    s.push_str(inside)
+    for _ in 0..depth { s.push_str(close) }
+    s.to_str() ?? ""
+}
+
+test "deep nesting ends in a defined result" {
+    for depth in [100u64, 590, 1000, 5000] {
+        for open in ["<div>", "<span>", "<div style='float:left'>", "<div style='display:inline-block'>", "<div style='overflow:hidden'>", "<li>", "<div style='position:absolute'>", "<div style='display:table-cell'>"] {
+            let p = page(nested(depth, open, if open.starts_with("<s") { "</span>" } else { "</div>" }, "deep"))
+            let found = p.tree.fragments.find_index({ f => f.content is .Text { .. } && p.shown(f) == "deep" })
+            assert found.is_some()
+        }
+    }
+}
+
+/// How often boxes are laid out for a page, and how many elements and texts it has.
+fn work_for(html: str) -> (u64, u64) {
+    let p = build_page(html)
+    let m = Monospace {}
+    let (_, work) = build_counted(p.doc, p.styles, mut m, Images { sizes: Map.new<u32, base.Size>() }, base.Size { w: 1000.0, h: 800.0 })
+    (work, p.doc.nodes.len())
+}
+
+test "the work grows with the page, not with the square or exponent of its depth" {
+    let (work, nodes) = work_for(many(10000))
+    assert nodes > 10000 && work < nodes
+    for (open, close) in [("<div style='display:flex'><div>x</div>", "</div>"), ("<div style='display:flex;flex-direction:column'><p>x</p>", "</div>"), ("<div style='display:inline-block'>x", "</div>"), ("<div style='float:left'>x", "</div>"), ("<div style='overflow:hidden'><p style='float:left'>x</p>", "</div>")] {
+        let (small, _) = work_for(nested(20, open, close, "x"))
+        let (large, _) = work_for(nested(160, open, close, "x"))
+        assert large <= small * 80
+    }
+}
