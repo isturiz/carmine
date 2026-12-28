@@ -7,7 +7,7 @@ pub enum Prop {
     Color, FontFamily, FontSize, FontWeight, FontStyle, FontStretch, FontVariantCaps, FontFeatureSettings, FontVariantNumeric, LineHeight, LetterSpacing,
     WordSpacing, TextIndent, TextAlign, TextAlignLast, TextTransform, WhiteSpaceCollapse, TextWrapMode, OverflowWrap, WordBreak, Hyphens, TabSize, Direction,
     WritingMode, Visibility, Cursor, ListStyleType, ListStylePosition, ListStyleImage, BorderSpacing, BorderCollapse, CaptionSide, EmptyCells, PointerEvents,
-    Quotes, TextShadow, ColorScheme, CaretColor, AccentColor, ImageRendering, Fill, Stroke, StrokeWidth,
+    Quotes, TextShadow, ColorScheme, CaretColor, AccentColor, ImageRendering, Fill, Stroke, StrokeWidth, TextFill,
     Display, Position, Float, Clear, BoxSizing, Width, Height, MinWidth, MinHeight, MaxWidth, MaxHeight, AspectRatio, MarginTop, MarginRight, MarginBottom,
     MarginLeft, PaddingTop, PaddingRight, PaddingBottom, PaddingLeft, BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth, BorderTopStyle,
     BorderRightStyle, BorderBottomStyle, BorderLeftStyle, BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor, BorderTopLeftRadius, BorderTopRightRadius,
@@ -20,7 +20,7 @@ pub enum Prop {
     CounterSet, ColumnCount, ColumnWidth, ColumnRuleWidth, ColumnRuleStyle, ColumnRuleColor, ColumnSpan, ObjectFit, ObjectPosition, Clip, ClipPath, Filter,
     BackdropFilter, MixBlendMode, Isolation, WillChange, Contain, ContainerType, ContainerName, Appearance, Resize, UserSelect, ScrollBehavior, ScrollbarWidth,
     ScrollMarginTop, ScrollMarginRight, ScrollMarginBottom, ScrollMarginLeft, ScrollPaddingTop, ScrollPaddingRight, ScrollPaddingBottom, ScrollPaddingLeft,
-    UnicodeBidi, AnimationName, AnimationFillMode, AnimationIterationCount,
+    UnicodeBidi, MaskImage, MaskPosition, MaskSize, MaskRepeat, MaskOrigin, MaskClip, AnimationName, AnimationFillMode, AnimationIterationCount,
     MarginBlockStart, MarginInlineEnd, MarginBlockEnd, MarginInlineStart, PaddingBlockStart, PaddingInlineEnd, PaddingBlockEnd, PaddingInlineStart, InsetBlockStart,
     InsetInlineEnd, InsetBlockEnd, InsetInlineStart, BorderBlockStartWidth, BorderInlineEndWidth, BorderBlockEndWidth, BorderInlineStartWidth, BorderBlockStartStyle,
     BorderInlineEndStyle, BorderBlockEndStyle, BorderInlineStartStyle, BorderBlockStartColor, BorderInlineEndColor, BorderBlockEndColor, BorderInlineStartColor,
@@ -30,15 +30,15 @@ pub enum Prop {
     BackgroundPosition, Font, FontVariant, ListStyle, Outline, Flex, FlexFlow, Gap, PlaceContent, PlaceItems, PlaceSelf, Grid, GridTemplate, GridArea, GridRow,
     GridColumn, Overflow, TextDecoration, WhiteSpace, TextWrap, Columns, ColumnRule, Animation, MarginInline, MarginBlock, PaddingInline, PaddingBlock,
     InsetInline, InsetBlock, BorderInline, BorderBlock, BorderInlineStart, BorderInlineEnd, BorderBlockStart, BorderBlockEnd, BorderInlineWidth, BorderInlineStyle,
-    BorderInlineColor, BorderBlockWidth, BorderBlockStyle, BorderBlockColor, Container, ScrollMargin, ScrollPadding, BorderImage,
+    BorderInlineColor, BorderBlockWidth, BorderBlockStyle, BorderBlockColor, Container, ScrollMargin, ScrollPadding, BorderImage, Mask,
     /// A custom property. Its name is with its value.
     Custom
 }
 
-priv const INHERITED: u64 = 43
+priv const INHERITED: u64 = Prop.Display.index()
 /// Properties that `Computed` holds.
-priv const PHYSICAL: u64 = 179
-priv const LONGHANDS: u64 = 215
+priv const PHYSICAL: u64 = Prop.MarginBlockStart.index()
+priv const LONGHANDS: u64 = Prop.All.index()
 
 pub fn Prop.inherits(p: Prop) -> bool { p.index() < INHERITED }
 pub fn Prop.is_logical(p: Prop) -> bool { let i = p.index(); i >= PHYSICAL && i < LONGHANDS }
@@ -70,6 +70,7 @@ pub fn find_prop(name: str) -> Option<Prop> {
     match std.text.ascii_lower_str(name) {
         "word-wrap" => .Some(.OverflowWrap), "grid-gap" => .Some(.Gap), "grid-row-gap" => .Some(.RowGap), "grid-column-gap" => .Some(.ColumnGap)
         "font-width" => .Some(.FontStretch)
+        "scroll-margin-block-start" => .Some(.ScrollMarginTop), "scroll-margin-block-end" => .Some(.ScrollMarginBottom), "scroll-padding-block-start" => .Some(.ScrollPaddingTop), "scroll-padding-block-end" => .Some(.ScrollPaddingBottom)
         _ => .None
     }
 }
@@ -99,6 +100,8 @@ priv fn prefixed_prop(name: str) -> Option<Prop> {
         "text-decoration-line" if webkit => .Some(.TextDecorationLine), "text-decoration-style" if webkit => .Some(.TextDecorationStyle)
         "transform" => .Some(.Transform), "transform-origin" => .Some(.TransformOrigin)
         "font-feature-settings" if webkit => .Some(.FontFeatureSettings)
+        "mask" if webkit => .Some(.Mask), "mask-image" if webkit => .Some(.MaskImage), "mask-position" if webkit => .Some(.MaskPosition), "mask-size" if webkit => .Some(.MaskSize), "mask-repeat" if webkit => .Some(.MaskRepeat)
+        "mask-origin" if webkit => .Some(.MaskOrigin), "mask-clip" if webkit => .Some(.MaskClip), "text-fill-color" if webkit => .Some(.TextFill)
         "writing-mode" if webkit => .Some(.WritingMode)
         _ => .None
     }

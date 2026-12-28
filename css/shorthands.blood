@@ -21,6 +21,7 @@ priv fn parts_of(p: Prop) -> Vec<Prop> {
         .BorderBlockWidth => [.BorderBlockStartWidth, .BorderBlockEndWidth], .BorderBlockStyle => [.BorderBlockStartStyle, .BorderBlockEndStyle], .BorderBlockColor => [.BorderBlockStartColor, .BorderBlockEndColor]
         .Overflow => [.OverflowX, .OverflowY], .Gap => [.RowGap, .ColumnGap], .PlaceContent => [.AlignContent, .JustifyContent], .PlaceItems => [.AlignItems, .JustifyItems], .PlaceSelf => [.AlignSelf, .JustifySelf]
         .Background => [.BackgroundColor, .BackgroundImage, .BackgroundPositionX, .BackgroundPositionY, .BackgroundSize, .BackgroundRepeat, .BackgroundAttachment, .BackgroundOrigin, .BackgroundClip], .BackgroundPosition => [.BackgroundPositionX, .BackgroundPositionY]
+        .Mask => [.MaskImage, .MaskPosition, .MaskSize, .MaskRepeat, .MaskOrigin, .MaskClip]
         .Font => [.FontStyle, .FontVariantCaps, .FontWeight, .FontStretch, .FontSize, .LineHeight, .FontFamily, .FontVariantNumeric, .FontFeatureSettings], .FontVariant => [.FontVariantCaps, .FontVariantNumeric]
         .ListStyle => [.ListStyleType, .ListStylePosition, .ListStyleImage], .Flex => [.FlexGrow, .FlexShrink, .FlexBasis], .FlexFlow => [.FlexDirection, .FlexWrap]
         .Grid => [.GridTemplateRows, .GridTemplateColumns, .GridTemplateAreas, .GridAutoRows, .GridAutoColumns, .GridAutoFlow], .GridTemplate => [.GridTemplateRows, .GridTemplateColumns, .GridTemplateAreas]
@@ -146,7 +147,7 @@ pub fn Store.shorthand(mut s: Store, p: Prop, mut i: In) -> Option<()> {
         .Outline | .ColumnRule | .FlexFlow | .TextDecoration => s.loose(p, mut i)
         .BorderRadius => s.corners(mut i)
         .BorderImage => { i.at = i.end; .Some(()) }
-        .Background => s.background(mut i)
+        .Background | .Mask => s.background(mut i, p == .Mask)
         .BackgroundPosition => {
             let (xs, ys): (Vec<Dim>, Vec<Dim>) = ([], [])
             while true { let (x, y) = s.place(mut i)?; xs.push(x); ys.push(y); if !i.eat_kind(.Comma) || xs.len() > MAX_LIST { break } }
@@ -230,8 +231,8 @@ pub fn Store.corners(mut s: Store, mut i: In) -> Option<()> {
     .Some(())
 }
 
-/// One or more layers; only the last has a colour (css-backgrounds-3, 3.10).
-pub fn Store.background(mut s: Store, mut i: In) -> Option<()> {
+/// The layers of `background`, of which only the last has a colour (css-backgrounds-3, 3.10), or of `mask`, which has none.
+pub fn Store.background(mut s: Store, mut i: In, mask: bool) -> Option<()> {
     let (images, xs, ys, sizes): (Vec<ImageSpec>, Vec<Dim>, Vec<Dim>, Vec<SizeSpec>) = ([], [], [], [])
     let (turns, fixed, origins, clips): (Vec<(bool, bool)>, Vec<bool>, Vec<Area>, Vec<Area>) = ([], [], [], [])
     let color: Option<Val> = .None
@@ -247,12 +248,14 @@ pub fn Store.background(mut s: Store, mut i: In) -> Option<()> {
             }
             if turn.is_none() && repeats(mut i) is .Some(r) { turn = .Some(r); continue }
             if still.is_none() && i.word() is .Some(.Scroll | .Local | .Fixed) { still = .Some(i.word() == .Some(.Fixed)); i.bump(); continue }
-            if areas.len() < 2 && i.word() is .Some(w) && area_of(w) is .Some(a) { areas.push(a); i.bump(); continue }
+            if areas.len() < 2 && i.word() is .Some(w) && mask_area(w, if mask { .MaskClip } else { .BackgroundClip }) is .Some(a) { areas.push(a); i.bump(); continue }
             if at.is_none() {
                 let j = i.until(i.end)
                 if s.place(mut j) is .Some(p) { at = .Some(p); i.at = j.at; if i.eat_delim('/') { size = .Some(s.background_size(mut i)?) }; continue }
             }
-            if color.is_some() { return .None }
+            // How masks are put together and what of them counts is read; every mask counts by its alpha here.
+            if mask && i.word() is .Some(.Add | .Subtract | .Intersect | .Exclude | .Alpha | .Luminance | .MatchSource) { i.bump(); continue }
+            if color.is_some() || mask { return .None }
             color = .Some(s.color(mut i)?)
         }
         if !any { return .None }
@@ -263,11 +266,20 @@ pub fn Store.background(mut s: Store, mut i: In) -> Option<()> {
         sizes.push(size ?? .Auto)
         turns.push(turn ?? (true, true))
         fixed.push(still ?? false)
-        origins.push(if areas.len() > 0 && areas[0] != .Text { areas[0] } else { .Padding })
+        origins.push(if areas.len() > 0 && areas[0] != .Text { areas[0] } else if mask { .Border } else { .Padding })
         clips.push(if areas.len() > 1 { areas[1] } else if areas.len() > 0 { areas[0] } else { .Border })
         if i.done() { break }
         if color.is_some() || images.len() > MAX_LIST { return .None }
         i.bump()
+    }
+    if mask {
+        let places: Vec<(Dim, Dim)> = [(xs[n], ys[n]) for n in 0..xs.len()]
+        let all: [(Prop, Val); 6] = [
+            (.MaskImage, s.put(.Images { of: images })), (.MaskPosition, s.put(.Places { of: places })), (.MaskSize, s.put(.Sizes { of: sizes }))
+            (.MaskRepeat, s.put(.Repeats { of: turns })), (.MaskOrigin, s.put(.Areas { of: origins })), (.MaskClip, s.put(.Areas { of: clips }))
+        ]
+        for a in all { s.add(a.0, a.1) }
+        return .Some(())
     }
     s.add(.BackgroundColor, color ?? .Wide { to: .Initial })
     let all: [(Prop, Val); 8] = [

@@ -62,21 +62,29 @@ pub fn Worth.image(x: Worth, i: ImageSpec, mut b: Background) {
     }
 }
 
-/// The longhands of `background` that have a list; each list repeats until every image has its value (css-backgrounds-3, 2.1).
-pub fn Worth.layered(x: Worth, mut c: Computed, p: Prop, v: Val) {
+/// A layer for each image, everything else as it is initially.
+pub fn Worth.pictures(x: Worth, of: Vec<ImageSpec>, origin: Area) -> Vec<Background> {
+    let out: Vec<Background> = []
+    for i in of { let b = Background { origin }; x.image(i, mut b); out.push(move b) }
+    out
+}
+
+/// The longhands of `background` and `mask` that have a list; each list repeats until every image has its value (css-backgrounds-3, 2.1).
+pub fn Worth.layered(x: Worth, mut layers: Vec<Background>, p: Prop, v: Val) {
     let .Rich { at } = v else { return }
-    for n in 0..c.backgrounds.len() {
+    for n in 0..layers.len() {
         match x.store.rich[at.to_u64()] {
-            .Dims { of } => { let l = x.length(of[n % of.len()]); if p == .BackgroundPositionX { c.backgrounds[n].x = l } else { c.backgrounds[n].y = l } }
+            .Dims { of } => { let l = x.length(of[n % of.len()]); if p == .BackgroundPositionX { layers[n].x = l } else { layers[n].y = l } }
+            .Places { of } => { let (a, b) = of[n % of.len()]; layers[n].x = x.length(a); layers[n].y = x.length(b) }
             .Sizes { of } => {
-                c.backgrounds[n].size = match of[n % of.len()] {
+                layers[n].size = match of[n % of.len()] {
                     .Auto => .Auto, .Cover => .Cover, .Contain => .Contain
                     .Set { w, h } => .Set { w: if w is .Some(d) { .Set { to: x.positive(d) } } else { .Auto }, h: if h is .Some(d) { .Set { to: x.positive(d) } } else { .Auto } }
                 }
             }
-            .Repeats { of } => { let (a, b) = of[n % of.len()]; c.backgrounds[n].repeat_x = a; c.backgrounds[n].repeat_y = b }
-            .Flags { of } => { c.backgrounds[n].fixed = of[n % of.len()] }
-            .Areas { of } => { let a = of[n % of.len()]; if p == .BackgroundOrigin { c.backgrounds[n].origin = a } else { c.backgrounds[n].clip = a } }
+            .Repeats { of } => { let (a, b) = of[n % of.len()]; layers[n].repeat_x = a; layers[n].repeat_y = b }
+            .Flags { of } => { layers[n].fixed = of[n % of.len()] }
+            .Areas { of } => { let a = of[n % of.len()]; if p is .BackgroundOrigin | .MaskOrigin { layers[n].origin = a } else { layers[n].clip = a } }
             _ => ()
         }
     }
@@ -145,8 +153,10 @@ pub fn Worth.set(x: Worth, mut c: Computed, p: Prop, v: Val) {
         .OverflowX => { c.overflow_x = overflow_of(w) ?? .Visible }, .OverflowY => { c.overflow_y = overflow_of(w) ?? .Visible }
         .VerticalAlign => { c.vertical_align = if v is .Dim { d } { let l = x.length(d); .Shift { by: Length { px: l.resolve(x.m.lh) } } } else { vertical_align_of(w) ?? .Baseline } }
         .BackgroundColor => { c.background_color = x.color(v) }
-        .BackgroundImage => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Images { of } { c.backgrounds = []; for i in of { let b = Background {}; x.image(i, mut b); c.backgrounds.push(move b) } } }
-        .BackgroundPositionX | .BackgroundPositionY | .BackgroundSize | .BackgroundRepeat | .BackgroundAttachment | .BackgroundOrigin | .BackgroundClip => x.layered(mut c, p, v)
+        .BackgroundImage => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Images { of } { c.backgrounds = x.pictures(of, .Padding) } }
+        .BackgroundPositionX | .BackgroundPositionY | .BackgroundSize | .BackgroundRepeat | .BackgroundAttachment | .BackgroundOrigin | .BackgroundClip => x.layered(mut c.backgrounds, p, v)
+        .MaskImage => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Images { of } { c.masks = x.pictures(of, .Border); if c.masks.all({ b => b.image == Image.None }) { c.masks = [] } } }
+        .MaskPosition | .MaskSize | .MaskRepeat | .MaskOrigin | .MaskClip => x.layered(mut c.masks, p, v)
         .BoxShadow => { c.shadows = if v is .Rich { at } && x.store.rich[at.to_u64()] is .Shadows { of } { [x.shadow(s) for s in of] } else { [] } }
         .OutlineWidth => { if v is .Dim { d } { c.outline.width = std.f32.max(x.px(d), 0.0) } }, .OutlineStyle => { c.outline.style = if w == .Auto { .Solid } else { line_style_of(w) ?? .None } }, .OutlineColor => { c.outline.color = x.color(v) }
         .OutlineOffset => { if v is .Dim { d } { c.outline_offset = x.px(d) } }
@@ -215,6 +225,7 @@ pub fn Worth.set_inherited(x: Worth, mut t: Inherited, p: Prop, v: Val) {
         .BorderCollapse => { t.border_collapse = w == .Collapse }, .CaptionSide => { t.caption_bottom = w == .Bottom }, .EmptyCells => { t.hide_empty_cells = w == .Hide }
         .PointerEvents => { t.pointer_events = w != .None }
         .TextShadow => { t.text_shadows = if v is .Rich { at } && x.store.rich[at.to_u64()] is .Shadows { of } { [x.shadow(s) for s in of] } else { [] } }
+        .TextFill => { t.text_fill = if x.store.is_current(v) { .None } else { .Some(x.color(v)) } }
         .CaretColor => { t.caret_color = if v is .Word { .. } { .None } else { .Some(x.color(v)) } }, .AccentColor => { t.accent_color = if v is .Word { .. } { .None } else { .Some(x.color(v)) } }
         .ImageRendering => { t.pixelated = w is .Pixelated | .CrispEdges }
         .Fill => { t.fill = if v is .Word { .. } { .None } else { .Some(x.color(v)) } }, .Stroke => { t.stroke = if v is .Word { .. } { .None } else { .Some(x.color(v)) } }, .StrokeWidth => { if v is .Dim { d } { t.stroke_width = x.positive(d) } }
@@ -247,6 +258,7 @@ priv fn copy_property(mut c: Computed, from: Computed, p: Prop) {
         .Top => { c.inset[0] = from.inset[0] }, .Right => { c.inset[1] = from.inset[1] }, .Bottom => { c.inset[2] = from.inset[2] }, .Left => { c.inset[3] = from.inset[3] }
         .ZIndex => { c.z_index = from.z_index }, .OverflowX => { c.overflow_x = from.overflow_x }, .OverflowY => { c.overflow_y = from.overflow_y }, .VerticalAlign => { c.vertical_align = from.vertical_align }
         .BackgroundColor => { c.background_color = from.background_color }, .BackgroundImage => { c.backgrounds = from.backgrounds.clone() }
+        .MaskImage => { c.masks = from.masks.clone() }
         .BoxShadow => { c.shadows = from.shadows.clone() }
         .OutlineWidth => { c.outline.width = from.outline.width }, .OutlineStyle => { c.outline.style = from.outline.style }, .OutlineColor => { c.outline.color = from.outline.color }, .OutlineOffset => { c.outline_offset = from.outline_offset }
         .Opacity => { c.opacity = from.opacity }, .Transform => { c.transform = from.transform }, .TransformOrigin => { c.origin_x = from.origin_x; c.origin_y = from.origin_y }
@@ -284,6 +296,7 @@ priv fn copy_inherited(mut t: Inherited, from: Inherited, p: Prop) {
         .ListStyleType => { t.marker = from.marker; t.marker_text = from.marker_text.clone() }, .ListStylePosition => { t.marker_inside = from.marker_inside }, .ListStyleImage => { t.marker_image = from.marker_image.clone() }
         .BorderSpacing => { t.border_spacing = from.border_spacing }, .BorderCollapse => { t.border_collapse = from.border_collapse }, .CaptionSide => { t.caption_bottom = from.caption_bottom }, .EmptyCells => { t.hide_empty_cells = from.hide_empty_cells }
         .PointerEvents => { t.pointer_events = from.pointer_events }, .TextShadow => { t.text_shadows = from.text_shadows.clone() }, .ColorScheme => { t.dark = from.dark }
+        .TextFill => { t.text_fill = from.text_fill }
         .CaretColor => { t.caret_color = from.caret_color }, .AccentColor => { t.accent_color = from.accent_color }, .ImageRendering => { t.pixelated = from.pixelated }, .Fill => { t.fill = from.fill }, .Stroke => { t.stroke = from.stroke }, .StrokeWidth => { t.stroke_width = from.stroke_width }
         _ => ()
     }

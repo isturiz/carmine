@@ -198,6 +198,8 @@ pub struct Inherited {
     pub hide_empty_cells: bool = false
     /// The element uses its dark colour scheme: canvas, scroll bars and native controls too.
     pub dark: bool = false
+    /// `-webkit-text-fill-color`: glyphs are painted in it and not in `color`. With `background-clip: text` it is often clear.
+    pub text_fill: Option<base.Color> = .None
     /// `None` is `auto`.
     pub caret_color: Option<base.Color> = .None
     pub accent_color: Option<base.Color> = .None
@@ -306,6 +308,8 @@ pub struct Computed {
     pub clip: Clip = Clip.None
     pub filters: Vec<Filter> = []
     pub backdrop_filters: Vec<Filter> = []
+    /// `mask`: what shows is what the alpha of these pictures covers. The layers are as in `backgrounds`, and one without an image covers nothing.
+    pub masks: Vec<Background> = []
     pub blend: Blend = Blend.Normal
     /// `isolation`, `will-change`, `contain` or a container ask for a stacking context. `Computed.stacks` counts every reason.
     pub isolate: bool = false
@@ -327,7 +331,7 @@ pub struct Computed {
 
 /// Whether the element makes a stacking context. A flex or grid item with a `z-index` also does; its parent knows.
 pub fn Computed.stacks(c: Computed) -> bool {
-    c.isolate || c.opacity < 1.0 || c.transform.is_some() || c.blend != .Normal || c.clip != .None || !c.filters.is_empty() || !c.backdrop_filters.is_empty()
+    c.isolate || c.opacity < 1.0 || c.transform.is_some() || c.blend != .Normal || c.clip != .None || !c.masks.is_empty() || !c.filters.is_empty() || !c.backdrop_filters.is_empty()
         || c.position is .Fixed | .Sticky || (c.position != .Static && c.z_index.is_some())
 }
 

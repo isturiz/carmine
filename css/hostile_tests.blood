@@ -78,8 +78,16 @@ test "numbers without measure" {
     assert c.z_index == .Some(2147483647) && c.text.font_size == 10000.0 && c.opacity == 1.0 && std.f32.is_finite(c.grow) && c.padding[0].px == 0.0 && c.text.line_height is .Px { to: l } && std.f32.is_finite(l)
 }
 
-test "any text is a sheet" (seed: u64, mut t: std.Tape) {
-    let _ = seed
+/// Numbers that look random and are the same for each seed, so that a test can run natively over many.
+struct Dice { pub state: u64 }
+pub fn Dice.pick(mut d: Dice, n: u64) -> u64 { d.state = d.state.wrapping_add(0x9e3779b97f4a7c15); std.hash.mix64(d.state) % n }
+
+test "any text is a sheet" (seed: u64) {
+    let t = Dice { state: seed }
+    for _ in 0..40 { try_any_sheet(mut t) }
+}
+
+priv fn try_any_sheet(mut t: Dice) {
     let parts = ["p", ".a", "#x", ":", "::before", "{", "}", ";", "width", "color", "margin", "background", "grid-area", "font", "transform", "content", "var(", "--a", "calc(", "min(", ")", "1px", "50%", "2em", "0", "-1", ",", "/", "+", "-", " ", "\n", "red", "#fff", "rgb(", "url(", "'", "\"", "\\", "!important", "@media", "@layer", "@import", "@supports", "@keyframes"
         "@font-face", "@property", "(", "[", "]", "inherit", "revert", "auto", "none", ":not(", ":has(", ":nth-child(", ":is(", "&", ">", "~", "*", "|", "=", "linear-gradient(", "repeat(", "minmax(", "1fr", "counter(", "attr(", "é", "\0", "<!--", "/*", "*/", "initial", "all", "\\31 "]
     let s = ""

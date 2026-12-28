@@ -77,7 +77,7 @@ pub fn Store.longhand(mut s: Store, p: Prop, mut i: In) -> Option<Val> {
         return .Some(.Word { w })
     }
     match p {
-        .Color | .BackgroundColor | .BorderTopColor | .BorderRightColor | .BorderBottomColor | .BorderLeftColor | .BorderBlockStartColor | .BorderInlineEndColor | .BorderBlockEndColor | .BorderInlineStartColor | .TextDecorationColor | .ColumnRuleColor => s.color(mut i)
+        .Color | .BackgroundColor | .BorderTopColor | .BorderRightColor | .BorderBottomColor | .BorderLeftColor | .BorderBlockStartColor | .BorderInlineEndColor | .BorderBlockEndColor | .BorderInlineStartColor | .TextDecorationColor | .ColumnRuleColor | .TextFill => s.color(mut i)
         .OutlineColor | .CaretColor | .AccentColor => { if i.eat(.Auto) { .Some(.Word { w: .Auto }) } else { s.color(mut i) } }
         .Fill | .Stroke => {
             if i.eat(.None) { return .Some(.Word { w: .None }) }
@@ -132,8 +132,8 @@ pub fn Store.longhand(mut s: Store, p: Prop, mut i: In) -> Option<Val> {
         .StrokeWidth => { let j = i.until(i.end); if s.plain_number(mut j) is .Some(v) { i.at = j.at; return .Some(.Dim { d: Dim.px(v) }) }; .Some(.Dim { d: s.size(mut i, .NotNegative, true)? }) }
         .FontFamily | .FontSize | .FontWeight | .FontStyle | .FontStretch | .FontFeatureSettings | .FontVariantNumeric | .LineHeight => s.font_longhand(p, mut i)
         .TextShadow | .BoxShadow => s.shadows(mut i, p == .BoxShadow)
-        .BackgroundImage => s.images(mut i, 64)
-        .BackgroundPositionX | .BackgroundPositionY | .BackgroundSize | .BackgroundRepeat | .BackgroundAttachment | .BackgroundOrigin | .BackgroundClip => s.layered(p, mut i)
+        .BackgroundImage | .MaskImage => s.images(mut i, 64)
+        .BackgroundPositionX | .BackgroundPositionY | .BackgroundSize | .BackgroundRepeat | .BackgroundAttachment | .BackgroundOrigin | .BackgroundClip | .MaskPosition | .MaskSize | .MaskRepeat | .MaskOrigin | .MaskClip => s.layered(p, mut i)
         .ObjectPosition => { let (a, b) = s.place(mut i)?; .Some(s.put(.Pair { a, b })) }
         .TransformOrigin => { let (a, b) = s.place(mut i)?; let _ = s.size(mut i, .Any, false); .Some(s.put(.Pair { a, b })) }
         .Transform => s.transform(mut i)

@@ -105,7 +105,10 @@ priv fn area_row(text: str, row: u32, mut columns: u32, mut of: Vec<AreaSpec>) -
     let cells: Vec<str> = [""]
     for c in text.chars() {
         let last = cells.len() - 1
-        if c < 0x80 && is_blank(c.to_u8()) { if !cells[last].is_empty() { cells.push("") } } else { cells[last].push_scalar(c) }
+        if c < 0x80 && is_blank(c.to_u8()) { if !cells[last].is_empty() { cells.push("") }; continue }
+        // Dots are a cell of their own, with or without a space before the next name.
+        if !cells[last].is_empty() && (c == '.') != cells[last].starts_with(".") { cells.push("."); last += 1; cells[last].clear() }
+        cells[last].push_scalar(c)
     }
     if cells[cells.len() - 1].is_empty() { cells.truncate(cells.len() - 1) }
     let n = cells.len().to_u32()

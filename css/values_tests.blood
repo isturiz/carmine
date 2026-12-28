@@ -39,6 +39,7 @@ test "layout" {
 
 test "grid areas and named lines place the items" {
     let s = styled("<div id=g><p id=x></p><p id=y></p></div>", "#g { display: grid; grid-template: 'head head' 40px 'side main' 1fr / [full] 100px 1fr [end] } #x { grid-area: main } #y { grid-column: full / end; grid-row: head }")
+    assert style_with("grid-template: 'a b b' 1px '.c d' 2px / 1px").rows.len() == 2
     assert s.at("g").columns.len() == 2 && s.at("g").rows == [.Set { to: len(40.0) }, .Fr { of: 1.0 }]
     assert s.at("x").area == [.At { line: 2 }, .At { line: 2 }, .At { line: 3 }, .At { line: 3 }]
     assert s.at("y").area == [.At { line: 1 }, .At { line: 1 }, .At { line: 2 }, .At { line: 3 }]
@@ -71,6 +72,14 @@ test "backgrounds and effects" {
     assert style_with("background: red; background: foo").background_color == rgba(0xff0000ff) && style_with("background: none").backgrounds == [Background {}]
     let g = Background { image: .Linear { degrees: 45.0, stops: [], repeating: false }, to_corner: true }
     assert (g.angle(100.0, 100.0) - 45.0).abs() < 0.001 && g.angle(200.0, 100.0) < 45.0
+}
+
+test "masks" {
+    let c = style_with("-webkit-mask: url(a.svg) center / 20px no-repeat; background: currentcolor; -webkit-text-fill-color: transparent")
+    assert c.masks.len() == 1 && c.masks[0].image == .Url { href: "a.svg" } && c.masks[0].x == share(50.0) && c.masks[0].size == .Set { w: .Set { to: len(20.0) }, h: .Auto } && !c.masks[0].repeat_x && c.stacks() && c.text.text_fill == .Some(base.TRANSPARENT)
+    let d = style_with("mask-image: linear-gradient(black, transparent), none; mask-size: 1px, 2px; mask-position: 0 0, right top")
+    assert d.masks.len() == 2 && d.masks[1].x == share(100.0) && d.masks[1].size == .Set { w: .Set { to: len(2.0) }, h: .Auto } && d.masks[0].origin == .Border
+    assert style_with("mask: none").masks.is_empty() && !style_with("mask: none").stacks()
 }
 
 test "generated content, counters and quotes" {

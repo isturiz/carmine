@@ -291,8 +291,9 @@ priv fn rgb(v: u32) -> base.Color { base.Color { r: (v >> 16).to_u8(), g: ((v >>
 /// The system's colours in its light and dark scheme (css-color-4, 6.2).
 priv fn system_color(w: Word, dark: bool) -> Option<base.Color> {
     let (l, d): (u32, u32) = match w {
-        .Canvas => (0xffffff, 0x121212), .Canvastext | .Fieldtext | .Buttontext => (0x000000, 0xffffff), .Linktext => (0x0000ee, 0x9e9eff), .Visitedtext => (0x551a8b, 0xd0adf0), .Activetext => (0xff0000, 0xff9e9e)
-        .Buttonface => (0xefefef, 0x6b6b6b), .Buttonborder => (0x767676, 0x858585), .Field => (0xffffff, 0x3b3b3b)
+        // The names after the first of a line are older ones for the same thing (css-color-4, appendix A).
+        .Canvas | .Window | .Background | .Menu | .Infobackground | .Appworkspace => (0xffffff, 0x121212), .Canvastext | .Fieldtext | .Buttontext | .Windowtext | .Menutext | .Infotext | .Captiontext => (0x000000, 0xffffff), .Linktext => (0x0000ee, 0x9e9eff), .Visitedtext => (0x551a8b, 0xd0adf0), .Activetext => (0xff0000, 0xff9e9e)
+        .Buttonface | .Threedface | .Buttonshadow | .Buttonhighlight | .Threedshadow | .Threedhighlight | .Threeddarkshadow | .Threedlightshadow | .Scrollbar => (0xefefef, 0x6b6b6b), .Buttonborder | .Windowframe | .Activeborder | .Inactiveborder => (0x767676, 0x858585), .Field => (0xffffff, 0x3b3b3b)
         .Highlight | .Selecteditem => (0xb5d5ff, 0x3f638b), .Highlighttext | .Selecteditemtext => (0x000000, 0xffffff), .Mark => (0xffff00, 0xffff00), .Marktext => (0x000000, 0x000000)
         .Graytext => (0x808080, 0x8c8c8c), .Accentcolor => (0x0075ff, 0x99c8ff), .Accentcolortext => (0xffffff, 0x000000)
         _ => return .None

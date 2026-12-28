@@ -209,20 +209,24 @@ priv fn repeats(mut i: In) -> Option<(bool, bool)> {
     .Some((a, a))
 }
 
-/// The longhands of `background` that have a value for each layer.
+/// A box for a background or a mask. `no-clip` and the boxes of SVG are the border box here.
+priv fn mask_area(w: Word, p: Prop) -> Option<Area> { if p is .MaskOrigin | .MaskClip && w is .NoClip | .FillBox | .StrokeBox | .ViewBox | .MarginBox { .Some(.Border) } else { area_of(w) } }
+
+/// The longhands of `background` and `mask` that have a value for each layer.
 pub fn Store.layered(mut s: Store, p: Prop, mut i: In) -> Option<Val> {
+    let places: Vec<(Dim, Dim)> = []
     let (dims, sizes, turns, flags, areas): (Vec<Dim>, Vec<SizeSpec>, Vec<(bool, bool)>, Vec<bool>, Vec<Area>) = ([], [], [], [], [])
     for _ in 0..MAX_LIST {
         match p {
             .BackgroundPositionX => dims.push(s.axis(mut i, .Left, .Right)?), .BackgroundPositionY => dims.push(s.axis(mut i, .Top, .Bottom)?)
-            .BackgroundSize => sizes.push(s.background_size(mut i)?), .BackgroundRepeat => turns.push(repeats(mut i)?)
+            .BackgroundSize | .MaskSize => sizes.push(s.background_size(mut i)?), .BackgroundRepeat | .MaskRepeat => turns.push(repeats(mut i)?), .MaskPosition => places.push(s.place(mut i)?)
             .BackgroundAttachment => { let w = i.word()?; if !(w is .Scroll | .Local | .Fixed) { return .None }; i.bump(); flags.push(w == .Fixed) }
-            _ => { let a = area_of(i.word()?)?; if a == .Text && p == .BackgroundOrigin { return .None }; i.bump(); areas.push(a) }
+            _ => { let a = mask_area(i.word()?, p)?; if a == .Text && p != .BackgroundClip { return .None }; i.bump(); areas.push(a) }
         }
         if !i.eat_kind(.Comma) { break }
     }
     .Some(s.put(match p {
-        .BackgroundPositionX | .BackgroundPositionY => Rich.Dims { of: dims }, .BackgroundSize => Rich.Sizes { of: sizes }, .BackgroundRepeat => Rich.Repeats { of: turns }, .BackgroundAttachment => Rich.Flags { of: flags }, _ => Rich.Areas { of: areas }
+        .BackgroundPositionX | .BackgroundPositionY => Rich.Dims { of: dims }, .BackgroundSize | .MaskSize => Rich.Sizes { of: sizes }, .BackgroundRepeat | .MaskRepeat => Rich.Repeats { of: turns }, .MaskPosition => Rich.Places { of: places }, .BackgroundAttachment => Rich.Flags { of: flags }, _ => Rich.Areas { of: areas }
     }))
 }
 
