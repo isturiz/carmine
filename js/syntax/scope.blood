@@ -158,6 +158,14 @@ pub fn Parser.resolve(mut p: Parser) fails { SyntaxFault } {
         p.tree.nodes[n.to_u64()].b = v
         if e.kind == N_IDENT && v != 0 && p.tree.needs_check(n) { p.tree.vars[v.to_u64()].tdz = true }
     }
+    // The elements of `arguments` in sloppy code are the parameters, so both use the same place.
+    for i in 0..p.tree.funcs.len() {
+        if p.tree.funcs[i].strict || !p.tree.funcs[i].simple_params || p.tree.funcs[i].kind == F_ARROW { continue }
+        let s = p.tree.funcs[i].scope
+        let v = p.tree.find_var(s, A_ARGUMENTS).to_u64()
+        if v == 0 || p.tree.vars[v].kind != D_ARGUMENTS && p.tree.vars[v].kind != D_VAR { continue }
+        for x in p.tree.funcs[i].params.clone() { p.tree.vars[p.tree.node(x).b.to_u64()].captured = true }
+    }
     for i in 0..p.tree.imports.len() {
         let v = p.tree.find_var(p.scope, p.tree.imports[i].local)
         p.tree.vars[v.to_u64()].at = i.to_u32()
