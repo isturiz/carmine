@@ -114,7 +114,7 @@ priv fn with_mark(mark: str, part: Option<str>) -> str {
 // The setters (section 6.1). In the standard they run the parser from a state in its middle. Here each one cuts its value where that state would stop, puts the URL together again and parses it whole. A value that the standard refuses leaves the URL as it was.
 
 /// The pieces a setter changes. `host` is `None` for no host.
-priv struct Parts {
+struct Parts {
     scheme: str
     userinfo: str
     host: Option<str>
@@ -124,7 +124,7 @@ priv struct Parts {
     fragment: Option<str>
 }
 
-priv fn Url.parts(u: Url) -> Parts {
+fn Url.parts(u: Url) -> Parts {
     let i = u.inner
     Parts {
         scheme: i.scheme.clone(), userinfo: i.userinfo.clone(), host: if u.has_host() { .Some(i.host.clone()) } else { .None },
@@ -133,7 +133,7 @@ priv fn Url.parts(u: Url) -> Parts {
 }
 
 /// Whether the new URL is a valid one. If not, `u` stays as it was.
-priv fn Url.become(mut u: Url, p: Parts) -> bool {
+fn Url.become(mut u: Url, p: Parts) -> bool {
     let s = "${p.scheme}:"
     if p.host is .Some(h) {
         s.push("//")

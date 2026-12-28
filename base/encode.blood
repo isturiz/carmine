@@ -1,0 +1,226 @@
+/// Text to bytes in the encodings of the web, for queries of links and for forms. Everything else that leaves the browser is UTF-8.
+namespace base
+
+pub struct Encoder {
+    priv encoding: Encoding
+    /// ISO-2022-JP: the mode it's in.
+    priv mode: Jis2022 = Jis2022.Ascii
+    /// How often an index was searched from end to end.
+    priv searches: u64 = 0
+    /// After that, the index the other way round: `character << 32 | pointer`, sorted.
+    priv pointers: Vec<u64> = []
+}
+
+@derive(Copy, Eq)
+priv enum Jis2022 { Ascii, Roman, Jis0208 }
+
+/// One search takes microseconds, turning the index round a millisecond.
+priv const SEARCHES: u64 = 64
+
+/// An encoder for a page in `encoding`; see `Encoding.for_output`.
+pub fn Encoder.new(encoding: Encoding) -> Encoder { Encoder { encoding: encoding.for_output() } }
+
+/// Adds the bytes of one character, or returns `false` when the encoding doesn't have it.
+pub fn Encoder.push(mut e: Encoder, code: u32, mut out: std.bytes.Bytes) -> bool {
+    if e.encoding == .Iso2022Jp { return e.push_iso_2022_jp(code, mut out) }
+    if code < 0x80 { out.push_byte(code.to_u8()); return true }
+    match e.encoding {
+        .Utf8 => { let _ = out.push_scalar(code); true }
+        .XUserDefined => {
+            if code < 0xF780 || code > 0xF7FF { return false }
+            out.push_byte((code - 0xF700).to_u8())
+            true
+        }
+        .Gbk | .Gb18030 => e.push_gb18030(code, mut out),
+        .Big5 => {
+            let Option.Some(p) = e.pointer(code) else { return false }
+            let trail = p % 157
+            push_two(mut out, p / 157 + 0x81, trail + if trail < 0x3F { 0x40 } else { 0x62 })
+        }
+        .EucKr => {
+            let Option.Some(p) = e.pointer(code) else { return false }
+            push_two(mut out, p / 190 + 0x81, p % 190 + 0x41)
+        }
+        .EucJp => {
+            if ascii_twin(code, mut out) { return true }
+            if code >= 0xFF61 && code <= 0xFF9F { return push_two(mut out, 0x8E, (code - 0xFF61 + 0xA1).to_u64()) }
+            let Option.Some(p) = e.pointer(minus_sign(code)) else { return false }
+            push_two(mut out, p / 94 + 0xA1, p % 94 + 0xA1)
+        }
+        .ShiftJis => {
+            if ascii_twin(code, mut out) { return true }
+            if code == 0x80 { out.push_byte(0x80); return true }
+            if code >= 0xFF61 && code <= 0xFF9F { out.push_byte((code - 0xFF61 + 0xA1).to_u8()); return true }
+            let Option.Some(p) = e.pointer(minus_sign(code)) else { return false }
+            let (lead, trail) = (p / 188, p % 188)
+            push_two(mut out, lead + if lead < 0x1F { 0x81 } else { 0xC1 }, trail + if trail < 0x3F { 0x40 } else { 0x41 })
+        }
+        _ => {
+            let from = (std.arena.Ordinal.index(e.encoding) - FIRST_SINGLE) * 128
+            for i in 0..128u64 { if table_entry(SINGLE_BYTE, from + i) == code { out.push_byte((0x80 + i).to_u8()); return true } }
+            false
+        }
+    }
+}
+
+/// The text ends here. ISO-2022-JP goes back to ASCII.
+pub fn Encoder.finish(mut e: Encoder, mut out: std.bytes.Bytes) {
+    if e.mode != .Ascii { e.mode = .Ascii; out.push_bytes(b"\x1b(B") }
+}
+
+/// "Encode" with the error mode "html": a character that `encoding` lacks becomes `&#1234;`, as forms send it.
+pub fn encode(text: str, encoding: Encoding) -> Vec<u8> {
+    let e = Encoder.new(encoding)
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for c in text.chars() {
+        if e.push(c, mut out) { continue }
+        for b in std.bytes.of_str("&#${missing(e.encoding, c)};") { let _ = e.push(b.to_u32(), mut out) }
+    }
+    e.finish(mut out)
+    out.into_vec()
+}
+
+/// "Percent-encode after encoding" for the query of a special URL.
+priv fn encoded_query(query: str, encoding: Encoding) -> str {
+    let e = Encoder.new(encoding)
+    let out = std.bytes.Bytes.with_capacity(query.len() * 3)
+    let one = std.bytes.Bytes.new()
+    for c in query.chars() {
+        one.clear()
+        let known = e.push(c, mut one)
+        push_percent(mut out, one)
+        if !known { out.push_str("%26%23${missing(e.encoding, c)}%3B") }
+    }
+    one.clear()
+    e.finish(mut one)
+    push_percent(mut out, one)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn push_percent(mut out: std.bytes.Bytes, bytes: [u8]) {
+    for b in bytes {
+        // The "special-query percent-encode set".
+        if b <= ' ' || b == '"' || b == '#' || b == '<' || b == '>' || b == '\'' || b >= 0x7F {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        } else { out.push_byte(b) }
+    }
+}
+
+/// Reads `text` as a link on a page in `encoding`: the query of an address goes out in the page's encoding, everything else in UTF-8.
+pub fn Url.join_in(u: Url, text: str, encoding: Encoding) -> Option<Url> {
+    // ISO-2022-JP refuses some of ASCII's control characters.
+    if encoding.for_output() == .Utf8 || (text.is_ascii() && encoding != .Iso2022Jp) { return u.join(text) }
+    let clean = cleaned(text)
+    let d: [u8] = clean
+    let (from, to): (u64, u64) = (0, d.len())
+    while from < to && d[from] <= ' ' { from += 1 }
+    while to > from && d[to - 1] <= ' ' { to -= 1 }
+    let hash = std.bytes.find_byte(d, from, to, '#')
+    let mark = std.bytes.find_byte(d, from, hash, '?')
+    if mark == hash { return u.join(text) }
+    let Option.Some(new) = u.join(clean[from..mark].clone()) else { return .None }
+    if !new.is_special() || new.scheme() == "ws" || new.scheme() == "wss" { return u.join(text) }
+    let p = new.parts()
+    p.query = .Some(encoded_query(clean[mark + 1..hash].clone(), encoding))
+    p.fragment = if hash < to { .Some(clean[hash + 1..to].clone()) } else { .None }
+    if new.become(p) { .Some(new) } else { .None }
+}
+
+/// What stands in for a character that can't be encoded. ISO-2022-JP doesn't let a page put its control characters in by way of a reference.
+priv fn missing(e: Encoding, code: u32) -> u32 { if e == .Iso2022Jp && (code == 0x0E || code == 0x0F || code == 0x1B) { 0xFFFD } else { code } }
+
+priv fn push_two(mut out: std.bytes.Bytes, a: u64, b: u64) -> bool { out.push_byte(a.to_u8()); out.push_byte(b.to_u8()); true }
+
+/// The Japanese encodings have these two where ASCII has `\` and `~`.
+priv fn ascii_twin(code: u32, mut out: std.bytes.Bytes) -> bool {
+    if code == 0xA5 { out.push_byte(0x5C); return true }
+    if code == 0x203E { out.push_byte(0x7E); return true }
+    false
+}
+
+priv fn minus_sign(code: u32) -> u32 { if code == 0x2212 { 0xFF0D } else { code } }
+
+/// "Index pointer": where the character is in the encoding's index. Of several places the first counts, except where the standard names another.
+priv fn Encoder.pointer(mut e: Encoder, code: u32) -> Option<u64> {
+    let table: view str = match e.encoding { .Gbk | .Gb18030 => INDEX_GB18030, .Big5 => INDEX_BIG5, .EucKr => INDEX_EUC_KR, _ => INDEX_JIS0208 }
+    let count = table.len() / 3
+    // Big5 doesn't write the Hong Kong characters in front; Shift_JIS prefers IBM's places to NEC's.
+    let start: u64 = if e.encoding == .Big5 { 5024 } else { 0 }
+    let skips = e.encoding == .ShiftJis
+    let last = e.encoding == .Big5 && match code { 0x2550 | 0x255E | 0x2561 | 0x256A | 0x5341 | 0x5345 => true, _ => false }
+    if e.searches < SEARCHES {
+        e.searches += 1
+        let found: Option<u64> = .None
+        for i in start..count {
+            if table_entry(table, i) != code || (skips && i >= 8272 && i <= 8835) { continue }
+            found = .Some(i)
+            if !last { break }
+        }
+        return found
+    }
+    if e.pointers.is_empty() {
+        for i in start..count {
+            let c = table_entry(table, i)
+            if c != 0 && !(skips && i >= 8272 && i <= 8835) { e.pointers.push((c.to_u64() << 32) | i) }
+        }
+        e.pointers.sort()
+    }
+    let (lo, hi): (u64, u64) = (0, e.pointers.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if e.pointers[mid] >> 32 < code.to_u64() { lo = mid + 1 } else { hi = mid }
+    }
+    if last { while lo + 1 < e.pointers.len() && e.pointers[lo + 1] >> 32 == code.to_u64() { lo += 1 } }
+    if lo < e.pointers.len() && e.pointers[lo] >> 32 == code.to_u64() { .Some(e.pointers[lo] & 0xFFFF_FFFF) } else { .None }
+}
+
+priv fn Encoder.push_gb18030(mut e: Encoder, code: u32, mut out: std.bytes.Bytes) -> bool {
+    // Its bytes decode to U+3000.
+    if code == 0xE5E5 { return false }
+    if e.encoding == .Gbk && code == 0x20AC { out.push_byte(0x80); return true }
+    // Private characters that GB18030-2022 has given real numbers keep their old bytes.
+    let old: u64 = match code {
+        0xE78D => 0xA6D9, 0xE78E => 0xA6DA, 0xE78F => 0xA6DB, 0xE790 => 0xA6DC, 0xE791 => 0xA6DD, 0xE792 => 0xA6DE, 0xE793 => 0xA6DF, 0xE794 => 0xA6EC,
+        0xE795 => 0xA6ED, 0xE796 => 0xA6F3, 0xE81E => 0xFE59, 0xE826 => 0xFE61, 0xE82B => 0xFE66, 0xE82C => 0xFE67, 0xE832 => 0xFE6D, 0xE843 => 0xFE7E,
+        0xE854 => 0xFE90, 0xE864 => 0xFEA0, _ => 0,
+    }
+    if old != 0 { return push_two(mut out, old >> 8, old & 0xFF) }
+    if e.pointer(code) is .Some(p) {
+        let trail = p % 190
+        return push_two(mut out, p / 190 + 0x81, trail + if trail < 0x3F { 0x40 } else { 0x41 })
+    }
+    if e.encoding == .Gbk { return false }
+    // "Index gb18030 ranges pointer".
+    let (lo, hi): (u64, u64) = (0, RANGES_GB18030.len() / 6)
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if table_entry(RANGES_GB18030, mid * 2 + 1) <= code { lo = mid } else { hi = mid }
+    }
+    let p = if code == 0xE7C7 { 7457u64 } else { (table_entry(RANGES_GB18030, lo * 2) + code - table_entry(RANGES_GB18030, lo * 2 + 1)).to_u64() }
+    let _ = push_two(mut out, p / 12600 + 0x81, p % 12600 / 1260 + 0x30)
+    push_two(mut out, p % 1260 / 10 + 0x81, p % 10 + 0x30)
+}
+
+priv fn Encoder.push_iso_2022_jp(mut e: Encoder, code: u32, mut out: std.bytes.Bytes) -> bool {
+    if e.mode != .Jis0208 && (code == 0x0E || code == 0x0F || code == 0x1B) { return false }
+    if code < 0x80 {
+        if e.mode == .Jis0208 || (e.mode == .Roman && (code == 0x5C || code == 0x7E)) { e.finish(mut out) }
+        // Back in ASCII, the control characters are refused again.
+        if code == 0x0E || code == 0x0F || code == 0x1B { return false }
+        out.push_byte(code.to_u8())
+        return true
+    }
+    if code == 0xA5 || code == 0x203E {
+        if e.mode != .Roman { e.mode = .Roman; out.push_bytes(b"\x1b(J") }
+        return ascii_twin(code, mut out)
+    }
+    let c = minus_sign(code)
+    if c >= 0xFF61 && c <= 0xFF9F { c = table_entry(INDEX_KATAKANA, (c - 0xFF61).to_u64()) }
+    let Option.Some(p) = e.pointer(c) else {
+        if e.mode == .Jis0208 { e.finish(mut out) }
+        return false
+    }
+    if e.mode != .Jis0208 { e.mode = .Jis0208; out.push_bytes(b"\x1b$B") }
+    push_two(mut out, p / 94 + 0x21, p % 94 + 0x21)
+}

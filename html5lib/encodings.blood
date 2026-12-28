@@ -1,8 +1,9 @@
 /// Everything about encodings that runs without JavaScript:
 /// - `encoding/*.dat` of html5lib-tests: what a page's first bytes say.
-/// - WPT's `encoding/legacy-mb-*/**/*_chars*.html`: pages in which each `<span data-cp>` holds one character, named by its number.
+/// - WPT's `encoding/legacy-mb-*/**/*_chars*.html`: pages in which each `<span data-cp>` holds one character, named by its number and by its bytes.
 /// - WPT's `*-decode-errors.html`, about pages with broken characters.
 /// - WPT's `*-decoder.any.js`: lists of calls `decode([bytes], "text", "name")`.
+/// - WPT's `gb18030-encoder.html` and `gbk-encoder.html`: what a link's query becomes on such a page.
 /// - WPT's `encoding/resources/single-byte-decoder.js`: the tables of the single-byte encodings.
 /// - WPT's `html/syntax/charset/`: pages that have to look like their reference, or not. Only their text is compared. Scripts count as switched on, as in WPT, but don't run.
 namespace html5lib
@@ -20,6 +21,8 @@ pub fn run_encodings(root: str) -> Report needs { std.sys.Fs } fails { std.sys.I
     run_calls(mut r, "$wpt/legacy-mb-schinese/gb18030/gb18030-decoder.any.js", ["gb18030", "gbk"])?
     run_calls(mut r, "$wpt/legacy-mb-schinese/gbk/gbk-decoder.any.js", ["gbk"])?
     run_calls(mut r, "$wpt/iso-2022-jp-decoder.any.js", ["iso-2022-jp"])?
+    run_queries(mut r, "$wpt/legacy-mb-schinese/gb18030/gb18030-encoder.html", .Gb18030)?
+    run_queries(mut r, "$wpt/legacy-mb-schinese/gbk/gbk-encoder.html", .Gbk)?
     run_tables(mut r, "$wpt/resources/single-byte-decoder.js")?
     run_charsets(mut r, "$root/wpt/html/syntax/charset")?
     r
@@ -100,6 +103,49 @@ priv fn run_characters(mut r: Report, dir: str, file: str) needs { std.sys.Fs } 
         }
     }
     r.check(file, "$spans characters, 0 wrong: $want", if spans == 0 { "no characters" } else { "$spans characters, $wrong wrong: $got" })
+    if !file.contains("_extra") { run_encoder(mut r, doc, file, base.Encoding.from_label(header_of(path) ?? "") ?? .Utf8) }
+}
+
+/// The same pages the other way: each character has to give the bytes it's marked with. Left out are the characters that the standard decodes but never writes: those of JIS X 0212 in EUC-JP, which begin with 8F, and the page of Hong Kong characters in Big5.
+priv fn run_encoder(mut r: Report, doc: dom.Document, file: str, encoding: base.Encoding) {
+    let want = ""
+    let got = ""
+    for i in 0..doc.nodes.len() {
+        let id = dom.NodeId { ix: i.to_u32() }
+        let Option.Some(cp) = doc.attr(id, "data-cp") else { continue }
+        let Option.Some(marked) = doc.attr(id, "data-bytes") else { continue }
+        if encoding == .EucJp && marked.starts_with("8F") { continue }
+        let out = std.bytes.Bytes.new()
+        let e = base.Encoder.new(encoding)
+        let known = e.push(hex(std.bytes.of_str(cp)), mut out)
+        e.finish(mut out)
+        let bytes: Vec<str> = []
+        for b in out.view_of() { let two = std.bytes.Bytes.new(); two.push_hex(b.to_u64(), 2, .Upper); bytes.push(std.text.from_utf8_lossy(two)) }
+        let have = if known { std.text.join(bytes, " ") } else { "none" }
+        if have != marked && want.len() < 200 { want.push("U+$cp $marked, "); got.push("U+$cp $have, ") }
+    }
+    r.check("$file encoded", want, got)
+}
+
+/// Calls `encode("input", "query", "name")` of `gb18030-encoder.html` and its like: what the query of a link becomes.
+priv fn run_queries(mut r: Report, path: str, encoding: base.Encoding) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = std.sys.Fs.read(path)?
+    let at: u64 = 0
+    let n: u64 = 0
+    let Option.Some(page) = base.Url.parse("https://example.com/") else { return }
+    while true {
+        at = std.bytes.find(d, at, d.len(), b"\n encode(")
+        if at == d.len() { return }
+        at = std.bytes.find_byte(d, at, d.len(), '"')
+        let input = js_string(d, mut at)
+        at = std.bytes.find_byte(d, at, d.len(), '"')
+        let want = js_string(d, mut at)
+        at = std.bytes.find_byte(d, at, d.len(), '"')
+        let what = js_string(d, mut at)
+        n += 1
+        let got = if page.join_in("?$input", encoding) is .Some(u) { u.search() } else { "none" }
+        r.check("${encoding.name()}-encoder.html $n ${show(what)}", "?$want", got)
+    }
 }
 
 /// The JavaScript string that starts at `at`, which is moved behind it.

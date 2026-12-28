@@ -66,3 +66,44 @@ test "any bytes decode in any pieces" (seed: u64) {
         }
     }
 }
+
+test "characters that can't be encoded" {
+    assert encode("aß€你", .Windows1252) == b"a\xdf\x80&#20320;".to_vec()
+    assert encode("a\u{0E}あ", .Iso2022Jp) == b"a&#65533;\x1b$B$\"\x1b(B".to_vec()
+    assert encode("é", .Utf16le) == b"\xc3\xa9".to_vec()
+}
+
+priv fn link_in(text: str, e: Encoding) -> str {
+    let Option.Some(page) = Url.parse("http://a.example/b?old#old") else { return "bad base" }
+    if page.join_in(text, e) is .Some(u) { u.href().to_owned() } else { "none" }
+}
+
+test "a link's query is in the page's encoding" {
+    assert link_in(" /é?q=é&x='#é ", .Windows1252) == "http://a.example/%C3%A9?q=%E9&x=%27#%C3%A9"
+    assert link_in("?你", .Windows1252) == "http://a.example/b?%26%2320320%3B"
+    assert link_in("wss://x/?é", .Windows1252) == "wss://x/?%C3%A9"
+    assert link_in("é", .Gbk) == "http://a.example/%C3%A9"
+}
+
+/// What an encoding can write, it can read. Both ways to look a character up agree.
+test "encoded text decodes to itself" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for e in [Encoding.Windows1251, .Koi8U, .Gbk, .Gb18030, .Big5, .EucJp, .Iso2022Jp, .ShiftJis, .EucKr, .XUserDefined, .Utf8] {
+        let slow = Encoder.new(e)
+        let fast = Encoder.new(e)
+        fast.searches = SEARCHES
+        for _ in 0..50 {
+            let code = 0x80 + r.below(0xD700).to_u32()
+            // The three that the Japanese encodings write as another character.
+            if code == 0xA5 || code == 0x203E || code == 0x2212 { continue }
+            let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            let known = slow.push(code, mut a)
+            assert fast.push(code, mut b) == known
+            slow.finish(mut a)
+            fast.finish(mut b)
+            assert a.view_of() == b.view_of()
+            let back = decode(a, e)
+            if known { assert back.char_count() == 1 && std.text.decode_char(back, 0).c == code }
+        }
+    }
+}
