@@ -1,0 +1,273 @@
+/// The display list: what is drawn, in painting order, and the spaces and clips it is drawn in.
+namespace paint
+
+/// Space 0: the page itself.
+priv const PAGE: u32 = 0
+/// Space 1: the window, which moves over the page as it scrolls.
+priv const WINDOW: u32 = 1
+
+/// How the coordinates of a space become those of its parent. Resolved when drawing, so scrolling needs no new list.
+@derive(Copy, Eq, Show)
+enum Motion { Still, Window, Scrolled { by: u32 }, Turned { m: Matrix }, Stuck { at: u32 } }
+
+/// A parent always comes before its spaces.
+@derive(Copy, Eq, Show)
+struct Space { parent: u32, motion: Motion }
+
+/// What `position: sticky` needs at draw time (CSS Positioned Layout 3, section 3.4). Rectangles are where layout put them.
+@derive(Eq, Show)
+struct Sticky {
+    /// The fragment that scrolls, 0 for the page, and what can be seen of it before any scrolling.
+    scroller: u32
+    port: base.Rect
+    /// Top, right, bottom, left.
+    inset: [Option<f32>; 4]
+    own: base.Rect
+    /// The box it may not leave.
+    holder: base.Rect
+}
+
+/// Clip 0 is no clip. A parent comes before its clips.
+@derive(Copy, Eq, Show)
+struct Clip { parent: u32, space: u32, rect: base.Rect, corners: u32 }
+
+/// The radii of a box in CSS pixels, clockwise from the top left. Corners 0 are square.
+@derive(Copy, Eq, Show)
+struct Corners { rx: [f32; 4], ry: [f32; 4] }
+
+@derive(Copy, Eq, Show)
+struct Frame4 { widths: base.Edges, styles: [css.LineStyle; 4], colors: [base.Color; 4] }
+
+/// A background image with the box it is placed in.
+@derive(Eq, Show)
+struct Backdrop { origin: base.Rect, image: css.Background }
+
+/// Lines under, over or through text, from the element that asks for them to the text inside it.
+@derive(Copy, Eq, Show)
+struct Decor { parent: u32, under: bool, above: bool, through: bool, color: base.Color, style: css.LineStyle, size: f32 }
+
+@derive(Copy, Eq, Show)
+struct TextRun { face: text.Face, size: f32, rtl: bool, x: f32, width: f32, start: u32, end: u32, from: u32, to: u32 }
+
+/// A text fragment. `start` and `end` are bytes of the node's text.
+@derive(Copy, Eq, Show)
+struct Line {
+    baseline: f32
+    color: base.Color
+    decor: u32
+    from: u32
+    to: u32
+    start: u32
+    end: u32
+    /// Where its glyphs may draw. Ink beyond that is cut off, so that every tile agrees on what is there.
+    ink: base.Rect
+}
+
+@derive(Copy, Eq, Show)
+enum What {
+    /// `shy` backgrounds stay clear of the outer edge, where they would shine through the border's smooth corners.
+    Fill { color: base.Color, corners: u32, shy: bool }
+    Image { at: u32, corners: u32, shy: bool }
+    Border { at: u32, corners: u32 }
+    Outline { at: u32, corners: u32 }
+    Shadow { at: u32, corners: u32 }
+    /// The picture of a replaced element.
+    Picture
+    Text { line: u32 }
+    Bullet { kind: css.Marker, color: base.Color }
+    Bars { at: u32 }
+    /// Everything up to the matching `Close` is drawn as one and then faded.
+    Open { opacity: f32 }
+    Close
+}
+
+@derive(Copy, Eq, Show)
+struct Item { what: What, rect: base.Rect, space: u32, clip: u32, node: u32, fragment: u32 }
+
+/// Something a pointer can be on. In painting order, like the items.
+@derive(Copy, Eq, Show)
+struct Region {
+    rect: base.Rect
+    corners: u32
+    space: u32
+    clip: u32
+    node: dom.NodeId
+    fragment: u32
+    /// Its line, when it is text.
+    line: Option<u32>
+    /// The content box and the height of a line in it.
+    inner: base.Rect
+    tall: f32
+}
+
+/// A box that scrolls. `rect` is what can be seen of its content.
+@derive(Copy, Eq, Show)
+struct Scroller { fragment: u32, rect: base.Rect, content: base.Size, space: u32, clip: u32, x: bool, y: bool }
+
+/// What is painted, in order. It outlives the fragments, so that scrolling doesn't need layout.
+pub struct List {
+    /// How many things there are to draw.
+    pub count: u64 = 0
+    /// The colour behind the page.
+    pub background: base.Color = base.WHITE
+    /// The size of the window in CSS pixels, for `position: sticky` and the scroll bars of the page. `list` takes the first fragment's.
+    pub view: base.Size = base.Size {}
+    /// The size of the whole page.
+    pub size: base.Size = base.Size {}
+    priv items: Vec<Item> = []
+    priv regions: Vec<Region> = []
+    priv spaces: Vec<Space> = []
+    priv clips: Vec<Clip> = []
+    priv corners: Vec<Corners> = []
+    priv stickies: Vec<Sticky> = []
+    priv frames: Vec<Frame4> = []
+    priv shadows: Vec<css.Shadow> = []
+    priv backdrops: Vec<Backdrop> = []
+    priv lines: Vec<Line> = []
+    priv runs: Vec<TextRun> = []
+    priv glyphs: Vec<text.Glyph> = []
+    priv decors: Vec<Decor> = []
+    priv scrollers: Vec<Scroller> = []
+}
+
+/// The box and what is inside its borders.
+priv fn inside(r: base.Rect, e: base.Edges) -> base.Rect {
+    base.Rect { x: r.x + e.left, y: r.y + e.top, w: std.f32.max(r.w - e.left - e.right, 0.0), h: std.f32.max(r.h - e.top - e.bottom, 0.0) }
+}
+
+priv fn sum(a: base.Edges, b: base.Edges) -> base.Edges { base.Edges { top: a.top + b.top, right: a.right + b.right, bottom: a.bottom + b.bottom, left: a.left + b.left } }
+
+/// Which ends of an inline box a fragment has.
+@derive(Copy)
+struct Ends { left: bool = true, right: bool = true }
+
+/// Used radii, already small enough for the box (CSS Backgrounds 3, section 4.5). Returns 0 for square corners.
+fn List.corners_of(mut l: List, s: css.Computed, rect: base.Rect, ends: Ends) -> u32 {
+    let c = Corners { rx: [0.0; 4], ry: [0.0; 4] }
+    let any = false
+    for i in 0..4 {
+        // An inline box has its corners only where it begins and ends.
+        if ((i == 0 || i == 3) && !ends.left) || ((i == 1 || i == 2) && !ends.right) { continue }
+        let (rx, ry) = (s.radius[i].resolve(rect.w), s.radius[i].resolve(rect.h))
+        if rx > 0.0 && ry > 0.0 { c.rx[i] = rx; c.ry[i] = ry; any = true }
+    }
+    if !any { return 0 }
+    let fit = c.round(rect).fitted()
+    for i in 0..4 { c.rx[i] = fit.rx[i].to_f32(); c.ry[i] = fit.ry[i].to_f32() }
+    l.corners.push(c)
+    (l.corners.len() - 1).to_u32()
+}
+
+fn Corners.round(c: Corners, r: base.Rect) -> Round {
+    let s = Span2.of(r)
+    let out = Round { x0: s.x0, y0: s.y0, x1: s.x1, y1: s.y1 }
+    for i in 0..4 { out.rx[i] = c.rx[i].to_f64(); out.ry[i] = c.ry[i].to_f64() }
+    out
+}
+
+/// The corners inside the borders `e`.
+fn List.inner_corners(mut l: List, corners: u32, r: base.Rect, e: base.Edges) -> u32 {
+    if corners == 0 { return 0 }
+    let inner = l.corners[corners.to_u64()].round(r).inset(e.top.to_f64(), e.right.to_f64(), e.bottom.to_f64(), e.left.to_f64())
+    if inner.is_square() { return 0 }
+    let c = Corners { rx: [0.0; 4], ry: [0.0; 4] }
+    for i in 0..4 { c.rx[i] = inner.rx[i].to_f32(); c.ry[i] = inner.ry[i].to_f32() }
+    l.corners.push(c)
+    (l.corners.len() - 1).to_u32()
+}
+
+priv fn paints(c: base.Color) -> bool { c.a > 0 }
+
+fn List.add(mut l: List, what: What, rect: base.Rect, at: Place, node: dom.NodeId, fragment: u32) {
+    l.items.push(Item { what, rect, space: at.space, clip: at.clip, node: node.ix, fragment })
+}
+
+/// Shadows, background and borders of a box (CSS 2.2, appendix E, steps 1, 2, 4 and 7.2.1). `canvas` boxes gave their background to the page.
+fn List.draw_box(mut l: List, s: css.Computed, f: layout.Fragment, ix: u32, at: Place, corners: u32, canvas: bool) {
+    let inner = inside(f.rect, f.border)
+    let shy = corners != 0 && covers_all_round(s, f.border)
+    let n = s.shadows.len()
+    for k in 0..n {
+        let sh = s.shadows[n - 1 - k]
+        if !sh.inset && paints(sh.color) { l.shadow(sh, f.rect, corners, at, f.node, ix) }
+    }
+    if !canvas {
+        if paints(s.background_color) { l.add(What.Fill { color: s.background_color, corners, shy }, f.rect, at, f.node, ix) }
+        l.draw_images(s, f.rect, inner, at, corners, shy, f.node, ix)
+    }
+    for k in 0..n {
+        let sh = s.shadows[n - 1 - k]
+        if sh.inset && paints(sh.color) { let c = l.inner_corners(corners, f.rect, f.border); l.shadow(sh, inner, c, at, f.node, ix) }
+    }
+    let frame = Frame4 { widths: f.border, styles: [s.border[0].style, s.border[1].style, s.border[2].style, s.border[3].style], colors: [s.border[0].color, s.border[1].color, s.border[2].color, s.border[3].color] }
+    let widths = [f.border.top, f.border.right, f.border.bottom, f.border.left]
+    let any = false
+    for i in 0..4 {
+        if !(widths[i] > 0.0) || frame.styles[i] is .None | .Hidden { frame.colors[i] = base.TRANSPARENT }
+        if paints(frame.colors[i]) { any = true }
+    }
+    if any { l.frames.push(move frame); l.add(What.Border { at: (l.frames.len() - 1).to_u32(), corners }, f.rect, at, f.node, ix) }
+}
+
+/// Whether an opaque line without gaps runs around the whole box.
+priv fn covers_all_round(s: css.Computed, e: base.Edges) -> bool {
+    let widths = [e.top, e.right, e.bottom, e.left]
+    for i in 0..4 { if !(widths[i] > 0.0) || s.border[i].color.a != 255 || !(s.border[i].style is .Solid | .Inset | .Outset | .Groove | .Ridge) { return false } }
+    true
+}
+
+priv fn List.shadow(mut l: List, sh: css.Shadow, rect: base.Rect, corners: u32, at: Place, node: dom.NodeId, ix: u32) {
+    l.shadows.push(sh)
+    l.add(What.Shadow { at: (l.shadows.len() - 1).to_u32(), corners }, rect, at, node, ix)
+}
+
+/// The images of a background, the last one at the bottom.
+fn List.draw_images(mut l: List, s: css.Computed, area: base.Rect, origin: base.Rect, at: Place, corners: u32, shy: bool, node: dom.NodeId, ix: u32) {
+    let n = s.backgrounds.len()
+    for k in 0..n {
+        let b = s.backgrounds[n - 1 - k]
+        if b.image is .None { continue }
+        l.backdrops.push(Backdrop { origin, image: b.clone() })
+        l.add(What.Image { at: (l.backdrops.len() - 1).to_u32(), corners, shy }, area, at, node, ix)
+    }
+}
+
+fn List.draw_outline(mut l: List, s: css.Computed, f: layout.Fragment, ix: u32, at: Place, corners: u32) {
+    let o = s.outline
+    if !(o.width > 0.0) || o.style is .None | .Hidden || !paints(o.color) { return }
+    let by = o.width + s.outline_offset
+    // An offset can't turn the outline inside out (CSS UI 4, section 3.5).
+    let least = -std.f32.min(f.rect.w, f.rect.h) / 2.0 + o.width
+    if by < least { by = least }
+    let e = base.Edges { top: o.width, right: o.width, bottom: o.width, left: o.width }
+    let around = base.Rect { x: f.rect.x - by, y: f.rect.y - by, w: f.rect.w + 2.0 * by, h: f.rect.h + 2.0 * by }
+    let grow = base.Edges { top: -by, right: -by, bottom: -by, left: -by }
+    let c = l.inner_corners(corners, f.rect, grow)
+    l.frames.push(Frame4 { widths: e, styles: [o.style; 4], colors: [o.color; 4] })
+    l.add(What.Outline { at: (l.frames.len() - 1).to_u32(), corners: c }, around, at, f.node, ix)
+}
+
+/// Copies the glyphs of a text fragment and returns its line.
+fn List.draw_text(mut l: List, s: css.Computed, f: layout.Fragment, ix: u32, at: Place, decor: u32) -> Option<u32> {
+    let .Text { runs, baseline, start, end } = f.content else { return .None }
+    let from = l.runs.len().to_u32()
+    let x: f32 = 0.0
+    let ink = Span2.of(f.rect)
+    for r in runs {
+        let first = l.glyphs.len().to_u32()
+        let pen = x
+        for g in r.glyphs {
+            l.glyphs.push(g)
+            let (gx, gy) = (known(f.rect.x + pen + g.dx), known(f.rect.y + baseline + g.dy))
+            let em = known(r.size)
+            ink = ink.join(Span2 { x0: gx - em, y0: gy - 1.5 * em, x1: gx + 2.0 * em, y1: gy + em })
+            pen += g.advance
+        }
+        l.runs.push(TextRun { face: r.face, size: r.size, rtl: r.rtl, x, width: r.width, start: r.start, end: r.end, from: first, to: l.glyphs.len().to_u32() })
+        x += r.width
+    }
+    l.lines.push(Line { baseline, color: s.text.color, decor, from, to: l.runs.len().to_u32(), start, end, ink: base.Rect { x: ink.x0.to_f32(), y: ink.y0.to_f32(), w: (ink.x1 - ink.x0).to_f32(), h: (ink.y1 - ink.y0).to_f32() } })
+    let line = (l.lines.len() - 1).to_u32()
+    l.add(What.Text { line }, f.rect, at, f.node, ix)
+    .Some(line)
+}

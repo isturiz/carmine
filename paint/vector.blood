@@ -1,0 +1,27 @@
+/// SVG files as pictures, drawn by Blood's package `svg`.
+namespace paint
+
+/// Longest side of an SVG picture in device pixels. Beyond that it is enlarged.
+priv const VECTOR_SIDE: f64 = 4096.0
+
+/// The size an SVG file asks for, in CSS pixels.
+fn Album.vector_size(mut a: Album, url: str, bytes: Vec<u8>) -> Option<(f64, f64)> {
+    let key = PictureKey { node: NOBODY, url: url.clone(), w: 0, h: 0 }
+    if a.sizes.get_cloned(key) is .Some(s) { return if s.0 > 0.0 { .Some(s) } else { .None } }
+    let got: (f64, f64) = try { let v = svg.probe_svg_viewport(bytes, 0, 0)?; (v.width.to_f64(), v.height.to_f64()) } catch { svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => (0.0, 0.0) }
+    a.sizes.insert(key, got)
+    if got.0 > 0.0 && got.1 > 0.0 { .Some(got) } else { .None }
+}
+
+/// An SVG file as `w` by `h` device pixels.
+fn Album.vector(mut a: Album, node: u32, url: str, bytes: Vec<u8>, w: u32, h: u32) -> Option<u32> {
+    if w == 0 || h == 0 || a.bytes > FRAME_BYTES { return .None }
+    let k = std.f64.min(1.0, VECTOR_SIDE / std.num.max(w, h).to_f64())
+    let (sw, sh) = (std.num.max((w.to_f64() * k).to_u32(), 1), std.num.max((h.to_f64() * k).to_u32(), 1))
+    let key = PictureKey { node, url: url.clone(), w: sw, h: sh }
+    if a.places.get_cloned(key) is .Some(at) { return .Some(at) }
+    let drawn = try { svg.render(bytes, sw.to_u64(), sh.to_u64())? } catch { svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return .None }
+    let i = image.Image { w: sw, h: sh, pixels: std.mem.take(mut drawn.pixels) }
+    if !sound(i) { return .None }
+    .Some(a.keep(move key, converted(i)))
+}

@@ -1,0 +1,68 @@
+/// Scroll bars as macOS lays them over the content: a round thumb without a track, shown while something scrolls.
+namespace paint
+
+/// How the bars of one scroller look right now. The page fades them out and widens them under the pointer.
+@derive(Copy, Eq, Show)
+pub struct Bar { pub opacity: f32 = 1.0, pub wide: bool = false, pub on_dark: bool = false }
+
+@derive(Copy, Eq, Show) pub enum Axis { Horizontal, Vertical }
+
+/// The thumb and the strip it moves in, in the coordinates of the page.
+@derive(Copy, Eq, Show)
+pub struct Thumb { pub thumb: base.Rect, pub track: base.Rect }
+
+priv const THIN: f32 = 7.0
+priv const WIDE: f32 = 11.0
+/// Between the thumb and the edges.
+priv const MARGIN: f32 = 2.0
+priv const SHORTEST: f32 = 26.0
+
+/// The thumb of one direction, or `None` when everything fits.
+priv fn thumb_in(s: Scroller, at: (f64, f64), axis: Axis, wide: bool) -> Option<Thumb> {
+    let vertical = axis is .Vertical
+    let room = if vertical { s.rect.h } else { s.rect.w }
+    let full = if vertical { s.content.h } else { s.content.w }
+    if !(if vertical { s.y } else { s.x }) || !(full > room + 0.5) || !std.f32.is_finite(full) || !(room > 4.0 * MARGIN) { return .None }
+    let thick = if wide { WIDE } else { THIN }
+    // Where both directions scroll, the corner stays free.
+    let other = if vertical { s.x && s.content.w > s.rect.w + 0.5 } else { s.y && s.content.h > s.rect.h + 0.5 }
+    let length = room - 2.0 * MARGIN - (if other { thick + MARGIN } else { 0.0 })
+    let long = std.f32.min(std.f32.max(length * room / full, SHORTEST), length)
+    let part = std.f32.clamp((if vertical { at.1 } else { at.0 }).to_f32() / (full - room), 0.0, 1.0)
+    let start = MARGIN + (length - long) * part
+    if vertical {
+        let x = s.rect.right() - thick - MARGIN
+        .Some(Thumb { thumb: base.Rect { x, y: s.rect.y + start, w: thick, h: long }, track: base.Rect { x: x - MARGIN, y: s.rect.y, w: thick + 2.0 * MARGIN, h: length + 2.0 * MARGIN } })
+    } else {
+        let y = s.rect.bottom() - thick - MARGIN
+        .Some(Thumb { thumb: base.Rect { x: s.rect.x + start, y, w: long, h: thick }, track: base.Rect { x: s.rect.x, y: y - MARGIN, w: length + 2.0 * MARGIN, h: thick + 2.0 * MARGIN } })
+    }
+}
+
+/// Where the bar of a scroller is, for dragging it. `fragment` is 0 for the page. `None` without one.
+pub fn thumb(l: List, scrolls: Scrolls, fragment: u32, axis: Axis, wide: bool = false) -> Option<Thumb> {
+    let .Some(at) = l.scrollers.find_index({ s => s.fragment == fragment }) else { return .None }
+    let s = l.scrollers[at]
+    let .Some(t) = thumb_in(s, scrolls.offset(fragment, 0.0), axis, wide) else { return .None }
+    let m = l.matrices(scrolls, 0.0)[s.space.to_u64()]
+    if !m.is_finite() { return .None }
+    .Some(Thumb { thumb: rect_of(m.around(Span2.of(t.thumb))), track: rect_of(m.around(Span2.of(t.track))) })
+}
+
+fn rect_of(s: Span2) -> base.Rect { base.Rect { x: s.x0.to_f32(), y: s.y0.to_f32(), w: (s.x1 - s.x0).to_f32(), h: (s.y1 - s.y0).to_f32() } }
+
+fn Drawing.draw_bars(mut d: Drawing, s: Scroller, b: Bar, at: (f64, f64), m: Matrix, seen: Seen) {
+    if !m.is_upright() { return }
+    let alpha = (std.f32.clamp(if b.opacity >= 0.0 { b.opacity } else { 0.0 }, 0.0, 1.0) * 128.0).to_u8()
+    let tone = if b.on_dark { 255u8 } else { 0u8 }
+    let ink = Ink.Flat { color: premultiplied(base.Color { r: tone, g: tone, b: tone, a: alpha }) }
+    for axis in [Axis.Vertical, Axis.Horizontal] {
+        let .Some(t) = thumb_in(s, at, axis, b.wide) else { continue }
+        let px = snapped(m.around(Span2.of(t.thumb)))
+        let round = Round.of(px)
+        round.rx = [std.num.min(px.width(), px.height()).to_f64() / 2.0; 4]
+        round.ry = round.rx
+        let k = d.frame.push_round(move round)
+        d.frame.shape(Form.Round { at: k }, ink, px, seen)
+    }
+}

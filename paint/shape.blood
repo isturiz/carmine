@@ -22,7 +22,7 @@ fn Row.push(mut r: Row, x0: i32, x1: i32, cover: u32) {
 }
 
 /// A rectangle with elliptic corners, in device pixels. Corners go clockwise from the top left.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 struct Round { x0: f64, y0: f64, x1: f64, y1: f64, rx: [f64; 4] = [0.0, 0.0, 0.0, 0.0], ry: [f64; 4] = [0.0, 0.0, 0.0, 0.0] }
 
 fn Round.of(p: Pixels) -> Round { Round { x0: p.x0.to_f64(), y0: p.y0.to_f64(), x1: p.x1.to_f64(), y1: p.y1.to_f64() } }
@@ -31,11 +31,12 @@ fn Round.is_square(r: Round) -> bool {
     for i in 0..4 { if r.rx[i] > 0.0 && r.ry[i] > 0.0 { return false } }
     true
 }
+fn Round.moved(r: Round, dx: f64, dy: f64) -> Round { Round { x0: r.x0 + dx, y0: r.y0 + dy, x1: r.x1 + dx, y1: r.y1 + dy, rx: r.rx, ry: r.ry } }
 fn Round.bounds(r: Round) -> Span2 { Span2 { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 } }
 
 /// Makes the corners fit: when two on one side are longer than the side, all shrink by the same factor (CSS Backgrounds 3, section 4.5).
 fn Round.fitted(r: Round) -> Round {
-    let out = r
+    let out = r.clone()
     let (w, h) = (r.x1 - r.x0, r.y1 - r.y0)
     for i in 0..4 {
         // A corner with one radius of zero is square.
@@ -53,7 +54,7 @@ priv fn share(side: f64, sum: f64) -> f64 { if sum > side && sum > 0.0 { std.f64
 
 /// The shape inside `r` after taking `top`, `right`, `bottom` and `left` away from its sides. Negative numbers make it larger.
 fn Round.inset(r: Round, top: f64, right: f64, bottom: f64, left: f64) -> Round {
-    let out = Round { x0: r.x0 + left, y0: r.y0 + top, x1: r.x1 - right, y1: r.y1 - bottom, ..r }
+    let out = Round { x0: r.x0 + left, y0: r.y0 + top, x1: r.x1 - right, y1: r.y1 - bottom, rx: r.rx, ry: r.ry }
     let (dx, dy) = ([left, right, right, left], [top, top, bottom, bottom])
     for i in 0..4 {
         if r.rx[i] > 0.0 && r.ry[i] > 0.0 { out.rx[i] = std.f64.max(r.rx[i] - dx[i], 0.0); out.ry[i] = std.f64.max(r.ry[i] - dy[i], 0.0) }
@@ -82,7 +83,6 @@ fn Round.has(r: Round, x: f64, y: f64) -> bool {
 struct Zones { a: i32 = 0, b: i32 = 0, c: i32 = 0, d: i32 = 0, full: u32 = 0 }
 
 /// The parts of the lines across one pixel row that are inside a `Round`.
-@derive(Copy)
 struct Lines { n: u64 = 0, weight: f64 = 0.0, from: [f64; 16] = [0.0; 16], to: [f64; 16] = [0.0; 16] }
 
 /// The inset of the curve of a corner at height `y`, which is inside the corner's box.

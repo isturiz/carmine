@@ -1,0 +1,304 @@
+/// Text: glyphs, the lines at them, list markers, and the marks for selection and caret.
+namespace paint
+
+/// Glyphs smaller than this many device pixels can't be seen.
+priv const SMALLEST: f64 = 0.5
+
+/// A text fragment, from its selection at the bottom to a line through it on top (CSS Text Decoration 3, section 5.1).
+fn Drawing.draw_words<G: Glyphs>(mut d: Drawing, mut p: Painter, l: List, t: Line, item: Item, m: Matrix, mut g: G, marks: Marks, seen_all: Seen) {
+    let chosen = marks.selected.get_cloned(item.node)
+    if chosen is .Some(s) && l.span_of(t, s.start, s.end) is .Some((a, b)) {
+        let r = item.rect
+        d.fill(l, base.Rect { x: r.x + a, y: r.y, w: b - a, h: r.h }, 0, m, Ink.Flat { color: premultiplied(marks.selection) }, seen_all, false)
+    }
+    // Ink outside of this isn't drawn, see `Line.ink`.
+    let seen = Seen { bounds: seen_all.bounds.meet(touched(m.around(Span2.of(t.ink)))), cut: seen_all.cut }
+    if t.from == t.to { return }
+    let even = m.is_upright() && std.f64.abs(m.a - m.d) < 1.0e-6 * m.a
+    let base_x = known(item.rect.x)
+    let base_y = known(item.rect.y) + known(t.baseline)
+    let color = premultiplied(t.color)
+    if !even { d.draw_turned_words(mut p, l, t, item, m, mut g, color, seen); return }
+    let k = m.a
+    let line_y = whole(base_y * k + m.f)
+    let from = d.frame.stamps.len()
+    for at in t.from..t.to {
+        let run = l.runs[at.to_u64()]
+        let size = known(run.size) * k
+        if size > TALLEST { d.draw_run_warped(mut p, l, run, base_x, base_y, m, mut g, color, seen); continue }
+        if !(size > SMALLEST) || (color == 0u32) { continue }
+        let px = size.to_f32()
+        let strike = p.prints.strike(run.face, px)
+        let pen = (base_x + known(run.x)) * k + m.e
+        for i in run.from..run.to {
+            let q = l.glyphs[i.to_u64()]
+            let quarters = std.f64.floor((pen + known(q.dx) * k) * 4.0 + 0.5)
+            pen += known(q.advance) * k
+            let spot = limited(std.f64.floor(quarters / 4.0))
+            // Far away glyphs need no picture.
+            if spot > seen.bounds.x1 + 1000 || spot < seen.bounds.x0 - 3000 { continue }
+            let quarter = (quarters - std.f64.floor(quarters / 4.0) * 4.0).to_u8()
+            let .Some(print) = p.prints.get(mut g, strike, run.face, q.id, px, quarter) else { continue }
+            let (x, y) = (spot + print.left, line_y + whole(known(q.dy) * k) - print.top)
+            if x >= seen.bounds.x1 || y >= seen.bounds.y1 || x + print.w.to_i32() <= seen.bounds.x0 || y + print.h.to_i32() <= seen.bounds.y0 { continue }
+            d.frame.stamps.push(Stamp { x, y, w: print.w, h: print.h, at: print.at, colored: print.colored })
+        }
+    }
+    let to = d.frame.stamps.len()
+    let (x0, x1) = (whole(base_x * k + m.e), whole((base_x + known(item.rect.w)) * k + m.e))
+    if t.decor != 0 { d.draw_lines(p.prints, l, t, mut g, k, line_y, (x0, x1), (from, to), true, seen_all) }
+    if to > from {
+        let bounds = Pixels {}
+        for i in from..to { let s = d.frame.stamps[i]; bounds = bounds.join(Pixels { x0: s.x, y0: s.y, x1: s.x + s.w.to_i32(), y1: s.y + s.h.to_i32() }) }
+        let b = bounds.meet(seen.bounds)
+        if !b.is_empty() { let cut = d.frame.needed(seen.cut, b); d.frame.tasks.push(Task { op: Op.Glyphs { from: from.to_u32(), to: to.to_u32(), color }, bounds: b, cut }) }
+    }
+    if t.decor != 0 { d.draw_lines(p.prints, l, t, mut g, k, line_y, (x0, x1), (from, to), false, seen_all) }
+}
+
+/// Where the bytes `start..end` of the node begin and end in the line, from its left edge.
+fn List.span_of(l: List, t: Line, start: u32, end: u32) -> Option<(f32, f32)> {
+    let (a, b) = (std.num.max(start, t.start), std.num.min(end, t.end))
+    if a >= b || t.from == t.to { return .None }
+    let origin = l.runs[t.from.to_u64()].start
+    let lo: Option<f32> = .None
+    let hi: f32 = 0.0
+    for at in t.from..t.to {
+        let run = l.runs[at.to_u64()]
+        let x = run.x
+        for i in run.from..run.to {
+            let g = l.glyphs[i.to_u64()]
+            let byte = byte_of_cluster(t, origin, g.cluster)
+            if byte >= a && byte < b {
+                if lo is .Some(v) { lo = .Some(std.f32.min(v, x)) } else { lo = .Some(x) }
+                hi = std.f32.max(hi, x + g.advance)
+            }
+            x += g.advance
+        }
+    }
+    if lo is .Some(v) && hi > v { .Some((v, hi)) } else { .None }
+}
+
+/// The byte of the node's text for a glyph. Clusters count from where the runs of the fragment do.
+fn byte_of_cluster(t: Line, origin: u32, cluster: u32) -> u32 {
+    let by = if cluster > origin { cluster - origin } else { 0u32 }
+    if by > t.end - std.num.min(t.start, t.end) { t.end } else { t.start + by }
+}
+
+/// Lines under and over the text, or those through it. Lines of outer elements are drawn first.
+priv fn Drawing.draw_lines<G: Glyphs>(mut d: Drawing, prints: Prints, l: List, t: Line, mut g: G, k: f64, line_y: i32, span: (i32, i32), stamps: (u64, u64), below: bool, seen: Seen) {
+    let chain: Vec<u32> = []
+    let at = t.decor
+    while at != 0 && chain.len() < 32 { chain.push(at); at = l.decors[at.to_u64()].parent }
+    let face = l.runs[t.from.to_u64()].face
+    while chain.try_pop() is .Some(ix) {
+        let c = l.decors[ix.to_u64()]
+        if !paints(c.color) || (below && !c.under && !c.above) || (!below && !c.through) { continue }
+        let q = g.metrics(face, c.size)
+        let thick = std.num.max(whole(std.f64.min(known(q.underline_width) * k, 100.0)), 1)
+        let color = premultiplied(c.color)
+        if below && c.under { d.draw_line(prints, c.style, color, span, line_y + std.num.max(whole(known(q.underline_at) * k), 1), thick, stamps, seen) }
+        if below && c.above { d.draw_line(prints, c.style, color, span, line_y - whole(known(q.ascent) * k), thick, (0, 0), seen) }
+        if !below { d.draw_line(prints, c.style, color, span, line_y - whole(known(q.x_height) * k * 0.5) - thick / 2, thick, (0, 0), seen) }
+    }
+}
+
+/// One line with its top at `y`. It leaves out the glyphs in `stamps` that reach into it.
+priv fn Drawing.draw_line(mut d: Drawing, prints: Prints, style: css.LineStyle, color: u32, span: (i32, i32), y: i32, thick: i32, stamps: (u64, u64), seen: Seen) {
+    let tall = if style is .Double | .Wavy { 3 * thick } else { thick }
+    let all = Pixels { x0: span.0, y0: y, x1: span.1, y1: y + tall }
+    if all.meet(seen.bounds).is_empty() { return }
+    let holes = d.frame.holes(prints, stamps, y, y + tall, thick)
+    let x = span.0
+    let n = holes.len()
+    for i in 0..=n {
+        let (from, to) = if i < n { holes[i] } else { (span.1, span.1) }
+        let end = std.num.min(from, span.1)
+        if end > x { d.draw_piece(style, color, Pixels { x0: x, x1: end, ..all }, thick, seen) }
+        x = std.num.max(x, to)
+    }
+}
+
+/// Where glyphs have ink in the rows `y0..y1`, with some room at both sides, from left to right.
+priv fn Frame.holes(f: Frame, prints: Prints, stamps: (u64, u64), y0: i32, y1: i32, room: i32) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    for i in stamps.0..stamps.1 {
+        let s = f.stamps[i]
+        if s.colored || s.y + s.h.to_i32() <= y0 || s.y >= y1 { continue }
+        let (lo, hi) = (s.w.to_i32(), -1i32)
+        for y in std.num.max(y0, s.y)..std.num.min(y1, s.y + s.h.to_i32()) {
+            let line = s.at + (y - s.y).to_u64() * stride(s.w)
+            for x in 0..s.w { if prints.bytes[line + x.to_u64()] > 40u8 { lo = std.num.min(lo, x.to_i32()); hi = std.num.max(hi, x.to_i32()) } }
+        }
+        if hi < 0 { continue }
+        let (a, b) = (s.x + lo - room, s.x + hi + 1 + room)
+        let last = out.len()
+        if last > 0 && a <= out[last - 1].1 { out[last - 1].1 = std.num.max(out[last - 1].1, b); out[last - 1].0 = std.num.min(out[last - 1].0, a) } else { out.push((a, b)) }
+    }
+    out
+}
+
+priv fn Drawing.draw_piece(mut d: Drawing, style: css.LineStyle, color: u32, r: Pixels, thick: i32, seen: Seen) {
+    let ink = Ink.Flat { color }
+    let from = d.frame.edges.len().to_u32()
+    // The pattern counts from the edge of the page, so that neighbours go on with it.
+    let (lo, hi) = (std.num.max(r.x0, seen.bounds.x0 - 100), std.num.min(r.x1, seen.bounds.x1 + 100))
+    let t = thick.to_f64()
+    match style {
+        .Double => { d.frame.shape(Form.Box, ink, Pixels { y1: r.y0 + thick, ..r }, seen); d.frame.shape(Form.Box, ink, Pixels { y0: r.y1 - thick, ..r }, seen) }
+        .Dotted => {
+            let x = lo - lo % (2 * thick)
+            while x < hi { d.dot(x.to_f64() + t / 2.0, r.y0.to_f64() + t / 2.0, t / 2.0); x += 2 * thick }
+            d.frame.shape(Form.Path { from, to: d.frame.edges.len().to_u32() }, ink, r, seen)
+        }
+        .Dashed => {
+            let x = lo - lo % (5 * thick)
+            while x < hi { d.frame.shape(Form.Box, ink, Pixels { x0: std.num.max(x, r.x0), x1: std.num.min(x + 3 * thick, r.x1), ..r }, seen); x += 5 * thick }
+        }
+        .Wavy => {
+            // A sine wave, 6 lines long and 2 high, in steps of an eighth of a wave.
+            let o = Outline { edges: std.mem.take(mut d.frame.edges) }
+            let step = 0.75 * t
+            let mid = r.y0.to_f64() + 1.5 * t
+            let first = std.f64.floor(lo.to_f64() / step).to_i64()
+            let last = std.f64.ceil(hi.to_f64() / step).to_i64()
+            for i in first..=last { let x = i.to_f64() * step; if i == first { o.move_to(x, (mid + t * std.f64.sin(i.to_f64() * std.f64.PI / 4.0)) - t * 0.6) } else { o.line_to(x, (mid + t * std.f64.sin(i.to_f64() * std.f64.PI / 4.0)) - t * 0.6) } }
+            for j in 0i64..=last - first { let i = last - j; o.line_to(i.to_f64() * step, (mid + t * std.f64.sin(i.to_f64() * std.f64.PI / 4.0)) + t * 0.6) }
+            o.close()
+            d.frame.edges = std.mem.take(mut o.edges)
+            d.frame.shape(Form.Path { from, to: d.frame.edges.len().to_u32() }, ink, r, seen)
+        }
+        _ => d.frame.shape(Form.Box, ink, r, seen)
+    }
+}
+
+priv fn strip(r: base.Rect, y: f64, tall: f64) -> base.Rect { base.Rect { x: r.x, y: y.to_f32(), w: r.w, h: tall.to_f32() } }
+
+/// Text in a space that is turned, mirrored or stretched unevenly. Lines at it follow, but don't leave out descenders.
+priv fn Drawing.draw_turned_words<G: Glyphs>(mut d: Drawing, mut p: Painter, l: List, t: Line, item: Item, m: Matrix, mut g: G, color: u32, seen: Seen) {
+    let (x, y) = (known(item.rect.x), known(item.rect.y) + known(t.baseline))
+    let chain: Vec<u32> = []
+    let at = t.decor
+    while at != 0 && chain.len() < 32 { chain.push(at); at = l.decors[at.to_u64()].parent }
+    let face = l.runs[t.from.to_u64()].face
+    for k in 0..chain.len() {
+        let c = l.decors[chain[chain.len() - 1 - k].to_u64()]
+        let q = g.metrics(face, c.size)
+        let ink = Ink.Flat { color: premultiplied(c.color) }
+        let w = known(q.underline_width)
+        if c.under { d.fill(l, strip(item.rect, y + known(q.underline_at), w), 0, m, ink, seen, false) }
+        if c.above { d.fill(l, strip(item.rect, y - known(q.ascent), w), 0, m, ink, seen, false) }
+    }
+    for i in t.from..t.to { d.draw_run_warped(mut p, l, l.runs[i.to_u64()], x, y, m, mut g, color, seen) }
+    for k in 0..chain.len() {
+        let c = l.decors[chain[chain.len() - 1 - k].to_u64()]
+        if !c.through { continue }
+        let q = g.metrics(face, c.size)
+        d.fill(l, strip(item.rect, y - known(q.x_height) / 2.0, known(q.underline_width)), 0, m, Ink.Flat { color: premultiplied(c.color) }, seen, false)
+    }
+}
+
+/// The glyphs of a run, each sampled from its picture.
+priv fn Drawing.draw_run_warped<G: Glyphs>(mut d: Drawing, mut p: Painter, l: List, run: TextRun, x: f64, y: f64, m: Matrix, mut g: G, color: u32, seen: Seen) {
+    let size = std.f64.min(known(run.size) * m.stretch(), TALLEST)
+    if !(size > SMALLEST) || color == 0u32 { return }
+    let px = size.to_f32()
+    // Mask pixels to a CSS pixel.
+    let k = size / known(run.size)
+    let strike = p.prints.strike(run.face, px)
+    let pen = x + known(run.x)
+    let from = d.frame.warps.len()
+    let bounds = Pixels {}
+    for i in run.from..run.to {
+        let q = l.glyphs[i.to_u64()]
+        let (gx, gy) = (pen + known(q.dx), y + known(q.dy))
+        pen += known(q.advance)
+        let .Some(print) = p.prints.get(mut g, strike, run.face, q.id, px, 0u8) else { continue }
+        let place_of = Matrix { a: 1.0 / k, d: 1.0 / k, e: gx + print.left.to_f64() / k, f: gy - print.top.to_f64() / k }.then(m)
+        let box_ = touched(place_of.around(Span2 { x0: -1.0, y0: -1.0, x1: print.w.to_f64() + 1.0, y1: print.h.to_f64() + 1.0 })).meet(seen.bounds)
+        if box_.is_empty() { continue }
+        let .Some(back) = place_of.inverse() else { continue }
+        d.frame.warps.push(Warp { m: back, bounds: box_, w: print.w, h: print.h, at: print.at, colored: print.colored })
+        bounds = bounds.join(box_)
+    }
+    if bounds.is_empty() { return }
+    d.frame.tasks.push(Task { op: Op.Warped { from: from.to_u32(), to: d.frame.warps.len().to_u32(), color }, bounds, cut: d.frame.needed(seen.cut, bounds) })
+}
+
+/// A disc, circle or square in the middle of the marker's box, a third of its height.
+fn Drawing.draw_bullet(mut d: Drawing, kind: css.Marker, r: base.Rect, m: Matrix, color: u32, seen: Seen) {
+    let s = m.around(Span2.of(r))
+    let size = std.f64.max(std.f64.round(std.f64.min(s.x1 - s.x0, (s.y1 - s.y0) * 0.35)), 1.0)
+    let x = std.f64.round((s.x0 + s.x1 - size) / 2.0)
+    let y = std.f64.round((s.y0 + s.y1 - size) / 2.0)
+    let px = snapped(Span2 { x0: x, y0: y, x1: x + size, y1: y + size })
+    let round = Round.of(px)
+    round.rx = [size / 2.0; 4]
+    round.ry = [size / 2.0; 4]
+    let ink = Ink.Flat { color }
+    match kind {
+        .Disc => { let at = d.frame.push_round(move round); d.frame.shape(Form.Round { at }, ink, px, seen) }
+        .Circle => {
+            let line = std.f64.max(std.f64.round(size / 7.0), 1.0)
+            let hole = round.inset(line, line, line, line)
+            let at = d.frame.push_round(move round)
+            let _ = d.frame.push_round(move hole)
+            d.frame.shape(Form.Ring { at }, ink, px, seen)
+        }
+        .Square => d.frame.shape(Form.Box, ink, px, seen)
+        _ => ()
+    }
+}
+
+/// The caret, over everything else in its place.
+fn Drawing.draw_caret(mut d: Drawing, l: List, marks: Marks) {
+    let .Some(c) = marks.caret else { return }
+    let .Some((r, at)) = l.caret_place(c.node, c.byte) else { return }
+    let m = d.spaces[at.space.to_u64()]
+    if !m.is_finite() || d.seen[at.clip.to_u64()].bounds.is_empty() { return }
+    d.fill(l, r, 0, m, Ink.Flat { color: premultiplied(c.color) }, d.seen[at.clip.to_u64()], false)
+}
+
+/// A line one CSS pixel wide before the byte `byte` of a node, in the coordinates of its space.
+fn List.caret_place(l: List, node: dom.NodeId, byte: u32) -> Option<(base.Rect, Place)> {
+    let best: Option<(base.Rect, Place)> = .None
+    for r in l.regions {
+        if r.node != node { continue }
+        let at = Place { space: r.space, clip: r.clip }
+        let .Some(line) = r.line else {
+            // An empty field: at the start of its content.
+            if best.is_none() { best = .Some((base.Rect { x: r.inner.x, y: r.inner.y, w: 1.0, h: if r.inner.h > 0.0 { std.f32.min(r.inner.h, r.tall) } else { r.tall } }, at)) }
+            continue
+        }
+        let t = l.lines[line.to_u64()]
+        if byte < t.start { continue }
+        let x = l.x_of(t, byte)
+        let here = (base.Rect { x: r.rect.x + x, y: r.rect.y, w: 1.0, h: r.rect.h }, at)
+        if byte < t.end || byte == t.start { return .Some(here) }
+        // The end of a line, unless the next one begins with this byte.
+        best = .Some(here)
+    }
+    best
+}
+
+/// The distance from the left edge of a line to the caret before `byte`.
+fn List.x_of(l: List, t: Line, byte: u32) -> f32 {
+    if t.from == t.to { return 0.0 }
+    let origin = l.runs[t.from.to_u64()].start
+    let end: f32 = 0.0
+    let rtl = false
+    for at in t.from..t.to {
+        let run = l.runs[at.to_u64()]
+        let x = run.x
+        for i in run.from..run.to {
+            let g = l.glyphs[i.to_u64()]
+            // A right-to-left glyph has its beginning at the right.
+            if byte_of_cluster(t, origin, g.cluster) >= byte && !run.rtl { return x }
+            if byte_of_cluster(t, origin, g.cluster) == byte && run.rtl { return x + g.advance }
+            x += g.advance
+        }
+        if !run.rtl { end = std.f32.max(end, run.x + run.width) }
+        rtl = run.rtl
+    }
+    if rtl { 0.0 } else { end }
+}

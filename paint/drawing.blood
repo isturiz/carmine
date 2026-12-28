@@ -1,0 +1,258 @@
+/// From the items of a list to the tasks of a frame: what is visible, where its edges lie on the device, and which masks and pictures it needs.
+namespace paint
+
+/// What stays the same while a frame is put together.
+struct Drawing {
+    frame: Frame
+    /// From CSS to device pixels.
+    scale: f64
+    /// For each space of the list, the way to device pixels.
+    spaces: Vec<Matrix>
+    seen: Vec<Seen>
+    /// Tasks that opened a group, or `FLAT` for groups that are nested too deep to be drawn apart.
+    open: Vec<u32> = []
+}
+
+priv const FLAT: u32 = 0xffffffff
+/// Groups inside groups, each of which needs a buffer. Deeper ones are drawn without fading.
+priv const NESTED: u64 = 24
+
+/// Everything there is to draw for the part of the page at `area`, as `w` by `h` device pixels.
+fn Painter.prepare<G: Glyphs>(mut p: Painter, l: List, mut g: G, pictures: Pictures, scrolls: Scrolls, marks: Marks, area: base.Rect, scale: f32, w: u32, h: u32) -> Frame {
+    p.prints.trim()
+    p.album.trim(pictures.revision)
+    p.blurs.trim()
+    let k = std.f64.clamp(known(scale), 0.01, 64.0)
+    // Tiles meet without a seam because their corners are on whole pixels of the page.
+    let view = Matrix { a: k, d: k, e: -std.f64.round(known(area.x) * k), f: -std.f64.round(known(area.y) * k) }
+    let (fw, fh) = (std.num.min(w, 32768u32).to_i32(), std.num.min(h, 1_000_000u32).to_i32())
+    let d = Drawing { frame: Frame { w: fw, h: fh, background: premultiplied(l.background), cuts: [Cut { parent: 0, form: .Box, bounds: Pixels {} }] }, scale: k, spaces: [m.then(view) for m in l.matrices(scrolls, k)], seen: [] }
+    d.find_clips(l, Pixels { x0: 0, y0: 0, x1: fw, y1: fh })
+    for item in l.items { d.draw_item(mut p, l, item, mut g, pictures, scrolls, marks) }
+    d.draw_caret(l, marks)
+    let Drawing { frame, .. } = move d
+    move frame
+}
+
+priv fn Drawing.find_clips(mut d: Drawing, l: List, all: Pixels) {
+    let nothing = Seen { bounds: Pixels {}, cut: 0 }
+    for c in l.clips {
+        if d.seen.is_empty() { d.seen.push(Seen { bounds: all, cut: 0 }); continue }
+        let parent = d.seen[c.parent.to_u64()]
+        let m = d.spaces[c.space.to_u64()]
+        if parent.bounds.is_empty() || !m.is_finite() { d.seen.push(nothing); continue }
+        if m.is_upright() {
+            let px = snapped(m.around(Span2.of(c.rect)))
+            let bounds = px.meet(parent.bounds)
+            let cut = parent.cut
+            if c.corners != 0 && !bounds.is_empty() {
+                let at = d.frame.push_round(round_on(l.corners[c.corners.to_u64()], px, m))
+                d.frame.cuts.push(Cut { parent: parent.cut, form: Form.Round { at }, bounds: px })
+                cut = (d.frame.cuts.len() - 1).to_u32()
+            }
+            d.seen.push(Seen { bounds, cut })
+        } else {
+            let form = d.path_of(l.corners[c.corners.to_u64()].round(c.rect), m)
+            let bounds = touched(m.around(Span2.of(c.rect))).meet(parent.bounds)
+            d.frame.cuts.push(Cut { parent: parent.cut, form, bounds })
+            d.seen.push(Seen { bounds, cut: (d.frame.cuts.len() - 1).to_u32() })
+        }
+    }
+}
+
+/// `c` in device pixels on the whole pixels `px`.
+fn round_on(c: Corners, px: Pixels, m: Matrix) -> Round {
+    let r = Round.of(px)
+    for i in 0..4 { r.rx[i] = c.rx[i].to_f64() * m.a; r.ry[i] = c.ry[i].to_f64() * m.d }
+    r.fitted()
+}
+
+fn Drawing.path_of(mut d: Drawing, r: Round, m: Matrix) -> Form {
+    let from = d.frame.edges.len().to_u32()
+    let o = Outline { edges: std.mem.take(mut d.frame.edges) }
+    o.round(r, m, false)
+    d.frame.edges = std.mem.take(mut o.edges)
+    Form.Path { from, to: d.frame.edges.len().to_u32() }
+}
+
+priv fn Drawing.draw_item<G: Glyphs>(mut d: Drawing, mut p: Painter, l: List, item: Item, mut g: G, pictures: Pictures, scrolls: Scrolls, marks: Marks) {
+    let m = d.spaces[item.space.to_u64()]
+    let seen = d.seen[item.clip.to_u64()]
+    match item.what {
+        .Open { opacity } => { d.open_group(opacity, seen); return }
+        .Close => { d.close_group(); return }
+        _ => ()
+    }
+    if seen.bounds.is_empty() || !m.is_finite() { return }
+    match item.what {
+        .Fill { color, corners, shy } => d.fill(l, item.rect, corners, m, Ink.Flat { color: premultiplied(color) }, seen, shy)
+        .Image { at, corners, shy } => if d.near(m, item.rect, 1.0, seen) { d.draw_backdrop(mut p, l, l.backdrops[at.to_u64()], item, corners, shy, m, pictures, seen) }
+        .Border { at, corners } | .Outline { at, corners } => if d.near(m, item.rect, 1.0, seen) { d.draw_frame(l, l.frames[at.to_u64()], item.rect, corners, m, seen) }
+        .Shadow { at, corners } => d.draw_shadow(mut p, l, l.shadows[at.to_u64()], item.rect, corners, m, seen)
+        .Picture => if d.near(m, item.rect, 1.0, seen) {
+            d.draw_picture(mut p, item.node, item.rect, m, pictures, seen)
+            if marks.selected.contains(item.node) { d.fill(l, item.rect, 0, m, Ink.Flat { color: dim(premultiplied(marks.selection), 128u32) }, seen, false) }
+        }
+        .Text { line } => { let t = l.lines[line.to_u64()]; if d.near(m, t.ink, 1.0, seen) { d.draw_words(mut p, l, t, item, m, mut g, marks, seen) } }
+        .Bullet { kind, color } => if d.near(m, item.rect, 1.0, seen) { d.draw_bullet(kind, item.rect, m, premultiplied(color), seen) }
+        .Bars { at } => { let s = l.scrollers[at.to_u64()]; if marks.bars.get_cloned(s.fragment) is .Some(b) { d.draw_bars(s, b, scrolls.offset(s.fragment, d.scale), m, seen) } }
+        _ => ()
+    }
+}
+
+/// Whether anything of a box, with `room` device pixels around it, can be seen.
+@inline
+priv fn Drawing.near(d: Drawing, m: Matrix, r: base.Rect, room: f64, seen: Seen) -> bool {
+    let _ = d.scale
+    let b = m.around(Span2.of(r))
+    b.x1 + room > seen.bounds.x0.to_f64() && b.x0 - room < seen.bounds.x1.to_f64() && b.y1 + room > seen.bounds.y0.to_f64() && b.y0 - room < seen.bounds.y1.to_f64()
+}
+
+/// A box in one ink.
+fn Drawing.fill(mut d: Drawing, l: List, r: base.Rect, corners: u32, m: Matrix, ink: Ink, seen: Seen, shy: bool) {
+    if m.is_upright() {
+        let px = snapped(m.around(Span2.of(r)))
+        if px.meet(seen.bounds).is_empty() { return }
+        if corners == 0 { d.frame.shape(Form.Box, ink, px, seen); return }
+        let round = round_on(l.corners[corners.to_u64()], px, m)
+        if shy { let by = std.f64.clamp(d.scale * 0.5, 0.5, 1.0); round = round.inset(by, by, by, by) }
+        let at = d.frame.push_round(move round)
+        d.frame.shape(Form.Round { at }, ink, px, seen)
+        return
+    }
+    let bounds = touched(m.around(Span2.of(r)))
+    if bounds.meet(seen.bounds).is_empty() { return }
+    let form = d.path_of(l.corners[corners.to_u64()].round(r), m)
+    d.frame.shape(form, ink, bounds, seen)
+}
+
+priv fn Drawing.open_group(mut d: Drawing, opacity: f32, seen: Seen) {
+    let deep = d.open.len() >= NESTED || seen.bounds.is_empty()
+    if deep { d.open.push(FLAT); return }
+    d.open.push(d.frame.tasks.len().to_u32())
+    let by = (std.f32.clamp(opacity, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    d.frame.tasks.push(Task { op: Op.Open { opacity: by, end: 0 }, bounds: Pixels {}, cut: 0 })
+}
+
+/// Only now is it known how large the group is.
+priv fn Drawing.close_group(mut d: Drawing) {
+    let .Some(from) = d.open.try_pop() else { return }
+    if from == FLAT { return }
+    let at = from.to_u64()
+    let .Open { opacity, .. } = d.frame.tasks[at].op else { return }
+    let n = d.frame.tasks.len()
+    if n == at + 1 { d.frame.tasks.truncate(at); return }
+    // A single shape in one colour can be faded by itself.
+    if n == at + 2 && d.frame.tasks[at + 1].op is .Shape { form, ink: .Flat { color } } {
+        d.frame.tasks[at] = Task { op: Op.Shape { form, ink: Ink.Flat { color: dim(color, opacity) } }, bounds: d.frame.tasks[at + 1].bounds, cut: d.frame.tasks[at + 1].cut }
+        d.frame.tasks.truncate(at + 1)
+        return
+    }
+    let bounds = Pixels {}
+    let i = at + 1
+    while i < n {
+        let t = d.frame.tasks[i]
+        bounds = bounds.join(t.bounds)
+        i = if t.op is .Open { end, .. } { end.to_u64() + 1 } else { i + 1 }
+    }
+    d.frame.tasks[at] = Task { op: Op.Open { opacity, end: n.to_u32() }, bounds, cut: 0 }
+    d.frame.tasks.push(Task { op: Op.Close { opacity }, bounds, cut: 0 })
+}
+
+/// A shadow outside or inside a box. `r` is the border box or, for an inner shadow, the padding box.
+priv fn Drawing.draw_shadow(mut d: Drawing, mut p: Painter, l: List, s: css.Shadow, r: base.Rect, corners: u32, m: Matrix, seen: Seen) {
+    let k = m.stretch()
+    let sigma = std.f64.clamp(known(s.blur) * 0.5 * k, 0.0, WIDEST)
+    let color = premultiplied(s.color)
+    let spread = known(s.spread)
+    let (dx, dy) = (known(s.dx), known(s.dy))
+    if !m.is_upright() { d.draw_turned_shadow(mut p, l, s, r, corners, m, sigma, seen); return }
+    let px = snapped(m.around(Span2.of(r)))
+    if px.is_empty() { return }
+    let edge = round_on(l.corners[corners.to_u64()], px, m)
+    let (sx, sy) = (whole(dx * m.a), whole(dy * m.d))
+    let by = whole(spread * m.a).to_f64()
+    let out = if s.inset { by } else { -by }
+    let shape = if out <= 0.0 { swelled(edge, -out) } else { edge.inset(out, out, out, out) }
+    let moved = Pixels { x0: px.x0 + sx, y0: px.y0 + sy, x1: px.x1 + sx, y1: px.y1 + sy }.grown(-whole(out))
+    let ext = reach(sigma)
+    let around = if moved.is_empty() { Pixels {} } else { moved.grown(ext) }
+    if s.inset {
+        if px.meet(seen.bounds).is_empty() { return }
+        let at = d.frame.push_round(move edge)
+        if moved.is_empty() { d.frame.shape(Form.Round { at }, Ink.Flat { color }, px, seen); return }
+        let form = if sigma < 0.1 {
+            // Everything in the box and not in the moved shape. The part of the shape outside the box is cut off by the ring's own clip.
+            let from = d.frame.edges.len().to_u32()
+            let o = Outline { edges: std.mem.take(mut d.frame.edges) }
+            o.round(Round.of(px.join(moved).grown(1)), IDENTITY, false)
+            o.round(place(shape, moved), IDENTITY, true)
+            d.frame.edges = std.mem.take(mut o.edges)
+            d.frame.cuts.push(Cut { parent: seen.cut, form: Form.Round { at }, bounds: px })
+            let inner = Seen { bounds: seen.bounds, cut: (d.frame.cuts.len() - 1).to_u32() }
+            d.frame.shape(Form.Path { from, to: d.frame.edges.len().to_u32() }, Ink.Flat { color }, px, inner)
+            return
+        } else { Form.Blur { at: d.blur(mut p, shape, moved, sigma, at, true) } }
+        d.frame.shape(form, Ink.Flat { color }, px, seen)
+        return
+    }
+    if around.meet(seen.bounds).is_empty() { return }
+    let at = d.frame.push_round(move edge)
+    d.frame.shape(Form.Blur { at: d.blur(mut p, shape, moved, sigma, at, false) }, Ink.Flat { color }, around, seen)
+}
+
+/// The shape at the place `px`.
+priv fn place(r: Round, px: Pixels) -> Round {
+    let out = Round.of(px)
+    out.rx = r.rx
+    out.ry = r.ry
+    out.fitted()
+}
+
+priv fn Drawing.blur(mut d: Drawing, mut p: Painter, shape: Round, moved: Pixels, sigma: f64, round: u32, inner: bool) -> u32 {
+    let ext = reach(sigma)
+    let at = p.blurs.get(place(shape, moved), sigma)
+    d.frame.blurs.push(Blur { mask: at, x: moved.x0 - ext, y: moved.y0 - ext, w: moved.width() + 2 * ext, h: moved.height() + 2 * ext, round, inner })
+    (d.frame.blurs.len() - 1).to_u32()
+}
+
+/// A shape spread outwards. Corners that are nearly square stay so (CSS Backgrounds 3, section 6.1.1).
+priv fn swelled(r: Round, by: f64) -> Round {
+    let out = Round { x0: r.x0 - by, y0: r.y0 - by, x1: r.x1 + by, y1: r.y1 + by }
+    for i in 0..4 { out.rx[i] = swelled_radius(r.rx[i], by); out.ry[i] = swelled_radius(r.ry[i], by) }
+    out.fitted()
+}
+priv fn swelled_radius(r: f64, by: f64) -> f64 {
+    if r <= 0.0 { return 0.0 }
+    if r >= by { return r + by }
+    let t = r / by - 1.0
+    r + by * (1.0 + t * t * t)
+}
+
+/// In a turned space a shadow is an ink: the blur mask, looked up through the matrix, on everything outside or inside the box.
+priv fn Drawing.draw_turned_shadow(mut d: Drawing, mut p: Painter, l: List, s: css.Shadow, r: base.Rect, corners: u32, m: Matrix, sigma: f64, seen: Seen) {
+    let k = std.f64.max(m.stretch(), 1.0e-6)
+    let edge = l.corners[corners.to_u64()].round(r)
+    let grow = if s.inset { -known(s.spread) } else { known(s.spread) }
+    let shape = (if grow >= 0.0 { swelled(edge, grow) } else { edge.inset(-grow, -grow, -grow, -grow) }).moved(known(s.dx), known(s.dy))
+    let color = premultiplied(s.color)
+    let ext = reach(sigma).to_f64()
+    let around = shape.bounds().grown(ext / k)
+    let all = if s.inset { edge.bounds() } else { around }
+    let bounds = touched(m.around(all))
+    if bounds.meet(seen.bounds).is_empty() || (shape.is_empty() && !s.inset) { return }
+    let from = d.frame.edges.len().to_u32()
+    let o = Outline { edges: std.mem.take(mut d.frame.edges) }
+    if s.inset { o.round(edge, m, false) } else { o.round(Round { x0: std.f64.min(around.x0, edge.x0), y0: std.f64.min(around.y0, edge.y0), x1: std.f64.max(around.x1, edge.x1), y1: std.f64.max(around.y1, edge.y1) }, m, false); o.round(edge, m, true) }
+    d.frame.edges = std.mem.take(mut o.edges)
+    let form = Form.Path { from, to: d.frame.edges.len().to_u32() }
+    if shape.is_empty() { d.frame.shape(form, Ink.Flat { color }, bounds, seen); return }
+    // The mask is made as if the box were upright at the size it is seen.
+    let big = Round { x0: 0.0, y0: 0.0, x1: (shape.x1 - shape.x0) * k, y1: (shape.y1 - shape.y0) * k }
+    for i in 0..4 { big.rx[i] = shape.rx[i] * k; big.ry[i] = shape.ry[i] * k }
+    let .Some(back) = m.inverse() else { return }
+    let mask = p.blurs.get(big, std.f64.max(sigma, 0.3))
+    let edge_room = reach(std.f64.max(sigma, 0.3)).to_f64()
+    d.frame.hazes.push(Haze { mask, m: back.then(Matrix { a: k, d: k, e: -shape.x0 * k + edge_room, f: -shape.y0 * k + edge_room }), w: big.x1 + 2.0 * edge_room, h: big.y1 + 2.0 * edge_room, color, inner: s.inset })
+    d.frame.shape(form, Ink.Haze { at: (d.frame.hazes.len() - 1).to_u32() }, bounds, seen)
+}

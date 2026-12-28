@@ -1,0 +1,27 @@
+/// `paintview DIR` draws every scene at 1 and 2 device pixels to a CSS pixel into `DIR`.
+namespace paintview
+
+pub fn main() -> u8 fails { std.sys.IoError, image.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.is_empty() { std.sys.Stdio.eprintln("usage: paintview DIR [SCENE]"); return 2u8 }
+        std.sys.Fs.make_dir_all(args[0])?
+        for s in all_scenes() {
+            if args.len() > 1 && s.name != args[1] { continue }
+            for scale in [1.0f32, 2.0f32] {
+                let out = s.draw(scale)
+                std.sys.Fs.write("${args[0]}/${s.name}-${scale.to_u32()}x.png", out.to_png()?)?
+            }
+        }
+        0u8
+    }
+}
+
+/// The whole page of a scene.
+pub fn Scene.draw(s: Scene, scale: f32) -> paint.Surface {
+    let out = paint.Surface.new((s.page.size.w * scale).to_u32(), (s.page.size.h * scale).to_u32())
+    let painter = paint.Painter.new()
+    let hand = Hand.new()
+    painter.draw(s.page.list(), mut hand, s.pictures, s.scrolls, s.marks, rect(0.0, 0.0, s.page.size.w, s.page.size.h), scale, mut out)
+    move out
+}

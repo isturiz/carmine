@@ -1,0 +1,144 @@
+/// Pictures at the size they are shown, kept between frames.
+namespace paint
+
+/// Premultiplied BGRA.
+@derive(Eq, Show)
+struct Picture { w: u32, h: u32, opaque: bool, pixels: Vec<u8> }
+
+/// Which picture, at which size.
+@derive(Eq, Ord, Show)
+struct PictureKey { node: u32, url: str, w: u32, h: u32 }
+
+/// Pictures that take more than this together are forgotten between frames.
+priv const PICTURE_BYTES: u64 = 256_000_000
+/// Pictures are enlarged once up to this many pixels, and beyond that each time they are drawn.
+priv const ENLARGED: u64 = 4_000_000
+/// A frame shows no more pictures when it has used this much.
+priv const FRAME_BYTES: u64 = 1_024_000_000
+
+struct Album { pictures: Vec<Picture> = [], places: std.BTreeMap<PictureKey, u32>, sizes: std.BTreeMap<PictureKey, (f64, f64)>, bytes: u64 = 0, revision: u64 = 0 }
+
+fn Album.new() -> Album { Album { places: std.BTreeMap.new<PictureKey, u32>(), sizes: std.BTreeMap.new<PictureKey, (f64, f64)>() } }
+
+fn Album.trim(mut a: Album, revision: u64) {
+    if a.bytes <= PICTURE_BYTES && a.revision == revision { return }
+    a.pictures.clear()
+    a.places.clear()
+    a.sizes.clear()
+    a.bytes = 0
+    a.revision = revision
+}
+
+fn Album.keep(mut a: Album, move key: PictureKey, move p: Picture) -> u32 {
+    a.bytes += p.pixels.len()
+    a.pictures.push(move p)
+    let at = (a.pictures.len() - 1).to_u32()
+    a.places.insert(move key, at)
+    at
+}
+
+/// An image is what its size says, or it is nothing.
+fn sound(i: image.Image) -> bool { i.w > 0 && i.h > 0 && i.pixels.len() == i.w.to_u64() * i.h.to_u64() * 4 }
+
+priv fn converted(i: image.Image) -> Picture {
+    let pixels = Vec.zeroed_u8(i.pixels.len())
+    let n = pixels.len()
+    let opaque = premultiply(mut pixels.slice_mut(0, n), i.pixels)
+    Picture { w: i.w, h: i.h, opaque, pixels }
+}
+
+/// The picture as `w` by `h` device pixels, or a smaller one that has to be enlarged when drawn.
+fn Album.sized(mut a: Album, node: u32, url: str, i: image.Image, w: u32, h: u32) -> Option<u32> {
+    if !sound(i) || w == 0 || h == 0 { return .None }
+    let key = PictureKey { node, url: url.clone(), w, h }
+    if a.places.get_cloned(key) is .Some(at) { return .Some(at) }
+    if a.bytes > FRAME_BYTES { return .None }
+    // First down, in each direction that needs it, with a filter that sees every pixel.
+    let (sw, sh) = (std.num.min(w, i.w), std.num.min(h, i.h))
+    let small = if sw == i.w && sh == i.h { converted(i) } else {
+        let less = try { image.resize(i, sw, sh)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+        converted(less)
+    }
+    if sw == w && sh == h { return .Some(a.keep(move key, move small)) }
+    if w.to_u64() * h.to_u64() > ENLARGED {
+        // Draws of this size share the picture that isn't enlarged.
+        let whole = PictureKey { node, url: url.clone(), w: sw, h: sh }
+        if a.places.get_cloned(whole) is .Some(at) { return .Some(at) }
+        return .Some(a.keep(move whole, move small))
+    }
+    let large = enlarged(small, w, h)
+    .Some(a.keep(move key, move large))
+}
+
+priv fn enlarged(p: Picture, w: u32, h: u32) -> Picture {
+    let pixels = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+    let m = Matrix { a: p.w.to_f64() / w.to_f64(), d: p.h.to_f64() / h.to_f64() }
+    let line = w.to_u64() * 4
+    for y in 0..h.to_u64() { p.smooth_row(m, false, 0, y.to_i32(), mut pixels.slice_mut(y * line, (y + 1) * line)) }
+    Picture { w, h, opaque: p.opaque, pixels }
+}
+
+/// `v` in `0..n`, going round.
+@inline
+@overflow(wrap)
+priv fn wrapped(v: i32, n: i32) -> i32 { let r = v % n; if r < 0 { r + n } else { r } }
+
+/// Pixels of a row from `x` on, one to one from a picture that repeats from `ox`, `oy`.
+@overflow(wrap)
+fn Picture.grid_row(p: Picture, ox: i32, oy: i32, x: i32, y: i32, mut out: [u8]) {
+    let (w, h) = (p.w.to_i32(), p.h.to_i32())
+    let line = wrapped(y - oy, h).to_u64() * p.w.to_u64() * 4
+    let row = p.pixels.view_of()[line..line + p.w.to_u64() * 4]
+    let from = wrapped(x - ox, w).to_u64() * 4
+    let at: u64 = 0
+    while at < out.len {
+        let n = std.num.min(row.len - from, out.len - at)
+        let _ = std.slice.copy_bytes(mut out[at..at + n], row[from..from + n])
+        at += n
+        from = 0
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wide(px: u32) -> u64 { let v = px.to_u64(); (v | (v << 24u32)) & 0x00FF00FF00FF00FFu64 }
+
+/// `a` to `b` by `by` 256ths, all four channels at once.
+@inline(always)
+@overflow(wrap)
+priv fn lerp(a: u64, b: u64, by: u64) -> u64 { ((a * (256u64 - by) + b * by + 0x0080008000800080u64) >> 8u32) & 0x00FF00FF00FF00FFu64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn bounded(v: i64, n: i64, repeat: bool) -> i64 {
+    if v >= 0 && v < n { return v }
+    if repeat { let r = v % n; if r < 0 { r + n } else { r } } else if v < 0 { 0 } else { n - 1 }
+}
+
+/// Pixels of a row from `x` on, each mixed from the four around its place in the picture.
+@overflow(wrap)
+fn Picture.smooth_row(p: Picture, m: Matrix, repeat: bool, x: i32, y: i32, mut out: [u8]) {
+    let n = out.len >> 2u32
+    let (w, h) = (p.w.to_i64(), p.h.to_i64())
+    let px = p.pixels.view_of()
+    let (sx, sy) = m.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
+    // Places in 65536ths. A picture is at most 2^26 pixels wide, so the sums below have room.
+    let one = 65536.0
+    let limit = 4.0e15
+    let u = std.f64.clamp((sx - 0.5) * one, -limit, limit).to_i64()
+    let v = std.f64.clamp((sy - 0.5) * one, -limit, limit).to_i64()
+    let du = std.f64.clamp(m.a * one, -1.0e10, 1.0e10).to_i64()
+    let dv = std.f64.clamp(m.b * one, -1.0e10, 1.0e10).to_i64()
+    for i in 0..n {
+        let (x0, y0) = (u >> 16i64, v >> 16i64)
+        let (fx, fy) = (((u >> 8i64) & 255i64).to_u64(), ((v >> 8i64) & 255i64).to_u64())
+        let (ax, bx) = (bounded(x0, w, repeat), bounded(x0 + 1i64, w, repeat))
+        let (ay, by) = (bounded(y0, h, repeat) * w, bounded(y0 + 1i64, h, repeat) * w)
+        let top = lerp(wide(std.bytes.load_u32_le(px, ((ay + ax) * 4i64).to_u64())), wide(std.bytes.load_u32_le(px, ((ay + bx) * 4i64).to_u64())), fx)
+        let low = lerp(wide(std.bytes.load_u32_le(px, ((by + ax) * 4i64).to_u64())), wide(std.bytes.load_u32_le(px, ((by + bx) * 4i64).to_u64())), fx)
+        let c = lerp(top, low, fy)
+        std.bytes.store_u32_le_slice(mut out, i << 2u32, (c | (c >> 24u32)).to_u32())
+        u += du
+        v += dv
+    }
+}

@@ -1,0 +1,332 @@
+/// The scenes. Each shows one part of painting.
+namespace paintview
+
+/// A page with everything `draw` needs for it.
+pub struct Scene { pub name: str, pub page: Sketch, pub pictures: paint.Pictures, pub scrolls: paint.Scrolls, pub marks: paint.Marks }
+
+priv fn scene(name: str, move page: Sketch) -> Scene { Scene { name: name.clone(), page, pictures: no_pictures(), scrolls: no_scrolls(), marks: paint.Marks.new() } }
+
+pub fn all_scenes() -> Vec<Scene> {
+    [borders(), corners(), gradients(), shadows(), pictures(), backdrops(), transforms(), layers(), scrolling(), words(), vectors()]
+}
+
+const LINES: [(css.LineStyle, str); 8] = [(.Solid, "solid"), (.Double, "double"), (.Dashed, "dashed"), (.Dotted, "dotted"), (.Groove, "groove"), (.Ridge, "ridge"), (.Inset, "inset"), (.Outset, "outset")]
+
+pub fn borders() -> Scene {
+    let p = Sketch.new(640.0, 480.0)
+    let i: f32 = 0.0
+    for (style, name) in LINES {
+        let y = 16.0 + i * 56.0
+        let _ = p.words(1, 10.0, y + 24.0, name, 13.0)
+        let k: f32 = 0.0
+        for width in [1.0f32, 2.0f32, 3.0f32, 8.0f32] {
+            let _ = p.block(1, rect(80.0 + k * 90.0, y, 74.0, 40.0), bordered(width, style, rgb(0x3366cc)))
+            k += 1.0
+        }
+        let round = bordered(5.0, style, rgb(0x3366cc))
+        round.radius = radii(14.0)
+        let _ = p.block(1, rect(440.0, y, 74.0, 40.0), move round)
+        let mixed = css.Computed { display: .Block, border: [css.Border { width: 8.0, style, color: rgb(0xcc3333) }, css.Border { width: 4.0, style, color: rgb(0x33aa33) }, css.Border { width: 6.0, style, color: rgb(0x3366cc) }, css.Border { width: 12.0, style, color: rgb(0xddaa00) }] }
+        mixed.radius = radii(if i > 3.0 { 14.0f32 } else { 0.0f32 })
+        let _ = p.block(1, rect(540.0, y, 80.0, 44.0), move mixed)
+        i += 1.0
+    }
+    scene("borders", move p)
+}
+
+pub fn corners() -> Scene {
+    let p = Sketch.new(640.0, 300.0)
+    let k: f32 = 0.0
+    for r in [2.0f32, 6.0f32, 16.0f32, 40.0f32, 999.0f32] {
+        let s = plain(rgb(0x4477dd))
+        s.radius = radii(r)
+        let _ = p.block(1, rect(10.0 + k * 124.0, 10.0, 110.0, 80.0), move s)
+        let b = bordered(3.0, .Solid, rgb(0x222222))
+        b.radius = radii(r)
+        b.background_color = rgb(0xffdd66)
+        let _ = p.block(1, rect(10.0 + k * 124.0, 104.0, 110.0, 80.0), move b)
+        k += 1.0
+    }
+    let odd = plain(rgb(0x55aa77))
+    odd.radius = [percent(50.0), px(0.0), percent(20.0), px(30.0)]
+    let _ = p.block(1, rect(10.0, 200.0, 180.0, 80.0), move odd)
+    let mix = css.Computed { display: .Block, background_color: rgb(0xeeeeee), border: [css.Border { width: 20.0, style: .Solid, color: rgb(0xcc3333) }, css.Border { width: 4.0, style: .Solid, color: rgb(0x33aa33) }, css.Border { width: 10.0, style: .Solid, color: rgb(0x3366cc) }, css.Border { width: 1.0, style: .Solid, color: rgb(0x000000) }] }
+    mix.radius = radii(36.0)
+    let _ = p.block(1, rect(210.0, 200.0, 180.0, 80.0), move mix)
+    let tri = css.Computed { display: .Block, border: [css.Border {}, css.Border { width: 40.0, style: .Solid, color: base.TRANSPARENT }, css.Border { width: 70.0, style: .Solid, color: rgb(0xaa3399) }, css.Border { width: 40.0, style: .Solid, color: base.TRANSPARENT }] }
+    let _ = p.block(1, rect(410.0, 205.0, 80.0, 70.0), move tri)
+    let ring = bordered(1.0, .Solid, rgb(0xcc0000))
+    ring.radius = radii(24.0)
+    let _ = p.block(1, rect(510.5, 205.25, 100.0, 60.5), move ring)
+    scene("corners", move p)
+}
+
+priv fn painted(image: css.Image) -> css.Computed { css.Computed { display: .Block, backgrounds: [css.Background { image: image.clone() }] } }
+
+pub fn gradients() -> Scene {
+    let p = Sketch.new(640.0, 420.0)
+    let (red, blue, green, gold) = (rgb(0xe0323c), rgb(0x2850c8), rgb(0x28a05a), rgb(0xffc832))
+    let list: Vec<css.Image> = [
+        css.Image.Linear { degrees: 180.0, stops: stops([red, blue]), repeating: false }
+        css.Image.Linear { degrees: 90.0, stops: stops([red, gold, green, blue]), repeating: false }
+        css.Image.Linear { degrees: 45.0, stops: stops([base.WHITE, base.BLACK]), repeating: false }
+        css.Image.Linear { degrees: 120.0, stops: [stop(red, percent(20.0)), stop(blue, percent(20.0)), stop(blue, percent(60.0)), stop(gold, percent(60.0))], repeating: false }
+        css.Image.Linear { degrees: 135.0, stops: [stop(rgb(0x334455), px(0.0)), stop(rgb(0x334455), px(10.0)), stop(rgb(0xddeeff), px(10.0)), stop(rgb(0xddeeff), px(20.0))], repeating: true }
+        css.Image.Linear { degrees: 90.0, stops: stops([rgba(0xff0000, 0), rgb(0xff0000)]), repeating: false }
+        css.Image.Radial { circle: true, x: percent(50.0), y: percent(50.0), stops: stops([gold, red]), repeating: false }
+        css.Image.Radial { circle: false, x: percent(50.0), y: percent(50.0), stops: stops([base.WHITE, blue]), repeating: false }
+        css.Image.Radial { circle: true, x: px(20.0), y: px(20.0), stops: [stop(base.WHITE, px(0.0)), stop(green, px(60.0)), stop(base.BLACK, percent(100.0))], repeating: false }
+        css.Image.Radial { circle: true, x: percent(50.0), y: percent(100.0), stops: [stop(rgb(0x7733aa), px(0.0)), stop(rgb(0xffffff), px(12.0))], repeating: true }
+        css.Image.Linear { degrees: 0.0, stops: [stop(gold, percent(50.0)), stop(blue, percent(50.0))], repeating: false }
+        css.Image.Linear { degrees: 180.0, stops: stops([rgb(0xf8f8f8), rgb(0xe8e8e8)]), repeating: false }
+    ]
+    let i: f32 = 0.0
+    for g in list {
+        let s = painted(g)
+        s.radius = radii(if i > 7.0 { 12.0f32 } else { 0.0f32 })
+        let _ = p.block(1, rect(10.0 + std.f32.floor(i % 4.0) * 157.0, 10.0 + std.f32.floor(i / 4.0) * 137.0, 147.0, 127.0), move s)
+        i += 1.0
+    }
+    scene("gradients", move p)
+}
+
+pub fn shadows() -> Scene {
+    let p = Sketch.new(640.0, 420.0)
+    p.styles[1].background_color = rgb(0xf4f4f6)
+    let black = rgba(0x000000, 128)
+    let list: Vec<(f32, Vec<css.Shadow>)> = [
+        (0.0f32, [css.Shadow { dx: 0.0, dy: 2.0, blur: 4.0, color: black }])
+        (8.0f32, [css.Shadow { dx: 0.0, dy: 4.0, blur: 12.0, color: black }])
+        (8.0f32, [css.Shadow { dx: 0.0, dy: 10.0, blur: 40.0, color: black }])
+        (0.0f32, [css.Shadow { dx: 8.0, dy: 8.0, blur: 0.0, color: rgb(0xcc3333) }])
+        (40.0f32, [css.Shadow { dx: 0.0, dy: 0.0, blur: 20.0, spread: 6.0, color: rgb(0x3366cc) }])
+        (12.0f32, [css.Shadow { dx: 0.0, dy: 0.0, blur: 0.0, spread: 4.0, color: rgb(0x3366cc) }, css.Shadow { dx: 0.0, dy: 0.0, blur: 0.0, spread: 8.0, color: rgb(0xffcc33) }])
+        (0.0f32, [css.Shadow { dx: 0.0, dy: 2.0, blur: 6.0, color: black, inset: true }])
+        (16.0f32, [css.Shadow { dx: 6.0, dy: 6.0, blur: 16.0, color: black, inset: true }])
+        (16.0f32, [css.Shadow { dx: 0.0, dy: 0.0, blur: 0.0, spread: 5.0, color: rgb(0x33aa55), inset: true }])
+        (4.0f32, [css.Shadow { dx: 0.0, dy: 12.0, blur: 10.0, spread: -8.0, color: base.BLACK }])
+        (4.0f32, [css.Shadow { dx: 0.0, dy: 1.0, blur: 3.0, color: rgba(0x000000, 30) }, css.Shadow { dx: 0.0, dy: 1.0, blur: 2.0, color: rgba(0x000000, 60) }])
+        (60.0f32, [css.Shadow { dx: 0.0, dy: 0.0, blur: 60.0, color: base.BLACK }])
+    ]
+    let i: f32 = 0.0
+    for (r, given) in list {
+        let s = plain(base.WHITE)
+        s.radius = radii(r)
+        s.shadows = given.clone()
+        let _ = p.block(1, rect(36.0 + std.f32.floor(i % 4.0) * 152.0, 34.0 + std.f32.floor(i / 4.0) * 132.0, 110.0, 80.0), move s)
+        i += 1.0
+    }
+    scene("shadows", move p)
+}
+
+/// Rings and fine lines, which show how good scaling is.
+pub fn zone_plate(w: u32, h: u32) -> image.Image {
+    let pixels: Vec<u8> = []
+    for y in 0..h { for x in 0..w {
+        let (dx, dy) = (x.to_f64() - w.to_f64() / 2.0, y.to_f64() - h.to_f64() / 2.0)
+        let v = (127.5 + 127.5 * std.f64.cos((dx * dx + dy * dy) * std.f64.PI / (w.to_f64() * 1.2))).to_u8()
+        pixels.push(v); pixels.push(v); pixels.push(if x < 8 || y < 8 { 255u8 } else { v }); pixels.push(255u8)
+    } }
+    image.Image { w, h, pixels }
+}
+
+/// Coloured squares, some of them half transparent.
+pub fn checks(n: u32, side: u32) -> image.Image {
+    let pixels: Vec<u8> = []
+    for y in 0..n * side { for x in 0..n * side {
+        let (i, j) = (x / side, y / side)
+        pixels.push((60u32 + i * 180u32 / n).to_u8()); pixels.push((60u32 + j * 180u32 / n).to_u8()); pixels.push(200u8)
+        pixels.push(if (i + j) % 2 == 0 { 255u8 } else { 90u8 })
+    } }
+    image.Image { w: n * side, h: n * side, pixels }
+}
+
+pub fn pictures() -> Scene {
+    let p = Sketch.new(640.0, 340.0)
+    let shown: Vec<(base.Rect, f32, bool)> = [
+        (rect(10.0, 10.0, 200.0, 200.0), 0.0f32, true), (rect(220.0, 10.0, 100.0, 100.0), 0.0f32, true), (rect(330.0, 10.0, 60.0, 60.0), 30.0f32, true), (rect(400.0, 10.0, 33.3, 33.3), 0.0f32, true)
+        (rect(220.0, 120.0, 90.0, 90.0), 0.0f32, false), (rect(320.0, 120.0, 8.0, 8.0), 0.0f32, false), (rect(440.0, 10.0, 190.0, 190.0), 16.0f32, false)
+    ]
+    let s = scene("pictures", move p)
+    for (r, round, plate) in shown {
+        let at = s.page.picture(1, r, css.Computed { display: .Block, radius: radii(round) })
+        s.pictures.by_node.insert(s.page.node(at).ix, if plate { zone_plate(400, 400) } else { checks(4, 2) })
+    }
+    let framed = bordered(6.0, .Solid, rgb(0x884422))
+    framed.radius = radii(20.0)
+    let at = s.page.picture(1, rect(10.0, 220.0, 160.0, 110.0), move framed)
+    s.pictures.by_node.insert(s.page.node(at).ix, zone_plate(320, 220))
+    move s
+}
+
+pub fn backdrops() -> Scene {
+    let p = Sketch.new(640.0, 420.0)
+    let url = css.Image.Url { href: "tile.png" }
+    let line = css.Image.Linear { degrees: 45.0, stops: [stop(rgb(0xdddddd), percent(25.0)), stop(rgba(0xdddddd, 0), percent(25.0)), stop(rgba(0xdddddd, 0), percent(75.0)), stop(rgb(0xdddddd), percent(75.0))], repeating: false }
+    let list: Vec<css.Background> = [
+        css.Background { image: url.clone() }
+        css.Background { image: url.clone(), repeat_x: false, repeat_y: false, x: percent(50.0), y: percent(50.0) }
+        css.Background { image: url.clone(), repeat_y: false, x: px(5.0), y: percent(100.0) }
+        css.Background { image: url.clone(), size: .Cover }
+        css.Background { image: url.clone(), size: .Contain, repeat_x: false, repeat_y: false, x: percent(100.0) }
+        css.Background { image: url.clone(), size: .Set { w: .Set { to: px(20.0) }, h: .Auto } }
+        css.Background { image: url.clone(), size: .Set { w: .Set { to: percent(33.0) }, h: .Set { to: px(10.0) } } }
+        css.Background { image: line.clone(), size: .Set { w: .Set { to: px(20.0) }, h: .Set { to: px(20.0) } } }
+        css.Background { image: css.Image.Radial { circle: true, x: percent(50.0), y: percent(50.0), stops: [stop(rgb(0xcc3366), px(2.0)), stop(rgba(0xcc3366, 0), px(3.0))], repeating: false }, size: .Set { w: .Set { to: px(12.0) }, h: .Set { to: px(12.0) } } }
+    ]
+    let s = scene("backdrops", move p)
+    s.pictures.by_url.insert("tile.png", checks(4, 10))
+    let i: f32 = 0.0
+    for b in list {
+        let st = bordered(4.0, .Solid, rgba(0x224466, 120))
+        st.background_color = rgb(0xf6f6ee)
+        st.backgrounds = [b.clone()]
+        st.radius = radii(if i > 4.0 { 18.0f32 } else { 0.0f32 })
+        let _ = s.page.block(1, rect(10.0 + std.f32.floor(i % 4.0) * 157.0, 10.0 + std.f32.floor(i / 4.0) * 137.0, 147.0, 127.0), move st)
+        i += 1.0
+    }
+    move s
+}
+
+pub fn transforms() -> Scene {
+    let p = Sketch.new(640.0, 400.0)
+    let s = scene("transforms", move p)
+    s.pictures.by_url.insert("tile.png", checks(4, 10))
+    let list = [turn(12.0), turn(45.0), matrix(1.0, 0.0, -0.4, 1.0, 0.0, 0.0), matrix(-1.0, 0.0, 0.0, 1.0, 0.0, 0.0), matrix(1.4, 0.0, 0.0, 0.7, 0.0, 0.0), matrix(0.5, 0.0, 0.0, 0.5, 0.0, 0.0)]
+    let i: f32 = 0.0
+    for t in list {
+        let (x, y) = (50.0 + std.f32.floor(i % 3.0) * 210.0, 50.0 + std.f32.floor(i / 3.0) * 190.0)
+        let st = bordered(6.0, .Solid, rgb(0x336699))
+        st.background_color = rgb(0xffeecc)
+        st.radius = radii(12.0)
+        st.transform = .Some(t)
+        st.shadows = [css.Shadow { dx: 4.0, dy: 6.0, blur: 14.0, color: rgba(0x000000, 130) }]
+        let at = s.page.block(1, rect(x, y, 140.0, 100.0), move st)
+        let _ = s.page.words(at, x + 14.0, y + 34.0, "Turned text", 18.0)
+        let pic = s.page.picture(at, rect(x + 16.0, y + 48.0, 40.0, 40.0), css.Computed { display: .Block })
+        s.pictures.by_node.insert(s.page.node(pic).ix, checks(4, 10))
+        let g = painted(css.Image.Linear { degrees: 90.0, stops: stops([rgb(0xe0323c), rgb(0x2850c8)]), repeating: false })
+        let _ = s.page.block(at, rect(x + 70.0, y + 48.0, 50.0, 40.0), move g)
+        i += 1.0
+    }
+    move s
+}
+
+pub fn layers() -> Scene {
+    let p = Sketch.new(640.0, 260.0)
+    // Overlapping boxes: tree order, then z-index.
+    let list: Vec<(u32, Option<i32>)> = [(0xcc4444u32, .Some(2i32)), (0x44aa44u32, .Some(-1i32)), (0x4466ccu32, .None), (0xddaa33u32, .Some(1i32))]
+    let i: f32 = 0.0
+    let flow = plain(rgb(0xbbbbbb))
+    for (c, z) in list {
+        let s = plain(rgb(c))
+        s.position = .Absolute
+        s.z_index = z
+        let at = p.block(1, rect(20.0 + i * 34.0, 20.0 + i * 26.0, 90.0, 80.0), move s)
+        let _ = p.words(at, 26.0 + i * 34.0, 38.0 + i * 26.0, if z is .Some(v) { "$v" } else { "auto" }, 14.0, base.WHITE)
+        i += 1.0
+    }
+    let _ = p.block(1, rect(10.0, 60.0, 200.0, 24.0), move flow)
+    // One group fades as a whole; two boxes that fade by themselves show each other.
+    let group = css.Computed { display: .Block, opacity: 0.5 }
+    let g = p.block(1, rect(260.0, 20.0, 160.0, 120.0), move group)
+    let _ = p.block(g, rect(260.0, 20.0, 100.0, 80.0), plain(rgb(0xcc4444)))
+    let _ = p.block(g, rect(320.0, 60.0, 100.0, 80.0), plain(rgb(0x4466cc)))
+    let _ = p.words(g, 268.0, 48.0, "Group", 20.0, base.WHITE)
+    let one = plain(rgb(0xcc4444)); one.opacity = 0.5
+    let two = plain(rgb(0x4466cc)); two.opacity = 0.5
+    let _ = p.block(1, rect(450.0, 20.0, 100.0, 80.0), move one)
+    let _ = p.block(1, rect(510.0, 60.0, 100.0, 80.0), move two)
+    // Hidden, but not what is in it.
+    let hidden = plain(rgb(0x000000)); hidden.text.visibility = .Hidden
+    let h = p.block(1, rect(260.0, 160.0, 160.0, 80.0), move hidden)
+    let _ = p.block(h, rect(280.0, 180.0, 60.0, 40.0), plain(rgb(0x228866)))
+    let lined = bordered(1.0, .Solid, rgb(0x888888))
+    lined.outline = css.Border { width: 3.0, style: .Solid, color: rgb(0x0066ff) }
+    lined.outline_offset = 3.0
+    lined.radius = radii(8.0)
+    let _ = p.block(1, rect(460.0, 170.0, 120.0, 40.0), move lined)
+    scene("layers", move p)
+}
+
+pub fn scrolling() -> Scene {
+    let p = Sketch.new(640.0, 260.0)
+    let s = scene("scrolling", move p)
+    let i: f32 = 0.0
+    for round in [0.0f32, 20.0f32] {
+        let x = 20.0 + i * 310.0
+        let st = bordered(2.0, .Solid, rgb(0x555555))
+        st.overflow_x = .Auto
+        st.overflow_y = .Auto
+        st.radius = radii(round)
+        let box_ = s.page.block(1, rect(x, 20.0, 280.0, 200.0), move st)
+        s.page.fragments[box_.to_u64()].scroll = .Some(base.Size { w: 500.0, h: 600.0 })
+        for k in 0..12 {
+            let y = 22.0 + k.to_f32() * 50.0
+            let row = s.page.block(box_, rect(x + 2.0, y, 500.0, 50.0), plain(rgb(if k % 2 == 0 { 0xe8eef8 } else { 0xffffff })))
+            let _ = s.page.words(row, x + 10.0, y + 30.0, "Row $k of what scrolls", 16.0)
+        }
+        let bar = plain(rgba(0xffcc44, 230))
+        bar.position = .Sticky
+        bar.inset = [.Some(px(0.0)), .None, .None, .None]
+        let stuck = s.page.block(box_, rect(x + 2.0, 72.0, 500.0, 24.0), move bar)
+        let _ = s.page.words(stuck, x + 10.0, 89.0, "Sticky", 14.0)
+        s.scrolls.by_fragment.insert(box_, base.Point { x: 30.0, y: 130.0 })
+        s.marks.bars.insert(box_, paint.Bar { wide: i > 0.5 })
+        i += 1.0
+    }
+    move s
+}
+
+pub fn words() -> Scene {
+    let p = Sketch.new(640.0, 380.0)
+    let s = scene("words", move p)
+    let y: f32 = 24.0
+    for size in [10.0f32, 12.0f32, 14.0f32, 16.0f32, 20.0f32, 28.0f32] {
+        let _ = s.page.words(1, 10.0, y, "Pack my box with five dozen liquor jugs", size)
+        let _ = s.page.words(1, 10.0 + size * 24.0, y, "bold jumps", size, rgb(0x224488), true)
+        y += size * 1.5
+    }
+    let dark = s.page.block(1, rect(0.0, y - 10.0, 640.0, 34.0), plain(rgb(0x181a20)))
+    let _ = s.page.words(dark, 10.0, y + 12.0, "White text on a dark box", 16.0, base.WHITE)
+    y += 54.0
+    let x: f32 = 10.0
+    for (style, over) in [(css.LineStyle.Solid, false), (css.LineStyle.Double, false), (css.LineStyle.Dotted, false), (css.LineStyle.Dashed, false), (css.LineStyle.Wavy, false), (css.LineStyle.Solid, true)] {
+        let st = css.Computed { underline: !over, line_through: over, decoration_style: style, decoration_color: .Some(rgb(0xcc3333)), text: css.Inherited { font_size: 18.0 } }
+        let at = s.page.block(1, rect(x, y - 18.0, 90.0, 22.0), move st)
+        let w = s.page.words(at, x, y, "jugs gypsy", 18.0)
+        x += s.page.fragments[w.to_u64()].rect.w + 14.0
+    }
+    y += 40.0
+    let chosen = s.page.words(1, 10.0, y, "Selected text and a caret", 20.0)
+    s.marks.selected.insert(s.page.node(chosen).ix, paint.Selected { start: 9, end: 17 })
+    s.marks.caret = .Some(paint.Caret { node: s.page.node(chosen), byte: 20, color: rgb(0xdd0000) })
+    x = 340.0
+    for kind in [css.Marker.Disc, css.Marker.Circle, css.Marker.Square] {
+        s.page.styles.push(css.Computed { text: css.Inherited { marker: kind, color: rgb(0x333333), font_size: 20.0 } })
+        let at = s.page.fragments.len().to_u32()
+        s.page.fragments.push(layout.Fragment { node: s.page.node(1), part: .Marker, style: (s.page.styles.len() - 1).to_u32(), rect: rect(x, y - 19.0, 20.0, 24.0) })
+        s.page.fragments[1].children.push(at)
+        let _ = s.page.words(1, x + 24.0, y, "item", 20.0)
+        x += 90.0
+    }
+    move s
+}
+
+const LOGO: str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff8800"/><stop offset="1" stop-color="#cc0066"/></linearGradient></defs><circle cx="50" cy="50" r="46" fill="url(#g)"/><path d="M30 65 Q50 20 70 65 T90 65" fill="none" stroke="white" stroke-width="6" stroke-linecap="round"/><rect x="20" y="70" width="60" height="10" rx="5" fill="#fff" fill-opacity="0.7"/><text x="30" y="45" font-size="20">A</text></svg>"##
+
+pub fn vectors() -> Scene {
+    let s = scene("vectors", Sketch.new(640.0, 240.0))
+    let x: f32 = 10.0
+    for side in [16.0f32, 32.0f32, 64.0f32, 200.0f32] {
+        let at = s.page.picture(1, rect(x, 10.0, side, side), css.Computed { display: .Block })
+        s.pictures.vectors_by_node.insert(s.page.node(at).ix, std.bytes.of_str(LOGO))
+        x += side + 14.0
+    }
+    s.pictures.vectors_by_url.insert("logo.svg", std.bytes.of_str(LOGO))
+    let st = painted(css.Image.Url { href: "logo.svg" })
+    st.backgrounds[0].size = .Set { w: .Set { to: px(40.0) }, h: .Auto }
+    st.background_color = rgb(0xeeeeee)
+    let _ = s.page.block(1, rect(x, 10.0, 200.0, 200.0), move st)
+    move s
+}

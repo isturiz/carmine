@@ -1,4 +1,8 @@
 /// The way in to painting.
+///
+/// Coordinates: everything the caller passes in or gets back is in CSS pixels from the top left corner of the page, scrolled or not. What a
+/// window shows is therefore the area at the page's own scroll offset, and a tile of the page stays valid while the page scrolls, unless
+/// something fixed or sticky is on it.
 namespace paint
 
 /// Pixels as premultiplied BGRA, rows from the top, without padding.
@@ -7,31 +11,117 @@ pub struct Surface { pub w: u32, pub h: u32, pub pixels: Vec<u8> }
 pub fn Surface.new(w: u32, h: u32) -> Surface { Surface { w, h, pixels: Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 255u8) } }
 
 /// Decoded images: by node for elements, by address for backgrounds. Straight RGBA.
-pub struct Pictures { pub by_node: Map<u32, image.Image>, pub by_url: Map<str, image.Image> }
+pub struct Pictures {
+    pub by_node: Map<u32, image.Image>
+    pub by_url: Map<str, image.Image>
+    /// SVG files as they came, for the same two uses. They are drawn at the size they are shown.
+    pub vectors_by_node: Map<u32, Vec<u8>> = Map.new<u32, Vec<u8>>()
+    pub vectors_by_url: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    /// Has to change when an entry is replaced by another picture. New entries don't need it.
+    pub revision: u64 = 0
+}
 
 /// How far each scroller has scrolled, by the place of its fragment. The page itself is fragment 0.
 pub struct Scrolls { pub by_fragment: Map<u32, base.Point> }
 
-/// What is painted, in order. It outlives the fragments, so that scrolling doesn't need layout.
-pub struct List { pub count: u64, pub background: base.Color }
+/// Bytes `start..end` of a text node.
+@derive(Copy, Eq, Show)
+pub struct Selected { pub start: u32, pub end: u32 }
 
-/// Puts the page in painting order (CSS 2.2, appendix E).
-pub fn list(doc: dom.Document, styles: css.Styles, tree: layout.Tree) -> List {
-    let _ = (doc.revision, styles.list.len())
-    List { count: tree.fragments.len(), background: base.WHITE }
+/// A caret before the byte `byte` of a text node, or at the start of an element without text.
+@derive(Copy, Eq, Show)
+pub struct Caret { pub node: dom.NodeId, pub byte: u32, pub color: base.Color = base.BLACK }
+
+/// What is drawn on top of the page's own content, and changes without a new list.
+pub struct Marks {
+    /// The selected part of each text node, by node. Selected pictures have an entry too, with any bytes.
+    pub selected: Map<u32, Selected> = Map.new<u32, Selected>()
+    pub selection: base.Color = base.Color { r: 179, g: 215, b: 255, a: 255 }
+    /// `None` also for the time in which it blinks.
+    pub caret: Option<Caret> = .None
+    /// The scrollers whose bars show, by fragment. 0 is the page.
+    pub bars: Map<u32, Bar> = Map.new<u32, Bar>()
 }
 
-/// Draws the part of the page at `area` into `out`, with `scale` device pixels to a CSS pixel.
+pub fn Marks.new() -> Marks { Marks {} }
+
+/// Marks everything from one place in the text to another, in either order.
+pub fn Marks.select(mut m: Marks, doc: dom.Document, from: Caret, to: Caret) {
+    m.selected.clear()
+    if from.node == to.node { m.selected.insert(from.node.ix, Selected { start: std.num.min(from.byte, to.byte), end: std.num.max(from.byte, to.byte) }); return }
+    let at = dom.DOCUMENT
+    let on = false
+    while !at.is_none() {
+        let edge = at == from.node || at == to.node
+        let byte = if at == from.node { from.byte } else { to.byte }
+        let n = doc.node(at)
+        if edge && !on { on = true; m.selected.insert(at.ix, Selected { start: byte, end: 0xffffffffu32 }) }
+        else if edge { m.selected.insert(at.ix, Selected { start: 0, end: byte }); return }
+        else if on && (n.kind is .Text || doc.is(at, "img")) { m.selected.insert(at.ix, Selected { start: 0, end: 0xffffffffu32 }) }
+        at = doc.following(at, dom.DOCUMENT)
+    }
+}
+
+/// Draws lists, and keeps what is expensive to make: glyphs, pictures at their size, and shadows. Keep one for each page.
+pub struct Painter { priv prints: Prints, priv album: Album, priv blurs: Blurs }
+
+pub fn Painter.new() -> Painter { Painter { prints: Prints.new(), album: Album.new(), blurs: Blurs.new() } }
+
+/// Rows that are drawn at a time: few enough for their pixels to stay in the cache.
+priv const BAND: u64 = 64
+
+/// Draws the part of the page at `area` into `out`, with `scale` device pixels to a CSS pixel. The corner of `area` is moved to the nearest whole device pixel.
+pub fn Painter.draw<G: Glyphs>(mut p: Painter, l: List, mut glyphs: G, pictures: Pictures, scrolls: Scrolls, marks: Marks, area: base.Rect, scale: f32, mut out: Surface) {
+    if !out.is_sound() { return }
+    let f = p.prepare(l, mut glyphs, pictures, scrolls, marks, area, scale, out.w, out.h)
+    let s = Sources { prints: p.prints, album: p.album, blurs: p.blurs }
+    let line = f.w.to_u64() * 4
+    let y: u64 = 0
+    while y < f.h.to_u64() {
+        let end = std.num.min(y + BAND, f.h.to_u64())
+        f.raster(s, y.to_i32(), end.to_i32(), mut out.pixels.slice_mut(y * line, end * line))
+        y = end
+    }
+}
+
+/// Like `draw`, on as many threads as the caller provides. The pixels are the same.
+pub fn Painter.draw_parallel<G: Glyphs>(mut p: Painter, l: List, mut glyphs: G, pictures: Pictures, scrolls: Scrolls, marks: Marks, area: base.Rect, scale: f32, mut out: Surface) needs { std.tasks.Tasks } {
+    if !out.is_sound() { return }
+    let f = p.prepare(l, mut glyphs, pictures, scrolls, marks, area, scale, out.w, out.h)
+    let s = Sources { prints: p.prints, album: p.album, blurs: p.blurs }
+    let line = f.w.to_u64() * 4
+    std.tasks.par_for_chunks_mut(mut out.pixels, line * BAND) { at, mut rows =>
+        let y = at * BAND
+        f.raster(s, y.to_i32(), (y + rows.len / line).to_i32(), mut rows)
+    }
+}
+
+/// Has the pixels its size says, and no more than a frame can have.
+priv fn Surface.is_sound(s: Surface) -> bool { s.w > 0 && s.h > 0 && s.w <= 32768 && s.h <= 1_000_000 && s.pixels.len() == s.w.to_u64() * s.h.to_u64() * 4 }
+
+/// Draws the part of the page at `area` into `out`, without marks and without keeping anything. A page that is drawn more than once has a `Painter`.
 pub fn draw(l: List, mut fonts: text.Fonts, pictures: Pictures, scrolls: Scrolls, area: base.Rect, scale: f32, mut out: Surface) {
-    let _ = (l.count, fonts.pick(text.Query { families: [] }), pictures.by_node.len(), scrolls.by_fragment.len(), area, scale)
-    for at in 0..out.pixels.len() { out.pixels[at] = 255u8 }
+    let p = Painter.new()
+    p.draw(l, mut fonts, pictures, scrolls, Marks.new(), area, scale, mut out)
 }
 
 /// What is at a point of the page: the node on top, the fragment, and the byte of text when it is on text.
 @derive(Copy, Eq, Show)
 pub struct Hit { pub node: dom.NodeId, pub fragment: u32, pub byte: Option<u32> }
 
-pub fn hit(l: List, tree: layout.Tree, scrolls: Scrolls, at: base.Point) -> Option<Hit> {
-    let _ = (l.count, tree.fragments.len(), scrolls.by_fragment.len(), at)
-    .None
+priv fn straight(v: u8, a: u32) -> u8 { if a == 0u32 { 0u8 } else { std.num.min((v.to_u32() * 255u32 + a / 2u32) / a, 255u32).to_u8() } }
+
+/// The surface as a PNG file. Transparent pixels keep their transparency.
+pub fn Surface.to_png(s: Surface) -> Vec<u8> fails { image.Error } {
+    let rgba = Vec.with_capacity<u8>(s.pixels.len())
+    let i: u64 = 0
+    while i + 4 <= s.pixels.len() {
+        let a = s.pixels[i + 3].to_u32()
+        rgba.push(straight(s.pixels[i + 2], a))
+        rgba.push(straight(s.pixels[i + 1], a))
+        rgba.push(straight(s.pixels[i], a))
+        rgba.push(s.pixels[i + 3])
+        i += 4
+    }
+    image.png_encode(image.Image { w: s.w, h: s.h, pixels: rgba })?
 }

@@ -105,6 +105,25 @@ priv fn blend_mask(mut dst: [u8], cover: [u8], color: u32) {
     }
 }
 
+/// The row of a glyph: like `blend_mask`, for a length that is a multiple of 4.
+@inline
+@overflow(wrap)
+priv fn stamp_row(mut dst: [u8], cover: [u8], color: u32) {
+    let n = std.num.min(cover.len, dst.len >> 2u32)
+    let v = std.simd.u32x4.splat(color)
+    let i: u64 = 0
+    while n - i >= 4 {
+        let four = std.bytes.load_u32_le(cover, i)
+        // Much of a glyph's box is empty.
+        if four != 0u32 {
+            let m = std.simd.u32x4.from_array([four & 255u32, (four >> 8u32) & 255u32, (four >> 16u32) & 255u32, four >> 24u32])
+            let o = i << 2u32
+            std.simd.u32x4.store(over4(std.simd.u32x4.load(dst, o), dim4(v, m)), mut dst, o)
+        }
+        i += 4
+    }
+}
+
 /// Premultiplied pixels over `dst`, all with the same coverage.
 @overflow(wrap)
 priv fn blend_row(mut dst: [u8], src: [u8], cover: u32) {

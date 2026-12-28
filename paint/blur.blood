@@ -1,0 +1,175 @@
+/// Blurred shapes for box shadows (CSS Backgrounds 3, section 6.1), kept between frames.
+namespace paint
+
+/// The largest standard deviation, in device pixels. A blur of 500 CSS pixels at 2 device pixels each still fits.
+priv const WIDEST: f64 = 500.0
+/// Above this, a blur is computed on a smaller picture: it has no detail that would be lost.
+priv const FINE: f64 = 6.0
+/// Masks kept at most.
+priv const KEPT: u64 = 256
+
+/// Sizes in eighths of a pixel.
+@derive(Copy, Eq, Ord, Show)
+struct BlurKey { w: i32, h: i32, sigma: i32, rx: [i32; 4], ry: [i32; 4] }
+
+/// Coverage of a blurred shape that is `w` by `h` device pixels with its margins, in `mw` by `mh` samples.
+@derive(Eq, Show)
+struct BlurMask { w: i32, h: i32, mw: u64, mh: u64, cover: Vec<u8> }
+
+struct Blurs { masks: Vec<BlurMask> = [], places: std.BTreeMap<BlurKey, u32> }
+
+fn Blurs.new() -> Blurs { Blurs { places: std.BTreeMap.new<BlurKey, u32>() } }
+
+priv fn eighths(v: f64) -> i32 { limited(std.f64.floor(v * 8.0 + 0.5)) }
+
+/// How far a blur reaches beyond the shape. At 3 standard deviations a 700th is left, less than one of 255 levels.
+fn reach(sigma: f64) -> i32 { limited(std.f64.ceil(sigma * 3.0)) }
+
+/// The mask for `shape`, whose place doesn't matter, blurred by `sigma`. Its middle is cut out when that is flat; `Blur` puts it back.
+fn Blurs.get(mut b: Blurs, shape: Round, sigma: f64) -> u32 {
+    let ext = reach(sigma)
+    let corner_x = std.f64.max(std.f64.max(shape.rx[0], shape.rx[1]), std.f64.max(shape.rx[2], shape.rx[3]))
+    let corner_y = std.f64.max(std.f64.max(shape.ry[0], shape.ry[1]), std.f64.max(shape.ry[2], shape.ry[3]))
+    let w = std.f64.min(shape.x1 - shape.x0, 2.0 * (ext.to_f64() + std.f64.ceil(corner_x)) + 1.0)
+    let h = std.f64.min(shape.y1 - shape.y0, 2.0 * (ext.to_f64() + std.f64.ceil(corner_y)) + 1.0)
+    let key = BlurKey { w: eighths(w), h: eighths(h), sigma: eighths(sigma), rx: [0; 4], ry: [0; 4] }
+    for i in 0..4 { key.rx[i] = eighths(shape.rx[i]); key.ry[i] = eighths(shape.ry[i]) }
+    if b.places.get_cloned(key) is .Some(at) { return at }
+    let full_w = limited(std.f64.ceil(w)) + 2 * ext
+    let full_h = limited(std.f64.ceil(h)) + 2 * ext
+    let shrink = std.f64.max(sigma / FINE, 1.0)
+    let mw = std.f64.ceil(full_w.to_f64() / shrink).to_u64()
+    let mh = std.f64.ceil(full_h.to_f64() / shrink).to_u64()
+    let (sx, sy) = (mw.to_f64() / full_w.to_f64(), mh.to_f64() / full_h.to_f64())
+    let small = Round { x0: ext.to_f64() * sx, y0: ext.to_f64() * sy, x1: (ext.to_f64() + w) * sx, y1: (ext.to_f64() + h) * sy }
+    for i in 0..4 { small.rx[i] = shape.rx[i] * sx; small.ry[i] = shape.ry[i] * sy }
+    let cover = blurred(small, mw, mh, sigma * sx, sigma * sy)
+    b.masks.push(BlurMask { w: full_w, h: full_h, mw, mh, cover })
+    let at = (b.masks.len() - 1).to_u32()
+    b.places.insert(key, at)
+    at
+}
+
+/// Forgets the masks when there are many. Only between frames, because a frame has their places.
+fn Blurs.trim(mut b: Blurs) { if b.masks.len() > KEPT { b.masks.clear(); b.places.clear() } }
+
+priv fn kernel(sigma: f64) -> Vec<f32> {
+    let r = std.f64.ceil(sigma * 3.0).to_u64()
+    let raw: Vec<f64> = []
+    let sum = 0.0
+    // The integral over each sample, not the value in its middle, which matters for small blurs.
+    let k = 1.0 / (std.f64.max(sigma, 0.01) * std.f64.sqrt(2.0))
+    for i in 0..2 * r + 1 {
+        let x = i.to_f64() - r.to_f64()
+        let v = std.f64.erf((x + 0.5) * k) - std.f64.erf((x - 0.5) * k)
+        raw.push(v)
+        sum += v
+    }
+    [(v / sum).to_f32() for v in raw]
+}
+
+/// A Gaussian blur, first along the rows and then along the columns.
+priv fn blurred(shape: Round, w: u64, h: u64, sx: f64, sy: f64) -> Vec<u8> {
+    let row = Row.new(w.to_i32())
+    let kx = kernel(sx)
+    let ky = kernel(sy)
+    let rx = kx.len() / 2
+    let ry = ky.len() / 2
+    let across = Vec.filled<f32>(w * h, 0.0)
+    let padded = Vec.filled<f32>(w + 2 * rx, 0.0)
+    for y in 0..h {
+        for i in 0..padded.len() { padded[i] = 0.0 }
+        row.round(shape, y.to_i32())
+        if row.segs.is_empty() { continue }
+        for s in row.segs { for x in s.x0..s.x1 { padded[rx + x.to_u64()] = (if s.cover == MASKED { row.mask[x.to_u64()].to_u32() } else { s.cover }).to_f32() } }
+        for k in 0..kx.len() { add_scaled(mut across.slice_mut(y * w, (y + 1) * w), padded.view_of()[k..k + w], kx[k]) }
+    }
+    let out = Vec.with_capacity<u8>(w * h)
+    let line = Vec.filled<f32>(w, 0.0)
+    for y in 0..h {
+        for i in 0..w { line[i] = 0.5 }
+        for k in 0..ky.len() {
+            let from = y + k
+            if from < ry || from - ry >= h { continue }
+            let at = (from - ry) * w
+            add_scaled(mut line.slice_mut(0, w), across.view_of()[at..at + w], ky[k])
+        }
+        for v in line { out.push(v.to_u8()) }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn add_scaled(mut to: [f32], from: [f32], by: f32) {
+    let n = std.num.min(to.len, from.len)
+    let k = std.simd.f32x4.splat(by)
+    let i: u64 = 0
+    while n - i >= 4 { std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(to, i) + std.simd.f32x4.load_slice(from, i) * k, mut to, i); i += 4 }
+    while i < n { to[i] += from[i] * by; i += 1 }
+}
+
+/// Where sample coordinate and repeated middle are for a pixel of the stretched shape: `at` counts from the start of `size` pixels, of which the mask has `full`.
+@inline
+@overflow(wrap)
+priv fn folded(at: i32, size: i32, full: i32) -> i32 {
+    if size <= full { return at }
+    let half = full / 2
+    if at < half { at } else if at >= size - (full - half) { at - (size - full) } else { half }
+}
+
+/// Two samples and how much of the second.
+@inline
+priv fn between(at: i32, full: i32, samples: u64) -> (u64, u64, u32) {
+    let last = (samples - 1).to_f64()
+    let p = std.f64.clamp((at.to_f64() + 0.5) * samples.to_f64() / full.to_f64() - 0.5, 0.0, last)
+    let lo = std.f64.floor(p)
+    (lo.to_u64(), std.num.min(lo.to_u64() + 1, samples - 1), ((p - lo) * 256.0).to_u32())
+}
+
+/// `v` of `size` pixels in a mask that has `full` of them, as a place between its samples.
+@inline
+priv fn squeezed(v: f64, size: f64, full: f64, samples: u64) -> f64 {
+    let half = full / 2.0
+    let at = if size <= full || v < half { v } else if v > size - half { v - (size - full) } else { half }
+    std.f64.clamp(at * samples.to_f64() / full - 0.5, 0.0, (samples - 1).to_f64())
+}
+
+/// How dense a blurred shape of `w` by `h` pixels is at a place, from 0 to 255.
+fn BlurMask.density(m: BlurMask, x: f64, y: f64, w: f64, h: f64) -> u32 {
+    if !(x >= 0.0 && y >= 0.0 && x < w && y < h) { return 0u32 }
+    let (u, v) = (squeezed(x, w, m.w.to_f64(), m.mw), squeezed(y, h, m.h.to_f64(), m.mh))
+    let (x0, y0) = (std.f64.floor(u), std.f64.floor(v))
+    let (c0, r0) = (x0.to_u64(), y0.to_u64())
+    let (c1, r1) = (std.num.min(c0 + 1, m.mw - 1), std.num.min(r0 + 1, m.mh - 1))
+    let top = std.f64.lerp(m.cover[r0 * m.mw + c0].to_f64(), m.cover[r0 * m.mw + c1].to_f64(), u - x0)
+    let low = std.f64.lerp(m.cover[r1 * m.mw + c0].to_f64(), m.cover[r1 * m.mw + c1].to_f64(), u - x0)
+    (std.f64.lerp(top, low, v - y0) + 0.5).to_u32()
+}
+
+/// Coverage of the pixels `x0..x1` of row `y`, put in `out` from its start.
+@overflow(wrap)
+fn BlurMask.row(m: BlurMask, b: Blur, y: i32, x0: i32, x1: i32, mut out: [u8]) {
+    let n = (x1 - x0).to_u64()
+    if y < b.y || y >= b.y + b.h || out.len < n { for i in 0..std.num.min(n, out.len) { out[i] = 0u8 }; return }
+    let (r0, r1, fy) = between(folded(y - b.y, b.h, m.h), m.h, m.mh)
+    let (top, low) = (m.cover.view_of()[r0 * m.mw..(r0 + 1) * m.mw], m.cover.view_of()[r1 * m.mw..(r1 + 1) * m.mw])
+    let one_to_one = m.mw.to_i32() == m.w
+    // Between the two halves of the mask all pixels are the same.
+    let half = m.w / 2
+    let (flat_from, flat_to): (i32, i32) = if b.w > m.w { (b.x + half, b.x + b.w - (m.w - half)) } else { (0, 0) }
+    let x = x0
+    while x < x1 {
+        let o = (x - x0).to_u64()
+        if x < b.x || x >= b.x + b.w { out[o] = 0u8; x += 1; continue }
+        let (c0, c1, fx) = if one_to_one { let c = folded(x - b.x, b.w, m.w).to_u64(); (c, c, 0u32) } else { between(folded(x - b.x, b.w, m.w), m.w, m.mw) }
+        let a = top[c0].to_u32() * (256u32 - fx) + top[c1].to_u32() * fx
+        let c = low[c0].to_u32() * (256u32 - fx) + low[c1].to_u32() * fx
+        let v = ((a * (256u32 - fy) + c * fy + 32768u32) >> 16u32).to_u8()
+        out[o] = v
+        x += 1
+        if x > flat_from && x < flat_to {
+            let end = std.num.min(flat_to, x1)
+            while x < end { out[(x - x0).to_u64()] = v; x += 1 }
+        }
+    }
+}

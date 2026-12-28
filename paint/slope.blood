@@ -1,0 +1,221 @@
+/// Gradients (CSS Images 3, section 3).
+namespace paint
+
+/// A gradient over device pixels. `u` and `v` are linear in x and y; a linear gradient is at `u`, a radial one at the length of (u, v).
+/// `ramps[from..from + n]` has the colours along it. Unless it repeats, the first entry is what comes before the first stop and the last
+/// what comes after the last one.
+@derive(Copy, Eq, Show)
+struct Slope {
+    radial: bool
+    repeat: bool
+    opaque: bool
+    from: u32
+    n: u32
+    ux: f32, uy: f32, u0: f64
+    vx: f32, vy: f32, v0: f64
+    lo: f32
+    per: f32
+}
+
+/// A colour stop with its place, premultiplied, as the specification asks for mixing.
+@derive(Copy, Eq, Show)
+struct Shade { at: f64, r: f64, g: f64, b: f64, a: f64 }
+
+priv fn shade(c: base.Color, at: f64) -> Shade {
+    let a = c.a.to_f64() / 255.0
+    Shade { at, r: c.r.to_f64() * a, g: c.g.to_f64() * a, b: c.b.to_f64() * a, a: c.a.to_f64() }
+}
+
+/// Gives every stop a place, never before the one ahead of it (section 3.4.3). `length` is what 100% stands for.
+priv fn placed(stops: Vec<css.Stop>, length: f64) -> Vec<Shade> {
+    let out: Vec<Shade> = []
+    let n = stops.len()
+    let known_at: Vec<bool> = []
+    let last = 0.0
+    for i in 0..n {
+        let at = 0.0
+        let has = true
+        match stops[i].at {
+            .Some(l) => at = (if length > 0.0 { l.px.to_f64() / length } else { 0.0 }) + l.percent.to_f64() / 100.0
+            .None => if i == 0 { at = 0.0 } else if i + 1 == n { at = 1.0 } else { has = false }
+        }
+        if !std.f64.is_finite(at) { at = last }
+        if has { if i > 0 && at < last { at = last }; last = at }
+        out.push(shade(stops[i].color, at))
+        known_at.push(has)
+    }
+    let i: u64 = 0
+    while i < n {
+        if known_at[i] { i += 1; continue }
+        let end = i
+        while !known_at[end] { end += 1 }
+        let (a, b) = (out[i - 1].at, out[end].at)
+        let gaps = (end - i + 1).to_f64()
+        for k in i..end { out[k].at = a + (b - a) * (k - i + 1).to_f64() / gaps }
+        i = end
+    }
+    out
+}
+
+/// The colour at `t`, as a premultiplied BGRA word. `hint` is a stop at or before `t`.
+priv fn color_at(stops: Vec<Shade>, t: f64, mut hint: u64) -> u32 {
+    while hint + 1 < stops.len() && stops[hint + 1].at <= t { hint += 1 }
+    let a = stops[hint]
+    if hint + 1 >= stops.len() || t <= a.at { return word(a, a, 0.0) }
+    let b = stops[hint + 1]
+    word(a, b, (t - a.at) / (b.at - a.at))
+}
+
+priv fn word(a: Shade, b: Shade, t: f64) -> u32 {
+    let alpha = mix(a.a, b.a, t, 255u32)
+    mix(a.b, b.b, t, alpha) | (mix(a.g, b.g, t, alpha) << 8u32) | (mix(a.r, b.r, t, alpha) << 16u32) | (alpha << 24u32)
+}
+priv fn mix(a: f64, b: f64, t: f64, top: u32) -> u32 { std.num.min((a + (b - a) * t + 0.5).to_u32(), top) }
+
+/// The mean colour, for a pattern too fine to be drawn (section 3.6).
+priv fn average(stops: Vec<Shade>) -> u32 {
+    let (r, g, b, a, sum): (f64, f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    let n = stops.len()
+    let flat = !(stops[n - 1].at > stops[0].at)
+    for i in 1..n {
+        let (p, q) = (stops[i - 1], stops[i])
+        let w = if flat { 1.0 } else { q.at - p.at }
+        r += (p.r + q.r) * w; g += (p.g + q.g) * w; b += (p.b + q.b) * w; a += (p.a + q.a) * w
+        sum += 2.0 * w
+    }
+    if !(sum > 0.0) { return word(stops[0], stops[0], 0.0) }
+    let s = Shade { at: 0.0, r: r / sum, g: g / sum, b: b / sum, a: a / sum }
+    word(s, s, 0.0)
+}
+
+/// Most colours a ramp can have. Beyond that a step is several pixels wide and still less than a 255th of the colour.
+priv const RAMP: f64 = 4096.0
+
+/// The ink of a gradient that fills `tile`, which is in the coordinates that `back` leads to from device pixels.
+fn Frame.gradient(mut f: Frame, image: css.Image, tile: Span2, back: Matrix) -> Option<Ink> {
+    let (w, h) = (tile.x1 - tile.x0, tile.y1 - tile.y0)
+    if !(w > 0.0) || !(h > 0.0) || !back.is_finite() { return .None }
+    match image {
+        .Linear { degrees, stops, repeating } => {
+            if stops.is_empty() { return .None }
+            let turn = std.f64.rem_euclid(known(degrees), 360.0)
+            let (sin, cos) = std.f64.sin_cos(turn * std.f64.PI / 180.0)
+            // Right angles exactly, so that every pixel of a row or column has one colour.
+            if turn == 0.0 || turn == 180.0 { sin = 0.0 }
+            if turn == 90.0 || turn == 270.0 { cos = 0.0 }
+            let length = std.f64.abs(w * sin) + std.f64.abs(h * cos)
+            let (gx, gy) = (sin / length, -cos / length)
+            let g0 = 0.5 - gx * (tile.x0 + w / 2.0) - gy * (tile.y0 + h / 2.0)
+            let u = (gx * back.a + gy * back.b, gx * back.c + gy * back.d, gx * back.e + gy * back.f + g0)
+            f.ramp(placed(stops, length), repeating, false, u, (0.0, 0.0, 0.0))
+        }
+        .Radial { circle, x, y, stops, repeating } => {
+            if stops.is_empty() { return .None }
+            let (cx, cy) = (known(x.px) + known(x.percent) / 100.0 * w, known(y.px) + known(y.percent) / 100.0 * h)
+            // The farthest corner, which is the only size the style can ask for so far.
+            let (sx, sy) = (std.f64.max(std.f64.abs(cx), std.f64.abs(w - cx)), std.f64.max(std.f64.abs(cy), std.f64.abs(h - cy)))
+            let (rx, ry) = if circle { let r = std.f64.hypot(sx, sy); (r, r) } else { (sx * std.f64.sqrt(2.0), sy * std.f64.sqrt(2.0)) }
+            let (ax, ay) = (tile.x0 + cx, tile.y0 + cy)
+            let u = (back.a / rx, back.c / rx, (back.e - ax) / rx)
+            let v = (back.b / ry, back.d / ry, (back.f - ay) / ry)
+            f.ramp(placed(stops, rx), repeating, true, u, v)
+        }
+        _ => .None
+    }
+}
+
+priv fn Frame.ramp(mut f: Frame, stops: Vec<Shade>, repeat: bool, radial: bool, u: (f64, f64, f64), v: (f64, f64, f64)) -> Option<Ink> {
+    let n = stops.len()
+    // How much of the gradient one device pixel covers at most. The ramp has four entries for each, so that edges and curves stay even.
+    let step = std.f64.max(std.f64.hypot(u.0, u.1), std.f64.hypot(v.0, v.1))
+    if !std.f64.is_finite(step + u.2 + v.2) { return .None }
+    if n == 1 { return .Some(Ink.Flat { color: word(stops[0], stops[0], 0.0) }) }
+    let (lo, hi) = (stops[0].at, stops[n - 1].at)
+    if repeat && !(hi - lo > step) { return .Some(Ink.Flat { color: average(stops) }) }
+    // All stops at one place are an edge there, one pixel wide.
+    if !(hi - lo > step * 0.001) { lo -= step * 0.5; hi += step * 0.5 }
+    if !(hi > lo) { return .Some(Ink.Flat { color: word(stops[n - 1], stops[n - 1], 0.0) }) }
+    let count = std.f64.clamp(std.f64.ceil(4.0 * (hi - lo) / std.f64.max(step, 1.0e-9)), 256.0, RAMP).to_u64()
+    let from = f.ramps.len() / 4
+    let hint: u64 = 0
+    let all: u32 = 255
+    for i in 0..count {
+        let t = if repeat { (i.to_f64() + 0.5) / count.to_f64() } else { (i.to_f64() - 0.5) / (count - 2).to_f64() }
+        let px = if !repeat && i == 0 { word(stops[0], stops[0], 0.0) } else if !repeat && i + 1 == count { word(stops[n - 1], stops[n - 1], 0.0) } else { color_at(stops, lo + t * (hi - lo), mut hint) }
+        all = std.num.min(all, px >> 24u32)
+        f.ramps.push_u32_le(px)
+    }
+    f.slopes.push(Slope { radial, repeat, opaque: all == 255, from: from.to_u32(), n: count.to_u32(), ux: u.0.to_f32(), uy: u.1.to_f32(), u0: u.2, vx: v.0.to_f32(), vy: v.1.to_f32(), v0: v.2, lo: lo.to_f32(), per: (1.0 / (hi - lo)).to_f32() })
+    .Some(Ink.Slope { at: (f.slopes.len() - 1).to_u32() })
+}
+
+/// Whether the row has one colour, and which.
+fn Slope.flat_row(s: Slope, ramps: [u8], y: i32) -> Option<u32> {
+    if s.radial || s.ux != 0.0 { return .None }
+    let place = s.place(s.at(0, y), s.scale())
+    .Some(std.bytes.load_u32_le(ramps, (s.from.to_u64() + place) * 4))
+}
+
+@inline
+priv fn Slope.at(s: Slope, x: i32, y: i32) -> f32 {
+    ((s.u0 + s.ux.to_f64() * (x.to_f64() + 0.5) + s.uy.to_f64() * (y.to_f64() + 0.5) - s.lo.to_f64()) * s.per.to_f64()).to_f32()
+}
+@inline
+@overflow(wrap)
+priv fn Slope.scale(s: Slope) -> f32 { if s.repeat { s.n.to_f32() } else { (s.n - 2).to_f32() } }
+
+/// The place in the ramp for `t`, which goes from 0 to 1 along it.
+@inline(always)
+priv fn Slope.place(s: Slope, t: f32, scale: f32) -> u64 {
+    if s.repeat { return std.num.min((std.f32.fract(t) * scale).to_u64(), (s.n - 1).to_u64()) }
+    // Conversion stops at 0 for what is negative and for NaN.
+    std.num.min((t * scale + 1.0).to_u64(), (s.n - 1).to_u64())
+}
+
+/// Colours for the pixels of a row from `x` on.
+@overflow(wrap)
+fn Slope.row(s: Slope, ramps: [u8], x: i32, y: i32, mut out: [u8]) {
+    let n = out.len >> 2u32
+    let ramp = ramps[s.from.to_u64() * 4..(s.from.to_u64() + s.n.to_u64()) * 4]
+    let scale = s.scale()
+    let last = (s.n - 1).to_u64()
+    if !s.radial {
+        let t = s.at(x, y)
+        let dt = s.ux * s.per
+        for i in 0..n {
+            let at = s.place(t + dt * i.to_f32(), scale)
+            std.bytes.store_u32_le_slice(mut out, i << 2u32, std.bytes.load_u32_le(ramp, at << 2u32))
+        }
+        return
+    }
+    let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+    let u = (s.u0 + s.ux.to_f64() * px + s.uy.to_f64() * py).to_f32()
+    let v = (s.v0 + s.vx.to_f64() * px + s.vy.to_f64() * py).to_f32()
+    let i: u64 = 0
+    if !s.repeat {
+        let four = std.simd.f32x4.from_array([0.0f32, 1.0f32, 2.0f32, 3.0f32])
+        let (dux, dvx) = (std.simd.f32x4.splat(s.ux), std.simd.f32x4.splat(s.vx))
+        let k = std.simd.f32x4.splat(s.per * scale)
+        let off = std.simd.f32x4.splat(1.0f32 - s.lo * s.per * scale)
+        let top = std.simd.f32x4.splat(last.to_f32())
+        while n - i >= 4 {
+            let xs = std.simd.f32x4.splat(i.to_f32()) + four
+            let us = std.simd.f32x4.splat(u) + dux * xs
+            let vs = std.simd.f32x4.splat(v) + dvx * xs
+            let t = std.simd.f32x4.sqrt(us * us + vs * vs) * k + off
+            let at = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(std.simd.f32x4.min(t, top)))
+            let o = i << 2u32
+            std.bytes.store_u32_le_slice(mut out, o, std.bytes.load_u32_le(ramp, at[0].to_u64() << 2u32))
+            std.bytes.store_u32_le_slice(mut out, o + 4, std.bytes.load_u32_le(ramp, at[1].to_u64() << 2u32))
+            std.bytes.store_u32_le_slice(mut out, o + 8, std.bytes.load_u32_le(ramp, at[2].to_u64() << 2u32))
+            std.bytes.store_u32_le_slice(mut out, o + 12, std.bytes.load_u32_le(ramp, at[3].to_u64() << 2u32))
+            i += 4
+        }
+    }
+    while i < n {
+        let (a, b) = (u + s.ux * i.to_f32(), v + s.vx * i.to_f32())
+        let at = s.place((std.f32.sqrt(a * a + b * b) - s.lo) * s.per, scale)
+        std.bytes.store_u32_le_slice(mut out, i << 2u32, std.bytes.load_u32_le(ramp, at << 2u32))
+        i += 1
+    }
+}
