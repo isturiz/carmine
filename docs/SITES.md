@@ -16,7 +16,7 @@ How many pages use a feature was counted in the HTML and the style sheets of 62 
 | Pages | Cause | Package | State |
 |---|---|---|---|
 | 57 of 62 | SVG files are never drawn, as `<img>` or as `url()` in a sheet: logos and icons | `page` | told |
-| 37 of 62 | inline `<svg>` isn't drawn: logos, menus, icons in buttons | `paint` | done on its branch |
+| 38 of 62 | `-webkit-font-smoothing: antialiased` isn't read, so text is bolder than in other browsers on a Mac | `css`, `layout` | told |
 | 22 of 71 | scripts (marked S) | `js`, `page` | under way |
 | 20 of 62 | checkbox, radio, range, progress and meter are blank, and `<select>` (8) has no arrow | `paint` | told |
 | 15 of 62 | `clip-path: polygon()` is read and ignored | `css`, `paint` | told |
@@ -25,7 +25,7 @@ How many pages use a feature was counted in the HTML and the style sheets of 62 
 | 9 of 62 | `unicode-range: U+0000-00FF, …` loses that first range, so fonts from Google Fonts load and show no letter | `css` | told |
 | 8 of 62 | `background-clip: text` isn't there, so text with `color: transparent` can't be seen at all; `-webkit-text-fill-color` (9) isn't read | `paint`, `css` | told |
 | 7 of 62 | a byte order mark at the start of a sheet swallows its first rule, usually `:root` or `@font-face` | `page` | told |
-| 5 of 102 | the server speaks only TLS 1.2 | `net` | decided, under way |
+| 7 of 62 | inside an inline `<svg>`, `clip-path="url(#id)"` does nothing, and `<image>`, `<text>` and a `stop-color` from CSS are missing | `paint` | told |
 | 4 of 62 | `<use href="file.svg#name">` points into another file | `page`, `paint` | told |
 | 2 | a shared connection ends and its loads hang; a handshake that the server closes isn't tried again, and the style sheet is lost | `net` | told |
 | 1 | `flex: 1` in a column of automatic height collapses to 0 when `overflow` or `min-height: 0` takes the automatic minimum away. The pattern is common | `layout` | told |
@@ -34,7 +34,7 @@ How many pages use a feature was counted in the HTML and the style sheets of 62 
 | 1 | the styles inside shadow trees don't apply | `css` | told |
 | 1 | `<button>` resets `white-space`, which it should inherit | `css` | told |
 
-Fixed while this list was made: web fonts (51 of 62 pages), masks (31), positioned boxes that were inline and landed below their line, and private characters of icon fonts that showed as `fl` from a font of the system (`text`).
+Fixed since the first look, and seen on the sites: inline `<svg>` (37 of 62 pages), web fonts (51), masks (31), servers that speak only TLS 1.2 (5 of 102: elmundo.es, marca.com, gov.co, tildes.net and recetasgratis.net now open), positioned boxes that were inline and landed below their line, and private characters of icon fonts that showed as `fl` from a font of the system.
 
 The large empty fields at the top of news sites are places for advertising. They are empty in any browser that doesn't run the scripts of the advertisers.
 
@@ -84,7 +84,7 @@ Tried on small pages of our own; none of these has an effect today. They go afte
 | Pages of 62 | Feature | Package |
 |---|---|---|
 | 43 | `filter`: `blur`, `invert`, `grayscale`, `brightness`, `drop-shadow` | `paint` |
-| 28 | `font-variant-*` and `font-feature-settings`, mostly `tabular-nums` (11) | `text`, `layout` |
+| 28 | `font-variant-*` and `font-feature-settings`, mostly `tabular-nums` (11). `text` has it since `Query.features`; `layout` has to pass it on | `layout` |
 | 27 | `backdrop-filter` | `paint` |
 | 22 | `columns` | `layout` |
 | 19 | `@container` | `css`, `layout` |
@@ -99,7 +99,7 @@ Also seen on small pages only: value and placeholder of an `<input>` break into 
 
 ## Sites
 
-Where the cause is only "SVG", the logo or icons are missing and nothing else. "Fonts" were there after `38fdda5`.
+The table is of e34c990 and isn't changed row by row when a cause goes; the next tour replaces it. Where the cause is only "SVG", the logo or icons are missing and nothing else. "Fonts" were there after `38fdda5`.
 
 ### News
 
