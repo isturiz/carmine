@@ -12,9 +12,9 @@ pub fn drain_all(mut vm: js.Vm, mut map: ModuleMap, root: str, main: str) -> Opt
         if first is .None { first = r.clone() }
         if vm.stopped { break }
         let .Some(q) = vm.next_request() else { break }
-        let from = if q.referrer == 0 { main.clone() } else { vm.modules[q.referrer.to_u64()].url.clone() }
         let name = vm.heap.text(q.specifier)
-        let path = std.path.normalize(std.path.join(std.path.parent(from) ?? "", name))
+        let folder = if q.referrer == 0 { std.path.parent(main) ?? "" } else { std.path.parent(vm.modules[q.referrer.to_u64()].url) ?? "" }
+        let path = std.path.normalize(std.path.join(folder, name))
         match try load(mut vm, mut map, root, path, q.kind) {
             .Ok(id) => vm.finish_request(q.id, id, js.UNDEFINED),
             .Err(_) => {

@@ -18,7 +18,7 @@ priv const CHUNK: u64 = 150
 priv const CHUNK_SECONDS: u64 = 60
 
 /// A child: runs the tests listed in a file from number `from` on, and appends a line for each to another file.
-fn work(root: str, list: str, from: u64, out: str, stress: bool) needs { std.sys.Fs, std.sys.Stdio } {
+fn work(root: str, list: str, from: u64, out: str, stress: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let h = Harness.new(root)
     let paths = read_source(list).lines()
     for i in from..paths.len() {
@@ -27,30 +27,34 @@ fn work(root: str, list: str, from: u64, out: str, stress: bool) needs { std.sys
         for mode in modes_of(m) {
             let r = run_test(mut h, paths[i], source, m, mode, stress)
             let line = if r is .Some(why) { "F\t${paths[i]}\t${mode.name()}\t${why.replace("\n", " ").replace("\t", " ")}\n" } else { "P\t${paths[i]}\t${mode.name()}\n" }
-            append(out, line)
+            append(out, line)?
         }
-        append(out, "D\t$i\n")
+        append(out, "D\t$i\n")?
     }
 }
 
-priv fn append(path: str, text: str) needs { std.sys.Fs } {
-    let _ = try append_text(path, text)
-}
-
-priv fn append_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, text)?
 }
 
-/// Runs one part of the tests in children until all are done. Gives the lines of the results.
+/// Runs one part of the tests. Gives the lines of the results. If they can't be passed on, every test of the part has failed.
 fn run_chunk(program: str, root: str, dir: str, id: u64, paths: [str], stress: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    if (try run_children(program, root, dir, id, paths, stress)) is .Ok(lines) { return lines }
+    let lost: Vec<str> = []
+    for p in paths { lost.push("F\t$p\tany\tthe result could not be written") }
+    lost
+}
+
+/// Runs children until all tests of a part are done.
+fn run_children(program: str, root: str, dir: str, id: u64, paths: [str], stress: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let list = std.path.join(dir, "list$id")
     let out = std.path.join(dir, "out$id")
     let text: str = ""
     for p in paths { text.push("$p\n") }
-    let _ = try std.sys.write_text(list, text)
-    let _ = try std.sys.write_text(out, "")
+    std.sys.write_text(list, text)?
+    std.sys.write_text(out, "")?
     let lines: Vec<str> = []
     let from: u64 = 0
     while from < paths.len {
@@ -65,7 +69,7 @@ fn run_chunk(program: str, root: str, dir: str, id: u64, paths: [str], stress: b
         }
         if next >= paths.len { break }
         let why = if in_time { "crash" } else { "timeout" }
-        append(out, "F\t${paths[next]}\tany\t$why\nD\t$next\n")
+        append(out, "F\t${paths[next]}\tany\t$why\nD\t$next\n")?
         from = next + 1
     }
     for l in read_source(out).lines() { if !l.starts_with("D\t") { lines.push(l.clone()) } }
@@ -87,7 +91,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() == 5 && (args[0] == "--worker" || args[0] == "--stress-worker") {
-            work(args[1], args[2], std.num.parse_u64(args[3]) ?? 0, args[4], args[0] == "--stress-worker")
+            work(args[1], args[2], std.num.parse_u64(args[3]) ?? 0, args[4], args[0] == "--stress-worker")?
             return 0
         }
         let root = "third_party/test262"
@@ -151,13 +155,21 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let files = paths.len()
         let good = files - failed.len()
         std.sys.Stdio.write_out("files: $good of $files pass (${percent(good, files)})\nruns: $passed of $runs pass (${percent(passed, runs)})\ntime: $seconds s\n")?
-        if update {
-            let text: str = ""
-            for f in failures { text.push("$f\n") }
-            std.sys.write_text(expected, text)?
-            return 0
-        }
-        compare(expected, failures, whole)?
+        let worse = compare(expected, failures, whole)?
+        if !update { return worse }
+        let text: str = ""
+        // The list keeps what it says of tests that didn't run.
+        let ran = Set.new<str>()
+        for p in paths { ran.insert(p.clone()) }
+        let all = failures.clone()
+        if !whole { for l in read_source(expected).lines() { if !ran.contains(l.split(" ")[0]) { all.push(l.clone()) } } }
+        // Folder by folder, as the suite is walked.
+        let ordered: Vec<str> = []
+        for f in all { ordered.push(f.replace("/", "\u{1}")) }
+        ordered.sort()
+        for f in ordered { text.push("${f.replace("\u{1}", "/")}\n") }
+        std.sys.write_text(expected, text)?
+        0
     }
 }
 

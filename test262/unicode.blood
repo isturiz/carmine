@@ -9,10 +9,10 @@ priv const DIGITS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01
 fn put(mut out: str, x: u32) {
     let v = x
     while v >= 32 {
-        std.text.push_byte(mut out, DIGITS.byte(((v & 31) + 32).to_u64()))
+        std.text.push_byte(mut out, DIGITS.byte(((v & 31) + 32).to_u64()) & 0x7F)
         v = v >> 5u32
     }
-    std.text.push_byte(mut out, DIGITS.byte(v.to_u64()))
+    std.text.push_byte(mut out, DIGITS.byte(v.to_u64()) & 0x7F)
 }
 
 fn put_signed(mut out: str, x: i64) { put(mut out, (if x < 0 { (0 - x) * 2 - 1 } else { x * 2 }).to_u32()) }
