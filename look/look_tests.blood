@@ -18,7 +18,7 @@ fn sample(tabs: u64) -> shell.State {
 }
 
 /// What `ui` passes to `draw` and `on`.
-struct Held { s: shell.State, shown: Shown, out: Vec<shell.Effect> = [], input: Vec<ipc.Input> = [] }
+struct Held { s: shell.State, shown: Shown, out: Vec<shell.Effect> = [], input: Vec<ipc.Input> = [], grabs: u64 = 0 }
 
 fn Held.look(h: Held) -> Look { Look.of(style(h.s.settings.style), h.s.windows[0], h.s.settings.appearance is .Dark, .Es) }
 
@@ -28,6 +28,7 @@ fn Held.take(mut h: Held, msg: Msg) -> Option<ui.Id> {
     if h.s.windows.is_empty() { return .None }
     let id = h.s.windows[0].id
     if msg is .Page { event, .. } { h.input.push(event.clone()) }
+    if msg is .Grab { .. } { h.grabs += 1 }
     if h.shown.hear(h.look(), h.s, h.s.windows[0], msg) is .Some(c) { h.s.run(id, c, mut h.out) }
     if h.s.windows.is_empty() { return .None }
     h.shown.follow(h.look(), h.s.windows[0])
@@ -230,6 +231,22 @@ test "tabs are picked, closed and dragged with the mouse" {
         let own = b.scene.rect_of(tab_at(row, ids[0])).unwrap_or(ui.Rect.zero())
         b.click(own.right() - 16.0, own.y + own.h / 2.0)
         assert b.h.s.windows[0].tabs.len() == 3 && !b.h.s.windows[0].tabs.any({ t => t.id == ids[0] })
+    }
+}
+
+test "the empty part of the title bar holds the window, the tabs in it don't" {
+    for st in styles() {
+        let b = Bench.of(sample(2), 1000.0, 700.0)
+        b.run(.SetStyle { name: st.name.clone() })
+        let strip = if st.arrangement.tabs is .Top { ui.key("root").child("main").child("strip") } else { ui.key("root").child("main").child("side").child("head") }
+        let (x, y) = b.middle(strip.child("grip"))
+        assert x > b.h.look().size.window_buttons
+        b.h.grabs = 0
+        b.click(x, y)
+        assert b.h.grabs == 1
+        let (nx, ny) = b.middle(strip.child("new"))
+        b.click(nx, ny)
+        assert b.h.grabs == 1 && b.h.s.windows[0].tabs.len() == 3
     }
 }
 

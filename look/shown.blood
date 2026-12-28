@@ -3,7 +3,7 @@ namespace look
 
 pub fn Msg.window(m: Msg) -> shell.WindowId {
     match m {
-        .Do { window, .. } | .Address { window, .. } | .Find { window, .. } | .Page { window, .. } | .MenuAt { window, .. } | .Hold { window, .. } | .Drag { window, .. } | .Mark { window, .. } | .PickMarked { window } | .Follow { window } | .Changed { window, .. } => window
+        .Do { window, .. } | .Address { window, .. } | .Find { window, .. } | .Page { window, .. } | .MenuAt { window, .. } | .Hold { window, .. } | .Drag { window, .. } | .Mark { window, .. } | .PickMarked { window } | .Grab { window } | .Follow { window } | .Changed { window, .. } => window
     }
 }
 
@@ -33,7 +33,7 @@ pub fn Shown.hear(mut shown: Shown, l: Look, s: shell.State, w: shell.Window, ms
             if held != tab || by == 0 && w.tabs.find_index({ t => t.id == tab }) == .Some(from) { return .None }
             .Some(.MoveTab { tab, to: std.num.clamp(from.to_i64() + by, 0, w.tabs.len().to_i64() - 1).to_u64() })
         }
-        .Follow { .. } | .Changed { .. } => .None
+        .Grab { .. } | .Follow { .. } | .Changed { .. } => .None
         .Mark { by, .. } => { shown.step_mark(entries(l, s, w), by); .None }
         .PickMarked { .. } => {
             let list = entries(l, s, w)

@@ -76,6 +76,8 @@ pub struct Browser {
     pub lang: look.Lang = .En
     pub dark: bool = false
     pub quitting: bool = false
+    /// Whether there has been a first round of work.
+    pub started: bool = false
     effects: Vec<shell.Effect> = []
     held: Vec<Held> = []
     jobs: Vec<Job> = []
@@ -90,6 +92,10 @@ pub struct Browser {
     /// The tabs before the first window closed in this turn. Cmd+Q closes all windows one by one, and all of them are the session to keep.
     closing: Option<Vec<shell.SavedWindow>> = .None
     had_private: bool = false
+    grabbed: bool = false
+    /// The newest window at the last round, and the newest one that has been kept from moving by itself. A window is there one round after the state has it.
+    newest_window: u64 = 0
+    still: u64 = 0
     /// Something visible changed since `take_changed`.
     changed: bool = true
 }
@@ -146,6 +152,7 @@ pub fn Browser.on(mut b: Browser, move msg: look.Msg, mut cmds: ui.Cmds<look.Msg
     let .Some(w) = b.state.window_at(id) else { return }
     b.changed = true
     if msg is .Changed { info, .. } { b.views[at].info = info }
+    if msg is .Grab { .. } { b.grabbed = true }
     if msg is .Page { event, .. } { b.to_page(at, w, event) }
     let l = b.look(b.state.windows[w])
     if b.views[at].shown.hear(l, b.state, b.state.windows[w], msg) is .Some(command) {
@@ -195,6 +202,10 @@ pub fn Browser.work(mut b: Browser) -> Vec<Need> needs { Pages, Loader, Store, D
     let dark = Desk.is_dark()
     if dark != b.dark { b.dark = dark; b.changed = true }
 
+    if std.mem.replace(mut b.grabbed, false) { Desk.move_window() }
+    if b.still != b.newest_window { b.still = b.newest_window; Desk.hold_windows() }
+    b.newest_window = b.state.windows.fold(0, { n, w => std.num.max(n, w.id.n) })
+
     let said: Vec<(PageId, PageEvent)> = []
     Pages.poll(mut said)
     for (page, event) in move said { b.hear(page, move event) }
@@ -207,6 +218,7 @@ pub fn Browser.work(mut b: Browser) -> Vec<Need> needs { Pages, Loader, Store, D
     b.show(mut needs_list)
     b.save()
     if !b.state.windows.is_empty() { b.closing = .None }
+    if !b.started { b.started = true; b.changed = true }
     needs_list
 }
 

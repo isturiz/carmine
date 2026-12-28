@@ -9,7 +9,8 @@ priv const LEAST: ui.app.Size = ui.app.Size { w: 500.0, h: 360.0 }
 priv fn declare(b: Browser, mut sh: ui.app.Shell<shell.WindowId, look.Msg>) {
     for w in b.state.windows {
         let l = b.look(w)
-        let title = look.window_title(l, w)
+        // The first window's first title becomes the name of the app in the system's menus.
+        let title = if b.started { look.window_title(l, w) } else { "Carmine" }
         let id = w.id
         sh.window_with(id, title, ui.app.WindowSpec {
             kind: .Standard { initial_size: ui.app.Size.new(WINDOW_W, WINDOW_H), min: .Some(LEAST), tabbed: true }

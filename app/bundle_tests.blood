@@ -1,0 +1,25 @@
+namespace app.bundle
+
+test "the icon file holds the icon in every size that macOS asks for" {
+    let file = icon_file()?
+    assert file.len() > 1000 && file.slice(0, 4) == std.bytes.of_str("icns")
+    let at: u64 = 8
+    let count: u64 = 0
+    while at < file.len() {
+        let size = (file[at + 4].to_u64() << 24) | (file[at + 5].to_u64() << 16) | (file[at + 6].to_u64() << 8) | file[at + 7].to_u64()
+        let picture = image.decode(file.slice(at + 8, at + size), image.Caps.default())?
+        assert picture.w == SIZES[count].1 && picture.h == picture.w
+        // Clear at the corner, solid in the middle.
+        let middle = (picture.h.to_u64() / 2 * picture.w.to_u64() + picture.w.to_u64() / 2) * 4
+        assert picture.pixels[3] == 0 && picture.pixels[middle + 3] == 255
+        at += size
+        count += 1
+    }
+    assert at == file.len() && count == SIZES.len()
+}
+
+test "the property list names what the bundle holds" {
+    let text = info_plist()
+    assert text.contains("<key>CFBundleExecutable</key>\n\t<string>Carmine</string>")
+    assert text.contains("<key>CFBundleIconFile</key>\n\t<string>Carmine</string>")
+}

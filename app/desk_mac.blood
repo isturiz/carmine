@@ -24,6 +24,10 @@ pub layer Desk.Mac: Desk needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std
     fn ticks() -> u64 { std.sys.Clock.now() / 1_000_000 }
     fn is_dark() -> bool { state.with { mut a => a.follow(); a.dark } }
     fn language() -> str { first_language(ask("AppleLanguages")) }
+    // These two need AppKit, which only `mac` may call. Until its functions stand here, macOS moves the window by itself,
+    // also when someone drags a tab that lies in the title bar.
+    fn hold_windows() {}
+    fn move_window() {}
     fn open(url: str) {
         // Only what a person allowed comes here. `open` takes it as one argument, never through a shell.
         if url.starts_with("-") { return }

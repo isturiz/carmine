@@ -4,7 +4,7 @@ namespace look
 /// The strip that shares the title bar with the window's own buttons. What it leaves empty moves the window.
 fn tab_strip(mut v: ui.View<Msg>, l: Look, w: shell.Window, shown: Shown, places: Places) {
     let z = l.size
-    let st = ui.Style { bg: .Some(l.ink.frame.color()), pad: ui.Insets { left: z.window_buttons, top: 0.0, right: z.bar_pad, bottom: 0.0 }, clip_children: true }
+    let st = ui.Style { bg: .Some(l.ink.frame.color()), pad: ui.Insets { left: z.window_buttons, top: z.strip_top, right: z.bar_pad, bottom: z.strip - z.tab - z.strip_top }, clip_children: true }
     v.row("strip", ui.Box { h: .Fixed(z.strip), align: .Center, style: v.style(st) }) { mut v =>
         let from = first_tab(w, places.tabs)
         let to = std.num.min(from + places.tabs, w.tabs.len())
@@ -15,7 +15,16 @@ fn tab_strip(mut v: ui.View<Msg>, l: Look, w: shell.Window, shown: Shown, places
         }
         icon_button(mut v, l, "new", .Plus, l.say(.NewTab), l.ink.frame, .Ready, l.run(.NewTab))
         if to - from < w.tabs.len() { icon_button(mut v, l, "all", .Down, l.say(.Menu), l.ink.frame, on(w.menu is .Tabs), l.run(.OpenMenu { menu: .Tabs })) }
+        grip(mut v, l)
     }
+}
+
+/// Where the window can be held to move it.
+fn grip(mut v: ui.View<Msg>, l: Look) {
+    let window = l.window
+    v.rect("grip", ui.Box { w: .Fill, h: .Fill })
+    v.on_input { move e => if e.kind is .Down { button: .Left, .. } { .Send(.Grab { window }) } else { .Pass } }
+    v.decorative()
 }
 
 /// The room between two tabs, with a line in it when neither is in front.
@@ -31,7 +40,8 @@ fn tab_column(mut v: ui.View<Msg>, l: Look, w: shell.Window, shown: Shown) {
     let z = l.size
     v.col("side", ui.Box { w: .Fixed(z.side), h: .Fill, style: v.style(ui.Style { bg: .Some(l.ink.frame.color()), clip_children: true }) }) { mut v =>
         // The window's own buttons stand here.
-        v.row("head", ui.Box { h: .Fixed(z.bar), align: .Center, justify: .End, pad: ui.Insets.xy(z.gap, 0.0) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(z.bar), align: .Center, justify: .End, pad: ui.Insets { left: z.window_buttons, top: 0.0, right: z.gap, bottom: 0.0 } }) { mut v =>
+            grip(mut v, l)
             icon_button(mut v, l, "new", .Plus, l.say(.NewTab), l.ink.frame, .Ready, l.run(.NewTab))
         }
         v.scroll("tabs", ui.Box { h: .Fill, gap: z.tab_gap, pad: ui.Insets { left: z.gap, top: 0.0, right: z.gap, bottom: z.gap } }) { mut v =>
