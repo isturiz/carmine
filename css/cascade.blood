@@ -18,7 +18,15 @@ pub struct Media { pub width: f32, pub height: f32, pub scale: f32 = 1.0, pub da
 
 /// Which elements the user is at, for `:hover`, `:focus` and `:active`.
 @derive(Copy, Eq, Show)
-pub struct Interaction { pub hover: dom.NodeId = dom.NONE, pub focus: dom.NodeId = dom.NONE, pub active: dom.NodeId = dom.NONE }
+pub struct Interaction {
+    pub hover: dom.NodeId = dom.NONE
+    pub focus: dom.NodeId = dom.NONE
+    pub active: dom.NodeId = dom.NONE
+    /// The element that the address' fragment names, for `:target`.
+    pub target: dom.NodeId = dom.NONE
+    /// Whether the focus should be seen (`:focus-visible`): it came by keyboard, or the element takes text.
+    pub focus_visible: bool = true
+}
 
 /// The styles of a document. Nodes with equal styles share one.
 pub struct Styles {
@@ -29,6 +37,10 @@ pub struct Styles {
     pub before: Map<u32, u32>
     pub after: Map<u32, u32>
     pub marker: Map<u32, u32>
+    pub placeholder: Map<u32, u32> = Map.new<u32, u32>()
+    pub selection: Map<u32, u32> = Map.new<u32, u32>()
+    /// The number of each list item: its value of the counter `list-item`.
+    pub numbers: Map<u32, i32> = Map.new<u32, i32>()
 }
 
 pub fn Styles.get(s: Styles, id: dom.NodeId) -> view Computed { s.list[s.of[id.at()].to_u64()] }

@@ -1,11 +1,31 @@
 /// Computed values: what the cascade hands to layout and paint. Lengths are CSS pixels, except where a percentage has to wait for layout.
 namespace css
 
-/// A length that may depend on a size that only layout knows: `px + percent / 100 * base`.
+/// A limit of a `Length`: `px + percent / 100 * base`.
 @derive(Copy, Eq, Show)
-pub struct Length { pub px: f32 = 0.0, pub percent: f32 = 0.0 }
+pub struct Bound { pub px: f32 = 0.0, pub percent: f32 = 0.0 }
 
-pub fn Length.resolve(l: Length, base: f32) -> f32 { l.px + l.percent / 100.0 * base }
+pub const NO_LOW: Bound = Bound { px: std.f32.NEG_INFINITY, percent: 0.0 }
+pub const NO_HIGH: Bound = Bound { px: std.f32.INFINITY, percent: 0.0 }
+
+pub fn Bound.resolve(b: Bound, base: f32) -> f32 { if b.percent == 0.0 { b.px } else { b.px + b.percent / 100.0 * base } }
+
+/// A length that may depend on a size that only layout knows: `px + percent / 100 * base`, held between `low` and `high`.
+/// The limits carry `min()`, `max()` and `clamp()` with a percentage in them, such as `min(100%, 60rem)`.
+/// Without a percentage they are already worked in. When there is one, `percent` or a limit's `percent` isn't zero.
+@derive(Copy, Eq, Show)
+pub struct Length { pub px: f32 = 0.0, pub percent: f32 = 0.0, pub low: Bound = NO_LOW, pub high: Bound = NO_HIGH }
+
+pub fn Length.resolve(l: Length, base: f32) -> f32 {
+    let v = if l.percent == 0.0 { l.px } else { l.px + l.percent / 100.0 * base }
+    let top = l.high.resolve(base)
+    if v > top { v = top }
+    let bottom = l.low.resolve(base)
+    if v < bottom { bottom } else { v }
+}
+
+/// Whether the length can only be resolved with a base.
+pub fn Length.has_percent(l: Length) -> bool { l.percent != 0.0 || l.low.percent != 0.0 || l.high.percent != 0.0 }
 
 @derive(Copy, Eq, Show)
 pub enum Extent { Auto, Set { to: Length }, MinContent, MaxContent, FitContent { limit: Option<Length> } }
@@ -28,14 +48,28 @@ pub enum Display { None, Contents, Block, Inline, InlineBlock, FlowRoot, ListIte
 @derive(Copy, Eq, Show) pub enum Cursor { Auto, Default, Pointer, Text, Move, NotAllowed, Wait, ResizeEw, ResizeNs, Grab, None }
 @derive(Copy, Eq, Show) pub enum Marker { None, Disc, Circle, Square, Decimal, LowerAlpha, UpperAlpha, LowerRoman, UpperRoman }
 
+@derive(Copy, Eq, Show) pub enum TextTransform { None, Uppercase, Lowercase, Capitalize }
+@derive(Copy, Eq, Show) pub enum Hyphens { None, Manual, Auto }
+/// How wide a tab is: so many spaces, or a length.
+@derive(Copy, Eq, Show) pub enum TabSize { Spaces { count: f32 }, Px { to: f32 } }
+@derive(Copy, Eq, Show) pub enum WritingMode { Horizontal, VerticalRl, VerticalLr }
+@derive(Copy, Eq, Show) pub enum UserSelect { Text, None, All }
+@derive(Copy, Eq, Show) pub enum ObjectFit { Fill, Contain, Cover, None, ScaleDown }
+@derive(Copy, Eq, Show) pub enum Resize { None, Both, Horizontal, Vertical }
+@derive(Copy, Eq, Show) pub enum Blend { Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity, PlusLighter }
+
 @derive(Copy, Eq, Show) pub enum FlexDirection { Row, RowReverse, Column, ColumnReverse }
 @derive(Copy, Eq, Show) pub enum FlexWrap { NoWrap, Wrap, WrapReverse }
 /// `align-*` and `justify-*` in one type. `Auto` is only for the `*-self` properties.
 @derive(Copy, Eq, Show) pub enum Align { Auto, Normal, Stretch, Start, End, Center, Baseline, SpaceBetween, SpaceAround, SpaceEvenly }
 
-/// The size of a grid track.
+/// One side of a `minmax()`.
+@derive(Copy, Eq, Show) pub enum Breadth { Auto, Set { to: Length }, Fr { of: f32 }, MinContent, MaxContent }
+/// The size of a grid track. `MinMax` is every `minmax()` that `Between` can't say.
 @derive(Copy, Eq, Show)
-pub enum Track { Auto, Set { to: Length }, Fr { of: f32 }, MinContent, MaxContent, Between { min: Length, max_fr: f32 }, FitContent { limit: Length } }
+pub enum Track { Auto, Set { to: Length }, Fr { of: f32 }, MinContent, MaxContent, Between { min: Length, max_fr: f32 }, FitContent { limit: Length }, MinMax { min: Breadth, max: Breadth } }
+/// `repeat(auto-fill, ..)`: `tracks` go before track `at` of the list, as often as they fit, and at least once.
+@derive(Eq, Show) pub struct AutoRepeat { pub at: u32, pub tracks: Vec<Track>, pub fit: bool = false }
 /// One end of a grid item: automatic, a line number that may count from the end, or a span.
 @derive(Copy, Eq, Show) pub enum GridLine { Auto, At { line: i32 }, Span { tracks: u32 } }
 
@@ -55,6 +89,11 @@ pub enum Image {
     Radial { circle: bool, x: Length, y: Length, stops: Vec<Stop>, repeating: bool }
 }
 
+/// How far a radial gradient reaches: to a side or corner of its box, or as far as it says.
+@derive(Copy, Eq, Show) pub enum Reach { ClosestSide, FarthestSide, ClosestCorner, FarthestCorner, Set { rx: Length, ry: Length } }
+/// The part of a box that a background is placed in or cut to.
+@derive(Copy, Eq, Show) pub enum Area { Border, Padding, Content, Text }
+
 @derive(Copy, Eq, Show) pub enum BackgroundSize { Auto, Cover, Contain, Set { w: Extent, h: Extent } }
 
 @derive(Eq, Show)
@@ -65,6 +104,49 @@ pub struct Background {
     pub size: BackgroundSize = BackgroundSize.Auto
     pub repeat_x: bool = true
     pub repeat_y: bool = true
+    /// What `x`, `y` and `size` refer to.
+    pub origin: Area = Area.Padding
+    pub clip: Area = Area.Border
+    /// `background-attachment: fixed`.
+    pub fixed: bool = false
+    /// The linear gradient goes to a corner, so its angle depends on the box: ask `Background.angle`.
+    pub to_corner: bool = false
+    /// Only for radial gradients.
+    pub reach: Reach = Reach.FarthestCorner
+}
+
+/// The angle of a linear gradient in a box of this size, in degrees: 0 goes up, 90 to the right.
+/// Towards a corner, the line of the middle colour runs through the two neighbouring corners (css-images-3, 3.1.1).
+pub fn Background.angle(b: Background, w: f32, h: f32) -> f32 {
+    let Image.Linear { degrees, .. } = b.image else { return 180.0 }
+    if !b.to_corner || !(w > 0.0) || !(h > 0.0) { return degrees }
+    let turn = std.f32.atan2(h, w) * 180.0 / std.f32.PI
+    if degrees < 90.0 { turn } else if degrees < 180.0 { 180.0 - turn } else if degrees < 270.0 { 180.0 + turn } else { 360.0 - turn }
+}
+
+/// What `clip-path` or `clip` leaves visible.
+@derive(Copy, Eq, Show)
+pub enum Clip {
+    None
+    /// So far in from each edge of the border box: top, right, bottom, left.
+    Inset { by: [Length; 4], radius: Length }
+    /// `clip: rect(..)`: edges measured from the top left corner, `None` where it says `auto`.
+    Rect { edges: [Option<f32>; 4] }
+    Circle { r: Length, x: Length, y: Length }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Filter {
+    Blur { px: f32 }
+    Brightness { by: f32 }
+    Contrast { by: f32 }
+    Grayscale { by: f32 }
+    HueRotate { degrees: f32 }
+    Invert { by: f32 }
+    Opacity { by: f32 }
+    Saturate { by: f32 }
+    Sepia { by: f32 }
+    DropShadow { of: Shadow }
 }
 
 /// A 2D matrix, as `matrix(a, b, c, d, e, f)`, with a translation that may depend on the box.
@@ -96,7 +178,40 @@ pub struct Inherited {
     pub border_spacing: base.Size = base.Size {}
     pub border_collapse: bool = false
     pub pointer_events: bool = true
+    pub text_transform: TextTransform = TextTransform.None
+    pub small_caps: bool = false
+    /// In percent: 100 is normal.
+    pub font_stretch: f32 = 100.0
+    /// `font-feature-settings` and what `font-variant` asks for: a tag and its value.
+    pub font_features: Vec<FontFeature> = []
+    pub text_align_last: Option<TextAlign> = .None
+    pub text_shadows: Vec<Shadow> = []
+    pub hyphens: Hyphens = Hyphens.Manual
+    pub tab_size: TabSize = TabSize.Spaces { count: 8.0 }
+    /// `word-break: keep-all`.
+    pub keep_all: bool = false
+    pub writing_mode: WritingMode = WritingMode.Horizontal
+    /// A `list-style-type` that is a string. It goes before `marker`.
+    pub marker_text: Option<str> = .None
+    pub marker_image: Option<str> = .None
+    pub caption_bottom: bool = false
+    pub hide_empty_cells: bool = false
+    /// The element uses its dark colour scheme: canvas, scroll bars and native controls too.
+    pub dark: bool = false
+    /// `None` is `auto`.
+    pub caret_color: Option<base.Color> = .None
+    pub accent_color: Option<base.Color> = .None
+    /// Images are enlarged without smoothing.
+    pub pixelated: bool = false
+    /// For SVG. `None` is `none`.
+    pub fill: Option<base.Color> = .Some(base.BLACK)
+    pub stroke: Option<base.Color> = .None
+    pub stroke_width: Length = Length { px: 1.0 }
 }
+
+@derive(Copy, Eq, Show) pub struct FontFeature { pub tag: [u8; 4], pub value: u32 = 1 }
+
+@derive(Eq, Show) pub struct Corners { pub of: [Length; 4] }
 
 pub fn no_margin() -> [Option<Length>; 4] { [.Some(Length {}), .Some(Length {}), .Some(Length {}), .Some(Length {})] }
 
@@ -169,4 +284,52 @@ pub struct Computed {
     pub table_fixed: bool = false
     /// Only for `::before`, `::after` and `::marker`.
     pub content: Option<str> = .None
+    /// `content: url(..)`.
+    pub content_image: Option<str> = .None
+    /// The vertical radii, where they differ from `radius`.
+    pub radius_y: Option<Corners> = .None
+    pub column_repeat: Option<AutoRepeat> = .None
+    pub row_repeat: Option<AutoRepeat> = .None
+    pub subgrid_columns: bool = false
+    pub subgrid_rows: bool = false
+    pub column_count: Option<u32> = .None
+    /// Of multi-column layout, in pixels.
+    pub column_width: Option<f32> = .None
+    pub column_rule: Border = Border {}
+    pub span_all: bool = false
+    pub line_clamp: Option<u32> = .None
+    pub object_fit: ObjectFit = ObjectFit.Fill
+    pub object_x: Length = Length { percent: 50.0 }
+    pub object_y: Length = Length { percent: 50.0 }
+    pub clip: Clip = Clip.None
+    pub filters: Vec<Filter> = []
+    pub backdrop_filters: Vec<Filter> = []
+    pub blend: Blend = Blend.Normal
+    /// `isolation`, `will-change`, `contain` or a container ask for a stacking context. `Computed.stacks` counts every reason.
+    pub isolate: bool = false
+    /// `will-change` or `contain` make this the containing block of fixed descendants. `Computed.holds_fixed` counts every reason.
+    pub contain_fixed: bool = false
+    /// The element looks like the system's own control (`appearance: auto`).
+    pub native: bool = false
+    pub resize: Resize = Resize.None
+    pub user_select: UserSelect = UserSelect.Text
+    /// `None` is `auto`.
+    pub decoration_thickness: Option<f32> = .None
+    pub underline_offset: Option<f32> = .None
+    pub smooth_scroll: bool = false
+    /// `scrollbar-width: none`.
+    pub hide_scrollbar: bool = false
+    pub scroll_margin: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub scroll_padding: [Length; 4] = [Length {}, Length {}, Length {}, Length {}]
+}
+
+/// Whether the element makes a stacking context. A flex or grid item with a `z-index` also does; its parent knows.
+pub fn Computed.stacks(c: Computed) -> bool {
+    c.isolate || c.opacity < 1.0 || c.transform.is_some() || c.blend != .Normal || c.clip != .None || !c.filters.is_empty() || !c.backdrop_filters.is_empty()
+        || c.position is .Fixed | .Sticky || (c.position != .Static && c.z_index.is_some())
+}
+
+/// Whether fixed descendants are placed in this element and not in the window.
+pub fn Computed.holds_fixed(c: Computed) -> bool {
+    c.contain_fixed || c.transform.is_some() || !c.filters.is_empty() || !c.backdrop_filters.is_empty()
 }
