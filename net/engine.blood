@@ -61,6 +61,7 @@ priv const MS: u64 = 1000000
 priv enum Command {
     Start { id: LoadId, request: Request }
     Cancel { id: LoadId }
+    Limit { id: LoadId, bytes: u64 }
     Named { host: str, found: Result<Vec<str>, NameFault> }
     ClearCache
     /// Some events were taken, so there may be room again.
@@ -103,6 +104,10 @@ priv fn obey(mut e: Engine, c: Command) needs { Tls, std.sys.Net, std.sys.Poll, 
     match c {
         .Start { id, request } => start_load(mut e, id, request)
         .Cancel { id } => cancel_load(mut e, id.n)
+        .Limit { id, bytes } => {
+            let l = load_index(e, id.n)
+            if l < e.loads.len() && e.loads[l].decoder.raise(bytes) { e.loads[l].request.max_body = bytes }
+        }
         .Named { host, found } => on_named(mut e, host, found)
         .ClearCache => e.cache.clear()
         .Taken | .Stop => ()

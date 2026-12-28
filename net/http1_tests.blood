@@ -147,3 +147,20 @@ test "a small body can't become a huge one" {
     d.push(b"0123456789", mut out)?
     assert (try d.push(b"x", mut out)) == .Err(.TooLarge)
 }
+
+test "room for more, where a few bytes can't become a flood" {
+    let zeros: Vec<u8> = Vec.filled(4000000, 0u8)
+    for (name, wire, may) in [("", zeros.clone(), true), ("gzip", std.compress.gzip.compress(zeros), true), ("zstd", std.compress.zstd.compress(zeros), false), ("deflate", std.compress.deflate.deflate_zlib(zeros), false), ("gzip, gzip", std.compress.gzip.compress(std.compress.gzip.compress(zeros)), false)] {
+        let d = BodyDecoder.new(name, 1000)
+        assert (name.clone(), d.raise(5000000)) == (name.clone(), may)
+        assert !d.raise(100)
+        let out: Vec<u8> = []
+        let all: Result<(), DecodeFault> = try { d.push(wire, mut out)?; d.finish(mut out)? }
+        assert (name.clone(), all is .Ok) == (name.clone(), may)
+        if may { assert out.len() == 4000000 }
+    }
+    // Without more room, not even the first piece fills the memory.
+    let d = BodyDecoder.new("gzip", 1000)
+    let out: Vec<u8> = []
+    assert (try d.push(std.compress.gzip.compress(zeros), mut out)) == .Err(.TooLarge) && out.len() <= 1001
+}
