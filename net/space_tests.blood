@@ -95,25 +95,25 @@ test "a tab goes to a near address only when a person or a login takes it there"
 
 test "a page from nearby reaches what is as near" {
     provide { std.sys.Host, std.sys.Threads.Live } {
-        let far = serve([page_line("/", "", "far")])?
+        let far = serve([page_line("/", "", "GIF89a far")])?
         defer end_server(move far)
-        let router = serve([page_line("/", "Content-Type: text/html\r\n", "router"), moved_line("/on", 302, "/", ""), page_line("/kept", "Cache-Control: max-age=1000\r\n", "kept")])?
+        let router = serve([page_line("/", "Content-Type: text/html\r\n", "GIF89a router"), moved_line("/on", 302, "/", ""), page_line("/kept", "Cache-Control: max-age=1000\r\n", "GIF89a kept")])?
         defer end_server(move router)
-        let program = serve([page_line("/", "Content-Type: text/html\r\n", "program")])?
+        let program = serve([page_line("/", "Content-Type: text/html\r\n", "GIF89a program")])?
         defer end_server(move program)
         let config = near_and_far(far, router, .Local)
         config.address_spaces.push(("127.0.0.1:${program.port}", .Loopback))
         let l = Loader.start(config)?
         defer Loader.close(move l)
         let (a, b, c) = ("http://a.test:${far.port}/", "http://a.test:${router.port}/", "http://a.test:${program.port}/")
-        // Whatever the page, the internet is there for all.
+        // They begin like pictures, or other sites wouldn't get them at all. Whatever the page, the internet is there for all.
         for (page, reaches) in [(a.clone(), [true, false, false]), (b.clone(), [true, true, false]), (c.clone(), [true, true, true])] {
             assert load_one(l, Request.page(page, .None)).result is .Ok
             let got = load_all(l, [Request.resource(to, .Image, page) for to in [a.clone(), b.clone(), c.clone()]])
             for i in 0..3 { assert (page.clone(), i, got[i].result is .Ok) == (page.clone(), i, reaches[i]) }
         }
         // What the page of the router left in the cache of their common site isn't for the page from the internet.
-        assert said(load_one(l, Request.resource("${b}kept", .Image, b))) == "kept" && said(load_one(l, Request.resource("${b}kept", .Image, b))) == "kept"
+        assert said(load_one(l, Request.resource("${b}kept", .Image, b))) == "GIF89a kept" && said(load_one(l, Request.resource("${b}kept", .Image, b))) == "GIF89a kept"
         assert server_log(router).filter({ r => r.starts_with("GET /kept") }).len() == 1
         assert load_one(l, Request.resource("${b}kept", .Image, a)).result == .Err(OUT_OF_REACH)
         // Neither was there a connection of theirs to share.

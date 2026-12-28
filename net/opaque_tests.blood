@@ -1,0 +1,115 @@
+/// What of other sites gets into a page's process.
+namespace net
+
+test "a picture for a picture, a sheet for a sheet" {
+    let types = [("image/png", Look.More), ("", .More), ("text/html", .More), ("image/svg+xml", .Allow), ("application/pdf", .Block), ("text/csv", .Block)]
+    for (kind, want) in types { assert (kind.clone(), look_at_head(.Image, 404, [("content-type", kind.clone())])) == (kind.clone(), want) }
+    for (kind, want) in [("text/css", Look.Allow), ("text/css; charset=utf-8", .Allow), ("", .Allow), ("text/html", .Block), ("application/json", .Block), ("text/plain", .Block)] { assert (kind.clone(), look_at_head(.Style, 200, [("content-type", kind.clone())])) == (kind.clone(), want) }
+    let pictures: Vec<Vec<u8>> = [
+        b"\x89PNG\r\n\x1a\n".to_vec(), b"\xff\xd8\xff\xe0".to_vec(), b"GIF89a".to_vec(), b"RIFF\x01\x02\x03\x04WEBPVP8 ".to_vec(), b"\x00\x00\x01\x00".to_vec(), b"BM".to_vec(), b"\x00\x00\x00\x20ftypavif\x00".to_vec(),
+    ]
+    for p in pictures { assert look_at_body(.Image, p, false) is .Allow && look_at_body(.Script, p, true) is .Block }
+    for secret in ["{\"mail\": \"secret\"}", "<!DOCTYPE html><title>secret</title>", "secret", "", "RIFF1234WAVEfmt "] {
+        assert look_at_body(.Image, secret, false) is .More && look_at_body(.Image, secret, true) is .Block
+    }
+    assert look_at_body(.Image, "x".repeat(1024), false) is .Block
+}
+
+test "what can't be a script, whatever its type says" {
+    for (kind, status, headers, want) in [
+        ("text/javascript", 200u16, "", Look.Allow), ("application/javascript; charset=utf-8", 404, "", .Allow), ("text/html", 200, "", .More), ("text/html", 200, "nosniff", .Block), ("text/plain", 200, "nosniff", .Block), ("text/plain", 200, "", .More),
+        ("application/problem+json", 200, "nosniff", .Block), ("application/json", 206, "", .Block), ("text/html", 403, "", .Block), ("", 200, "", .More), ("application/zip", 200, "", .Block), ("application/vnd.ms-excel.sheet.macroenabled.12", 200, "", .Block),
+    ] {
+        let list: Vec<(str, str)> = [("content-type", kind.clone())]
+        if !headers.is_empty() { list.push(("x-content-type-options", headers.clone())) }
+        assert (kind.clone(), status, look_at_head(.Script, status, list)) == (kind.clone(), status, want)
+    }
+    let secrets = [
+        "{\"mail\": \"secret\"}", " \n{ \"a\" : 1, \"b\": [true, null] }", "{}", "[]", "[1, 2, {\"a\": \"\\\"]\"}]", "\"secret\"", "-12.5e3", "true", "null", ")]}'\n[1]", "for(;;);{\"a\":1}", "while(1);[1]", "{\"a\":1}\n{\"a\":2}\n",
+        "<!DOCTYPE html><p>secret", "<html>", "\n\n<?xml version=\"1.0\"?><a/>", "<!-- one --> <!-- two\n --><p>secret", "\u{feff}<p>secret", "ID3 sound", "OggS\u{0} film",
+    ]
+    for s in secrets { assert (s.clone(), look_at_body(.Script, s, true)) == (s.clone(), .Block) }
+    let scripts = [
+        "", "  \n", "alert(1)", "[1, 2].forEach(f)", "[1, 2]; x()", "{ let a = 1 }", "{\"use strict\"; f() }", "\"use strict\"; f()", "'a'", "<!-- old pages do this\nf()\n//-->", "true && f()", "truly()", "-1 + f()", "// {\"a\": 1}", "function f() {}", "null", "[1, 2",
+    ]
+    // The last two but one aren't scripts either, but `null` is JSON.
+    for s in scripts { assert (s.clone(), look_at_body(.Script, s, true)) == (s.clone(), if s == "null" { .Block } else { .Allow }) }
+    // A long one is let through as soon as it can't be data any more.
+    let long = "f();".repeat(300)
+    assert look_at_body(.Script, long, false) is .Allow && look_at_body(.Script, long[0..100], false) is .More && look_at_body(.Script, "[${"1,".repeat(600)}", false) is .More
+}
+
+priv fn some_json(mut r: std.rand.Rng, depth: u64) -> str {
+    let blank = [" ", "", "\n", "\t "][r.below(4)].clone()
+    let kind = if depth == 0 { r.below(4) } else { r.below(6) }
+    let value = match kind {
+        0 => "${r.below(100000)}"
+        1 => "\"a\\\"]} ${r.below(100)}\""
+        2 => "null"
+        3 => "-0.5e+3"
+        4 => { let out = "["; for i in 0..r.below(4) { if i > 0 { out.push(",") }; out.push(some_json(mut r, depth - 1)) }; "$out]" }
+        _ => { let out = "{"; for i in 0..r.below(4) { if i > 0 { out.push(",") }; out.push("$blank\"k$i\"$blank:"); out.push(some_json(mut r, depth - 1)) }; "$out$blank}" }
+    }
+    "$blank$value$blank"
+}
+
+test "every piece of JSON is recognized, and no damaged one ends in a trap" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..40 {
+        let text = some_json(mut r, 5)
+        assert is_json(text)
+        let bytes = std.bytes.of_str(text)
+        for _ in 0..5 {
+            let broken = bytes.clone()
+            if broken.is_empty() { break }
+            let at = r.below(broken.len())
+            if r.below(2) == 0 { broken.truncate(at) } else { broken[at] = r.below(256).to_u8() }
+            for purpose in [Purpose.Script, .Image] { let _ = look_at_body(purpose, broken, r.below(2) == 0) }
+            let _ = is_json(broken)
+        }
+    }
+    assert !is_json("[".repeat(100000))
+    assert is_json("${"[".repeat(100000)}${"]".repeat(100000)}")
+}
+
+test "an answer that a page has no use for never gets to it" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let letter = "{\"from\": \"someone\", \"text\": \"secret\"}"
+        let long_json = "[${"1, ".repeat(100000)}1]"
+        let s = serve([
+            page_line("/letter", "Content-Type: application/json\r\nCache-Control: max-age=100\r\nAccess-Control-Allow-Origin: *\r\n", letter), page_line("/html", "Content-Type: text/html\r\n", "<p>secret"), page_line("/long", "Content-Type: text/plain\r\n", long_json),
+            page_line("/plain.js", "Content-Type: text/plain\r\n", "f(1)"), page_line("/pixel", "Content-Type: text/html\r\n", "GIF89a"), page_line("/mine", "Cross-Origin-Resource-Policy: same-origin\r\n", "GIF89a"), page_line("/ours", "Cross-Origin-Resource-Policy: same-site\r\n", "GIF89a"),
+            moved_line("/on", 302, "/pixel", ""), moved_line("/kept", 302, "/pixel", "Cross-Origin-Resource-Policy: same-origin\r\n"), page_line("/after", "", "GIF89a"),
+        ])?
+        defer end_server(move s)
+        let l = Loader.start(test_config())?
+        defer Loader.close(move l)
+        let page = "http://a.test:${s.port}/"
+        let stopped: Result<Reply, Error> = .Err(.Blocked { why: .NotForPages })
+        let b = "http://b.test:${s.port}"
+        for purpose in [Purpose.Script, .Image, .Style] {
+            for path in ["letter", "html", "long"] {
+                let o = load_one(l, Request.resource("$b/$path", purpose, page))
+                assert (purpose, path.clone(), o.result.clone(), o.head is .None) == (purpose, path.clone(), stopped.clone(), true)
+            }
+        }
+        // The server lets others read the letter, but nobody can run it, and it's no different from the cache.
+        assert said(load_one(l, Request.resource("$b/letter", .Fetch, page))) == letter
+        let asked = server_log(s).len()
+        assert load_one(l, Request.resource("$b/letter", .Script, page)).result == stopped && server_log(s).len() == asked
+        // The page's own site gets everything.
+        for path in ["letter", "html", "long", "mine"] { assert load_one(l, Request.resource("${page}$path", .Script, page)).result is .Ok }
+        // Wrong types are common and do no harm.
+        assert said(load_one(l, Request.resource("$b/plain.js", .Script, page))) == "f(1)" && said(load_one(l, Request.resource("$b/on", .Image, page))) == "GIF89a"
+        // Whoever asks without wanting to read learns only that there was an answer.
+        let blind = load_one(l, Request { mode: .NoCors, ..Request.resource("$b/letter", .Fetch, page) })
+        assert blind.result == .Ok(Reply { url: "", status: 0, headers: [], body: [] })
+        // What a server keeps to its origin or its site, also on the way to somewhere else.
+        let near = "http://www.a.test:${s.port}"
+        assert load_one(l, Request.resource("$near/mine", .Image, page)).result == stopped && load_one(l, Request.resource("$b/kept", .Image, page)).result == stopped
+        assert load_one(l, Request.resource("$near/ours", .Image, page)).result is .Ok && load_one(l, Request.resource("$b/ours", .Image, page)).result == stopped
+        assert load_one(l, Request.page("$b/mine", .Some(Origin.parse(page)))).result is .Ok
+        // The loader goes on as if nothing had happened.
+        assert said(load_one(l, Request.resource("$b/after", .Image, page))) == "GIF89a"
+    }
+}

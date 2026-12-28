@@ -43,6 +43,8 @@ pub enum Block {
     Forbidden
     /// A page from the internet may not use this computer, or others in its network.
     LocalNetwork
+    /// Another site's answer that a page has no use for, or that its server keeps back.
+    NotForPages
     /// The answer isn't of a type that can be what was asked for, such as a picture for a script.
     WrongType
 }
@@ -154,6 +156,7 @@ priv fn Block.message(b: Block) -> Message {
         .NotSameOrigin => say("Not allowed", "This page may only load it from its own site.", "")
         .Forbidden => say("Not allowed", "Pages may not send a request like this.", "")
         .LocalNetwork => say("Not allowed", "A page from the internet tried to reach an address on this computer or in your own network.", "If you wanted to go there yourself, enter the address in the address bar.")
+        .NotForPages => say("Not allowed", "The other site's answer isn't one for a page to use.", "")
         .WrongType => say("Not allowed", "What came back isn't the kind of thing that was asked for.", "")
     }
 }

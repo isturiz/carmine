@@ -39,13 +39,16 @@ priv fn is_blocked_port(port: u16) -> bool { for p in BLOCKED_PORTS { if p == po
 /// Whether an answer has a type that can't be what the page asked for, and that would run as something else (Fetch, sections 2.9 and 3.6).
 pub fn has_wrong_type(purpose: Purpose, headers: Vec<(str, str)>) -> bool {
     let kind = media_type(headers)
-    let strict = list_items(header(headers, "x-content-type-options") ?? "").get_view(0) is .Some(v) && std.text.eq_ignore_ascii_case(v, "nosniff")
+    let strict = is_nosniff(headers)
     match purpose {
         .Script => kind.starts_with("image/") || kind.starts_with("audio/") || kind.starts_with("video/") || kind == "text/csv" || (strict && !is_script_type(kind))
         .Style => strict && kind != "text/css"
         _ => false
     }
 }
+
+/// Whether the server insists on the type it gives (Fetch, "determine nosniff").
+priv fn is_nosniff(headers: Vec<(str, str)>) -> bool { list_items(header(headers, "x-content-type-options") ?? "").get_view(0) is .Some(v) && std.text.eq_ignore_ascii_case(v, "nosniff") }
 
 priv fn is_script_type(kind: str) -> bool {
     match kind {
