@@ -2,31 +2,155 @@
 namespace web
 
 fn impl_node(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    if class_in(me) == I_ATTR { return attr_as_node(mut vm, op, me, a)? }
     let id = node_in(me)
     match op {
-        NODE_NODE_TYPE => js.Value.int(world(vm) { w =>
-            match w.doc.node(id).kind { .Element => 1, .Text => 3, .Instruction => 7, .Comment => 8, .Document => 9, .Doctype => 10, .Fragment => 11 }
-        }),
+        NODE_NODE_TYPE => {
+            let kind = world(vm) { w => w.doc.node(id).kind }
+            js.Value.int(match kind { .Element => 1, .Text => 3, .Instruction => 7, .Comment => 8, .Document => 9, .Doctype => 10, .Fragment => 11 })
+        }
         NODE_NODE_NAME => { let s = world(vm) { w => w.node_name(id) }; vm.string(s) }
-        NODE_IS_CONNECTED => js.Value.bool(world(vm) { w => w.doc.is_connected(id) }),
-        NODE_OWNER_DOCUMENT => if id == dom.DOCUMENT { js.NULL } else { wrap(mut vm, dom.DOCUMENT) },
+        NODE_BASE_URI => { let s = world(vm) { w => w.base_url() }; vm.string(s) }
+        NODE_IS_CONNECTED => js.Value.bool(world(vm) { w => let r = w.doc.is_connected(id); r || w.doc.node(w.doc.tree_root(id)).kind == .Document }),
+        NODE_OWNER_DOCUMENT => { let n = world(vm) { w => if w.doc.node(id).kind == .Document { dom.NONE } else { w.owner_of(id) } }; wrap(mut vm, n) }
+        NODE_GET_ROOT_NODE => {
+            let k = vm.heap.key("composed")
+            let options = vm.arg(a, 0)
+            let composed = options.is_object() && { let v = vm.get(options, k)?; vm.to_bool(v) }
+            let n = world(vm) { w =>
+                let r = w.doc.tree_root(id)
+                while composed && w.doc.node(r).role == .Shadow { r = w.doc.tree_root(w.doc.host(r)) }
+                r
+            }
+            wrap(mut vm, n)
+        }
         NODE_PARENT_NODE => { let n = world(vm) { w => w.doc.node(id).parent }; wrap(mut vm, n) }
         NODE_PARENT_ELEMENT => {
             let n = world(vm) { w => let p = w.doc.node(id).parent; if !p.is_none() && w.doc.node(p).kind == .Element { p } else { dom.NONE } }
             wrap(mut vm, n)
         }
+        NODE_CHILD_NODES => live_list(mut vm, I_NODE_LIST, L_NODES, id),
         NODE_FIRST_CHILD => { let n = world(vm) { w => w.doc.node(id).first }; wrap(mut vm, n) }
         NODE_LAST_CHILD => { let n = world(vm) { w => w.doc.node(id).last }; wrap(mut vm, n) }
         NODE_PREVIOUS_SIBLING => { let n = world(vm) { w => w.doc.node(id).prev }; wrap(mut vm, n) }
         NODE_NEXT_SIBLING => { let n = world(vm) { w => w.doc.node(id).next }; wrap(mut vm, n) }
         NODE_HAS_CHILD_NODES => js.Value.bool(world(vm) { w => !w.doc.node(id).first.is_none() }),
-        NODE_CONTAINS => {
-            let other = node_of(vm, vm.arg(a, 0))
-            js.Value.bool(!other.is_none() && world(vm) { w => w.contains(id, other) })
+        NODE_NODE_VALUE => {
+            let s: Option<str> = world(vm) { w => if w.has_text(id) { .Some(w.doc.node(id).text.clone()) } else { .None } }
+            maybe(mut vm, s)
+        }
+        SET_NODE_NODE_VALUE => {
+            let s = text_of(mut vm, vm.arg(a, 0))
+            if world_has_text(vm, id) { change_text(mut vm, id, s) }
+            js.UNDEFINED
+        }
+        NODE_TEXT_CONTENT => {
+            let s: Option<str> = world(vm) { w =>
+                if w.has_text(id) { return .Some(w.doc.node(id).text.clone()) }
+                match w.doc.node(id).kind { .Element | .Fragment => .Some(w.text_below(id)), _ => .None }
+            }
+            maybe(mut vm, s)
+        }
+        SET_NODE_TEXT_CONTENT => {
+            let s = text_of(mut vm, vm.arg(a, 0))
+            if world_has_text(vm, id) {
+                change_text(mut vm, id, s)
+                return js.UNDEFINED
+            }
+            let kind = world(vm) { w => w.doc.node(id).kind }
+            if kind == .Element || kind == .Fragment { set_all_text(mut vm, id, s) }
+            js.UNDEFINED
+        }
+        NODE_NORMALIZE => { normalize(mut vm, id); js.UNDEFINED }
+        NODE_CLONE_NODE => {
+            let is_shadow = world(vm) { w => w.doc.node(id).role == .Shadow }
+            if is_shadow { fail dom_error(mut vm, "NotSupportedError", "ShadowRoot nodes are not clonable") }
+            let deep = vm.arg(a, 0) == js.TRUE
+            let n = world(vm) { w => w.duplicate(id, deep) }
+            wrap(mut vm, n)
+        }
+        NODE_IS_EQUAL_NODE => { let other = node_of(vm, vm.arg(a, 0)); js.Value.bool(!other.is_none() && equal_nodes(vm, id, other)) }
+        NODE_IS_SAME_NODE => js.Value.bool(vm.arg(a, 0) == vm.this(a)),
+        NODE_COMPARE_DOCUMENT_POSITION => { let other = node_of(vm, vm.arg(a, 0)); js.Value.from_u32(world(vm) { w => w.compare(id, other) }) }
+        NODE_CONTAINS => { let other = node_of(vm, vm.arg(a, 0)); js.Value.bool(!other.is_none() && world_contains(vm, id, other)) }
+        NODE_LOOKUP_PREFIX => {
+            let s = space_arg(mut vm, vm.arg(a, 0))
+            let p: Option<str> = if s is .Some(t) { world(vm) { w => w.find_prefix(w.element_for(id), t) } } else { .None }
+            maybe(mut vm, p)
+        }
+        NODE_LOOKUP_NAMESPACE_URI => { let p = space_arg(mut vm, vm.arg(a, 0)); let s = world(vm) { w => w.find_space(w.element_for(id), p) }; maybe(mut vm, s) }
+        NODE_IS_DEFAULT_NAMESPACE => { let s = space_arg(mut vm, vm.arg(a, 0)); let d = world(vm) { w => w.find_space(w.element_for(id), .None) }; js.Value.bool(d == s) }
+        NODE_INSERT_BEFORE => {
+            insert(mut vm, id, node_of(vm, vm.arg(a, 0)), node_of(vm, vm.arg(a, 1)))?
+            vm.arg(a, 0)
+        }
+        NODE_APPEND_CHILD => {
+            insert(mut vm, id, node_of(vm, vm.arg(a, 0)), dom.NONE)?
+            vm.arg(a, 0)
+        }
+        NODE_REPLACE_CHILD => {
+            let child = node_of(vm, vm.arg(a, 1))
+            if child.is_none() { fail dom_error(mut vm, "NotFoundError", "The node to be replaced is not a child of this node") }
+            replace(mut vm, id, node_of(vm, vm.arg(a, 0)), child)?
+            vm.arg(a, 1)
+        }
+        NODE_REMOVE_CHILD => {
+            let child = node_of(vm, vm.arg(a, 0))
+            let is_child = !child.is_none() && world_parent(vm, child) == id
+            if !is_child { fail dom_error(mut vm, "NotFoundError", "The node to be removed is not a child of this node") }
+            remove(mut vm, child)
+            vm.arg(a, 0)
         }
         _ => js.UNDEFINED,
     }
 }
+
+/// An `Attr` is a node that is in no tree and has no children.
+fn attr_as_node(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let slot = me & 0xffff_ffff
+    match op {
+        NODE_NODE_TYPE => js.Value.int(2),
+        NODE_NODE_NAME => { let s = world(vm) { w => w.attrs.items[slot].name.clone() }; vm.string(s) }
+        NODE_NODE_VALUE | NODE_TEXT_CONTENT => { let s = attr_value(vm, slot); vm.string(s) }
+        SET_NODE_NODE_VALUE | SET_NODE_TEXT_CONTENT => { let s = text_of(mut vm, vm.arg(a, 0)); set_attr_value(mut vm, slot, s); js.UNDEFINED }
+        NODE_OWNER_DOCUMENT => wrap(mut vm, dom.DOCUMENT),
+        NODE_BASE_URI => { let s = world(vm) { w => w.base_url() }; vm.string(s) }
+        NODE_IS_SAME_NODE | NODE_CONTAINS => js.Value.bool(vm.arg(a, 0) == vm.this(a)),
+        NODE_GET_ROOT_NODE => vm.this(a),
+        NODE_IS_CONNECTED | NODE_HAS_CHILD_NODES => js.FALSE,
+        NODE_COMPARE_DOCUMENT_POSITION => js.Value.int(if vm.arg(a, 0) == vm.this(a) { 0 } else { 35 }),
+        NODE_CLONE_NODE => {
+            let (name, space) = world(vm) { w => (w.attrs.items[slot].name.clone(), w.attrs.items[slot].space.clone()) }
+            let value = attr_value(vm, slot)
+            new_attr(mut vm, dom.NONE, name, space, value)
+        }
+        NODE_IS_EQUAL_NODE => {
+            let .Some(h) = vm.host_of(vm.arg(a, 0)) else { return js.FALSE }
+            if h.class != I_ATTR { return js.FALSE }
+            let same = world(vm) { w => w.attrs.items[slot].name == w.attrs.items[h.slot].name && w.attrs.items[slot].space == w.attrs.items[h.slot].space }
+            js.Value.bool(same && attr_value(vm, slot) == attr_value(vm, h.slot))
+        }
+        NODE_CHILD_NODES => static_list(mut vm, []),
+        NODE_INSERT_BEFORE | NODE_APPEND_CHILD => fail hierarchy_error(mut vm, "This node type does not support this method"),
+        NODE_REMOVE_CHILD | NODE_REPLACE_CHILD => fail dom_error(mut vm, "NotFoundError", "The node is not a child of this node"),
+        NODE_NORMALIZE => js.UNDEFINED,
+        NODE_IS_DEFAULT_NAMESPACE => js.FALSE,
+        _ => js.NULL,
+    }
+}
+
+fn world_parent(vm: js.Vm, id: dom.NodeId) -> dom.NodeId { world(vm) { w => w.doc.node(id).parent } }
+fn world_contains(vm: js.Vm, outer: dom.NodeId, inner: dom.NodeId) -> bool { world(vm) { w => w.contains(outer, inner) } }
+fn world_has_text(vm: js.Vm, id: dom.NodeId) -> bool { world(vm) { w => w.has_text(id) } }
+
+/// The document that a node is made for. Nodes without a tree belong to the first one.
+fn World.owner_of(w: World, id: dom.NodeId) -> dom.NodeId {
+    let r = w.doc.tree_root(id)
+    while w.doc.node(r).role == .Shadow { r = w.doc.tree_root(w.doc.host(r)) }
+    if w.doc.node(r).kind == .Document { r } else { dom.DOCUMENT }
+}
+
+fn World.has_text(w: World, id: dom.NodeId) -> bool { match w.doc.node(id).kind { .Text | .Comment | .Instruction => true, _ => false } }
 
 /// Whether `inner` is `outer` or below it in the same tree.
 fn World.contains(w: World, outer: dom.NodeId, inner: dom.NodeId) -> bool {
@@ -55,4 +179,131 @@ fn World.tag_name(w: World, id: dom.NodeId) -> str {
     let n = w.doc.node(id)
     let name = w.doc.names.text(n.name)
     if n.space == .Html { std.text.ascii_upper_str(name.to_owned()) } else { name.to_owned() }
+}
+
+/// `compareDocumentPosition`: 1 disconnected, 2 before, 4 after, 8 contains, 16 is inside, 32 decided somehow.
+fn World.compare(w: World, id: dom.NodeId, other: dom.NodeId) -> u32 {
+    if other == id { return 0 }
+    if other.is_none() || w.doc.tree_root(id) != w.doc.tree_root(other) { return 1 | 32 | (if other.ix < id.ix { 2 } else { 4 }) }
+    if w.contains(other, id) { return 8 | 2 }
+    if w.contains(id, other) { return 16 | 4 }
+    if w.is_before(other, id) { 2 } else { 4 }
+}
+
+/// Whether `x` comes before `y`, of which neither is in the other.
+fn World.is_before(w: World, x: dom.NodeId, y: dom.NodeId) -> bool {
+    let (p, q) = (w.chain_up(x), w.chain_up(y))
+    // From the root down to where the ways part.
+    let k: u64 = 0
+    while k < p.len() && k < q.len() && p[p.len() - 1 - k] == q[q.len() - 1 - k] { k += 1 }
+    if k >= p.len() { return true }
+    if k >= q.len() { return false }
+    let at = w.doc.node(p[p.len() - 1 - k]).next
+    while !at.is_none() {
+        if at == q[q.len() - 1 - k] { return true }
+        at = w.doc.node(at).next
+    }
+    false
+}
+
+/// A node and what it is in, from the inside out.
+fn World.chain_up(w: World, id: dom.NodeId) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    let at = id
+    while !at.is_none() {
+        out.push(at)
+        at = w.doc.node(at).parent
+    }
+    out
+}
+
+/// "Normalize": joins neighbouring text nodes and takes empty ones out.
+fn normalize(mut vm: js.Vm, root: dom.NodeId) needs { js.Host, Page } {
+    let at = world(vm) { w => w.doc.following(root, root) }
+    while !at.is_none() {
+        let (is_text, next) = world(vm) { w => (w.doc.node(at).kind == .Text, w.doc.following(at, root)) }
+        if !is_text { at = next; continue }
+        let (rest, whole) = world(vm) { w =>
+            let rest: Vec<dom.NodeId> = []
+            let whole = w.doc.node(at).text.clone()
+            let n = w.doc.node(at).next
+            while !n.is_none() && w.doc.node(n).kind == .Text {
+                rest.push(n)
+                whole.push(w.doc.node(n).text)
+                n = w.doc.node(n).next
+            }
+            (rest, whole)
+        }
+        if !rest.is_empty() { change_text(mut vm, at, whole) }
+        for r in rest { remove(mut vm, r) }
+        next = world(vm) { w => w.doc.following(at, root) }
+        if whole.is_empty() { remove(mut vm, at) }
+        at = next
+    }
+}
+
+/// "Equals": the same kind, names, attributes in any order, and children.
+fn equal_nodes(vm: js.Vm, x: dom.NodeId, y: dom.NodeId) -> bool {
+    world(vm) { w =>
+        let todo: Vec<(dom.NodeId, dom.NodeId)> = [(x, y)]
+        while todo.try_pop() is .Some((p, q)) {
+            let (m, n) = (w.doc.node(p), w.doc.node(q))
+            if m.kind != n.kind || m.name != n.name || m.space != n.space || m.text != n.text || m.attrs.len() != n.attrs.len() { return false }
+            for t in m.attrs { if !n.attrs.any({ u => u.name == t.name && u.value == t.value && u.space == t.space }) { return false } }
+            let (c, d) = (m.first, n.first)
+            while !c.is_none() && !d.is_none() {
+                todo.push((c, d))
+                c = w.doc.node(c).next
+                d = w.doc.node(d).next
+            }
+            if c != d { return false }
+        }
+        true
+    }
+}
+
+// Namespaces
+
+/// The namespace of an element.
+fn World.space_of(w: World, id: dom.NodeId) -> Option<str> {
+    match w.doc.node(id).space { .Html => .Some(HTML_SPACE), .Svg => .Some(SVG_SPACE), .MathMl => .Some(MATH_SPACE), .Other => w.spaces.get_cloned(id.ix) }
+}
+
+/// The element whose namespaces hold at a node.
+fn World.element_for(w: World, id: dom.NodeId) -> dom.NodeId {
+    let n = w.doc.node(id)
+    match n.kind {
+        .Element => id,
+        .Document => { let at = n.first; while !at.is_none() && w.doc.node(at).kind != .Element { at = w.doc.node(at).next }; at }
+        .Doctype | .Fragment => dom.NONE,
+        _ => if !n.parent.is_none() && w.doc.node(n.parent).kind == .Element { n.parent } else { dom.NONE },
+    }
+}
+
+/// "Locate a namespace"
+fn World.find_space(w: World, from: dom.NodeId, prefix: Option<str>) -> Option<str> {
+    if prefix is .Some(p) { if p == "xml" && !from.is_none() { return .Some(XML_SPACE) }; if p == "xmlns" && !from.is_none() { return .Some(XMLNS_SPACE) } }
+    let at = from
+    while !at.is_none() && w.doc.node(at).kind == .Element {
+        if w.space_of(at).is_some() && prefix_of(w.doc.names.text(w.doc.node(at).name)) == prefix { return w.space_of(at) }
+        let name = if prefix is .Some(p) { "xmlns:$p" } else { "xmlns" }
+        if w.doc.attr(at, name) is .Some(v) { return if v.is_empty() { .None } else { .Some(v.to_owned()) } }
+        at = w.doc.node(at).parent
+    }
+    .None
+}
+
+/// "Locate a namespace prefix"
+fn World.find_prefix(w: World, from: dom.NodeId, space: str) -> Option<str> {
+    let at = from
+    while !at.is_none() && w.doc.node(at).kind == .Element {
+        let p = prefix_of(w.doc.names.text(w.doc.node(at).name))
+        if p.is_some() && w.space_of(at) is .Some(s) && s == space { return p }
+        for x in w.doc.node(at).attrs {
+            let name = w.doc.names.text(x.name)
+            if name.starts_with("xmlns:") && x.value == space { return .Some(name[6..name.len()].clone()) }
+        }
+        at = w.doc.node(at).parent
+    }
+    .None
 }

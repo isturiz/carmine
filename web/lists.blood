@@ -1,0 +1,280 @@
+/// `NodeList` and `HTMLCollection`, DOM section 4.2.10. A live list looks again when the document has changed since the last time.
+namespace web
+
+struct List {
+    kind: u8
+    root: dom.NodeId
+    /// The name that is asked for; for `getElementsByTagNameNS` with the namespace in `space`.
+    name: str
+    space: str
+    nodes: Vec<dom.NodeId>
+    /// 1 + the revision of the document that `nodes` is for.
+    seen: u64
+    /// The place in `World.kept`, or `NOT_KEPT`.
+    keep: u64
+}
+
+impl std.Default for List { fn default() -> List { List { kind: 0, root: dom.NONE, name: "", space: "", nodes: [], seen: 0, keep: NOT_KEPT } } }
+
+const NOT_KEPT: u64 = 255
+
+/// What a list holds. `L_STATIC` never changes.
+const L_STATIC: u8 = 0
+const L_NODES: u8 = 1
+const L_CHILDREN: u8 = 2
+const L_TAG: u8 = 3
+const L_TAG_NS: u8 = 4
+const L_CLASS: u8 = 5
+const L_NAME: u8 = 6
+const L_FORMS: u8 = 7
+const L_IMAGES: u8 = 8
+const L_LINKS: u8 = 9
+const L_SCRIPTS: u8 = 10
+const L_EMBEDS: u8 = 11
+const L_ANCHORS: u8 = 12
+
+/// The first places in `World.kept` are the kinds of lists above. Others:
+const KEPT_ATTRIBUTES: u64 = 24
+const KEPT_DATASET: u64 = 25
+const KEPT_IMPLEMENTATION: u64 = 26
+/// From here on one for each entry of `TOKEN_ATTRS`.
+const KEPT_TOKENS: u64 = 27
+
+/// A list that isn't live.
+fn static_list(mut vm: js.Vm, nodes: Vec<dom.NodeId>) -> js.Value {
+    let slot = world(vm) { w => w.lists.put(List { kind: L_STATIC, root: dom.NONE, name: "", space: "", nodes: nodes.clone(), seen: 0, keep: NOT_KEPT }) }
+    new_thing(mut vm, I_NODE_LIST, slot.to_u64())
+}
+
+/// A live list with a name to look for. A new object each time.
+fn named_list(mut vm: js.Vm, f: u32, kind: u8, root: dom.NodeId, name: str, space: str) -> js.Value {
+    let slot = world(vm) { w => w.lists.put(List { kind, root, name: name.clone(), space: space.clone(), nodes: [], seen: 0, keep: NOT_KEPT }) }
+    new_thing(mut vm, f, slot.to_u64())
+}
+
+/// A live list that is always the same object for the same node.
+fn live_list(mut vm: js.Vm, f: u32, kind: u8, root: dom.NodeId) -> js.Value {
+    let old = kept(mut vm, root, kind.to_u64())
+    if !old.is_undefined() { return old }
+    let slot = world(vm) { w => w.lists.put(List { kind, root, name: "", space: "", nodes: [], seen: 0, keep: kind.to_u64() }) }
+    let v = new_thing(mut vm, f, slot.to_u64())
+    keep(vm, root, kind.to_u64(), v)
+    v
+}
+
+/// The object that a node keeps at a place, or undefined.
+fn kept(mut vm: js.Vm, node: dom.NodeId, what: u64) -> js.Value {
+    let o = world(vm) { w => if node.at() < w.bits.len() && (w.bits[node.at()] & NB_KEPT) != 0 { w.kept.get_cloned(node.ix.to_u64() << 8u64 | what) ?? 0 } else { 0 } }
+    if o == 0 { return js.UNDEFINED }
+    vm.heap.keep(js.Value.obj(o))
+    js.Value.obj(o)
+}
+
+fn keep(vm: js.Vm, node: dom.NodeId, what: u64, v: js.Value) {
+    world(vm) { w =>
+        w.reach_node(node.at())
+        w.bits[node.at()] |= NB_KEPT
+        w.kept.insert(node.ix.to_u64() << 8u64 | what, v.handle())
+    }
+}
+
+/// Brings a live list up to date.
+fn World.refresh(mut w: World, slot: u64) {
+    if w.lists.items[slot].kind == L_STATIC || w.lists.items[slot].seen == w.doc.revision + 1 { return }
+    let l = std.mem.take(mut w.lists.items[slot])
+    l.nodes = w.collect(l)
+    l.seen = w.doc.revision + 1
+    w.lists.items[slot] = move l
+}
+
+priv fn World.collect(w: World, l: List) -> Vec<dom.NodeId> {
+    if l.kind == L_NODES { return w.children_of(l.root) }
+    let out: Vec<dom.NodeId> = []
+    if l.kind == L_CHILDREN {
+        let at = w.doc.node(l.root).first
+        while !at.is_none() {
+            if w.doc.node(at).kind == .Element { out.push(at) }
+            at = w.doc.node(at).next
+        }
+        return out
+    }
+    let classes = if l.kind == L_CLASS { split_tokens(l.name) } else { [] }
+    if l.kind == L_CLASS && classes.is_empty() { return out }
+    let low = std.text.ascii_lower_str(l.name)
+    let at = w.doc.following(l.root, l.root)
+    while !at.is_none() {
+        let n = w.doc.node(at)
+        if n.kind == .Element {
+            let is_in = match l.kind {
+                L_TAG => l.name == "*" || w.doc.names.text(n.name) == if n.space == .Html { low } else { l.name },
+                L_TAG_NS => (l.name == "*" || local_name(w.doc.names.text(n.name).to_owned()) == l.name) && (l.space == "*" || (w.space_of(at) ?? "") == l.space),
+                L_CLASS => w.has_classes(at, classes),
+                L_NAME => n.space == .Html && w.doc.attr(at, "name") is .Some(v) && v == l.name,
+                L_FORMS => w.doc.is(at, "form"),
+                L_IMAGES => w.doc.is(at, "img"),
+                L_LINKS => (w.doc.is(at, "a") || w.doc.is(at, "area")) && w.doc.attr(at, "href").is_some(),
+                L_SCRIPTS => w.doc.is(at, "script"),
+                L_EMBEDS => w.doc.is(at, "embed"),
+                L_ANCHORS => w.doc.is(at, "a") && w.doc.attr(at, "name").is_some(),
+                _ => false,
+            }
+            if is_in { out.push(at) }
+        }
+        at = w.doc.following(at, l.root)
+    }
+    out
+}
+
+fn World.has_classes(w: World, node: dom.NodeId, classes: Vec<str>) -> bool {
+    let .Some(v) = w.doc.attr(node, "class") else { return false }
+    let has = split_tokens(v)
+    let folds = w.doc.quirks == .Yes
+    classes.all({ c => has.any({ h => h == c || folds && std.text.eq_ignore_ascii_case(h, c) }) })
+}
+
+/// "Split on ASCII whitespace"
+fn split_tokens(text: str) -> Vec<str> {
+    let b: [u8] = text
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && is_html_space(b[i]) { i += 1 }
+        let from = i
+        while i < b.len() && !is_html_space(b[i]) { i += 1 }
+        if i > from { out.push(text[from..i].clone()) }
+    }
+    out
+}
+
+/// What stands after the prefix of a qualified name.
+fn local_name(name: str) -> str { if std.bytes.find_byte_opt(name, ':') is .Some(i) { name[i + 1..name.len()].clone() } else { name.clone() } }
+
+/// "Supported property names" of a collection: the first element with this `id`, or `name` if it is of HTML.
+priv fn World.named_item(w: World, slot: u64, name: str) -> dom.NodeId {
+    if name.is_empty() { return dom.NONE }
+    for n in w.lists.items[slot].nodes {
+        if w.doc.attr(n, "id") is .Some(v) && v == name { return n }
+        if w.doc.node(n).space == .Html && w.doc.attr(n, "name") is .Some(x) && x == name { return n }
+    }
+    dom.NONE
+}
+
+fn impl_lists(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let slot = me & 0xffff_ffff
+    world(vm) { w => w.refresh(slot) }
+    match op {
+        NODE_LIST_LENGTH | HTML_COLLECTION_LENGTH => js.Value.from_u64(world(vm) { w => w.lists.items[slot].nodes.len() }),
+        NODE_LIST_ITEM | HTML_COLLECTION_ITEM => list_item(mut vm, slot, vm.arg(a, 0).as_f64().to_u64()),
+        HTML_COLLECTION_NAMED_ITEM => {
+            let name = text_of(mut vm, vm.arg(a, 0))
+            let n = world(vm) { w => w.named_item(slot, name) }
+            wrap(mut vm, n)
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+fn list_item(mut vm: js.Vm, slot: u64, i: u64) -> js.Value {
+    let n = world(vm) { w => if i < w.lists.items[slot].nodes.len() { w.lists.items[slot].nodes[i] } else { dom.NONE } }
+    wrap(mut vm, n)
+}
+
+// Objects whose properties are what they stand for: Web IDL section 3.9
+
+/// Interfaces with indexed or named properties.
+fn is_exotic(f: u32) -> bool { f == I_NODE_LIST || is_a(f, I_HTML_COLLECTION) || f == I_NAMED_NODE_MAP || f == I_DOM_TOKEN_LIST || f == I_DOM_STRING_MAP }
+
+/// Whether the object has this name anyway, by its prototypes. Then it isn't looked for among its own names.
+priv fn is_inherited(mut vm: js.Vm, object: u32, key: js.Key) -> bool {
+    let at = vm.heap.proto_of(object)
+    while at != 0 {
+        if vm.heap.find_own(at, key.id()).ok { return true }
+        at = vm.heap.proto_of(at)
+    }
+    false
+}
+
+fn exotic_get(mut vm: js.Vm, object: u32, key: js.Key) -> Option<js.Value> needs { js.Host, Page } fails { js.Throw } {
+    let .Some(h) = vm.host_of(js.Value.obj(object)) else { return .None }
+    if key.is_index() {
+        let i = key.as_index().to_u64()
+        let v = match h.class {
+            I_NAMED_NODE_MAP => attr_item(mut vm, node_in(h.slot), i),
+            I_DOM_TOKEN_LIST => token_item(mut vm, h.slot, i),
+            I_DOM_STRING_MAP => return data_get(mut vm, node_in(h.slot), "$i"),
+            _ => {
+                world(vm) { w => w.refresh(h.slot) }
+                list_item(mut vm, h.slot, i)
+            }
+        }
+        return if v.is_null() { .None } else { .Some(v) }
+    }
+    if key.is_symbol() || h.class == I_NODE_LIST || h.class == I_DOM_TOKEN_LIST { return .None }
+    let name = vm.heap.text(key.handle())
+    if h.class == I_DOM_STRING_MAP { return data_get(mut vm, node_in(h.slot), name) }
+    if is_inherited(mut vm, object, key) { return .None }
+    if h.class == I_NAMED_NODE_MAP {
+        let v = attr_object_named(mut vm, node_in(h.slot), name)
+        return if v.is_null() { .None } else { .Some(v) }
+    }
+    world(vm) { w => w.refresh(h.slot) }
+    let n = world(vm) { w => w.named_item(h.slot, name) }
+    if n.is_none() { .None } else { .Some(wrap(mut vm, n)) }
+}
+
+fn exotic_set(mut vm: js.Vm, object: u32, key: js.Key, value: js.Value) -> bool needs { js.Host, Page } fails { js.Throw } {
+    let .Some(h) = vm.host_of(js.Value.obj(object)) else { return false }
+    if h.class == I_DOM_STRING_MAP {
+        if key.is_symbol() { return false }
+        let name = if key.is_index() { "${key.as_index()}" } else { vm.heap.text(key.handle()) }
+        let text = vm.to_text(value)?
+        data_set(mut vm, node_in(h.slot), name, text)?
+        return true
+    }
+    // The others can't be written to, and an index never becomes an ordinary property.
+    key.is_index()
+}
+
+fn exotic_delete(mut vm: js.Vm, object: u32, key: js.Key) -> Option<bool> needs { js.Host, Page } fails { js.Throw } {
+    let .Some(h) = vm.host_of(js.Value.obj(object)) else { return .None }
+    if key.is_symbol() { return .None }
+    if h.class == I_DOM_STRING_MAP {
+        let name = if key.is_index() { "${key.as_index()}" } else { vm.heap.text(key.handle()) }
+        change_attr(mut vm, node_in(h.slot), data_name(name), .None)
+        return .Some(true)
+    }
+    if exotic_get(mut vm, object, key)?.is_some() { .Some(false) } else { .None }
+}
+
+fn exotic_keys(mut vm: js.Vm, object: u32) -> Vec<js.Key> needs { js.Host, Page } fails { js.Throw } {
+    let out: Vec<js.Key> = []
+    let .Some(h) = vm.host_of(js.Value.obj(object)) else { return out }
+    let node = node_in(h.slot)
+    let count: u64 = match h.class {
+        I_DOM_STRING_MAP => 0,
+        I_NAMED_NODE_MAP => world(vm) { w => w.doc.node(node).attrs.len() },
+        I_DOM_TOKEN_LIST => tokens_of(vm, h.slot).len(),
+        _ => world(vm) { w => w.refresh(h.slot); w.lists.items[h.slot].nodes.len() },
+    }
+    for i in 0..count { out.push(js.Key.index(i.to_u32())) }
+    let names: Vec<str> = world(vm) { w =>
+        match h.class {
+            I_DOM_STRING_MAP => w.data_names(node),
+            I_NAMED_NODE_MAP => w.attr_names(node),
+            I_NODE_LIST | I_DOM_TOKEN_LIST => [],
+            _ => w.names_in(h.slot),
+        }
+    }
+    for n in names { out.push(vm.heap.key(n)) }
+    out
+}
+
+/// The names under which elements of a collection are found.
+priv fn World.names_in(w: World, slot: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in w.lists.items[slot].nodes {
+        if w.doc.attr(n, "id") is .Some(v) && !v.is_empty() && !out.any({ x => x == v }) { out.push(v.to_owned()) }
+        if w.doc.node(n).space == .Html && w.doc.attr(n, "name") is .Some(x) && !x.is_empty() && !out.any({ y => y == x }) { out.push(x.to_owned()) }
+    }
+    out
+}

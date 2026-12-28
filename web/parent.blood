@@ -1,0 +1,144 @@
+/// The mixins that nodes share: `ParentNode`, `ChildNode`, `NonDocumentTypeChildNode`, `NonElementParentNode` and `Slottable`, DOM sections 4.2.4 to 4.2.9.
+namespace web
+
+/// "Convert nodes into a node": strings become text nodes, and more than one go into a fragment.
+fn join_nodes(mut vm: js.Vm, a: js.Args) -> dom.NodeId needs { js.Host, Page } fails { js.Throw } {
+    let nodes: Vec<dom.NodeId> = []
+    for i in 0..a.n {
+        let v = vm.arg(a, i)
+        if vm.host_of(v) is .Some(h) && is_a(h.class, I_NODE) { nodes.push(node_of(vm, v)); continue }
+        let s = vm.to_text(v)?
+        nodes.push(world(vm) { w => w.doc.create_text(s) })
+    }
+    if nodes.len() == 1 { return nodes[0] }
+    let f = world(vm) { w => w.doc.create_fragment() }
+    for n in nodes { insert(mut vm, f, n, dom.NONE)? }
+    f
+}
+
+fn impl_parent(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let id = node_in(me)
+    match op {
+        PARENT_NODE_CHILDREN => live_list(mut vm, I_HTML_COLLECTION, L_CHILDREN, id),
+        PARENT_NODE_FIRST_ELEMENT_CHILD => { let n = world(vm) { w => w.next_element(w.doc.node(id).first) }; wrap(mut vm, n) }
+        PARENT_NODE_LAST_ELEMENT_CHILD => { let n = world(vm) { w => w.prev_element(w.doc.node(id).last) }; wrap(mut vm, n) }
+        PARENT_NODE_CHILD_ELEMENT_COUNT => js.Value.from_u64(world(vm) { w => w.children_of(id).count({ c => w.doc.node(c).kind == .Element }) }),
+        PARENT_NODE_PREPEND => {
+            let n = join_nodes(mut vm, a)?
+            let first = world(vm) { w => w.doc.node(id).first }
+            insert(mut vm, id, n, first)?
+            js.UNDEFINED
+        }
+        PARENT_NODE_APPEND => { let n = join_nodes(mut vm, a)?; insert(mut vm, id, n, dom.NONE)?; js.UNDEFINED }
+        PARENT_NODE_REPLACE_CHILDREN => {
+            let n = join_nodes(mut vm, a)?
+            check_insert(mut vm, id, n, dom.NONE, false)?
+            replace_all(mut vm, id, n)
+            js.UNDEFINED
+        }
+        PARENT_NODE_QUERY_SELECTOR => {
+            let q = query_of(mut vm, vm.arg(a, 0))?
+            let n = world(vm) { w => w.queries[q].1.first(w.doc, id) }
+            wrap(mut vm, n)
+        }
+        PARENT_NODE_QUERY_SELECTOR_ALL => {
+            let q = query_of(mut vm, vm.arg(a, 0))?
+            let all = world(vm) { w => w.queries[q].1.all(w.doc, id) }
+            static_list(mut vm, all)
+        }
+        NON_ELEMENT_PARENT_NODE_GET_ELEMENT_BY_ID => {
+            let name = text_of(mut vm, vm.arg(a, 0))
+            let n = world(vm) { w => w.element_by_id(id, name) }
+            wrap(mut vm, n)
+        }
+        NON_DOCUMENT_TYPE_CHILD_NODE_PREVIOUS_ELEMENT_SIBLING => { let n = world(vm) { w => w.prev_element(w.doc.node(id).prev) }; wrap(mut vm, n) }
+        NON_DOCUMENT_TYPE_CHILD_NODE_NEXT_ELEMENT_SIBLING => { let n = world(vm) { w => w.next_element(w.doc.node(id).next) }; wrap(mut vm, n) }
+        CHILD_NODE_REMOVE => { remove(mut vm, id); js.UNDEFINED }
+        CHILD_NODE_BEFORE => {
+            let parent = world_parent(vm, id)
+            if parent.is_none() { return js.UNDEFINED }
+            let given = given_nodes(vm, a)
+            // The first sibling before that isn't given itself marks the place.
+            let prev = world(vm) { w => let p = w.doc.node(id).prev; while given.contains(p) { p = w.doc.node(p).prev }; p }
+            let n = join_nodes(mut vm, a)?
+            let next = world(vm) { w => if prev.is_none() { w.doc.node(parent).first } else { w.doc.node(prev).next } }
+            insert(mut vm, parent, n, next)?
+            js.UNDEFINED
+        }
+        CHILD_NODE_AFTER => {
+            let parent = world_parent(vm, id)
+            if parent.is_none() { return js.UNDEFINED }
+            let given = given_nodes(vm, a)
+            let next = world(vm) { w => let p = w.doc.node(id).next; while given.contains(p) { p = w.doc.node(p).next }; p }
+            let n = join_nodes(mut vm, a)?
+            insert(mut vm, parent, n, next)?
+            js.UNDEFINED
+        }
+        CHILD_NODE_REPLACE_WITH => {
+            let parent = world_parent(vm, id)
+            if parent.is_none() { return js.UNDEFINED }
+            let given = given_nodes(vm, a)
+            let next = world(vm) { w => let p = w.doc.node(id).next; while given.contains(p) { p = w.doc.node(p).next }; p }
+            let n = join_nodes(mut vm, a)?
+            if world_parent(vm, id) == parent { replace(mut vm, parent, n, id)? } else { insert(mut vm, parent, n, next)? }
+            js.UNDEFINED
+        }
+        SLOTTABLE_ASSIGNED_SLOT => {
+            // Only the slots of open trees are shown.
+            let n = world(vm) { w =>
+                let s = w.doc.assigned_slot(id)
+                if s.is_none() { return s }
+                if w.doc.shadow(w.doc.tree_root(s)) is .Some(x) && x.open { s } else { dom.NONE }
+            }
+            wrap(mut vm, n)
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+priv fn given_nodes(vm: js.Vm, a: js.Args) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    for i in 0..a.n { let n = node_of(vm, vm.arg(a, i)); if !n.is_none() { out.push(n) } }
+    out
+}
+
+/// This node or the next sibling that is an element.
+fn World.next_element(w: World, from: dom.NodeId) -> dom.NodeId {
+    let at = from
+    while !at.is_none() && w.doc.node(at).kind != .Element { at = w.doc.node(at).next }
+    at
+}
+
+fn World.prev_element(w: World, from: dom.NodeId) -> dom.NodeId {
+    let at = from
+    while !at.is_none() && w.doc.node(at).kind != .Element { at = w.doc.node(at).prev }
+    at
+}
+
+/// The first element below `root` with this `id`.
+fn World.element_by_id(w: World, root: dom.NodeId, name: str) -> dom.NodeId {
+    if name.is_empty() { return dom.NONE }
+    let .Some(atom) = w.doc.names.find("id") else { return dom.NONE }
+    let at = w.doc.following(root, root)
+    while !at.is_none() {
+        for x in w.doc.node(at).attrs { if x.name == atom && x.value == name { return at } }
+        at = w.doc.following(at, root)
+    }
+    dom.NONE
+}
+
+/// How many selectors are kept read.
+priv const MAX_QUERIES: u64 = 64
+
+/// The place in `World.queries` of a selector that a script gave.
+fn query_of(mut vm: js.Vm, v: js.Value) -> u64 fails { js.Throw } {
+    let text = text_of(mut vm, v)
+    let at: Option<u64> = world(vm) { w =>
+        if w.queries.find_index({ q => q.0 == text }) is .Some(i) { return .Some(i) }
+        let .Some(q) = css.parse_query(text, mut w.doc.names) else { return .None }
+        if w.queries.len() >= MAX_QUERIES { w.queries.clear() }
+        w.queries.push((text.clone(), move q))
+        .Some(w.queries.len() - 1)
+    }
+    if at is .Some(i) { i } else { fail dom_error(mut vm, "SyntaxError", "'$text' is not a valid selector") }
+}

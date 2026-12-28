@@ -1,0 +1,260 @@
+/// Changing the tree, DOM section 4.2.3. Everything that does goes through here: what observers are told and what has to follow a change depends on it.
+namespace web
+
+fn hierarchy_error(mut vm: js.Vm, why: str) -> js.Throw { dom_error(mut vm, "HierarchyRequestError", why) }
+
+/// "Ensure pre-insert validity", and the same for replacing `child` when `replaces`.
+fn check_insert(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId, child: dom.NodeId, replaces: bool) fails { js.Throw } {
+    let wrong: u8 = world(vm) { w => w.insert_fault(parent, node, child, replaces) }
+    match wrong {
+        0 => {}
+        1 => fail hierarchy_error(mut vm, "This node type does not support this method"),
+        2 => fail hierarchy_error(mut vm, "The new child element contains the parent"),
+        3 => fail dom_error(mut vm, "NotFoundError", "The node before which the new node is to be inserted is not a child of this node"),
+        _ => fail hierarchy_error(mut vm, "This node cannot be put there"),
+    }
+}
+
+priv fn World.insert_fault(w: World, parent: dom.NodeId, node: dom.NodeId, child: dom.NodeId, replaces: bool) -> u8 {
+    let p = w.doc.node(parent).kind
+    if p != .Document && p != .Fragment && p != .Element { return 1 }
+    // What `node_of` doesn't know is an `Attr`.
+    if node.is_none() { return 4 }
+    if w.doc.includes(node, parent) { return 2 }
+    if !child.is_none() && w.doc.node(child).parent != parent { return 3 }
+    let kind = w.doc.node(node).kind
+    if kind == .Document { return 4 }
+    if p != .Document { return if kind == .Doctype { 4 } else { 0 } }
+    if kind == .Text { return 4 }
+    // What a document already has, without `child` when that goes.
+    let after = if child.is_none() { dom.NONE } else if replaces { w.doc.node(child).next } else { child }
+    let has_doctype_after = !after.is_none() && w.finds(after, .Doctype)
+    let first = w.doc.node(parent).first
+    let elements: u64 = 0
+    let doctypes: u64 = 0
+    let elements_before: u64 = 0
+    let is_before = true
+    let at = first
+    while !at.is_none() {
+        if at == child { is_before = false }
+        let k = w.doc.node(at).kind
+        if !(replaces && at == child) {
+            if k == .Element { elements += 1; if is_before && !child.is_none() { elements_before += 1 } }
+            if k == .Doctype { doctypes += 1 }
+        }
+        at = w.doc.node(at).next
+    }
+    match kind {
+        .Element => if elements > 0 || has_doctype_after { 4 } else { 0 },
+        .Doctype => if doctypes > 0 || elements_before > 0 || child.is_none() && elements > 0 { 4 } else { 0 },
+        .Fragment => {
+            let inside: u64 = 0
+            let c = w.doc.node(node).first
+            while !c.is_none() {
+                let k = w.doc.node(c).kind
+                if k == .Text { return 4 }
+                if k == .Element { inside += 1 }
+                c = w.doc.node(c).next
+            }
+            if inside > 1 || inside == 1 && (elements > 0 || has_doctype_after) { 4 } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+/// Whether a node of this kind is in the row of siblings from `at` on.
+priv fn World.finds(w: World, from: dom.NodeId, kind: dom.Kind) -> bool {
+    let at = from
+    while !at.is_none() {
+        if w.doc.node(at).kind == kind { return true }
+        at = w.doc.node(at).next
+    }
+    false
+}
+
+/// "Pre-insert": checks, then puts `node` before `child`, or last for `dom.NONE`.
+fn insert(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId, child: dom.NodeId) needs { js.Host, Page } fails { js.Throw } {
+    check_insert(mut vm, parent, node, child, false)?
+    let before = if child == node { world(vm) { w => w.doc.node(node).next } } else { child }
+    insert_unchecked(mut vm, parent, node, before)
+}
+
+/// "Insert": a fragment gives its children.
+fn insert_unchecked(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId, before: dom.NodeId) needs { js.Host, Page } {
+    let added: Vec<dom.NodeId> = world(vm) { w =>
+        let nodes: Vec<dom.NodeId> = []
+        if w.doc.node(node).kind == .Fragment {
+            nodes = w.children_of(node)
+            if nodes.is_empty() { return [] }
+            if w.is_watched() { w.record_tree(node, [], nodes, dom.NONE, dom.NONE) }
+        } else {
+            nodes.push(node)
+            w.leave(node)
+        }
+        let prev = if before.is_none() { w.doc.node(parent).last } else { w.doc.node(before).prev }
+        for n in nodes { w.doc.insert(parent, n, before) }
+        if w.is_watched() { w.record_tree(parent, nodes, [], prev, before) }
+        nodes
+    }
+    notify_soon(mut vm)
+}
+
+/// Takes a node out of its parent, with its record.
+priv fn World.leave(mut w: World, node: dom.NodeId) {
+    let n = w.doc.node(node)
+    let (parent, prev, next) = (n.parent, n.prev, n.next)
+    if parent.is_none() { return }
+    if w.is_watched() { w.follow_removed(parent, node) }
+    w.doc.detach(node)
+    if w.is_watched() { w.record_tree(parent, [], [node], prev, next) }
+}
+
+/// "Remove"
+fn remove(mut vm: js.Vm, node: dom.NodeId) needs { js.Host, Page } {
+    world(vm) { w => w.leave(node) }
+    notify_soon(mut vm)
+}
+
+/// "Replace": `node` takes the place of `child`.
+fn replace(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId, child: dom.NodeId) needs { js.Host, Page } fails { js.Throw } {
+    check_insert(mut vm, parent, node, child, true)?
+    if node == child { return }
+    world(vm) { w =>
+        let next = w.doc.node(child).next
+        if next == node { next = w.doc.node(node).next }
+        let prev = w.doc.node(child).prev
+        if w.is_watched() { w.follow_removed(parent, child) }
+        w.doc.detach(child)
+        let nodes: Vec<dom.NodeId> = [node]
+        if w.doc.node(node).kind == .Fragment {
+            nodes = w.children_of(node)
+            if w.is_watched() && !nodes.is_empty() { w.record_tree(node, [], nodes, dom.NONE, dom.NONE) }
+        } else { w.leave(node) }
+        for n in nodes { w.doc.insert(parent, n, next) }
+        if w.is_watched() { w.record_tree(parent, nodes, [child], prev, next) }
+    }
+    notify_soon(mut vm)
+}
+
+/// "Replace all": `node`, a fragment or nothing becomes the only content of `parent`.
+fn replace_all(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId) needs { js.Host, Page } {
+    world(vm) { w =>
+        let removed = w.children_of(parent)
+        let added: Vec<dom.NodeId> = []
+        if !node.is_none() {
+            if w.doc.node(node).kind == .Fragment { added = w.children_of(node) } else {
+                w.leave(node)
+                added.push(node)
+                removed.retain({ r => r != node })
+            }
+        }
+        for r in removed {
+            if w.is_watched() { w.follow_removed(parent, r) }
+            w.doc.detach(r)
+        }
+        for n in added { w.doc.insert(parent, n) }
+        if w.is_watched() && !(added.is_empty() && removed.is_empty()) { w.record_tree(parent, added, removed, dom.NONE, dom.NONE) }
+    }
+    notify_soon(mut vm)
+}
+
+/// "String replace all": what `textContent = s` does.
+fn set_all_text(mut vm: js.Vm, parent: dom.NodeId, s: str) needs { js.Host, Page } {
+    let node = if s.is_empty() { dom.NONE } else { world(vm) { w => w.doc.create_text(s) } }
+    replace_all(mut vm, parent, node)
+}
+
+fn World.children_of(w: World, id: dom.NodeId) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    let at = w.doc.node(id).first
+    while !at.is_none() {
+        out.push(at)
+        at = w.doc.node(at).next
+    }
+    out
+}
+
+/// "Descendant text content"
+fn World.text_below(w: World, id: dom.NodeId) -> str {
+    let out: str = ""
+    let at = w.doc.following(id, id)
+    while !at.is_none() {
+        let n = w.doc.node(at)
+        if n.kind == .Text { out.push(n.text) }
+        at = w.doc.following(at, id)
+    }
+    out
+}
+
+/// The text of a text node, comment or instruction is another one.
+fn change_text(mut vm: js.Vm, node: dom.NodeId, text: str) needs { js.Host, Page } {
+    world(vm) { w =>
+        if w.is_watched() {
+            let old = w.doc.node(node).text.clone()
+            w.record_text(node, old)
+        }
+        w.doc.nodes[node.at()].text = text.clone()
+        w.doc.revision += 1
+    }
+    notify_soon(mut vm)
+}
+
+/// "Clone a node". Listeners and what scripts have put on the object don't come along.
+fn World.duplicate(mut w: World, id: dom.NodeId, deep: bool) -> dom.NodeId {
+    let top = w.copy_one(id)
+    if !deep {
+        w.copy_shadow(id, top)
+        return top
+    }
+    // Without recursion: a page can nest without end. Each entry is a node whose children are still to be copied, and its copy.
+    let todo: Vec<(dom.NodeId, dom.NodeId)> = [(id, top)]
+    while todo.try_pop() is .Some((from, to)) {
+        for c in w.children_of(from) {
+            let x = w.copy_one(c)
+            w.doc.insert(to, x)
+            todo.push((c, x))
+        }
+        if w.doc.node(from).role != .Plain {
+            let content = w.doc.node(from).content
+            if w.doc.is(from, "template") && !content.is_none() && w.doc.node(content).role == .Contents { todo.push((content, w.doc.node(to).content)) }
+            w.copy_shadow(from, to)
+            if w.doc.node(to).role == .Host { todo.push((content, w.doc.node(to).content)) }
+        } else if w.doc.is(from, "template") {
+            let content = w.doc.node(from).content
+            if !content.is_none() { todo.push((content, w.doc.node(to).content)) }
+        }
+    }
+    top
+}
+
+/// A shadow root that may be cloned gets a copy, still empty.
+priv fn World.copy_shadow(mut w: World, from: dom.NodeId, to: dom.NodeId) {
+    let root = w.doc.shadow_root(from)
+    if root.is_none() { return }
+    let .Some(s) = w.doc.shadow(root) else { return }
+    if !s.clonable { return }
+    let options = dom.ShadowOptions { open: s.open, manual: s.manual, delegates_focus: s.delegates_focus, serializable: s.serializable, clonable: true }
+    let _ = w.doc.attach_shadow(to, options)
+}
+
+priv fn World.copy_one(mut w: World, id: dom.NodeId) -> dom.NodeId {
+    let kind = w.doc.node(id).kind
+    let text = w.doc.node(id).text.clone()
+    let name = w.doc.node(id).name
+    match kind {
+        .Text => w.doc.create_text(text),
+        .Comment => w.doc.create_comment(text),
+        .Instruction => { let target = w.doc.names.text(name).to_owned(); w.doc.create_instruction(target, text) }
+        .Fragment => w.doc.create_fragment(),
+        .Document => { let d = w.doc.create_fragment(); w.doc.nodes[d.at()].kind = .Document; d }
+        .Doctype | .Element => {
+            let space = w.doc.node(id).space
+            let attrs = w.doc.node(id).attrs.clone()
+            let x = w.doc.create_element_of(name, space, move attrs)
+            if kind == .Doctype { w.doc.nodes[x.at()].kind = .Doctype }
+            if w.doc.is(x, "template") { let _ = w.doc.create_contents(x) }
+            if w.spaces.get_cloned(id.ix) is .Some(s) { w.spaces.insert(x.ix, s) }
+            x
+        }
+    }
+}

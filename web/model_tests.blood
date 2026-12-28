@@ -1,0 +1,62 @@
+namespace web
+
+/// Changes a tree at random and does the same to a model in plain objects. Gives "ok", or where the two differ.
+const MODEL: str = "
+var seed = SEED;
+function rnd(n) { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 65536) % n; }
+var nodes = [], model = new Map();
+for (let i = 0; i < 14; i++) {
+    let n = i % 4 == 3 ? document.createTextNode('t' + i) : i == 6 ? document.createDocumentFragment() : document.createElement(i % 2 ? 'p' : 'b');
+    n.number = i; nodes.push(n); model.set(n, { up: null, kids: [] });
+}
+function inside(outer, n) { for (; n; n = model.get(n).up) if (n === outer) return true; return false; }
+function take(n) { let m = model.get(n); if (m.up) { let k = model.get(m.up).kids; k.splice(k.indexOf(n), 1); m.up = null; } }
+function put(parent, n, before) {
+    let all = n.nodeType == 11 ? model.get(n).kids.slice() : [n];
+    if (before === n) before = n.nextSibling;
+    for (let x of all) { take(x); let k = model.get(parent).kids; k.splice(before ? k.indexOf(before) : k.length, 0, x); model.get(x).up = parent; }
+}
+function fault(parent, n, child) {
+    if (parent.nodeType == 3) return 'HierarchyRequestError';
+    if (inside(n, parent)) return 'HierarchyRequestError';
+    if (child && model.get(child).up !== parent) return 'NotFoundError';
+    return '';
+}
+function check(step) {
+    for (let [n, m] of model) {
+        let k = [...n.childNodes];
+        if (n.parentNode !== m.up || k.length != m.kids.length || k.some((x, i) => x !== m.kids[i])) return step + ': children of ' + n.number;
+        for (let i = 0; i < k.length; i++) if (k[i].previousSibling !== (k[i - 1] || null) || k[i].nextSibling !== (k[i + 1] || null)) return step + ': siblings in ' + n.number;
+        if (n.firstChild !== (k[0] || null) || n.lastChild !== (k[k.length - 1] || null)) return step + ': ends of ' + n.number;
+        if (nodes[n.number] !== n) return step + ': another object for ' + n.number;
+    }
+    return '';
+}
+var result = 'ok', refused = 0;
+for (let step = 0; step < STEPS && result == 'ok'; step++) {
+    let parent = nodes[rnd(14)], n = nodes[rnd(14)], child = rnd(3) ? null : nodes[rnd(14)], got = '', want = '';
+    switch (rnd(4)) {
+    case 0: want = fault(parent, n, null); try { parent.appendChild(n) } catch (e) { got = e.name } if (!want) put(parent, n, null); break;
+    case 1: want = fault(parent, n, child); if (!want) put(parent, n, child); try { parent.insertBefore(n, child) } catch (e) { got = e.name } break;
+    case 2: if (n.remove) { n.remove(); take(n); } break;
+    case 3: {
+        let old = model.get(parent).kids[rnd(3)];
+        if (!old) break;
+        want = fault(parent, n, old);
+        if (!want && n !== old) { let all = n.nodeType == 11 ? model.get(n).kids.slice() : [n]; let k = model.get(parent).kids, at = k[k.indexOf(old) + 1]; if (at === n) at = k[k.indexOf(n) + 1]; take(old); for (let x of all) { take(x); let q = model.get(parent).kids; q.splice(at ? q.indexOf(at) : q.length, 0, x); model.get(x).up = parent; } }
+        try { parent.replaceChild(n, old) } catch (e) { got = e.name }
+    } }
+    if (got != want) result = step + ': ' + got + ' instead of ' + want; else { if (want) refused++; let c = check(step); if (c) result = c; }
+}
+result == 'ok' && refused == 0 ? 'nothing was refused' : result
+"
+
+fn run_model(seed: u64, steps: u64, stress: bool) -> str {
+    let s = page_of_html(SMALL)
+    s.vm.stress = stress
+    eval(mut s, MODEL.replace("SEED", "$seed").replace("STEPS", "$steps"))
+}
+
+test "random changes of the tree do what a model says" { for seed in 1..=20u64 { assert run_model(seed, 400, false) == "ok" } }
+
+test "they do so while the collector runs all the time" { for seed in 1..=3u64 { assert run_model(seed, 40, true) == "ok" } }

@@ -7,10 +7,10 @@ pub layer js.Host.Web: js.Host needs { Page } {
     fn now(data: u64) -> f64 { Page.now(page_of(data)) }
     fn utc_offset(data: u64, at: f64) -> f64 { Page.utc_offset(page_of(data), at) }
     fn interrupted(data: u64) -> bool { Page.is_overdue(page_of(data)) }
-    fn get_own(mut _vm: js.Vm, _object: u32, _key: js.Key) -> Option<js.Value> fails { js.Throw } { .None }
-    fn set_own(mut _vm: js.Vm, _object: u32, _key: js.Key, _value: js.Value) -> bool fails { js.Throw } { false }
-    fn delete_own(mut _vm: js.Vm, _object: u32, _key: js.Key) -> Option<bool> fails { js.Throw } { .None }
-    fn own_keys(mut _vm: js.Vm, _object: u32) -> Vec<js.Key> fails { js.Throw } { [] }
+    fn get_own(mut vm: js.Vm, object: u32, key: js.Key) -> Option<js.Value> fails { js.Throw } { provide { js.Host.Web } { exotic_get(mut vm, object, key)? } }
+    fn set_own(mut vm: js.Vm, object: u32, key: js.Key, value: js.Value) -> bool fails { js.Throw } { provide { js.Host.Web } { exotic_set(mut vm, object, key, value)? } }
+    fn delete_own(mut vm: js.Vm, object: u32, key: js.Key) -> Option<bool> fails { js.Throw } { provide { js.Host.Web } { exotic_delete(mut vm, object, key)? } }
+    fn own_keys(mut vm: js.Vm, object: u32) -> Vec<js.Key> fails { js.Throw } { provide { js.Host.Web } { exotic_keys(mut vm, object)? } }
     fn import_meta(mut _vm: js.Vm, _module: u32, _object: u32) {}
     fn trace_roots(data: u64, mut t: js.Tracer) { trace_roots(data, mut t) }
     fn trace(data: u64, class: u32, slot: u64, mut t: js.Tracer) { trace_object(data, class, slot, mut t) }
@@ -20,6 +20,7 @@ pub layer js.Host.Web: js.Host needs { Page } {
 fn page_of(data: u64) -> u64 { std.hot.with_box<World, u64>(data) { w => w.page } }
 
 fn call(mut vm: js.Vm, id: u32, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    if id >= CALL_INNER { return inner(mut vm, id - CALL_INNER, a)? }
     if id >= CALL_MAKER { return call_maker(mut vm, id - CALL_MAKER, a)? }
     let row = ROWS[(id >> 1u32).to_u64()]
     let f = ROW_FACES[(id >> 1u32).to_u64()].to_u32()
@@ -37,7 +38,11 @@ fn call(mut vm: js.Vm, id: u32, a: js.Args) -> js.Value needs { js.Host, Page } 
             }
             method(mut vm, row, f, me, a, sig)?
         }
-        K_REFLECT => reflect_get(mut vm, me, row_extra(row)),
+        K_REFLECT => {
+            let s = row_extra(row).to_u64()
+            if SIGS[s] == R_TOKENS { return token_list(mut vm, node_in(me), TEXTS[SIGS[s + 2].to_u64()]) }
+            reflect_get(mut vm, me, row_extra(row))
+        }
         _ => js.UNDEFINED,
     }
 }

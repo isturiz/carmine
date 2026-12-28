@@ -18,8 +18,9 @@ pub service Page {
 pub struct World {
     pub doc: dom.Document
     pub page: u64
-    /// The address of the document.
+    /// The address of the document, and the name of its encoding.
     pub url: str
+    pub charset: str
     /// The object of each node that has one, by the index of the node, or 0.
     objects: Vec<u32>
     /// What there is for each node, `NB_...`.
@@ -36,20 +37,41 @@ pub struct World {
     tag_faces: Vec<u16>
     /// Exceptions of the class `DOMException`: name and message.
     errors: js.Slab<DomError>
+    /// The namespaces of elements that aren't of HTML, SVG or MathML.
+    spaces: Map<u32, str>
+    lists: js.Slab<List>
+    attrs: js.Slab<AttrNode>
+    /// The attributes that have an object, by node and name: `<< 32` the place in `attrs`, and the handle.
+    attr_objects: Map<u64, u64>
+    observers: js.Slab<Observer>
+    /// Who observes a node.
+    watches: Map<u32, Vec<Watch>>
+    records: js.Slab<Record>
+    record_lists: Map<u64, u32>
+    /// An observer has records, and a job to hand them out waits.
+    has_news: bool
+    will_notify: bool
+    /// The selectors that scripts asked for last.
+    queries: Vec<(str, css.Query)>
 }
 
 /// The node has an object.
 const NB_OBJECT: u8 = 1
 /// The node has objects in `World.kept`.
 const NB_KEPT: u8 = 2
+/// The node has an entry in `World.watches`.
+const NB_WATCHED: u8 = 4
+/// The node has objects for attributes in `World.attr_objects`.
+const NB_ATTRS: u8 = 8
 
 @derive(std.Default)
 struct DomError { name: str, message: str }
 
 fn World.new(move doc: dom.Document, page: u64, url: str) -> World {
     World {
-        doc: move doc, page, url: url.clone(), objects: [], bits: [], marks: [], round: 0, kept: Map.new<u64, u32>(), protos: [], makers: [], tag_faces: []
-        errors: std.Default.default<js.Slab<DomError>>()
+        doc: move doc, page, url: url.clone(), charset: "UTF-8", objects: [], bits: [], marks: [], round: 0, kept: Map.new<u64, u32>(), protos: [], makers: [], tag_faces: []
+        errors: std.Default.default<js.Slab<DomError>>(), spaces: Map.new<u32, str>(), lists: std.Default.default<js.Slab<List>>(), attrs: std.Default.default<js.Slab<AttrNode>>(), attr_objects: Map.new<u64, u64>()
+        observers: std.Default.default<js.Slab<Observer>>(), watches: Map.new<u32, Vec<Watch>>(), records: std.Default.default<js.Slab<Record>>(), record_lists: Map.new<u64, u32>(), has_news: false, will_notify: false, queries: []
     }
 }
 

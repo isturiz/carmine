@@ -36,11 +36,11 @@ An interface exists as soon as it has an arm, or when the code names it (`I_HTML
 - `fail dom_error(mut vm, "NotFoundError", "...")` throws a `DOMException`, `fail vm.type_error("...")` a `TypeError`.
 - `world(vm) { w => ... }` opens the state: the document and all that belongs to it. Keep it short, and never call a script, `wrap` or anything else with `vm` inside. A script can do anything in between, so look again at what you knew before you called one.
 - What a script can't do by itself asks the page around it, through the service `Page`.
-- Changes of attributes go through `attrs.blood`, never straight to `dom.Document`: mutation records and custom elements will depend on that. For changes of the tree there will be such a place too.
+- Changes of the tree go through `tree.blood`, those of attributes through `change_attr`, never straight to `dom.Document`: what mutation observers are told depends on it, and custom elements will.
 
 ## Objects that aren't nodes
 
-`HostData.class` is the interface and `slot` a number of your choice. Something that belongs to a node puts the node in the low 32 bits. Something with data of its own gets a `js.Slab` in `World`, and three more places know of it, all in `wrap.blood`: `trace_object` (what it keeps alive), `forget_object` (it is gone, free its place), and for objects that must stay the same as long as their node, `World.kept`.
+`HostData.class` is the interface and `slot` a number of your choice. Something that belongs to a node puts the node in the low 32 bits. An `Attr` is a `Node` for scripts but not in the document's arena, so its `me` is a place in `World.attrs`; `node_of` gives `dom.NONE` for it. Something with data of its own gets a `js.Slab` in `World`, and three more places know of it, all in `wrap.blood`: `trace_object` (what it keeps alive), `forget_object` (it is gone, free its place), and for objects that must stay the same as long as their node, `World.kept`.
 
 ## For the page
 

@@ -1,0 +1,150 @@
+/// `DOMTokenList`, DOM section 7.1, and `dataset`, HTML section 3.2.6.6. Both read and write one attribute of an element.
+namespace web
+
+/// The attributes that have a list of tokens.
+const TOKEN_ATTRS: [str; 7] = ["class", "rel", "sandbox", "for", "sizes", "blocking", "part"]
+
+/// The list for an attribute, always the same for an element. `slot` holds the node and the place in `TOKEN_ATTRS`.
+fn token_list(mut vm: js.Vm, node: dom.NodeId, name: str) -> js.Value {
+    let i = TOKEN_ATTRS.find_index({ x => x == name }) ?? 0
+    let old = kept(mut vm, node, KEPT_TOKENS + i)
+    if !old.is_undefined() { return old }
+    let v = new_thing(mut vm, I_DOM_TOKEN_LIST, node.ix.to_u64() | i << 32u64)
+    keep(vm, node, KEPT_TOKENS + i, v)
+    v
+}
+
+priv fn token_attr(slot: u64) -> str { TOKEN_ATTRS[slot >> 32u64 & 255] }
+
+/// "Ordered set parser"
+fn tokens_of(vm: js.Vm, slot: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in split_tokens(attr_of(vm, node_in(slot), token_attr(slot)) ?? "") { if !out.contains(t) { out.push(t.clone()) } }
+    out
+}
+
+fn token_item(mut vm: js.Vm, slot: u64, i: u64) -> js.Value {
+    let all = tokens_of(vm, slot)
+    if i < all.len() { vm.string(all[i]) } else { js.NULL }
+}
+
+/// "Update steps": an empty list doesn't make an attribute that wasn't there.
+priv fn put_tokens(mut vm: js.Vm, slot: u64, tokens: Vec<str>) needs { js.Host, Page } {
+    if tokens.is_empty() && attr_of(vm, node_in(slot), token_attr(slot)).is_none() { return }
+    change_attr(mut vm, node_in(slot), token_attr(slot), .Some(std.text.join(tokens, " ")))
+}
+
+priv fn check_token(mut vm: js.Vm, t: str) fails { js.Throw } {
+    if t.is_empty() { fail dom_error(mut vm, "SyntaxError", "The token provided must not be empty") }
+    let b: [u8] = t
+    if b.any({ c => is_html_space(c) }) { fail dom_error(mut vm, "InvalidCharacterError", "The token provided ('$t') contains HTML space characters, which are not valid in tokens") }
+}
+
+fn impl_tokens(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let slot = me & 0xffff_ffff_ffff
+    match op {
+        DOM_TOKEN_LIST_LENGTH => js.Value.from_u64(tokens_of(vm, slot).len()),
+        DOM_TOKEN_LIST_ITEM => token_item(mut vm, slot, vm.arg(a, 0).as_f64().to_u64()),
+        DOM_TOKEN_LIST_CONTAINS => { let t = text_of(mut vm, vm.arg(a, 0)); js.Value.bool(tokens_of(vm, slot).contains(t)) }
+        DOM_TOKEN_LIST_ADD | DOM_TOKEN_LIST_REMOVE => {
+            let given: Vec<str> = []
+            for i in 0..a.n { given.push(text_of(mut vm, vm.arg(a, i))) }
+            for t in given { check_token(mut vm, t)? }
+            let all = tokens_of(vm, slot)
+            for t in given { if op == DOM_TOKEN_LIST_REMOVE { all.retain({ x => x != t }) } else if !all.contains(t) { all.push(t.clone()) } }
+            put_tokens(mut vm, slot, all)
+            js.UNDEFINED
+        }
+        DOM_TOKEN_LIST_TOGGLE => {
+            let t = text_of(mut vm, vm.arg(a, 0))
+            check_token(mut vm, t)?
+            let force = vm.arg(a, 1)
+            let all = tokens_of(vm, slot)
+            if all.contains(t) {
+                if force == js.TRUE { return js.TRUE }
+                all.retain({ x => x != t })
+                put_tokens(mut vm, slot, all)
+                return js.FALSE
+            }
+            if force == js.FALSE { return js.FALSE }
+            all.push(t)
+            put_tokens(mut vm, slot, all)
+            js.TRUE
+        }
+        DOM_TOKEN_LIST_REPLACE => {
+            let (old, new) = (text_of(mut vm, vm.arg(a, 0)), text_of(mut vm, vm.arg(a, 1)))
+            if old.is_empty() || new.is_empty() { fail dom_error(mut vm, "SyntaxError", "The token provided must not be empty") }
+            check_token(mut vm, old)?
+            check_token(mut vm, new)?
+            let all = tokens_of(vm, slot)
+            let .Some(i) = all.find_index({ x => x == old }) else { return js.FALSE }
+            all[i] = new.clone()
+            let out: Vec<str> = []
+            for t in all { if !out.contains(t) { out.push(t.clone()) } }
+            put_tokens(mut vm, slot, out)
+            js.TRUE
+        }
+        DOM_TOKEN_LIST_VALUE => { let s = attr_of(vm, node_in(slot), token_attr(slot)) ?? ""; vm.string(s) }
+        SET_DOM_TOKEN_LIST_VALUE => {
+            let s = text_of(mut vm, vm.arg(a, 0))
+            change_attr(mut vm, node_in(slot), token_attr(slot), .Some(s))
+            js.UNDEFINED
+        }
+        DOM_TOKEN_LIST_SUPPORTS => {
+            let t = std.text.ascii_lower_str(text_of(mut vm, vm.arg(a, 0)))
+            match token_attr(slot) {
+                // What this browser does with a link or a frame.
+                "rel" => js.Value.bool(t == "stylesheet" || t == "icon" || t == "noopener" || t == "noreferrer"),
+                "sandbox" => js.FALSE,
+                _ => fail vm.type_error("Failed to execute 'supports' on 'DOMTokenList': the attribute has no supported tokens"),
+            }
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+// dataset
+
+/// `fooBar` as `data-foo-bar`.
+fn data_name(name: str) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(name) { if c >= 'A' && c <= 'Z' { out.push('-'); out.push(c + 32) } else { out.push(c) } }
+    "data-${std.text.from_utf8_lossy(out)}"
+}
+
+fn data_get(mut vm: js.Vm, node: dom.NodeId, name: str) -> Option<js.Value> {
+    // A name with a hyphen before a small letter stands for no attribute.
+    if has_bad_hyphen(name) { return .None }
+    let .Some(v) = attr_of(vm, node, data_name(name)) else { return .None }
+    .Some(vm.string(v))
+}
+
+fn data_set(mut vm: js.Vm, node: dom.NodeId, name: str, value: str) needs { js.Host, Page } fails { js.Throw } {
+    if has_bad_hyphen(name) { fail dom_error(mut vm, "SyntaxError", "'$name' is not a valid property name") }
+    let attr = data_name(name)
+    if !is_attr_name(attr) { fail dom_error(mut vm, "InvalidCharacterError", "'$attr' is not a valid attribute name") }
+    change_attr(mut vm, node, attr, .Some(value.clone()))
+}
+
+priv fn has_bad_hyphen(name: str) -> bool {
+    for i in 1..std.num.max(name.len(), 1) { if name.byte(i - 1) == '-' && name.byte(i) >= 'a' && name.byte(i) <= 'z' { return true } }
+    false
+}
+
+fn World.data_names(w: World, node: dom.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in w.doc.node(node).attrs {
+        let name = w.doc.names.text(x.name)
+        let b: [u8] = name
+        if x.space != .None || !name.starts_with("data-") || b.any({ c => c >= 'A' && c <= 'Z' }) { continue }
+        let plain: Vec<u8> = []
+        let i: u64 = 5
+        while i < b.len() {
+            let is_joint = b[i] == '-' && i + 1 < b.len() && b[i + 1] >= 'a' && b[i + 1] <= 'z'
+            plain.push(if is_joint { b[i + 1] - 32 } else { b[i] })
+            i += if is_joint { 2 } else { 1 }
+        }
+        out.push(std.text.from_utf8_lossy(plain))
+    }
+    out
+}
