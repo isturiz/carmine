@@ -129,9 +129,9 @@ pub fn Page.take(mut p: Page, move message: ipc.ToPage) needs { Wire, Engine, Sc
             p.resize(width, height, scale)
             Wire.send(.Ready)
         }
-        .Font { bytes, face } => {
+        .Font { bytes } => {
             // One that can't be read is missed by nobody: text looks for another.
-            let added = try p.fonts.add(move bytes, face)
+            let added = try p.fonts.add_all(move bytes)
             if added.is_ok() { p.mark(.Layout) }
         }
         .Load { url, status: _, headers, body } => p.load(url, headers, move body)

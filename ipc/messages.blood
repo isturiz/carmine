@@ -26,8 +26,8 @@ pub enum Input {
 pub enum ToPage {
     /// Always first. `seed` keys the hash tables. The shared memory for frames is already open.
     Start { seed: [u8; 16], width: u32, height: u32, scale: f32, dark: bool }
-    /// A system font file, before the first `Load`.
-    Font { bytes: Vec<u8>, face: u32 }
+    /// A system font file with all faces in it: before the first `Load`, or as the answer to `FontWanted`.
+    Font { bytes: Vec<u8> }
     /// A page to show. `url` is the address after redirects.
     Load { url: str, status: u16, headers: Vec<(str, str)>, body: Vec<u8> }
     /// The answer to a `Fetch`. `None` says that it failed or wasn't allowed, not why.
@@ -65,6 +65,8 @@ pub enum FromPage {
     Icon { url: str }
     /// The site's icon as pixels: `ICON_SIDE` by `ICON_SIDE`, straight RGBA, `ICON_BYTES` in all. The page decodes it, because the picture may come from anyone.
     IconPixels { pixels: Vec<u8> }
+    /// A file of `text.system_fonts` that the page's text could use. The browser process sends it when it is in that list, and otherwise says nothing.
+    FontWanted { path: str }
     /// The size of the page and how far it has scrolled, in CSS pixels.
     Scrolled { x: f32, y: f32, width: f32, height: f32 }
     /// The user followed a link or sent a form, or a script asked to go somewhere.

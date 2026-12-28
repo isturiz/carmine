@@ -39,7 +39,7 @@ priv fn some_to_page(which: u64, mut t: std.Tape) -> ToPage {
             for at in 0..16u64 { seed[at] = t.pick(256).to_u8() }
             .Start { seed, width: small(mut t), height: small(mut t), scale: number(mut t), dark: t.bool() }
         }
-        1 => .Font { bytes: t.bytes(300), face: small(mut t) },
+        1 => .Font { bytes: t.bytes(300) },
         2 => .Load { url: words(mut t), status: t.pick(65536).to_u16(), headers: some_headers(mut t), body: t.bytes(300) },
         3 => {
             let reply: Option<Reply> = if t.bool() { .None } else { .Some(Reply { url: words(mut t), status: t.pick(65536).to_u16(), headers: some_headers(mut t), body: t.bytes(300) }) }
@@ -83,6 +83,7 @@ priv fn some_from_page(which: u64, mut t: std.Tape) -> FromPage {
         11 => .Console { level: t.pick(5).to_u8(), text: words(mut t) },
         12 => .Found { at: small(mut t), of: small(mut t) },
         13 => .Selection { text: words(mut t) },
+        15 => .FontWanted { path: words(mut t) },
         14 => .Evaluated { id: t.pick_any(), value: words(mut t), failed: t.bool() },
         _ => .IconPixels { pixels: Vec.filled<u8>(ICON_BYTES, t.pick(256).to_u8()) },
     }

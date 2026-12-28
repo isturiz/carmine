@@ -88,6 +88,11 @@ pub fn FromPage.into_frame(move m: FromPage) -> Frame fails { Bad } {
             if pixels.len() != ICON_BYTES { fail Bad.Value }
             finish(head(16), move pixels)?
         }
+        .FontWanted { path } => {
+            let out = head(17)
+            put_text(mut out, path, MAX_NAME)?
+            finish(move out)?
+        }
     }
 }
 
@@ -123,6 +128,7 @@ pub fn Frame.into_from_page(move f: Frame) -> FromPage fails { Bad } {
         }
         9 => FromPage.Pointer { shape: pointer_of(get_u8(mut r)?)? },
         10 => FromPage.Hover { url: get_text(mut r, MAX_URL)? },
+        17 => FromPage.FontWanted { path: get_text(mut r, MAX_NAME)? },
         11 => FromPage.Settled,
         12 => FromPage.Console { level: get_u8(mut r)?, text: get_text(mut r, MAX_TEXT)? },
         13 => FromPage.Found { at: get_u32(mut r)?, of: get_u32(mut r)? },

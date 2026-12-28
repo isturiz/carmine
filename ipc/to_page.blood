@@ -13,11 +13,7 @@ pub fn ToPage.into_frame(move m: ToPage) -> Frame fails { Bad } {
             put_bool(mut out, dark)
             finish(move out)?
         }
-        .Font { bytes, face } => {
-            let out = head(2)
-            out.push_u32_le(face)
-            finish(move out, move bytes)?
-        }
+        .Font { bytes } => finish(head(2), move bytes)?
         .Load { url, status, headers, body } => {
             let out = head(3)
             put_reply(mut out, url, status, headers)?
@@ -97,9 +93,8 @@ pub fn Frame.into_to_page(move f: Frame) -> ToPage fails { Bad } {
             ToPage.Start { seed, width: get_u32(mut r)?, height: get_u32(mut r)?, scale: get_f32(mut r)?, dark: get_bool(mut r)? }
         }
         2 => {
-            let face = get_u32(mut r)?
             finished(r)?
-            return ToPage.Font { bytes: std.mem.take(mut f.body), face }
+            return ToPage.Font { bytes: std.mem.take(mut f.body) }
         }
         3 => {
             let (url, status, headers) = get_reply(mut r)?

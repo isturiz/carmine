@@ -92,6 +92,8 @@ pub service Desk {
     fn open(url: str)
     /// The key for the hash tables of a new page process.
     fn seed() -> [u8; 16]
-    /// The system's fonts for a new page process: a file and the number of the face in it.
-    fn fonts(mut into: Vec<(Vec<u8>, u32)>)
+    /// The font files that every page process gets at its start.
+    fn fonts(mut into: Vec<Vec<u8>>)
+    /// The font file at `path`, when it is one of `text.system_fonts`. A page asks for it, so any other path gets nothing.
+    fn font(path: str) -> Option<Vec<u8>>
 }

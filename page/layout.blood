@@ -40,6 +40,8 @@ fn Page.update(mut p: Page) needs { Wire, Engine, Scripts } {
     p.needs_layout = false
     p.stale = .Nothing
     p.tree = Engine.lay_out(p.doc, p.styles, mut p.fonts, p.loading.images, view)
+    // Text is laid out again when they arrive.
+    for path in p.fonts.take_wanted() { Wire.send(.FontWanted { path: path.clone() }) }
     p.list = Engine.list(p.doc, p.styles, p.tree)
     p.loading.is_new = false
     p.make_index()
