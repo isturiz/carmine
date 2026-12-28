@@ -14,6 +14,7 @@ priv const INTEGER: u8 = 1
 priv const SIGNED: u8 = 2
 
 /// `start..end` is the name, the string or the address, without its quotes and brackets; for a dimension it's the unit.
+/// White space and marks have no text; both are the place after them, from which the value of a custom property is cut out as it was written.
 @derive(Copy, Eq, Show)
 struct Token {
     pub kind: Kind
@@ -267,8 +268,12 @@ priv fn Lexer.close(mut x: Lexer, kind: Kind) {
         x.list[x.stack[n - 1].to_u64()].pair = at
         x.stack.truncate(n - 1)
     }
-    x.list.push(Token { kind })
+    x.mark(kind)
 }
+
+/// Adds a token of one byte.
+@inline
+priv fn Lexer.mark(mut x: Lexer, kind: Kind) { x.at += 1; let at = x.at.to_u32(); x.list.push(Token { kind, start: at, end: at }) }
 
 /// Splits a text into tokens. Comments leave nothing behind.
 priv fn tokenize(text: str) -> Tokens {
@@ -280,7 +285,7 @@ priv fn tokenize(text: str) -> Tokens {
         let c = b[at]
         if is_blank(c) {
             while x.at < b.len() && is_blank(b[x.at]) { x.at += 1 }
-            x.list.push(Token { kind: .Space })
+            x.list.push(Token { kind: .Space, start: x.at.to_u32(), end: x.at.to_u32() })
         } else if is_name_start(c) { x.ident(b) }
         else if is_digit(c) || ((c == '.' || c == '+' || c == '-') && starts_number(b, at)) {
             let n = scan_number(b, at)
@@ -294,15 +299,15 @@ priv fn tokenize(text: str) -> Tokens {
             } else { x.list.push(Token { kind: .Number, mark: n.mark, value: n.value }) }
         } else {
             match c {
-                ':' => { x.at += 1; x.list.push(Token { kind: .Colon }) }
-                ';' => { x.at += 1; x.list.push(Token { kind: .Semicolon }) }
-                ',' => { x.at += 1; x.list.push(Token { kind: .Comma }) }
-                '{' => { x.at += 1; x.open(Token { kind: .OpenCurly }) }
-                '(' => { x.at += 1; x.open(Token { kind: .OpenRound }) }
-                '[' => { x.at += 1; x.open(Token { kind: .OpenSquare }) }
-                '}' => { x.at += 1; x.close(.CloseCurly) }
-                ')' => { x.at += 1; x.close(.CloseRound) }
-                ']' => { x.at += 1; x.close(.CloseSquare) }
+                ':' => x.mark(.Colon)
+                ';' => x.mark(.Semicolon)
+                ',' => x.mark(.Comma)
+                '{' => { x.stack.push(x.list.len().to_u32()); x.mark(.OpenCurly) }
+                '(' => { x.stack.push(x.list.len().to_u32()); x.mark(.OpenRound) }
+                '[' => { x.stack.push(x.list.len().to_u32()); x.mark(.OpenSquare) }
+                '}' => x.close(.CloseCurly)
+                ')' => x.close(.CloseRound)
+                ']' => x.close(.CloseSquare)
                 '"' | '\'' => { x.at += 1; x.string(b, c) }
                 '/' if look(b, at + 1) == '*' => {
                     let i = at + 2
@@ -323,7 +328,7 @@ priv fn tokenize(text: str) -> Tokens {
                 '-' if look(b, at + 1) == '-' && look(b, at + 2) == '>' => { x.at += 3; x.list.push(Token { kind: .Cdc }) }
                 '<' if look(b, at + 1) == '!' && look(b, at + 2) == '-' && look(b, at + 3) == '-' => { x.at += 4; x.list.push(Token { kind: .Cdo }) }
                 '-' | '\\' if starts_ident(b, at) => x.ident(b)
-                _ => { x.at += 1; x.list.push(Token { kind: .Delim, mark: c }) }
+                _ => { x.at += 1; x.list.push(Token { kind: .Delim, mark: c, start: x.at.to_u32(), end: x.at.to_u32() }) }
             }
         }
     }

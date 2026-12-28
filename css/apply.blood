@@ -11,10 +11,12 @@ namespace css
 
 pub fn Worth.length(x: Worth, d: Dim) -> Length { x.store.length(d, x.m) }
 pub fn Worth.px(x: Worth, d: Dim) -> f32 { x.store.single(d, x.m) }
+/// The width of a line: `thin`, `medium` and `thick` are 1, 3 and 5 pixels (css-backgrounds-3, 3.3).
+pub fn Worth.line_width(x: Worth, v: Val) -> f32 { match v { .Dim { d } => std.f32.max(x.px(d), 0.0), .Word { w: .Thin } => 1.0, .Word { w: .Thick } => 5.0, _ => 3.0 } }
 pub fn Worth.positive(x: Worth, d: Dim) -> Length { not_negative(x.store.length(d, x.m)) }
 
 pub fn Worth.color(x: Worth, v: Val) -> base.Color {
-    match v { .Color { c } => c, .Tint { at } => x.store.shade(at, x.palette).color(), _ => x.palette.current }
+    match v { .Color { c, .. } => c, .Tint { at } => x.store.shade(at, x.palette).color(), _ => x.palette.current }
 }
 
 pub fn Worth.shadow(x: Worth, s: ShadowSpec) -> Shadow {
@@ -135,10 +137,10 @@ pub fn Worth.set(x: Worth, mut c: Computed, p: Prop, v: Val) {
         .Display => { c.display = display_of(w) ?? .Inline }, .Position => { c.position = position_of(w) ?? .Static }, .Float => { c.float = float_of(w, x.rtl) ?? .None }, .Clear => { c.clear = clear_of(w, x.rtl) ?? .None }
         .BoxSizing => { c.sizing = sizing_of(w) ?? .Content }
         .Width => { c.width = x.extent(v) }, .Height => { c.height = x.extent(v) }, .MinWidth => { c.min_width = x.extent(v) }, .MinHeight => { c.min_height = x.extent(v) }, .MaxWidth => { c.max_width = x.extent(v) }, .MaxHeight => { c.max_height = x.extent(v) }
-        .AspectRatio => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Ratio { of, auto } { c.aspect_ratio = .Some(of); c.ratio_is_fallback = auto } }
+        .AspectRatio => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Ratio { w: a, h: b, auto } { c.aspect_ratio = .Some(a / b); c.ratio_is_fallback = auto } }
         .MarginTop => { c.margin[0] = x.or_auto(v) }, .MarginRight => { c.margin[1] = x.or_auto(v) }, .MarginBottom => { c.margin[2] = x.or_auto(v) }, .MarginLeft => { c.margin[3] = x.or_auto(v) }
         .PaddingTop | .PaddingRight | .PaddingBottom | .PaddingLeft => { if v is .Dim { d } { c.padding[p.index() - Prop.PaddingTop.index()] = x.positive(d) } }
-        .BorderTopWidth | .BorderRightWidth | .BorderBottomWidth | .BorderLeftWidth => { if v is .Dim { d } { c.border[p.index() - Prop.BorderTopWidth.index()].width = std.f32.max(x.px(d), 0.0) } }
+        .BorderTopWidth | .BorderRightWidth | .BorderBottomWidth | .BorderLeftWidth => { c.border[p.index() - Prop.BorderTopWidth.index()].width = x.line_width(v) }
         .BorderTopStyle | .BorderRightStyle | .BorderBottomStyle | .BorderLeftStyle => { c.border[p.index() - Prop.BorderTopStyle.index()].style = line_style_of(w) ?? .None }
         .BorderTopColor | .BorderRightColor | .BorderBottomColor | .BorderLeftColor => { c.border[p.index() - Prop.BorderTopColor.index()].color = x.color(v) }
         .BorderTopLeftRadius | .BorderTopRightRadius | .BorderBottomRightRadius | .BorderBottomLeftRadius => {
@@ -159,9 +161,9 @@ pub fn Worth.set(x: Worth, mut c: Computed, p: Prop, v: Val) {
         .MaskImage => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Images { of } { c.masks = x.pictures(of, .Border); if c.masks.all({ b => b.image == Image.None }) { c.masks = [] } } }
         .MaskPosition | .MaskSize | .MaskRepeat | .MaskOrigin | .MaskClip | .MaskComposite | .MaskMode => x.layered(mut c.masks, p, v)
         .BoxShadow => { c.shadows = if v is .Rich { at } && x.store.rich[at.to_u64()] is .Shadows { of } { [x.shadow(s) for s in of] } else { [] } }
-        .OutlineWidth => { if v is .Dim { d } { c.outline.width = std.f32.max(x.px(d), 0.0) } }, .OutlineStyle => { c.outline.style = if w == .Auto { .Solid } else { line_style_of(w) ?? .None } }, .OutlineColor => { c.outline.color = x.color(v) }
+        .OutlineWidth => { c.outline.width = x.line_width(v) }, .OutlineStyle => { c.outline.style = if w == .Auto { .Solid } else { line_style_of(w) ?? .None } }, .OutlineColor => { c.outline.color = x.color(v) }
         .OutlineOffset => { if v is .Dim { d } { c.outline_offset = x.px(d) } }
-        .Opacity => { if v is .Num { v: n } { c.opacity = n } }
+        .Opacity => { if v is .Num { v: n } { c.opacity = std.f32.clamp(n, 0.0, 1.0) } }
         .TransformOrigin => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Pair { a, b } { c.origin_x = x.length(a); c.origin_y = x.length(b) } }
         .TextDecorationLine => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Words { of } { c.underline = of.contains(.Underline); c.overline = of.contains(.Overline); c.line_through = of.contains(.LineThrough) } }
         .TextDecorationStyle => { c.decoration_style = decoration_style_of(w) ?? .Solid }
@@ -178,7 +180,7 @@ pub fn Worth.set(x: Worth, mut c: Computed, p: Prop, v: Val) {
         .GridAutoFlow => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Words { of } { c.flow_columns = of.contains(.Column); c.dense = of.contains(.Dense) } }
         .TableLayout => { c.table_fixed = w == .Fixed }
         .ColumnCount => { c.column_count = if v is .Int { v: n } { .Some(n.to_u32()) } else { .None } }, .ColumnWidth => { c.column_width = if v is .Dim { d } { .Some(std.f32.max(x.px(d), 0.0)) } else { .None } }, .ColumnSpan => { c.span_all = w == .All }
-        .ColumnRuleWidth => { if v is .Dim { d } { c.column_rule.width = std.f32.max(x.px(d), 0.0) } }, .ColumnRuleStyle => { c.column_rule.style = line_style_of(w) ?? .None }, .ColumnRuleColor => { c.column_rule.color = x.color(v) }
+        .ColumnRuleWidth => { c.column_rule.width = x.line_width(v) }, .ColumnRuleStyle => { c.column_rule.style = line_style_of(w) ?? .None }, .ColumnRuleColor => { c.column_rule.color = x.color(v) }
         .ObjectFit => { c.object_fit = object_fit_of(w) ?? .Fill }, .ObjectPosition => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Pair { a, b } { c.object_x = x.length(a); c.object_y = x.length(b) } }
         .Clip | .ClipPath => {
             if v is .Rich { at } && x.store.rich[at.to_u64()] is .Clip { of } {

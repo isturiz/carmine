@@ -1,0 +1,241 @@
+/// The values of single properties as text, lists and functions included.
+namespace css
+
+/// Writes the parts of a list with a separator between them.
+priv fn between(mut out: str, n: u64, sep: str) { if n > 0 { out.push(sep) } }
+
+priv fn area_text(a: Area) -> str { match a { .Border => "border-box", .Padding => "padding-box", .Content => "content-box", .Text => "text" } }
+
+/// Properties whose percentages are plain shares and whose numbers are percent.
+pub fn Writer.put(w: Writer, mut out: str, p: Prop, v: Val) {
+    match v {
+        .Wide { to } => out.push(wide_text(to))
+        .Word { w: x } => out.push(match (p, x) { (.TextDecorationThickness, .FromFont) => "from-font", (.FlexBasis, .MaxContent) => "content", _ => word_text(x) })
+        .Num { v: n } => { put_number(mut out, if p == .Opacity && w.worth.is_some() { std.f32.clamp(n, 0.0, 1.0) } else { n }); if p == .FontStretch { out.push("%") } }
+        .Int { v: n } => out.push("$n")
+        .Dim { d } => w.put_dim(mut out, d)
+        .Color | .Tint => w.put_color(mut out, v)
+        .Rich { at } => w.put_rich(mut out, p, w.store.rich[at.to_u64()])
+        .Pending { at } => { if w.store.pending[at.to_u64()].prop == p { out.push(tokens_text(w.store.pending[at.to_u64()].value.read())) } }
+        .Custom { at } => { let c = w.store.custom[at.to_u64()]; if c.wide is .Some(x) { out.push(wide_text(x)) } else if c.raw_len > 0 { out.push(c.raw()) } else { out.push(tokens_text(c.value.read())) } }
+    }
+}
+
+pub fn Writer.put_pair(w: Writer, mut out: str, a: Dim, b: Dim) { w.put_dim(mut out, a); out.push(" "); w.put_dim(mut out, b) }
+
+pub fn Writer.put_rich(w: Writer, mut out: str, p: Prop, r: Rich) {
+    match r {
+        .Names { of } => {
+            for n in 0..of.len() {
+                between(mut out, n, if p is .Quotes | .ContainerName { " " } else { ", " })
+                // A family is a name when it could be written as one word, and else a string.
+                if p == .Quotes || (p == .FontFamily && escape(of[n]) != of[n]) { put_string(mut out, of[n]) } else { out.push(escape(of[n])) }
+            }
+        }
+        .Text { of } => put_string(mut out, of)
+        .Pair { a, b } => match p {
+            .Width | .Height | .MinWidth | .MinHeight | .MaxWidth | .MaxHeight | .InlineSize | .BlockSize | .MinInlineSize | .MinBlockSize | .MaxInlineSize | .MaxBlockSize | .FlexBasis => { out.push("fit-content("); w.put_dim(mut out, a); out.push(")") }
+            _ => { let one = ""; w.put_dim(mut one, a); let two = ""; w.put_dim(mut two, b); out.push(one); if one != two || p is .ObjectPosition | .TransformOrigin { out.push(" "); out.push(two) } }
+        }
+        .Ratio { w: a, h: b, auto } => { if auto { out.push("auto ") }; put_number(mut out, a); out.push(" / "); put_number(mut out, b) }
+        .Shadows { of } => { for n in 0..of.len() { between(mut out, n, ", "); w.put_shadow(mut out, of[n], p == .BoxShadow) } }
+        .Images { of } => { for n in 0..of.len() { between(mut out, n, ", "); w.put_image(mut out, of[n]) } }
+        .Dims { of } => { for n in 0..of.len() { between(mut out, n, ", "); w.put_dim(mut out, of[n]) } }
+        .Places { of } => { for n in 0..of.len() { between(mut out, n, ", "); w.put_pair(mut out, of[n].0, of[n].1) } }
+        .Sizes { of } => {
+            for n in 0..of.len() {
+                between(mut out, n, ", ")
+                match of[n] {
+                    .Auto => out.push("auto"), .Cover => out.push("cover"), .Contain => out.push("contain")
+                    .Set { w: a, h: b } => { if a is .Some(d) { w.put_dim(mut out, d) } else { out.push("auto") }; if b is .Some(d) { out.push(" "); w.put_dim(mut out, d) } }
+                }
+            }
+        }
+        .Repeats { of } => { for n in 0..of.len() { between(mut out, n, ", "); out.push(match of[n] { (true, true) => "repeat", (true, false) => "repeat-x", (false, true) => "repeat-y", _ => "no-repeat" }) } }
+        .Areas { of } => { for n in 0..of.len() { between(mut out, n, ", "); out.push(area_text(of[n])) } }
+        .Flags { of } => { for n in 0..of.len() { between(mut out, n, ", "); out.push(if p == .BackgroundAttachment { if of[n] { "fixed" } else { "scroll" } } else if of[n] { "1" } else { "infinite" }) } }
+        .Moves { of } => w.put_moves(mut out, p, of)
+        .Tracks { of } => w.put_tracks(mut out, of)
+        .GridAreas { rows, columns, of } => put_grid_areas(mut out, rows, columns, of)
+        .Line { of } => {
+            if of.span { out.push("span"); if of.number > 1 || of.name.is_empty() { out.push(" ${std.num.max(of.number, 1)}") } } else if of.number != 0 { out.push("${of.number}") }
+            if !of.name.is_empty() { if of.span || of.number != 0 { out.push(" ") }; out.push(escape(of.name)) }
+            if !of.span && of.number == 0 && of.name.is_empty() { out.push("auto") }
+        }
+        .Content { of } => { for n in 0..of.len() { between(mut out, n, " "); put_piece(mut out, of[n]) } }
+        .Counters { of } => { for n in 0..of.len() { between(mut out, n, " "); out.push(escape(of[n].0)); out.push(" ${of[n].1}") } }
+        .Filters { of } => { for n in 0..of.len() { between(mut out, n, " "); w.put_filter(mut out, of[n]) }; if of.is_empty() { out.push("none") } }
+        .Clip { of } => w.put_clip(mut out, of)
+        .Features { of } => {
+            if of.is_empty() { out.push("normal") }
+            for n in 0..of.len() {
+                if p == .FontVariantNumeric { between(mut out, n, " "); out.push(numeric_word(of[n].tag)); continue }
+                between(mut out, n, ", ")
+                put_string(mut out, std.text.from_utf8_lossy(of[n].tag))
+                if of[n].value != 1 { out.push(" ${of[n].value}") }
+            }
+        }
+        .Words { of } => {
+            if of.is_empty() { out.push("normal") }
+            if p == .GridAutoFlow { out.push(if of.contains(.Column) { if of.contains(.Dense) { "column dense" } else { "column" } } else if of.contains(.Dense) { "dense" } else { "row" }); return }
+            for n in 0..of.len() { between(mut out, n, if p is .MaskComposite | .MaskMode | .AnimationFillMode { ", " } else { " " }); out.push(word_text(of[n])) }
+        }
+    }
+}
+
+priv fn numeric_word(tag: [u8; 4]) -> str {
+    for w in [Word.TabularNums, .ProportionalNums, .LiningNums, .OldstyleNums, .DiagonalFractions, .StackedFractions, .Ordinal, .SlashedZero] { if feature_of(w) is .Some(t) && t == tag { return word_text(w) } }
+    "normal"
+}
+
+pub fn Writer.put_shadow(w: Writer, mut out: str, s: ShadowSpec, boxy: bool) {
+    let bare = w.worth.is_none() && w.store.is_current(s.color)
+    if !bare { w.put_color(mut out, s.color); out.push(" ") }
+    w.put_pair(mut out, s.dx, s.dy)
+    // What wasn't said stays unsaid in the declaration, and is a zero in the computed value.
+    let spread = boxy && (w.worth.is_some() || s.given > 3)
+    if w.worth.is_some() || s.given > 2 { out.push(" "); w.put_dim(mut out, s.blur) }
+    if spread { out.push(" "); w.put_dim(mut out, s.spread) }
+    if s.inset { out.push(" inset") }
+}
+
+pub fn Writer.put_stops(w: Writer, mut out: str, of: Vec<StopSpec>) { for n in 0..of.len() { between(mut out, n, ", "); w.put_color(mut out, of[n].color); if of[n].at is .Some(d) { out.push(" "); w.put_dim(mut out, d) } } }
+
+pub fn Writer.put_image(w: Writer, mut out: str, i: ImageSpec) {
+    match i {
+        .None => out.push("none")
+        .Url { href } => put_url(mut out, href)
+        .Linear { degrees, corner, stops, repeating } => {
+            out.push(if repeating { "repeating-linear-gradient(" } else { "linear-gradient(" })
+            if corner { out.push(match degrees.to_u32() { 45 => "to right top, ", 135 => "to right bottom, ", 225 => "to left bottom, ", _ => "to left top, " }) } else if degrees != 180.0 { put_number(mut out, degrees); out.push("deg, ") }
+            w.put_stops(mut out, stops)
+            out.push(")")
+        }
+        .Radial { circle, reach, x, y, stops, repeating } => {
+            out.push(if repeating { "repeating-radial-gradient(" } else { "radial-gradient(" })
+            let head = ""
+            match reach {
+                .Word { w: x2 } => { if circle { head.push("circle") }; if x2 != .FarthestCorner { if circle { head.push(" ") }; head.push(word_text(x2)) } }
+                .Set { rx, ry } => { w.put_dim(mut head, rx); if !circle { head.push(" "); w.put_dim(mut head, ry) } }
+            }
+            let middle = Dim.percent(50.0)
+            if x != middle || y != middle { if !head.is_empty() { head.push(" ") }; head.push("at "); w.put_pair(mut head, x, y) }
+            if !head.is_empty() { out.push(head); out.push(", ") }
+            w.put_stops(mut out, stops)
+            out.push(")")
+        }
+    }
+}
+
+pub fn Writer.put_moves(w: Writer, mut out: str, p: Prop, of: Vec<Move>) {
+    if p == .Transform && w.worth is .Some(x) {
+        // The computed list is shown as one matrix. Percentages of the box count nothing here: layout knows the box.
+        let t = Transform {}
+        x.moves(mut t, of)
+        out.push(matrix_text(t, 0.0, 0.0))
+        return
+    }
+    for n in 0..of.len() {
+        between(mut out, n, " ")
+        match (p, of[n]) {
+            (.Translate, .Translate { x, y }) => { w.put_dim(mut out, x); if y != Dim.px(0.0) { out.push(" "); w.put_dim(mut out, y) } }
+            (.Scale, .Scale { x, y }) => { put_number(mut out, x); if x != y { out.push(" "); put_number(mut out, y) } }
+            (.Rotate, .Turn { degrees }) => { put_number(mut out, degrees); out.push("deg") }
+            (_, .Matrix { m }) => { out.push("matrix("); for k in 0..6 { between(mut out, k, ", "); put_number(mut out, m[k]) }; out.push(")") }
+            (_, .Translate { x, y }) => { out.push("translate("); w.put_dim(mut out, x); if y != Dim.px(0.0) { out.push(", "); w.put_dim(mut out, y) }; out.push(")") }
+            (_, .Scale { x, y }) => { out.push("scale("); put_number(mut out, x); if x != y { out.push(", "); put_number(mut out, y) }; out.push(")") }
+            (_, .Turn { degrees }) => { out.push("rotate("); put_number(mut out, degrees); out.push("deg)") }
+            (_, .Skew { x, y }) => { out.push("skew("); put_number(mut out, x); out.push("deg"); if y != 0.0 { out.push(", "); put_number(mut out, y); out.push("deg") }; out.push(")") }
+        }
+    }
+}
+
+/// The resolved value of `transform` for a box of this size (cssom-view-1, 6): what `getComputedStyle` shows.
+pub fn matrix_text(t: Transform, width: f32, height: f32) -> str {
+    let out = "matrix("
+    let v = [t.a, t.b, t.c, t.d, t.e.resolve(width), t.f.resolve(height)]
+    for n in 0..6 { between(mut out, n, ", "); put_number(mut out, v[n]) }
+    out.push(")")
+    out
+}
+
+pub fn Writer.put_breadth(w: Writer, mut out: str, b: BreadthSpec) { match b { .Auto => out.push("auto"), .MinContent => out.push("min-content"), .MaxContent => out.push("max-content"), .Fr { of } => { put_number(mut out, of); out.push("fr") }, .Set { d } => w.put_dim(mut out, d) } }
+
+pub fn Writer.put_track(w: Writer, mut out: str, t: TrackSpec) {
+    match t {
+        .One { of } => w.put_breadth(mut out, of)
+        .MinMax { min, max } => { out.push("minmax("); w.put_breadth(mut out, min); out.push(", "); w.put_breadth(mut out, max); out.push(")") }
+        .Fit { limit } => { out.push("fit-content("); w.put_dim(mut out, limit); out.push(")") }
+    }
+}
+
+priv fn put_line_names(mut out: str, of: Vec<(str, u32)>, line: u32) {
+    let any = false
+    for n in of { if n.1 == line { out.push(if any { " " } else { if out.is_empty() || out.ends_with(" ") { "[" } else { " [" } }); out.push(escape(n.0)); any = true } }
+    if any { out.push("]") }
+}
+
+pub fn Writer.put_tracks(w: Writer, mut out: str, t: TracksSpec) {
+    if t.subgrid { out.push("subgrid"); return }
+    for n in 0..t.tracks.len() + 1 {
+        if t.repeat_at is .Some(at) && at.to_u64() == n {
+            if !out.is_empty() { out.push(" ") }
+            out.push(if t.fit { "repeat(auto-fit, " } else { "repeat(auto-fill, " })
+            for k in 0..t.repeat.len() { between(mut out, k, " "); w.put_track(mut out, t.repeat[k]) }
+            out.push(")")
+        }
+        put_line_names(mut out, t.lines, n.to_u32() + 1)
+        if n < t.tracks.len() { if !out.is_empty() { out.push(" ") }; w.put_track(mut out, t.tracks[n]) }
+    }
+}
+
+priv fn put_grid_areas(mut out: str, rows: u32, columns: u32, of: Vec<AreaSpec>) {
+    for r in 1..rows + 1 {
+        if r > 1 { out.push(" ") }
+        out.push("\"")
+        for c in 1..columns + 1 {
+            if c > 1 { out.push(" ") }
+            out.push(for a in of { if r >= a.row && r < a.row_end && c >= a.column && c < a.column_end { break a.name.clone() } } else { "." })
+        }
+        out.push("\"")
+    }
+}
+
+priv fn put_piece(mut out: str, p: Piece) {
+    match p {
+        .Text { text } => put_string(mut out, text), .Url { href } => put_url(mut out, href)
+        .Attr { name, fallback } => { out.push("attr("); out.push(escape(name)); if !fallback.is_empty() { out.push(", "); put_string(mut out, fallback) }; out.push(")") }
+        .Counter { name, style, join } => {
+            out.push(if join.is_some() { "counters(" } else { "counter(" })
+            out.push(escape(name))
+            if join is .Some(j) { out.push(", "); put_string(mut out, j) }
+            if style != "decimal" { out.push(", "); out.push(style) }
+            out.push(")")
+        }
+        .Quote { open, shown } => out.push(match (open, shown) { (true, true) => "open-quote", (false, true) => "close-quote", (true, false) => "no-open-quote", _ => "no-close-quote" })
+    }
+}
+
+pub fn Writer.put_filter(w: Writer, mut out: str, f: FilterSpec) {
+    match f {
+        .Blur { d } => { out.push("blur("); w.put_dim(mut out, d); out.push(")") }
+        .Shadow { dx, dy, blur, color } => { out.push("drop-shadow("); w.put_shadow(mut out, ShadowSpec { dx, dy, blur, spread: Dim.px(0.0), color, inset: false, given: if blur == Dim.px(0.0) { 2 } else { 3 } }, false); out.push(")") }
+        .By { w: x, v } => { out.push(if x == .Hue { "hue-rotate" } else { word_text(x) }); out.push("("); put_number(mut out, v); if x == .Hue { out.push("deg") }; out.push(")") }
+    }
+}
+
+pub fn Writer.put_clip(w: Writer, mut out: str, c: ClipSpec) {
+    match c {
+        .Rect { edges } => { out.push("rect("); for n in 0..4 { between(mut out, n, ", "); if edges[n] is .Some(d) { w.put_dim(mut out, d) } else { out.push("auto") } }; out.push(")") }
+        .Inset { by, radius } => { out.push("inset("); w.put_four(mut out, by); if radius != Dim.px(0.0) { out.push(" round "); w.put_dim(mut out, radius) }; out.push(")") }
+        .Circle { r, x, y } => { out.push("circle("); if r is .Some(d) { w.put_dim(mut out, d); out.push(" ") }; out.push("at "); w.put_pair(mut out, x, y); out.push(")") }
+    }
+}
+
+/// Four edges with as few values as say the same.
+pub fn Writer.put_four(w: Writer, mut out: str, of: [Dim; 4]) { let t: Vec<str> = []; for d in of { let s = ""; w.put_dim(mut s, d); t.push(s) }; out.push(four_text(t)) }
+
+priv fn four_text(t: Vec<str>) -> str {
+    let n: u64 = if t[3] != t[1] { 4 } else if t[2] != t[0] { 3 } else if t[1] != t[0] { 2 } else { 1 }
+    std.text.join(t.slice(0, n), " ")
+}

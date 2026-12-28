@@ -7,7 +7,7 @@ fn color_of(text: str, dark: bool = false) -> str {
     let s = Store {}
     let .Some(v) = s.color(mut i) else { return "-" }
     if !i.done() { return "-" }
-    let c = match v { .Color { c } => c, .Tint { at } => s.shade(at, Palette { current: base.Color { r: 0, g: 0, b: 255, a: 255 }, dark }).color(), _ => return "-" }
+    let c = match v { .Color { c, .. } => c, .Tint { at } => s.shade(at, Palette { current: base.Color { r: 0, g: 0, b: 255, a: 255 }, dark }).color(), _ => return "-" }
     let out = ""
     for b in [c.r, c.g, c.b, c.a] { std.text.push_hex_u64(mut out, b.to_u64(), 2) }
     out

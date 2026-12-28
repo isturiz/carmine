@@ -122,7 +122,7 @@ pub fn Store.stops(mut s: Store, mut i: In) -> Option<Vec<StopSpec>> {
         } else {
             let color = s.color(mut i)?
             if hint is .Some(at) {
-                if of[of.len() - 1].color is .Color { c: a } && color is .Color { c: b } { of.push(StopSpec { color: .Color { c: mix(Shade.of(a), Shade.of(b), 0.5, .Srgb, .Shorter).color() }, at: .Some(at) }) }
+                if of[of.len() - 1].color is .Color { c: a, .. } && color is .Color { c: b, .. } { of.push(StopSpec { color: .Color { c: mix(Shade.of(a), Shade.of(b), 0.5, .Srgb, .Shorter).color(), name: 1 }, at: .Some(at) }) }
                 hint = .None
             }
             let at = s.size(mut i, .Any, true)
@@ -249,7 +249,7 @@ pub fn Store.shadow(mut s: Store, mut i: In, boxy: bool) -> Option<ShadowSpec> {
     if d.is_empty() { return .None }
     let c = if color is .Some(c) { c } else { s.tints.push(.Current); Val.Tint { at: s.tints.len().to_u32() - 1 } }
     let none = Dim.px(0.0)
-    .Some(ShadowSpec { dx: d[0], dy: d[1], blur: if d.len() > 2 { d[2] } else { none }, spread: if d.len() > 3 { d[3] } else { none }, color: c, inset })
+    .Some(ShadowSpec { dx: d[0], dy: d[1], blur: if d.len() > 2 { d[2] } else { none }, spread: if d.len() > 3 { d[3] } else { none }, color: c, inset, given: d.len().to_u8() })
 }
 
 pub fn Store.shadows(mut s: Store, mut i: In, boxy: bool) -> Option<Val> {
@@ -347,7 +347,8 @@ pub fn Store.filter(mut s: Store, name: str, mut i: In) -> Option<FilterSpec> {
 
 /// `clip` and `clip-path`. Shapes that can't be cut yet are read and leave everything visible.
 pub fn Store.clip(mut s: Store, p: Prop, mut i: In) -> Option<Val> {
-    if i.eat(if p == .Clip { .Auto } else { .None }) { return .Some(.Word { w: .None }) }
+    let none = if p == .Clip { Word.Auto } else { Word.None }
+    if i.eat(none) { return .Some(.Word { w: none }) }
     if p == .Clip {
         if !i.calls("rect") { return .None }
         let sub = i.inside()

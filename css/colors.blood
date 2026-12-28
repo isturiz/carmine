@@ -47,11 +47,11 @@ priv fn bare_hex(i: In) -> Option<base.Color> {
     hex_color(digits)
 }
 
-/// Reads a colour. What is known already comes as `Val.Color`.
+/// Reads a colour. One of the older kinds that is known already comes as `Val.Color`; the newer ones keep their space, which their text shows.
 pub fn Store.color(mut s: Store, mut i: In) -> Option<Val> {
     let j = i.until(i.end)
     match s.tint(mut j, 0)? {
-        .Of { shade } => { i.at = j.at; .Some(Val.Color { c: shade.color() }) }
+        .Of { shade } if shade.name > 0 => { i.at = j.at; .Some(Val.Color { c: shade.color(), name: shade.name }) }
         t => { i.at = j.at; s.tints.push(t); .Some(Val.Tint { at: s.tints.len().to_u32() - 1 }) }
     }
 }
@@ -62,9 +62,9 @@ pub fn Store.tint(mut s: Store, mut i: In, depth: u32) -> Option<Tint> {
         .Hash => { let c = hex_color(i.text(t))?; i.bump(); .Some(.Of { shade: Shade.of(c) }) }
         .Ident => {
             let name = i.text(t)
-            let found = if named_color(name) is .Some(c) { Tint.Of { shade: Shade.of(c) } } else {
+            let found = if color_place(name) is .Some(n) { Tint.Of { shade: Shade { name: n.to_u8() + 2, ..Shade.of(rgb(COLOR_VALUES[n])) } } } else {
                 match i.word() {
-                    .Some(.Transparent) => Tint.Of { shade: Shade.of(base.TRANSPARENT) }
+                    .Some(.Transparent) => Tint.Of { shade: Shade { name: CLEAR, ..Shade.of(base.TRANSPARENT) } }
                     .Some(.Currentcolor) => Tint.Current
                     .Some(w) if system_color(w, false).is_some() => Tint.System { w }
                     _ => { if s.unitless && bare_hex(i) is .Some(c) { Tint.Of { shade: Shade.of(c) } } else { return .None } }
@@ -216,7 +216,7 @@ pub fn Store.color_function(mut s: Store, name: str, mut i: In, depth: u32) -> O
     if space is .Lch | .Oklch { c[1] = std.f32.max(c[1], 0.0) }
     let fallback = if s.letters.len() == 4 { s.letters[3].v } else { 1.0 }
     let alpha = s.alpha(mut i, commas, fallback, mut none)?
-    .Some(.Of { shade: Shade { space, c, alpha, none } })
+    .Some(.Of { shade: Shade { space, c, alpha, none, name: if !from && low is "rgb" | "rgba" | "hsl" | "hsla" | "hwb" { 1 } else { 0 } } })
 }
 
 /// `in oklch longer hue`: the space to mix in.

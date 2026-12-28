@@ -98,7 +98,7 @@ pub fn Run.basics(r: Run, e: Env, mut c: Computed, mut x: Extra, parent: u32) {
     if r.given(.Color) is .Some(g) {
         let p = Palette { current: above.color, dark: c.text.dark }
         match g.val {
-            .Color { c: v } => { c.text.color = v }
+            .Color { c: v, .. } => { c.text.color = v }
             .Tint { at } => { c.text.color = store_of(e.units, r.mine, g.unit).shade(at, p).color() }
             .Wide { to: .Initial } => { c.text.color = system_color(.Canvastext, c.text.dark) ?? base.BLACK }
             _ => ()
@@ -114,6 +114,13 @@ priv fn is_special(p: Prop) -> bool {
     p is .FontFamily | .FontSize | .FontWeight | .FontStyle | .FontStretch | .FontVariantCaps | .FontFeatureSettings | .FontVariantNumeric | .LineHeight | .Direction | .WritingMode | .ColorScheme | .Color | .TextAlign | .WhiteSpaceCollapse | .TextWrapMode | .Quotes
         | .GridTemplateColumns | .GridTemplateRows | .GridTemplateAreas | .GridRowStart | .GridColumnStart | .GridRowEnd | .GridColumnEnd | .Content | .CounterReset | .CounterIncrement | .CounterSet | .Transform | .Translate | .Rotate | .Scale | .UserSelect
         | .BoxOrient | .UnicodeBidi | .ContainerName | .AnimationName | .AnimationFillMode | .AnimationIterationCount
+}
+
+/// What the units of an element are worth, once its font and line height are known.
+pub fn Run.metrics(r: Run, e: Env, c: Computed) -> Metrics {
+    Metrics {
+        em: c.text.font_size, rem: r.root_size, lh: if c.text.line_height is .Px { to } { to } else { c.text.font_size * 1.2 }, rlh: r.root_line, width: e.media.width, height: e.media.height, vertical: c.text.writing_mode != .Horizontal
+    }
 }
 
 /// Makes the style of an element, or of a box that it makes, out of the winners. Returns its place in the list.
@@ -134,9 +141,7 @@ pub fn Run.make(mut r: Run, e: Env, node: u32, parent: u32, kind: Pseudo) -> u32
     for n in 0..4 { c.border[n].width = 3.0; c.border[n].color = current }
     c.outline = Border { width: 3.0, color: current }
     c.column_rule = Border { width: 3.0, color: current }
-    let m = Metrics {
-        em: c.text.font_size, rem: r.root_size, lh: if c.text.line_height is .Px { to } { to } else { c.text.font_size * 1.2 }, rlh: r.root_line, width: e.media.width, height: e.media.height, vertical: c.text.writing_mode != .Horizontal
-    }
+    let m = r.metrics(e, c)
     let palette = Palette { current, dark: c.text.dark }
     let rtl = c.text.direction == .Rtl
     // Background images come before the lists that go with them; the order of `Prop` sees to it.

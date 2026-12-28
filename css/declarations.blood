@@ -1,0 +1,159 @@
+/// Declarations as scripts see them: `element.style`, the `style` of a rule, and `CSS.supports` (cssom-1, 6.6; css-conditional-3, 6.1).
+namespace css
+
+/// The declarations of a `style` attribute or of a rule. Each longhand is in it once.
+pub struct Declarations { store: Store = Store {}, items: Vec<Decl> = [] }
+
+/// Reads declarations. What isn't valid is left out.
+pub fn Declarations.read(text: str) -> Declarations from {} {
+    let d = Declarations {}
+    d.store.style_text(owned(text))
+    for x in d.store.decls { d.put(x, true) }
+    d.store.decls.clear()
+    d
+}
+
+/// The name of a custom property, which stands at the end of its value's text.
+priv fn custom_name(s: Store, v: Val) -> view str {
+    if v is .Custom { at } { let c = s.custom[at.to_u64()]; let end = c.value.text.len(); return c.value.text[end - c.name_len.to_u64()..end] }
+    ""
+}
+
+pub fn Declarations.find(d: Declarations, p: Prop, name: str) -> Option<u64> { d.items.find_index({ x => x.prop == p && (p != .Custom || custom_name(d.store, x.val) == name) }) }
+
+/// Adds a declaration. While reading a text the later one of two wins, unless only the earlier is important, and it stands where the later one stood.
+pub fn Declarations.put(mut d: Declarations, x: Decl, reading: bool) {
+    let name = owned(custom_name(d.store, x.val))
+    let .Some(at) = d.find(x.prop, name) else { d.items.push(x); return }
+    if !reading { d.items[at] = x; return }
+    if d.items[at].important && !x.important { return }
+    let _ = d.items.remove(at) ?? x
+    d.items.push(x)
+}
+
+/// How many longhands and custom properties are set.
+pub fn Declarations.len(d: Declarations) -> u64 { d.items.len() }
+
+pub fn Declarations.name_at(d: Declarations, n: u64) -> str { if n >= d.items.len() { "" } else if d.items[n].prop == .Custom { owned(custom_name(d.store, d.items[n].val)) } else { prop_text(d.items[n].prop) } }
+
+/// The name of a property as it is written.
+pub fn prop_text(p: Prop) -> str { if p == .TextFill { "-webkit-text-fill-color" } else if p == .BoxOrient { "-webkit-box-orient" } else if p == .LineClamp { "-webkit-line-clamp" } else { p.name().replace("_", "-") } }
+
+pub fn Declarations.text_of(d: Declarations, x: Decl) -> str {
+    if x.implied { return owned(initial_text(x.prop)) }
+    let out = ""
+    Writer { store: d.store }.put(mut out, x.prop, x.val)
+    out
+}
+
+/// The value of a property or shorthand, or an empty text when it isn't set.
+pub fn Declarations.value(d: Declarations, name: str) -> str {
+    if name.starts_with("--") { return if d.find(.Custom, name) is .Some(at) { d.text_of(d.items[at]) } else { "" } }
+    let p = find_prop(name) ?? return ""
+    if !p.is_shorthand() { return if d.find(p, "") is .Some(at) { d.text_of(d.items[at]) } else { "" } }
+    d.short_value(p) ?? ""
+}
+
+/// The value of a shorthand, when its longhands are all there, equally important, and one value says them all.
+pub fn Declarations.short_value(d: Declarations, p: Prop) -> Option<str> {
+    let of: Vec<Decl> = []
+    for x in parts_of(p) { of.push(d.items[d.find(x, "")?]) }
+    if of.is_empty() || of.any({ x => x.important != of[0].important }) { return .None }
+    // One value with `var()`, or one word such as `inherit`, stands for all.
+    if of[0].val is .Pending { at } { return if d.store.pending[at.to_u64()].prop == p && of.all({ x => x.val == of[0].val }) { .Some(tokens_text(d.store.pending[at.to_u64()].value.read())) } else { .None } }
+    if of.all({ x => x.val is .Wide { .. } && x.val == of[0].val && !x.implied }) { return .Some(d.text_of(of[0])) }
+    if of.any({ x => (x.val is .Wide { .. } && !x.implied) || x.val is .Pending { .. } }) { return .None }
+    let texts = [d.text_of(x) for x in of]
+    let out = short_text(p, texts)?
+    if p is .Animation | .Background | .Mask | .Font | .ListStyle | .Grid | .GridTemplate | .GridArea | .GridRow | .GridColumn | .Container && !says(p, out, texts) { return .None }
+    .Some(out)
+}
+
+/// Whether a shorthand with this text sets its longhands to `texts`. An animation may have the name of a timing function, for one.
+priv fn says(p: Prop, text: str, texts: Vec<str>) -> bool {
+    let d = Declarations {}
+    let of = parts_of(p)
+    if !d.set(prop_text(p), text, false) { return false }
+    for n in 0..of.len() { if d.value(prop_text(of[n])) != texts[n] { return false } }
+    true
+}
+
+pub fn Declarations.is_important(d: Declarations, name: str) -> bool {
+    if name.starts_with("--") { return d.find(.Custom, name) is .Some(at) && d.items[at].important }
+    let p = find_prop(name) ?? return false
+    let of = parts_of(p)
+    !of.is_empty() && of.all({ x => d.find(x, "") is .Some(at) && d.items[at].important })
+}
+
+/// Sets a property. False, with nothing changed, when the value isn't valid. An empty value takes the property away.
+pub fn Declarations.set(mut d: Declarations, name: str, value: str, important: bool) -> bool {
+    if value.trim().is_empty() && !name.starts_with("--") { let _ = d.remove(name); return true }
+    let text = owned(value)
+    let t = tokenize(text)
+    if !d.store.one_declaration(name, read_all(t, text)) { d.store.decls.clear(); return false }
+    let new = std.mem.take(mut d.store.decls)
+    // `!important` isn't part of a value here.
+    if new.any({ x => x.important }) { return false }
+    for x in new { d.put(Decl { important, ..x }, false) }
+    true
+}
+
+/// Takes a property away, or all of a shorthand, and returns the value that it had.
+pub fn Declarations.remove(mut d: Declarations, name: str) -> str {
+    let had = d.value(name)
+    if name.starts_with("--") { if d.find(.Custom, name) is .Some(at) { let _ = d.items.remove(at) ?? d.items[at] }; return had }
+    let p = find_prop(name) ?? return had
+    let of = parts_of(p)
+    d.items.retain { x => !of.contains(x.prop) }
+    had
+}
+
+/// Shorthands that may stand for their longhands in a text, those with more of them first.
+priv const SHORT: [Prop; 58] = [
+    .Border, .Font, .Background, .Mask, .Grid, .BorderInline, .BorderBlock, .Margin, .Padding, .Inset, .BorderWidth, .BorderStyle, .BorderColor, .BorderRadius, .TextDecoration, .GridArea, .ScrollMargin, .ScrollPadding
+    .BorderTop, .BorderRight, .BorderBottom, .BorderLeft, .BorderInlineStart, .BorderInlineEnd, .BorderBlockStart, .BorderBlockEnd, .Outline, .ColumnRule, .ListStyle, .Flex, .GridTemplate, .Animation
+    .BackgroundPosition, .FontVariant, .FlexFlow, .Gap, .PlaceContent, .PlaceItems, .PlaceSelf, .GridRow, .GridColumn, .Overflow, .WhiteSpace, .Columns, .Container, .MarginInline, .MarginBlock, .PaddingInline, .PaddingBlock, .InsetInline, .InsetBlock
+    .BorderInlineWidth, .BorderInlineStyle, .BorderInlineColor, .BorderBlockWidth, .BorderBlockStyle, .BorderBlockColor, .TextWrap
+]
+
+/// `cssText` (cssom-1, 6.6.1, "serialize a CSS declaration block").
+pub fn Declarations.text(d: Declarations) -> str {
+    let out = ""
+    let done: Vec<bool> = Vec.filled<bool>(d.items.len(), false)
+    for n in 0..d.items.len() {
+        if done[n] { continue }
+        let x = d.items[n]
+        let (name, value) = (d.name_at(n), "")
+        if x.prop != .Custom && d.items.len() > 1 {
+            for s in SHORT {
+                if s == .TextWrap { continue }
+                let of = parts_of(s)
+                if !of.contains(x.prop) || of.any({ p => !(d.find(p, "") is .Some(at) && !done[at]) }) { continue }
+                let .Some(v) = d.short_value(s) else { continue }
+                for p in of { if d.find(p, "") is .Some(at) { done[at] = true } }
+                name = prop_text(s)
+                value = v
+                break
+            }
+        }
+        if value.is_empty() { value = d.text_of(x); done[n] = true }
+        if !out.is_empty() { out.push(" ") }
+        out.push(name)
+        out.push(": ")
+        out.push(value)
+        out.push(if x.important { " !important;" } else { ";" })
+    }
+    out
+}
+
+/// The names of all longhands, in the order that scripts go through them.
+pub fn property_names() -> Vec<str> { let out: Vec<str> = []; for n in 0..LONGHANDS { if std.Variants.at<Prop>(n) is .Some(p) { out.push(prop_text(p)) } }; out.sort(); out }
+
+/// `CSS.supports(condition)`. A single declaration may stand without its brackets.
+pub fn supports(condition: str) -> bool {
+    for text in [owned(condition), "($condition)"] { let t = tokenize(text); let i = read_all(t, text); if !i.done() && supported(mut i, 0) { return true } }
+    false
+}
+
+/// `CSS.supports(property, value)`.
+pub fn supports_value(name: str, value: str) -> bool { let d = Declarations {}; !value.trim().is_empty() && d.set(name, value, false) && (name.starts_with("--") || d.len() > 0) }

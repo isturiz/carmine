@@ -12,7 +12,8 @@ enum Val {
     Num { v: f32 }
     Int { v: i32 }
     Dim { d: Dim }
-    Color { c: base.Color }
+    /// `name` is that of `Shade`.
+    Color { c: base.Color, name: u8 }
     Tint { at: u32 }
     Rich { at: u32 }
     /// Has `var()` in it: a place in `Store.pending`.
@@ -21,7 +22,8 @@ enum Val {
     Custom { at: u32 }
 }
 
-struct ShadowSpec { pub dx: Dim, pub dy: Dim, pub blur: Dim, pub spread: Dim, pub color: Val, pub inset: bool }
+/// `given` is how many lengths were written: two to four.
+struct ShadowSpec { pub dx: Dim, pub dy: Dim, pub blur: Dim, pub spread: Dim, pub color: Val, pub inset: bool, pub given: u8 = 2 }
 @derive(Copy) struct StopSpec { pub color: Val, pub at: Option<Dim> }
 /// A radial gradient's size: a word such as `farthest-corner`, or lengths.
 @derive(Copy) enum ReachSpec { Word { w: Word }, Set { rx: Dim, ry: Dim } }
@@ -69,7 +71,7 @@ enum Rich {
     Names { of: Vec<str> }
     Text { of: str }
     Pair { a: Dim, b: Dim }
-    Ratio { of: f32, auto: bool }
+    Ratio { w: f32, h: f32, auto: bool }
     Shadows { of: Vec<ShadowSpec> }
     Images { of: Vec<ImageSpec> }
     Dims { of: Vec<Dim> }
@@ -92,13 +94,22 @@ enum Rich {
 }
 
 @derive(Copy, Eq, Show)
-struct Decl { pub prop: Prop, pub val: Val, pub important: bool = false }
+struct Decl {
+    pub prop: Prop
+    pub val: Val
+    pub important: bool = false
+    /// A shorthand didn't name it, so it's initial without being called so.
+    pub implied: bool = false
+}
 
 /// A declaration with `var()` in it, for the property that it was written for.
 struct Pending { pub prop: Prop, pub value: Kept }
 
-/// What a custom property was set to. `atom` is its name, which is also the last `name_len` bytes of the value's text.
-struct CustomValue { pub atom: base.Atom, pub wide: Option<Wide> = .None, pub value: Kept, pub has_var: bool = false, pub name_len: u32 = 0 }
+/// What a custom property was set to. `atom` is its name, which is also the last `name_len` bytes of the value's text. The first `raw_len` are
+/// the value as it was written, which scripts have to get unchanged (css-variables-1, 2.2).
+struct CustomValue { pub atom: base.Atom, pub wide: Option<Wide> = .None, pub value: Kept, pub has_var: bool = false, pub raw_len: u32 = 0, pub name_len: u32 = 0 }
+
+pub fn CustomValue.raw(c: CustomValue) -> view str { c.value.text[0..c.raw_len.to_u64()] }
 
 /// Where the lists and trees of declared values are kept. A sheet has one, and so has the cascade for style attributes and for what `var()` made.
 struct Store {

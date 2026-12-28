@@ -71,7 +71,11 @@ pub fn Store.declare(mut s: Store, p: Prop, mut i: In, important: bool) -> bool 
         p != .All
     } else {
         s.unitless = s.quirks && is_lax(p)
-        let r = if p.is_shorthand() { s.shorthand(p, mut i).is_some() } else if s.longhand(p, mut i) is .Some(val) { s.add(p, val); true } else { false }
+        let r = if p.is_shorthand() {
+            let good = s.shorthand(p, mut i).is_some()
+            if good { for n in mark..s.decls.len() { if s.decls[n].val is .Wide { .. } { s.decls[n].implied = true } } }
+            good
+        } else if s.longhand(p, mut i) is .Some(val) { s.add(p, val); true } else { false }
         s.unitless = false
         r
     }
@@ -465,7 +469,7 @@ pub fn Store.animation(mut s: Store, mut i: In) -> Option<()> {
                     match w {
                         .Some(.Infinite) => { end = false }, .Some(.Forwards | .Backwards | .Both) => { fill = w ?? .None }
                         .Some(.Linear | .Ease | .EaseIn | .EaseOut | .EaseInOut | .StepStart | .StepEnd | .Normal | .Reverse | .Alternate | .AlternateReverse | .Running | .Paused | .None | .Auto) => ()
-                        _ => { name = part.name().to_owned() }
+                        _ => { if w is .Some(x) && wide_of(x).is_some() { return .None }; name = part.name().to_owned() }
                     }
                 }
                 .Str => { name = part.text(t).to_owned() }

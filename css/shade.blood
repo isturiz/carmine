@@ -14,7 +14,12 @@ struct Shade {
     pub alpha: f32 = 1.0
     /// Components that are `none`, one bit each, and 8 for alpha.
     pub none: u8 = 0
+    /// How it was written: 0 in one of the newer functions, 1 as `rgb()`, `hsl()`, `hwb()` or digits, which all read `rgb()` as text, and from 2 on by a
+    /// name of `COLOR_NAMES`. `CLEAR` is `transparent`.
+    pub name: u8 = 0
 }
+
+priv const CLEAR: u8 = 255
 
 /// The matrices of css-color-4, 19 ("Sample code for Color Conversions"); see `THIRD-PARTY.md`.
 priv const SRGB_XYZ: [f64; 9] = [506752.0 / 1228815.0, 87881.0 / 245763.0, 12673.0 / 70218.0, 87098.0 / 409605.0, 175762.0 / 245763.0, 12673.0 / 175545.0, 7918.0 / 409605.0, 87881.0 / 737289.0, 1001167.0 / 1053270.0]
@@ -155,7 +160,7 @@ priv fn carried(s: Shade, to: Space) -> u8 {
     out
 }
 
-pub fn Shade.of(c: base.Color) -> Shade { Shade { c: [c.r.to_f32() / 255.0, c.g.to_f32() / 255.0, c.b.to_f32() / 255.0], alpha: c.a.to_f32() / 255.0 } }
+pub fn Shade.of(c: base.Color) -> Shade { Shade { c: [c.r.to_f32() / 255.0, c.g.to_f32() / 255.0, c.b.to_f32() / 255.0], alpha: c.a.to_f32() / 255.0, name: 1 } }
 
 priv fn byte_of(v: f32) -> u8 { if !(v > 0.0) { 0 } else if v >= 1.0 { 255 } else { (v * 255.0 + 0.5).to_u8() } }
 

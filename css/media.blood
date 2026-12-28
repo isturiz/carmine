@@ -217,7 +217,7 @@ pub fn media_matches(text: str, m: Media) -> bool {
 }
 
 /// The condition of `@supports`: whether this browser knows a declaration or a selector.
-priv fn supports(mut i: In, depth: u32) -> bool {
+priv fn supported(mut i: In, depth: u32) -> bool {
     if depth > MAX_QUERY_DEPTH { return false }
     if i.name().eq_ignore_ascii_case("not") { i.bump(); let r = supports_one(mut i, depth); return i.done() && r == .Some(false) }
     let yes = supports_one(mut i, depth) ?? return false
@@ -239,7 +239,7 @@ priv fn supports_one(mut i: In, depth: u32) -> Option<bool> {
         return .Some(yes)
     }
     if i.kind() != .OpenRound { return .None }
-    let yes = if sub.kind() is .OpenRound | .Function || sub.name().eq_ignore_ascii_case("not") { supports(mut sub, depth + 1) } else { supports_declaration(mut sub) }
+    let yes = if sub.kind() is .OpenRound | .Function || sub.name().eq_ignore_ascii_case("not") { supported(mut sub, depth + 1) } else { supports_declaration(mut sub) }
     i.skip()
     .Some(yes)
 }

@@ -66,7 +66,7 @@ pub fn Hinted.get(h: Hinted, name: str) -> Option<view str> { h.doc.attr(h.id, n
 pub fn Hinted.is(h: Hinted, tag: str) -> bool { h.doc.is(h.id, tag) }
 
 pub fn Store.hint_length(mut s: Store, h: Hinted, name: str, p: Prop, zero: bool) { if h.get(name) is .Some(v) && legacy_length(v, zero) is .Some(d) { s.add(p, .Dim { d }) } }
-pub fn Store.hint_color(mut s: Store, h: Hinted, name: str, p: Prop) { if h.get(name) is .Some(v) && legacy_color(v) is .Some(c) { s.add(p, .Color { c }) } }
+pub fn Store.hint_color(mut s: Store, h: Hinted, name: str, p: Prop) { if h.get(name) is .Some(v) && legacy_color(v) is .Some(c) { s.add(p, .Color { c, name: 1 }) } }
 pub fn Store.hint_words(mut s: Store, of: Vec<Prop>, w: Word) { for p in of { s.add(p, .Word { w }) } }
 priv const EDGE_STYLES: [Prop; 4] = [.BorderTopStyle, .BorderRightStyle, .BorderBottomStyle, .BorderLeftStyle]
 priv const EDGE_WIDTHS: [Prop; 4] = [.BorderTopWidth, .BorderRightWidth, .BorderBottomWidth, .BorderLeftWidth]
@@ -185,7 +185,7 @@ pub fn Store.hints(mut s: Store, doc: dom.Document, id: dom.NodeId) {
             if !h.is("canvas") { s.hint_length(h, "width", .Width, true); s.hint_length(h, "height", .Height, true) }
             if h.is("img") || h.is("canvas") || h.is("video") || h.is("input") {
                 let (w, t) = (pixels_of(h.get("width")), pixels_of(h.get("height")))
-                if w > 0.0 && t > 0.0 { let r = s.put(.Ratio { of: w / t, auto: true }); s.add(.AspectRatio, r) }
+                if w > 0.0 && t > 0.0 { let r = s.put(.Ratio { w, h: t, auto: true }); s.add(.AspectRatio, r) }
             }
             s.hint_length(h, "hspace", .MarginLeft, true)
             s.hint_length(h, "hspace", .MarginRight, true)
