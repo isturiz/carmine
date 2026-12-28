@@ -1,0 +1,31 @@
+/// The order of a line's pieces from left to right (UAX #9, L2).
+namespace layout
+
+/// The places of `bits` in visual order, or nothing when that is the order they have. Levels come from `text`, once it finds them; until then all are 0.
+priv fn visual_order(p: Paragraph, bits: Vec<Bit>) -> Vec<u32> {
+    let (highest, lowest_odd) = (0u8, 255u8)
+    for b in bits {
+        let level = p.items[b.item.to_u64()].level
+        if level > highest { highest = level }
+        if level % 2 == 1 && level < lowest_odd { lowest_odd = level }
+    }
+    if highest == 0 { return [] }
+    let order: Vec<u32> = [i.to_u32() for i in 0..bits.len()]
+    let level = highest
+    while level >= lowest_odd && level > 0 {
+        let i: u64 = 0
+        while i < order.len() {
+            let end = i
+            while end < order.len() && p.items[bits[order[end].to_u64()].item.to_u64()].level >= level { end += 1 }
+            let (a, b) = (i, end)
+            while a + 1 < b {
+                b -= 1
+                order.swap(a, b)
+                a += 1
+            }
+            i = end + 1
+        }
+        level -= 1
+    }
+    order
+}

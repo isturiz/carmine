@@ -1,0 +1,123 @@
+/// The seam to fonts. Layout measures all text before it places anything, and only through this trait, so tests can bring letters of a fixed width.
+namespace layout
+
+pub trait Measure {
+    /// The face that a style gets for most characters.
+    fn pick(mut m: Self, q: text.Query) -> Option<text.Face>
+    fn metrics(mut m: Self, face: text.Face, size: f32) -> text.Metrics
+    /// Glyphs of the bytes `from` to `to` of a text, which have no line breaks in them. Clusters count from `from`. The range is apart from the text because the compiler takes a result for a view of a slice that a trait's operation is given.
+    fn shape(mut m: Self, all: str, from: u64, to: u64, q: text.Query, size: f32, spacing: text.Spacing, rtl: bool) -> Vec<text.Run> from {}
+    /// Where lines may end.
+    fn breaks(mut m: Self, words: str) -> Vec<text.Break> from {}
+}
+
+impl Measure for text.Fonts {
+    fn pick(mut m: text.Fonts, q: text.Query) -> Option<text.Face> { text.Fonts.pick(mut m, q) }
+    fn metrics(mut m: text.Fonts, face: text.Face, size: f32) -> text.Metrics { text.Fonts.metrics(mut m, face, size) }
+    fn shape(mut m: text.Fonts, all: str, from: u64, to: u64, q: text.Query, size: f32, spacing: text.Spacing, rtl: bool) -> Vec<text.Run> { text.Fonts.shape(mut m, all[from..to], q, size, spacing, rtl) }
+    fn breaks(mut m: text.Fonts, words: str) -> Vec<text.Break> {
+        let _ = m
+        text.breaks(words)
+    }
+}
+
+/// What the measured text of a document leaves behind.
+struct Measured { paragraphs: Vec<Paragraph>, fonts: Vec<Font>, dots: Map<u32, Dots> }
+
+/// The ellipsis of a style.
+struct Dots { runs: Vec<text.Run>, width: f32 }
+
+priv fn width_of(runs: Vec<text.Run>) -> f32 {
+    let w: f32 = 0.0
+    for r in runs { w += finite(r.width) }
+    snap_up(w)
+}
+
+/// A font's numbers come from a file, so they may be anything.
+priv fn finite(x: f32) -> f32 { if x >= -100000.0 && x <= 100000.0 { x } else { 0.0 } }
+
+priv fn query_of(t: css.Inherited) -> text.Query { text.Query { families: t.families.clone(), weight: t.font_weight, italic: t.italic } }
+
+priv fn font_size(t: css.Inherited) -> f32 { within(t.font_size, 0.0, 10000.0) }
+
+priv fn spacing_of(t: css.Inherited) -> text.Spacing { text.Spacing { letter: finite(t.letter_spacing), word: finite(t.word_spacing) } }
+
+/// Ascent and descent are whole pixels, so that baselines and lines of text fall on them.
+priv fn font_of<M: Measure>(mut m: M, t: css.Inherited, q: text.Query) -> Font {
+    let size = font_size(t)
+    let k = if m.pick(q) is .Some(face) { m.metrics(face, size) } else { text.Metrics { ascent: size * 0.8, descent: size * 0.2, line_gap: 0.0, x_height: size * 0.5, cap_height: size * 0.7, underline_at: 0.0, underline_width: 1.0 } }
+    let (ascent, descent) = (round(finite(k.ascent)), round(finite(k.descent)))
+    Font {
+        known: true, ascent, descent
+        normal: ascent + descent + round(finite(k.line_gap).max(0.0))
+        x_height: snap(finite(k.x_height))
+        space: width_of(m.shape(" ", 0, 1, q, size, text.Spacing {}, false))
+        zero: width_of(m.shape("0", 0, 1, q, size, text.Spacing {}, false))
+    }
+}
+
+/// Measures the fonts of all boxes and the text of all lines.
+priv fn measure<M: Measure>(mut g: Gen, doc: dom.Document, styles: css.Styles, mut m: M, lined: Vec<u32>) -> Measured {
+    let count = styles.list.len() + g.extra.len()
+    let fonts = Vec.filled<Font>(count, Font {})
+    let queries: Vec<text.Query> = []
+    let query_at = Vec.filled<u32>(count, NIL)
+    let dots = Map.new<u32, Dots>()
+    for i in 0..g.boxes.len() {
+        let s = g.boxes[i].style
+        let at = s.to_u64()
+        if query_at[at] != NIL { continue }
+        let st = g.style(styles, i.to_u32())
+        let q = query_of(st.text)
+        fonts[at] = font_of(mut m, st.text, q)
+        if st.ellipsis {
+            let runs = m.shape("\u{2026}", 0, 3, q, font_size(st.text), spacing_of(st.text), false)
+            let width = width_of(runs)
+            dots.insert(s, Dots { runs: move runs, width })
+        }
+        query_at[at] = queries.len().to_u32()
+        queries.push(move q)
+    }
+    let paragraphs: Vec<Paragraph> = Vec.with_capacity<Paragraph>(lined.len())
+    for b in lined {
+        let p = g.collect(doc, styles, b)
+        // Bidirectional text: `text` will give each byte a level here, for the text of the whole paragraph. Then items split where the level changes, `rtl` below is an odd level, and `visual_order` in `bidi.blood` sorts the pieces of a line.
+        for i in 0..p.items.len() {
+            let it = p.items[i]
+            if it.kind != .Text { continue }
+            let st = g.style(styles, it.box)
+            let q = query_at[g.boxes[it.box.to_u64()].style.to_u64()].to_u64()
+            let runs = m.shape(p.text, it.start.to_u64(), it.end.to_u64(), queries[q], font_size(st.text), spacing_of(st.text), it.level % 2 == 1)
+            if has_soft_hyphen(p.text, it) {
+                p.items[i].hyphen = p.shaped.len().to_u32()
+                p.shaped.push(m.shape("-", 0, 1, queries[q], font_size(st.text), text.Spacing {}, false))
+            }
+            p.weigh(it, runs)
+            p.items[i].runs = p.shaped.len().to_u32()
+            p.shaped.push(move runs)
+        }
+        for i in 1..p.x.len() { p.x[i] += p.x[i - 1] }
+        let stops = m.breaks(p.text)
+        p.allow(g, styles, stops)
+        g.boxes[b.to_u64()].paragraph = paragraphs.len().to_u32()
+        paragraphs.push(move p)
+    }
+    Measured { paragraphs: move paragraphs, fonts: move fonts, dots: move dots }
+}
+
+priv fn has_soft_hyphen(all: str, it: Item) -> bool {
+    let bytes: [u8] = all
+    for i in it.start.to_u64() + 1..it.end.to_u64() { if bytes[i] == 0xad && bytes[i - 1] == 0xc2 { return true } }
+    false
+}
+
+/// Writes the advance of each character behind its first byte. The sums come later.
+fn Paragraph.weigh(mut p: Paragraph, it: Item, runs: Vec<text.Run>) {
+    let room = (it.end - it.start).to_u64()
+    for r in runs {
+        for gl in r.glyphs {
+            let at = gl.cluster.to_u64()
+            if at < room { p.x[it.start.to_u64() + at + 1] += finite(gl.advance).to_f64() }
+        }
+    }
+}

@@ -1,0 +1,380 @@
+/// Building one line: which part of each item is on it, how high it is and where everything goes (CSS 2.2, 10.8, and CSS Text 3, 6 and 7).
+namespace layout
+
+/// The height of a line of a style's text.
+priv fn line_height(st: css.Computed, f: Font) -> f32 {
+    match st.text.line_height {
+        .Normal => f.normal
+        .Px { to } => at_least(snap(to), 0.0)
+    }
+}
+
+/// How far a line reaches above and below its baseline.
+@derive(Copy, Eq, Show)
+struct Reach { up: f32 = NOWHERE, down: f32 = NOWHERE }
+
+fn Reach.cover(mut x: Reach, up: f32, down: f32) {
+    if up > x.up { x.up = up }
+    if down > x.down { x.down = down }
+}
+
+/// Text of a style with half of the leading on each side.
+priv fn leading(st: css.Computed, f: Font) -> Reach {
+    let h = line_height(st, f)
+    let up = f.ascent + floor((h - f.ascent - f.descent) / 2.0)
+    Reach { up, down: h - up }
+}
+
+/// Part of an item on a line. `x` and `w` have no margins in them for boxes, and `shift` is how far its baseline is below the line's.
+@derive(Copy)
+struct Bit { item: u32, start: u32, end: u32, w: f32, frag: u32 = NIL, group: u32 = 0, shift: f32 = 0.0, spread: f32 = 0.0, gone: bool = false }
+
+/// An inline box that is open while its content is looked at. `group` is a set of boxes that are aligned with each other: 0 with the line's baseline, others with its top or bottom.
+@derive(Copy)
+struct Level { box: u32, group: u32, shift: f32 }
+
+@derive(Copy)
+struct Group { size: Reach = Reach {}, bottom: bool = false, shift: f32 = 0.0 }
+
+/// What a line came out as.
+@derive(Copy)
+struct Line { h: f32, baseline: f32, w: f32 }
+
+/// The baseline of something in an inline box: `up` and `down` is how far it reaches from its own. Values for `top` and `bottom` start a group.
+priv fn align(e: Env, up: Level, st: css.Computed, own: Reach, lh: f32, mut groups: Vec<Group>) -> (u32, f32) {
+    let parent = e.font(up.box)
+    let size = e.style(up.box).text.font_size
+    let shift = match st.vertical_align {
+        .Baseline => up.shift
+        .Sub => up.shift + floor(size / 5.0) + 1.0
+        .Super => up.shift - floor(size / 3.0) - 1.0
+        .Shift { by } => up.shift - px(by, lh)
+        .TextTop => up.shift - parent.ascent + own.up
+        .TextBottom => up.shift + parent.descent - own.down
+        .Middle => up.shift - snap(parent.x_height / 2.0) + snap((own.up - own.down) / 2.0)
+        .Top | .Bottom => {
+            groups.push(Group { bottom: st.vertical_align == .Bottom })
+            return ((groups.len() - 1).to_u32(), 0.0)
+        }
+    }
+    (up.group, shift)
+}
+
+/// Builds the line from `l.spot` to `cut.end` with its top at `y`, and pushes its pieces.
+priv fn build_line(e: Env, mut o: Out, p: Paragraph, l: Lines, cut: Cut, y: f32) -> Line {
+    let cb = l.cb
+    let st = e.style(l.b)
+    let bits = std.mem.take(mut o.bits)
+    bits.clear()
+    collect_bits(e, mut o, p, l, cut, mut bits)
+    let indent = if l.first { px(st.text.text_indent, cb.w) } else { 0.0 }
+    let w = indent
+    for b in bits { w += b.w }
+    let hang = trim_end(p, mut bits)
+    w -= hang
+    let carried = std.mem.take(mut o.carried)
+    carried.clear()
+    let size = align_bits(e, o, p, l, mut bits, mut carried)
+    let room = cut.right - cut.left
+    let end_piece = NIL
+    if w > room + SLACK && st.ellipsis && st.overflow_x != .Visible && e.dots.get_view(e.box(l.b).style) is .Some(d) {
+        w = cut_off(p, mut bits, room, indent, d.width)
+        let f = e.font(l.b)
+        end_piece = o.add(Frag { box: l.b, w: d.width, h: f.ascent + f.descent, piece: Piece.Dots { style: e.box(l.b).style } })
+    }
+    let rtl = st.text.direction == .Rtl
+    let free = room - w
+    let x = cut.left
+    if free > 0.0 {
+        match st.text.text_align {
+            .Start => if rtl { x += free }
+            .End => if !rtl { x += free }
+            .Left => {}
+            .Right => x += free
+            .Center => x = snap(x + free / 2.0)
+            .Justify => if cut.forced { if rtl { x += free } } else { justify(p, mut bits, free) }
+        }
+    } else if rtl { x += free }
+    x += if rtl { 0.0 } else { indent }
+    let cursor = place_bits(e, mut o, p, l, bits, carried, x, y, size)
+    if end_piece != NIL {
+        let f = e.font(l.b)
+        o.stack.push(Link { frag: end_piece, x: cursor, y: y + size.up - f.ascent })
+    }
+    o.bits = move bits
+    o.carried = move carried
+    Line { h: size.up + size.down, baseline: size.up, w }
+}
+
+/// The part of each item that is on the line, with its width.
+priv fn collect_bits(e: Env, mut o: Out, p: Paragraph, l: Lines, cut: Cut, mut bits: Vec<Bit>) {
+    let cb = l.cb
+    let x: f32 = if l.first { px(e.style(l.b).text.text_indent, cb.w) } else { 0.0 }
+    let i = l.spot.item
+    let last = if cut.end.item.to_u64() < p.items.len() && cut.end.at > p.items[cut.end.item.to_u64()].start { cut.end.item + 1 } else { cut.end.item }
+    while i < last {
+        let it = p.items[i.to_u64()]
+        let start = if i == l.spot.item { std.num.max(it.start, l.spot.at) } else { it.start }
+        let end = if i == cut.end.item { cut.end.at } else { it.end }
+        let bit = Bit { item: i, start, end, w: 0.0 }
+        match it.kind {
+            .Text => {
+                bit.w = p.advance(start, end)
+                bits.push(bit)
+                // A soft hyphen shows only where the line ends.
+                if it.hyphen != NIL && i + 1 == last && end >= start + 2 && !cut.forced {
+                    let bytes: [u8] = p.text
+                    if bytes[(end - 2).to_u64()] == 0xc2 && bytes[(end - 1).to_u64()] == 0xad {
+                        let f = e.font(it.box)
+                        let w = width_of(p.shaped[it.hyphen.to_u64()])
+                        let frag = o.add(Frag { box: it.box, w, h: f.ascent + f.descent, piece: Piece.Hyphen { paragraph: e.box(l.b).paragraph, item: i } })
+                        bits.push(Bit { item: i, start: end, end, w, frag })
+                    }
+                }
+            }
+            .Open | .Close => {
+                bit.w = inline_edge(e.style(it.box), cb.w, it.kind == .Open)
+                bits.push(bit)
+            }
+            .Atomic => {
+                bit.frag = atomic(e, mut o, it.box, cb)
+                bit.w = o.frag(bit.frag).w + across(margins_of(e.style(it.box), cb.w))
+                bits.push(bit)
+            }
+            .Tab => {
+                bit.w = tab_stop(x, e.font(it.box).space) - x
+                bits.push(bit)
+            }
+            .Out | .Newline => bits.push(bit)
+            .Float | .Block | .WordBreak => {}
+        }
+        x += bit.w
+        i += 1
+    }
+}
+
+/// Takes the white space off the end of a line, or lets it hang (CSS Text 3, 4.1.2). Returns the width that no longer counts.
+priv fn trim_end(p: Paragraph, mut bits: Vec<Bit>) -> f32 {
+    let hang: f32 = 0.0
+    let i = bits.len()
+    while i > 0 {
+        i -= 1
+        let b = bits[i]
+        let it = p.items[b.item.to_u64()]
+        if it.kind is .Open | .Close | .Out | .Newline { continue }
+        if it.kind != .Text || b.frag != NIL { break }
+        let end = p.trimmed(it, b.start, b.end)
+        if end == b.end { break }
+        let blank = p.advance(end, b.end)
+        hang += blank
+        if it.spaces == .Collapse {
+            bits[i].end = end
+            bits[i].w -= blank
+        }
+        if end > b.start { break }
+    }
+    hang
+}
+
+/// Vertical alignment: sets the shift of every bit, and of the inline boxes that go on from the line before in `carried`. Returns how far the line reaches from its baseline.
+priv fn align_bits(e: Env, o: Out, p: Paragraph, l: Lines, mut bits: Vec<Bit>, mut carried: Vec<f32>) -> Reach {
+    // In quirks mode only text gives an inline box a height (Quirks Mode Standard, 3.3).
+    let strict = e.doc.quirks == .No
+    let groups: Vec<Group> = [Group {}]
+    let levels: Vec<Level> = [Level { box: l.b, group: 0, shift: 0.0 }]
+    let root = leading(e.style(l.b), e.font(l.b))
+    if strict { groups[0].size = root }
+    for b in l.open { enter(e, b, strict, mut levels, mut groups) }
+    let reopened = levels.clone()
+    for i in 0..bits.len() {
+        let bit = bits[i]
+        let it = p.items[bit.item.to_u64()]
+        match it.kind {
+            .Open => {
+                enter(e, it.box, strict, mut levels, mut groups)
+                let up = levels[levels.len() - 1]
+                bits[i].group = up.group
+                bits[i].shift = up.shift
+            }
+            .Close => if levels.len() > 1 { let _ = levels.try_pop() }
+            .Atomic => {
+                let up = levels[levels.len() - 1]
+                let st = e.style(it.box)
+                let g = o.frag(bit.frag)
+                // Vertical percentages count from the width of the containing block, too.
+                let m = margins_of(st, l.cb.w)
+                let own = atomic_extent(e, it.box, g, m)
+                let lh = line_height(st, e.font(it.box))
+                let (group, shift) = align(e, up, st, own, lh, mut groups)
+                bits[i].group = group
+                bits[i].shift = shift
+                groups[group.to_u64()].size.cover(own.up - shift, own.down + shift)
+            }
+            _ => {
+                let up = levels[levels.len() - 1]
+                bits[i].group = up.group
+                bits[i].shift = up.shift
+                if !strict && (it.kind is .Newline | .Tab || bit.end > bit.start) {
+                    let own = leading(e.style(up.box), e.font(up.box))
+                    groups[up.group.to_u64()].size.cover(own.up - up.shift, own.down + up.shift)
+                }
+            }
+        }
+    }
+    let size = groups[0].size
+    if size.up == NOWHERE { size = Reach { up: 0.0, down: 0.0 } }
+    // Then what is aligned with the line's top or bottom makes room for itself.
+    for g in groups[1..groups.len()] {
+        if g.size.up == NOWHERE { continue }
+        let more = g.size.up + g.size.down - size.up - size.down
+        if more > 0.0 { if g.bottom { size.up += more } else { size.down += more } }
+    }
+    for i in 0..bits.len() {
+        let g = groups[bits[i].group.to_u64()]
+        if bits[i].group == 0 || g.size.up == NOWHERE { continue }
+        bits[i].shift += if g.bottom { size.down - g.size.down } else { g.size.up - size.up }
+    }
+    for i in 1..reopened.len() {
+        let g = groups[reopened[i].group.to_u64()]
+        let more = if reopened[i].group == 0 || g.size.up == NOWHERE { 0.0 } else if g.bottom { size.down - g.size.down } else { g.size.up - size.up }
+        carried.push(reopened[i].shift + more)
+    }
+    size
+}
+
+/// Opens an inline box: finds its baseline and gives it its height.
+priv fn enter(e: Env, b: u32, strict: bool, mut levels: Vec<Level>, mut groups: Vec<Group>) {
+    let st = e.style(b)
+    let f = e.font(b)
+    let own = leading(st, f)
+    let (group, shift) = align(e, levels[levels.len() - 1], st, own, line_height(st, f), mut groups)
+    levels.push(Level { box: b, group, shift })
+    if strict { groups[group.to_u64()].size.cover(own.up - shift, own.down + shift) }
+}
+
+/// How far an atomic box with its margins reaches from its baseline: that of its last line, or its bottom.
+priv fn atomic_extent(e: Env, b: u32, g: Frag, m: base.Edges) -> Reach {
+    let x = e.box(b)
+    let from_text = if x.kind is .Flex | .Grid | .Table { g.baseline } else if x.kind == .Replaced || x.control == .Area || (x.scrolls && x.control == .None) { Option<f32>.None } else { g.last_baseline }
+    let up = m.top + (from_text ?? (g.h + m.bottom))
+    Reach { up, down: g.h + along(m) - up }
+}
+
+/// Spreads the free space of a line over its spaces.
+priv fn justify(p: Paragraph, mut bits: Vec<Bit>, free: f32) {
+    let bytes: [u8] = p.text
+    let count: u32 = 0
+    for b in bits { if p.items[b.item.to_u64()].kind == .Text { for i in b.start..b.end { if bytes[i.to_u64()] == 32 { count += 1 } } } }
+    if count == 0 { return }
+    let each = free / count.to_f32()
+    for i in 0..bits.len() {
+        let b = bits[i]
+        if p.items[b.item.to_u64()].kind != .Text || b.frag != NIL { continue }
+        let own: u32 = 0
+        for k in b.start..b.end { if bytes[k.to_u64()] == 32 { own += 1 } }
+        bits[i].spread = each
+        bits[i].w += each * own.to_f32()
+    }
+}
+
+/// `text-overflow: ellipsis`: drops what doesn't fit beside it (CSS Overflow 3, 5.1). Returns the new width.
+priv fn cut_off(p: Paragraph, mut bits: Vec<Bit>, room: f32, indent: f32, dots: f32) -> f32 {
+    let x = indent
+    let most = at_least(room - dots, 0.0)
+    let full = false
+    for i in 0..bits.len() {
+        let b = bits[i]
+        let it = p.items[b.item.to_u64()]
+        if full {
+            if it.kind is .Open | .Close { bits[i].w = 0.0 } else { bits[i].gone = true }
+            continue
+        }
+        if x + b.w <= most + SLACK { x += b.w; continue }
+        full = true
+        if it.kind != .Text || b.frag != NIL {
+            if it.kind is .Open | .Close { bits[i].w = 0.0 } else { bits[i].gone = true }
+            continue
+        }
+        let end = b.start
+        for to in b.start + 1..=b.end {
+            if x + p.advance(b.start, to) > most + SLACK { break }
+            if p.text.is_char_boundary(to.to_u64()) { end = to }
+        }
+        bits[i].end = end
+        bits[i].w = p.advance(b.start, end)
+        x += bits[i].w
+        if end == b.start { bits[i].gone = true }
+    }
+    x + dots
+}
+
+/// An inline box while its pieces are placed.
+@derive(Copy)
+struct Opened { box: u32, mark: u64, x: f32, starts: bool, shift: f32 }
+
+/// Pushes the pieces of a line, with inline boxes around their content. Returns where the last one ends.
+priv fn place_bits(e: Env, mut o: Out, p: Paragraph, l: Lines, bits: Vec<Bit>, carried: Vec<f32>, from: f32, y: f32, size: Reach) -> f32 {
+    let cb = l.cb
+    let x = from
+    let baseline = y + size.up
+    let opened: Vec<Opened> = []
+    for i in 0..l.open.len() { opened.push(Opened { box: l.open[i], mark: o.stack.len(), x, starts: false, shift: carried[i] }) }
+    let begun = false
+    // `visual_order` sorts the bits here once they have levels.
+    let order = visual_order(p, bits)
+    for k in 0..bits.len() {
+        let bit = bits[if order.is_empty() { k } else { order[k].to_u64() }]
+        let it = p.items[bit.item.to_u64()]
+        if bit.gone { continue }
+        match it.kind {
+            .Open => {
+                let left = margin(e.style(it.box), 3, cb.w)
+                opened.push(Opened { box: it.box, mark: o.stack.len(), x: x + left, starts: true, shift: bit.shift })
+            }
+            .Close => {
+                if opened.try_pop() is .Some(b) {
+                    let right = margin(e.style(b.box), 1, cb.w)
+                    close_inline(e, mut o, l, b, x + bit.w - right, baseline, true)
+                }
+            }
+            .Text => {
+                let f = e.font(it.box)
+                let frag = bit.frag
+                if frag == NIL && bit.end > bit.start {
+                    frag = o.add(Frag { box: it.box, w: snap_up(bit.w), h: f.ascent + f.descent, piece: Piece.Text { paragraph: e.box(l.b).paragraph, item: bit.item, start: bit.start, end: bit.end, spread: bit.spread } })
+                }
+                if frag != NIL { o.stack.push(Link { frag, x: snap(x), y: baseline + bit.shift - f.ascent }) }
+                begun = true
+            }
+            .Atomic => {
+                let m = margins_of(e.style(it.box), cb.w)
+                let own = atomic_extent(e, it.box, o.frag(bit.frag), m)
+                o.stack.push(Link { frag: bit.frag, x: snap(x + m.left), y: baseline + bit.shift - own.up + m.top })
+                begun = true
+            }
+            .Out => {
+                // Where it would be: an inline one here, a block on a line of its own.
+                let block = !(e.style(it.box).display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable)
+                let at = static_link(e, l.b, it.box, cb, if block && begun { y + size.up + size.down } else { y })
+                if !block { at.x = snap(x); at.how = How.Out { w: 0.0, h: 0.0, across: Edge.Start, along: Edge.Start } }
+                o.stack.push(at)
+            }
+            _ => {}
+        }
+        x += bit.w
+    }
+    while opened.try_pop() is .Some(b) { close_inline(e, mut o, l, b, x, baseline, false) }
+    x
+}
+
+/// Makes the piece of an inline box between `b.x` and `right` and puts what was pushed since `b.mark` into it.
+priv fn close_inline(e: Env, mut o: Out, l: Lines, b: Opened, right: f32, baseline: f32, ends: bool) {
+    let f = e.font(b.box)
+    let fr = frame_of(e.style(b.box), l.cb.w)
+    if !b.starts { fr.border.left = 0.0; fr.padding.left = 0.0 }
+    if !ends { fr.border.right = 0.0; fr.padding.right = 0.0 }
+    let top = baseline + b.shift - f.ascent - fr.top()
+    let x = snap(b.x)
+    let id = o.close(b.mark, x, top, Frag { box: b.box, w: at_least(snap(right) - x, 0.0), h: f.ascent + f.descent + fr.along(), border: fr.border, padding: fr.padding, baseline: .Some(f.ascent + fr.top()), last_baseline: .Some(f.ascent + fr.top()) })
+    o.stack.push(Link { frag: id, x, y: top })
+}

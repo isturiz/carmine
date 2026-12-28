@@ -1,0 +1,417 @@
+/// What the tests of layout stand on: letters of a fixed width, and pages from a little HTML with `style` attributes. It knows only what the tests need and is no substitute for `markup` and `css`.
+namespace layout
+
+/// Every character is half as wide as the font size. The font reaches 0.8 of its size above the baseline and 0.2 below, so a line of 20 px text is 20 px high.
+@derive(Copy)
+struct Monospace { calls: u32 = 0 }
+
+impl Measure for Monospace {
+    fn pick(mut m: Monospace, q: text.Query) -> Option<text.Face> {
+        m.calls += 1
+        let _ = q.weight
+        .Some(text.Face { ix: 0 })
+    }
+    fn metrics(mut m: Monospace, face: text.Face, size: f32) -> text.Metrics {
+        m.calls += 1
+        let _ = face
+        text.Metrics { ascent: size * 0.8, descent: size * 0.2, line_gap: 0.0, x_height: size * 0.5, cap_height: size * 0.7, underline_at: 1.0, underline_width: 1.0 }
+    }
+    fn shape(mut m: Monospace, all: str, from: u64, to: u64, q: text.Query, size: f32, spacing: text.Spacing, rtl: bool) -> Vec<text.Run> {
+        m.calls += 1
+        let _ = q.weight
+        let glyphs: Vec<text.Glyph> = []
+        let width: f32 = 0.0
+        let at = from
+        while at < to {
+            let d = std.text.decode_char(all, at)
+            let own = if d.c == 0xad || d.c == 0x200b { 0.0 } else { size / 2.0 + spacing.letter + (if d.c == 32 { spacing.word } else { 0.0 }) }
+            glyphs.push(text.Glyph { id: d.c, cluster: (at - from).to_u32(), advance: own })
+            width += own
+            at += d.len
+        }
+        if rtl { glyphs.reverse() }
+        [text.Run { face: text.Face { ix: 0 }, size, rtl, glyphs: move glyphs, width, start: 0, end: (to - from).to_u32() }]
+    }
+    /// Lines may end after spaces, hyphens, soft hyphens and zero width spaces, and beside objects.
+    fn breaks(mut m: Monospace, words: str) -> Vec<text.Break> {
+        m.calls += 1
+        let out: Vec<text.Break> = []
+        let at: u64 = 0
+        let last: u32 = 0
+        while at < words.len() {
+            let d = std.text.decode_char(words, at)
+            if at > 0 && d.c != 32 && d.c != 10 && (last == 32 || last == 45 || last == 0xad || last == 0x200b || last == 0xfffc || d.c == 0xfffc || last == 10) { out.push(text.Break { at: at.to_u32(), must: last == 10 }) }
+            last = d.c + 0u32
+            at += d.len
+        }
+        out.push(text.Break { at: at.to_u32(), must: true })
+        out
+    }
+}
+
+/// A page and its layout.
+struct Page { doc: dom.Document, styles: css.Styles, tree: Tree }
+
+struct Setup { w: f32 = 800.0, h: f32 = 600.0, quirks: bool = false, images: Vec<(str, f32, f32)> = [] }
+
+/// Lays out `html` inside a body without margins, in a window of 800 by 600. The font size is 20 px.
+fn page(html: str, setup: Setup = Setup {}) -> Page {
+    let b = Builder { doc: dom.Document.new(base.fixed_key()), styles: css.Styles { list: [], of: [], before: Map.new<u32, u32>(), after: Map.new<u32, u32>(), marker: Map.new<u32, u32>() } }
+    if setup.quirks { b.doc.quirks = .Yes }
+    b.styles.list.push(css.Computed { text: css.Inherited { font_size: 20.0 }, display: css.Display.Block })
+    b.styles.of.push(0)
+    b.parse("<html><body>$html</body></html>")
+    let images = Images { sizes: Map.new<u32, base.Size>() }
+    for i in 0..b.doc.nodes.len() {
+        if b.doc.attr(dom.NodeId { ix: i.to_u32() }, "src") is .Some(src) {
+            for (name, w, h) in setup.images { if name == src { images.sizes.insert(i.to_u32(), base.Size { w, h }) } }
+        }
+    }
+    let Builder { doc, styles, .. } = move b
+    let m = Monospace {}
+    let tree = build_with(doc, styles, mut m, images, base.Size { w: setup.w, h: setup.h })
+    Page { doc: move doc, styles: move styles, tree: move tree }
+}
+
+struct Builder { doc: dom.Document, styles: css.Styles, open: Vec<dom.NodeId> = [dom.DOCUMENT] }
+
+priv fn void_tag(t: str) -> bool { t == "br" || t == "wbr" || t == "img" || t == "input" || t == "col" || t == "hr" }
+
+fn Builder.parse(mut b: Builder, html: str) {
+    let at: u64 = 0
+    while at < html.len() {
+        let next = html.find_from("<", at) ?? html.len()
+        if next > at {
+            let parent = b.open[b.open.len() - 1]
+            let raw = html[at..next].clone()
+            let words = raw.replace("&nbsp;", "\u{a0}").replace("&shy;", "\u{ad}").replace("&lt;", "<")
+            let t = b.doc.create_text(words)
+            b.doc.insert(parent, t)
+            b.styles.of.push(b.styles.of[parent.at()])
+        }
+        if next == html.len() { return }
+        let end = html.find_from(">", next) ?? html.len()
+        let inside = html[next + 1..end].clone()
+        at = end + 1
+        if inside.starts_with("/") { let _ = b.open.try_pop(); continue }
+        b.element(inside)
+    }
+}
+
+/// Opens an element from the text between `<` and `>`.
+fn Builder.element(mut b: Builder, inside: str) {
+    let name = inside[0..inside.find(" ") ?? inside.len()].clone()
+    let parent = b.open[b.open.len() - 1]
+    let id = b.doc.create_element(name)
+    b.doc.insert(parent, id)
+    let at = name.len()
+    while at < inside.len() {
+        while at < inside.len() && inside.byte(at) == 32 { at += 1 }
+        if at >= inside.len() { break }
+        let stop = at
+        while stop < inside.len() && inside.byte(stop) != 32 && inside.byte(stop) != 61 { stop += 1 }
+        let key = inside[at..stop].clone()
+        if stop < inside.len() && inside.byte(stop) == 61 {
+            let quoted = inside.byte(stop + 1) == 39 || inside.byte(stop + 1) == 34
+            let from = if quoted { stop + 2 } else { stop + 1 }
+            let to = if quoted { inside.find_from(inside[stop + 1..stop + 2], from) ?? inside.len() } else { inside.find_from(" ", from) ?? inside.len() }
+            let value = inside[from..to].clone()
+            b.doc.set_attr(id, key, value)
+            at = to + 1
+        } else {
+            b.doc.set_attr(id, key, "")
+            at = stop
+        }
+    }
+    let up = b.styles.of[parent.at()].to_u64()
+    let st = css.Computed { text: b.styles.list[up].text.clone(), display: default_display(name) }
+    if name == "center" { st.text.text_align = .Center }
+    if name == "td" || name == "th" { for i in 0..4u64 { st.padding[i] = css.Length { px: 0.0 } } }
+    if name == "pre" { st.text.white_space = .Pre }
+    if name == "ul" { st.text.marker = .Disc; st.padding[3] = css.Length { px: 40.0 } }
+    if name == "ol" { st.text.marker = .Decimal; st.padding[3] = css.Length { px: 40.0 } }
+    if b.doc.attr(id, "style") is .Some(s) { declare(mut st, s) }
+    let own = b.styles.list.len().to_u32()
+    b.styles.list.push(st.clone())
+    b.styles.of.push(own)
+    for (which, attr) in [("before", "before"), ("after", "after")] {
+        if b.doc.attr(id, attr) is .Some(content) {
+            let ps = css.Computed { text: st.text.clone(), content: .Some(content.to_owned()) }
+            if b.doc.attr(id, "$attr-style") is .Some(s) { declare(mut ps, s) }
+            let at = b.styles.list.len().to_u32()
+            b.styles.list.push(move ps)
+            if which == "before" { b.styles.before.insert(id.ix, at) } else { b.styles.after.insert(id.ix, at) }
+        }
+    }
+    if !void_tag(name) { b.open.push(id) }
+}
+
+priv fn default_display(tag: str) -> css.Display {
+    match tag {
+        "span" | "a" | "b" | "i" | "sup" | "sub" | "img" | "br" | "wbr" | "svg" | "canvas" => css.Display.Inline
+        "button" | "input" | "select" | "textarea" | "progress" => css.Display.InlineBlock
+        "table" => css.Display.Table
+        "tbody" => css.Display.TableRowGroup
+        "thead" => css.Display.TableHeaderGroup
+        "tfoot" => css.Display.TableFooterGroup
+        "tr" => css.Display.TableRow
+        "td" | "th" => css.Display.TableCell
+        "caption" => css.Display.TableCaption
+        "col" => css.Display.TableColumn
+        "colgroup" => css.Display.TableColumnGroup
+        "li" => css.Display.ListItem
+        _ => css.Display.Block
+    }
+}
+
+/// `12px`, `50%`, `2em` of 20 px, or `calc(50% - 12px)`.
+priv fn length(v: str) -> css.Length {
+    if v.starts_with("calc(") {
+        let inside = v[5..v.len() - 1].clone()
+        let parts = inside.split(" ")
+        let (a, c) = (length(parts[0]), length(parts[2]))
+        let sign: f32 = if parts[1] == "-" { -1.0 } else { 1.0 }
+        return css.Length { px: a.px + sign * c.px, percent: a.percent + sign * c.percent }
+    }
+    if v.ends_with("%") { return css.Length { percent: number(v[0..v.len() - 1]) } }
+    if v.ends_with("em") { return css.Length { px: number(v[0..v.len() - 2]) * 20.0 } }
+    if v.ends_with("px") { return css.Length { px: number(v[0..v.len() - 2]) } }
+    css.Length { px: number(v) }
+}
+
+priv fn number(v: str) -> f32 { (std.num.parse_f64(v) ?? 0.0).to_f32() }
+
+priv fn extent_from(v: str) -> css.Extent {
+    match v {
+        "auto" | "none" => css.Extent.Auto
+        "min-content" => css.Extent.MinContent
+        "max-content" => css.Extent.MaxContent
+        "fit-content" => css.Extent.FitContent { limit: .None }
+        _ => css.Extent.Set { to: length(v) }
+    }
+}
+
+priv fn edge_from(v: str) -> Option<css.Length> { if v == "auto" { .None } else { .Some(length(v)) } }
+
+/// One to four values, as in `margin`.
+priv fn four(v: str) -> [str; 4] {
+    let p = v.split(" ")
+    let n = p.len()
+    [p[0].clone(), p[if n > 1 { 1u64 } else { 0u64 }].clone(), p[if n > 2 { 2u64 } else { 0u64 }].clone(), p[if n > 3 { 3u64 } else if n > 1 { 1u64 } else { 0u64 }].clone()]
+}
+
+priv fn border_from(v: str) -> css.Border {
+    let p = v.split(" ")
+    if v == "none" || v == "0" { return css.Border {} }
+    let style = if p.len() < 2 { css.LineStyle.Solid } else { match p[1] { "double" => css.LineStyle.Double, "hidden" => css.LineStyle.Hidden, "none" => css.LineStyle.None, _ => css.LineStyle.Solid } }
+    css.Border { width: length(p[0]).px, style }
+}
+
+priv fn align_from(v: str) -> css.Align {
+    match v {
+        "auto" => css.Align.Auto
+        "stretch" => css.Align.Stretch
+        "start" | "flex-start" => css.Align.Start
+        "end" | "flex-end" => css.Align.End
+        "center" => css.Align.Center
+        "baseline" => css.Align.Baseline
+        "space-between" => css.Align.SpaceBetween
+        "space-around" => css.Align.SpaceAround
+        "space-evenly" => css.Align.SpaceEvenly
+        _ => css.Align.Normal
+    }
+}
+
+priv fn track_from(v: str) -> css.Track {
+    if v.starts_with("minmax(") {
+        let inside = v[7..v.len() - 1].clone()
+        let p = inside.split(",")
+        return css.Track.Between { min: length(p[0]), max_fr: number(p[1][0..p[1].len() - 2]) }
+    }
+    if v.starts_with("fit-content(") { return css.Track.FitContent { limit: length(v[12..v.len() - 1]) } }
+    if v.ends_with("fr") { return css.Track.Fr { of: number(v[0..v.len() - 2]) } }
+    match v {
+        "auto" => css.Track.Auto
+        "min-content" => css.Track.MinContent
+        "max-content" => css.Track.MaxContent
+        _ => css.Track.Set { to: length(v) }
+    }
+}
+
+priv fn grid_line(v: str) -> css.GridLine {
+    if v == "auto" { return css.GridLine.Auto }
+    if v.starts_with("span ") { return css.GridLine.Span { tracks: number(v[5..v.len()]).to_u32() } }
+    css.GridLine.At { line: number(v).to_i32() }
+}
+
+/// Applies declarations. A property that it doesn't know fails the test.
+fn declare(mut st: css.Computed, css_text: str) {
+    for d in css_text.split(";") {
+        let at = d.find(":") ?? 0
+        if at == 0 { continue }
+        let (name, v) = (d[0..at].trim(), d[at + 1..d.len()].trim())
+        match name {
+            "display" => st.display = display_from(v)
+            "position" => st.position = match v { "relative" => css.Position.Relative, "absolute" => css.Position.Absolute, "fixed" => css.Position.Fixed, "sticky" => css.Position.Sticky, _ => css.Position.Static }
+            "float" => st.float = match v { "left" => css.Float.Left, "right" => css.Float.Right, _ => css.Float.None }
+            "clear" => st.clear = match v { "left" => css.Clear.Left, "right" => css.Clear.Right, "both" => css.Clear.Both, _ => css.Clear.None }
+            "box-sizing" => st.sizing = if v == "border-box" { css.BoxSizing.Border } else { css.BoxSizing.Content }
+            "width" => st.width = extent_from(v)
+            "height" => st.height = extent_from(v)
+            "min-width" => st.min_width = extent_from(v)
+            "min-height" => st.min_height = extent_from(v)
+            "max-width" => st.max_width = extent_from(v)
+            "max-height" => st.max_height = extent_from(v)
+            "aspect-ratio" => st.aspect_ratio = .Some(number(v))
+            "margin" => for i in 0..4u64 { st.margin[i] = edge_from(four(v)[i]) }
+            "margin-top" => st.margin[0] = edge_from(v)
+            "margin-right" => st.margin[1] = edge_from(v)
+            "margin-bottom" => st.margin[2] = edge_from(v)
+            "margin-left" => st.margin[3] = edge_from(v)
+            "padding" => for i in 0..4u64 { st.padding[i] = length(four(v)[i]) }
+            "padding-top" => st.padding[0] = length(v)
+            "padding-right" => st.padding[1] = length(v)
+            "padding-bottom" => st.padding[2] = length(v)
+            "padding-left" => st.padding[3] = length(v)
+            "border" => for i in 0..4u64 { st.border[i] = border_from(v) }
+            "border-top" => st.border[0] = border_from(v)
+            "border-right" => st.border[1] = border_from(v)
+            "border-bottom" => st.border[2] = border_from(v)
+            "border-left" => st.border[3] = border_from(v)
+            "top" => st.inset[0] = edge_from(v)
+            "right" => st.inset[1] = edge_from(v)
+            "bottom" => st.inset[2] = edge_from(v)
+            "left" => st.inset[3] = edge_from(v)
+            "inset" => for i in 0..4u64 { st.inset[i] = edge_from(four(v)[i]) }
+            "overflow" => { st.overflow_x = overflow_from(v); st.overflow_y = overflow_from(v) }
+            "overflow-x" => st.overflow_x = overflow_from(v)
+            "overflow-y" => st.overflow_y = overflow_from(v)
+            "vertical-align" => st.vertical_align = match v { "baseline" => css.VerticalAlign.Baseline, "sub" => css.VerticalAlign.Sub, "super" => css.VerticalAlign.Super, "top" => css.VerticalAlign.Top, "text-top" => css.VerticalAlign.TextTop, "middle" => css.VerticalAlign.Middle, "bottom" => css.VerticalAlign.Bottom, "text-bottom" => css.VerticalAlign.TextBottom, _ => css.VerticalAlign.Shift { by: length(v) } }
+            "line-height" => st.text.line_height = if v == "normal" { css.LineHeight.Normal } else { css.LineHeight.Px { to: length(v).px } }
+            "font-size" => st.text.font_size = length(v).px
+            "letter-spacing" => st.text.letter_spacing = length(v).px
+            "word-spacing" => st.text.word_spacing = length(v).px
+            "text-indent" => st.text.text_indent = length(v)
+            "text-align" => st.text.text_align = match v { "end" => css.TextAlign.End, "left" => css.TextAlign.Left, "right" => css.TextAlign.Right, "center" => css.TextAlign.Center, "justify" => css.TextAlign.Justify, _ => css.TextAlign.Start }
+            "white-space" => st.text.white_space = match v { "nowrap" => css.WhiteSpace.NoWrap, "pre" => css.WhiteSpace.Pre, "pre-wrap" => css.WhiteSpace.PreWrap, "pre-line" => css.WhiteSpace.PreLine, "break-spaces" => css.WhiteSpace.BreakSpaces, _ => css.WhiteSpace.Normal }
+            "overflow-wrap" => st.text.break_words = v == "break-word"
+            "word-break" => st.text.break_all = v == "break-all"
+            "direction" => st.text.direction = if v == "rtl" { css.Direction.Rtl } else { css.Direction.Ltr }
+            "list-style" => st.text.marker = match v { "none" => css.Marker.None, "decimal" => css.Marker.Decimal, _ => css.Marker.Disc }
+            "list-style-position" => st.text.marker_inside = v == "inside"
+            "text-overflow" => st.ellipsis = v == "ellipsis"
+            "transform" => st.transform = .Some(css.Transform {})
+            "z-index" => st.z_index = .Some(number(v).to_i32())
+            "flex-direction" => st.flex_direction = match v { "row-reverse" => css.FlexDirection.RowReverse, "column" => css.FlexDirection.Column, "column-reverse" => css.FlexDirection.ColumnReverse, _ => css.FlexDirection.Row }
+            "flex-wrap" => st.flex_wrap = match v { "wrap" => css.FlexWrap.Wrap, "wrap-reverse" => css.FlexWrap.WrapReverse, _ => css.FlexWrap.NoWrap }
+            "flex" => {
+                let p = v.split(" ")
+                if v == "none" { st.grow = 0.0; st.shrink = 0.0 } else {
+                    st.grow = number(p[0])
+                    st.shrink = if p.len() > 1 { number(p[1]) } else { 1.0 }
+                    st.basis = if p.len() > 2 { extent_from(p[2]) } else { css.Extent.Set { to: css.Length {} } }
+                }
+            }
+            "flex-grow" => st.grow = number(v)
+            "flex-shrink" => st.shrink = number(v)
+            "flex-basis" => st.basis = extent_from(v)
+            "order" => st.order = number(v).to_i32()
+            "gap" => { let p = v.split(" "); st.row_gap = length(p[0]); st.column_gap = length(p[if p.len() > 1 { 1u64 } else { 0u64 }]) }
+            "justify-content" => st.justify_content = align_from(v)
+            "justify-items" => st.justify_items = align_from(v)
+            "justify-self" => st.justify_self = align_from(v)
+            "align-content" => st.align_content = align_from(v)
+            "align-items" => st.align_items = align_from(v)
+            "align-self" => st.align_self = align_from(v)
+            "grid-template-columns" => st.columns = [track_from(t) for t in v.split(" ")]
+            "grid-template-rows" => st.rows = [track_from(t) for t in v.split(" ")]
+            "grid-auto-columns" => st.auto_columns = track_from(v)
+            "grid-auto-rows" => st.auto_rows = track_from(v)
+            "grid-auto-flow" => { st.flow_columns = v.contains("column"); st.dense = v.contains("dense") }
+            "grid-row" => { let p = v.split(" / "); st.area[0] = grid_line(p[0]); if p.len() > 1 { st.area[2] = grid_line(p[1]) } }
+            "grid-column" => { let p = v.split(" / "); st.area[1] = grid_line(p[0]); if p.len() > 1 { st.area[3] = grid_line(p[1]) } }
+            "table-layout" => st.table_fixed = v == "fixed"
+            "border-collapse" => st.text.border_collapse = v == "collapse"
+            "border-spacing" => { let p = v.split(" "); st.text.border_spacing = base.Size { w: length(p[0]).px, h: length(p[if p.len() > 1 { 1u64 } else { 0u64 }]).px } }
+            _ => assert "unknown property $name" == ""
+        }
+    }
+}
+
+priv fn overflow_from(v: str) -> css.Overflow { match v { "hidden" => css.Overflow.Hidden, "clip" => css.Overflow.Clip, "scroll" => css.Overflow.Scroll, "auto" => css.Overflow.Auto, _ => css.Overflow.Visible } }
+
+priv fn display_from(v: str) -> css.Display {
+    match v {
+        "none" => css.Display.None
+        "contents" => css.Display.Contents
+        "block" => css.Display.Block
+        "inline" => css.Display.Inline
+        "inline-block" => css.Display.InlineBlock
+        "flow-root" => css.Display.FlowRoot
+        "list-item" => css.Display.ListItem
+        "flex" => css.Display.Flex
+        "inline-flex" => css.Display.InlineFlex
+        "grid" => css.Display.Grid
+        "inline-grid" => css.Display.InlineGrid
+        "inline-table" => css.Display.InlineTable
+        "table-cell" => css.Display.TableCell
+        "table-row" => css.Display.TableRow
+        "table-row-group" => css.Display.TableRowGroup
+        "table-caption" => css.Display.TableCaption
+        _ => css.Display.Table
+    }
+}
+
+/// The node with an `id`.
+fn Page.node(p: Page, id: str) -> dom.NodeId {
+    for i in 0..p.doc.nodes.len() {
+        let n = dom.NodeId { ix: i.to_u32() }
+        if p.doc.attr(n, "id") is .Some(v) && v == id { return n }
+    }
+    assert "no element with id $id" == ""
+    dom.NONE
+}
+
+/// The fragments of the element with an `id`, as `x y w h`, one for each line of an inline box.
+fn Page.at(p: Page, id: str) -> str {
+    let n = p.node(id)
+    std.text.join([show_rect(f.rect) for f in p.tree.fragments if f.node == n && f.part == .Itself], ", ")
+}
+
+fn Page.fragment(p: Page, id: str) -> view Fragment {
+    let n = p.node(id)
+    let at = p.tree.fragments.find_index({ f => f.node == n && f.part == .Itself }) ?? 0
+    p.tree.fragments[at]
+}
+
+priv fn show_rect(r: base.Rect) -> str { "${plain(r.x)} ${plain(r.y)} ${plain(r.w)} ${plain(r.h)}" }
+
+/// A number rounded to a tenth.
+priv fn plain(x: f32) -> str {
+    let tenths = (x * 10.0 + (if x < 0.0 { -0.5 } else { 0.5 })).to_i32()
+    let (whole, rest) = (tenths / 10, tenths % 10)
+    if rest == 0 { return "$whole" }
+    if tenths < 0 { "-${-whole}.${-rest}" } else { "$whole.$rest" }
+}
+
+/// All pieces of text from the document inside the element with an `id`, as `text@x,y`.
+fn Page.words(p: Page, id: str) -> str {
+    let root = p.node(id)
+    let out: Vec<str> = []
+    for f in p.tree.fragments {
+        if !(f.content is .Text { .. }) { continue }
+        let up = f.node
+        while !up.is_none() && up != root { up = p.doc.node(up).parent }
+        if up.is_none() { continue }
+        out.push("${p.shown(f)}@${plain(f.rect.x)},${plain(f.rect.y)}")
+    }
+    std.text.join(out, " | ")
+}
+
+/// The characters whose glyphs a text fragment has.
+fn Page.shown(p: Page, f: Fragment) -> str {
+    let _ = p.doc.revision
+    let s = ""
+    if f.content is .Text { runs, .. } { for r in runs { for g in r.glyphs { if std.text.Char.check(g.id) is .Some(c) { std.text.push_char(mut s, c) } } } }
+    s
+}

@@ -1,0 +1,185 @@
+/// Elements whose content isn't boxes: pictures, embedded content and form controls. What size they'd like and what text they show.
+namespace layout
+
+priv fn control_of(doc: dom.Document, t: Tags, node: dom.NodeId) -> Control {
+    let name = doc.node(node).name
+    if name == t.img { return Control.Picture }
+    if name == t.svg { return if doc.node(node).space == .Svg { Control.Picture } else { Control.None } }
+    if name == t.video || name == t.canvas || name == t.iframe || name == t.embed { return Control.Embed }
+    if name == t.button { return Control.Button }
+    if name == t.textarea { return Control.Area }
+    if name == t.select { return Control.Select }
+    if name == t.progress || name == t.meter { return Control.Meter }
+    if name == t.fieldset { return Control.Fieldset }
+    if name == t.legend { return Control.Legend }
+    if name == t.input {
+        let .Some(ty) = doc.attr(node, "type") else { return Control.Field }
+        if same(ty, "checkbox") || same(ty, "radio") { return Control.Check }
+        if same(ty, "range") || same(ty, "color") { return Control.Range }
+        if same(ty, "image") { return Control.Picture }
+        if is_push(ty) { return Control.Select }
+    }
+    Control.None
+}
+
+/// Whether an `<input>` of this type is a button with a label.
+priv fn is_push(ty: str) -> bool { same(ty, "submit") || same(ty, "reset") || same(ty, "button") || same(ty, "file") }
+
+/// The text that a form control shows: its value, else its placeholder or label. A password shows dots. Empty for other elements.
+pub fn shown_text(doc: dom.Document, node: dom.NodeId) -> str {
+    if doc.is(node, "textarea") {
+        let value = inner_text(doc, node)
+        if !value.is_empty() { return value }
+        return attr_text(doc, node, "placeholder")
+    }
+    if doc.is(node, "select") {
+        if !doc.attr(node, "multiple").is_none() { return "" }
+        let first = dom.NONE
+        let at = doc.following(node, node)
+        while !at.is_none() {
+            if doc.is(at, "option") {
+                if !doc.attr(at, "selected").is_none() { return option_text(doc, at) }
+                if first.is_none() { first = at }
+            }
+            at = doc.following(at, node)
+        }
+        return if first.is_none() { "" } else { option_text(doc, first) }
+    }
+    if !doc.is(node, "input") { return "" }
+    let ty: view str = if doc.attr(node, "type") is .Some(t) { t } else { "text" }
+    if same(ty, "file") { return "Choose File" }
+    if doc.attr(node, "value") is .Some(v) && !(v.is_empty()) {
+        if !same(ty, "password") { return v.to_owned() }
+        let dots = ""
+        for _ in v.chars() { dots.push("\u{2022}") }
+        return dots
+    }
+    if same(ty, "submit") { return if doc.attr(node, "value").is_none() { "Submit" } else { "" } }
+    if same(ty, "reset") { return if doc.attr(node, "value").is_none() { "Reset" } else { "" } }
+    attr_text(doc, node, "placeholder")
+}
+
+priv fn attr_text(doc: dom.Document, node: dom.NodeId, name: str) -> str {
+    if doc.attr(node, name) is .Some(v) { return v.to_owned() }
+    ""
+}
+
+priv fn option_text(doc: dom.Document, option: dom.NodeId) -> str {
+    if doc.attr(option, "label") is .Some(l) && !(l.is_empty()) { return l.to_owned() }
+    let raw = inner_text(doc, option)
+    let out = ""
+    for w in std.text.split_views(raw, " ") {
+        if w.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(w)
+    }
+    out
+}
+
+priv fn inner_text(doc: dom.Document, node: dom.NodeId) -> str {
+    let out = ""
+    let at = doc.following(node, node)
+    while !at.is_none() {
+        let n = doc.node(at)
+        if n.kind == .Text { out.push(n.text) }
+        at = doc.following(at, node)
+    }
+    out
+}
+
+/// The size content has of itself (CSS Images 3, 4.1), in pixels.
+@derive(Copy, Eq, Show)
+struct Natural { w: Option<f32> = .None, h: Option<f32> = .None, ratio: Option<f32> = .None }
+
+/// A number of pixels at the start of an attribute.
+priv fn attr_px(doc: dom.Document, node: dom.NodeId, name: str) -> Option<f32> {
+    let .Some(v) = doc.attr(node, name) else { return .None }
+    let .Some(n) = whole(v) else { return .None }
+    if n < 0 || v.ends_with("%") { .None } else { .Some(n.to_f32()) }
+}
+
+priv fn natural_size(e: Env, b: u32) -> Natural {
+    let x = e.box(b)
+    match x.control {
+        .Picture => {
+            if e.images.sizes.get_cloned(x.node.ix) is .Some(s) {
+                let ratio: Option<f32> = if s.w > 0.0 && s.h > 0.0 { .Some(s.w / s.h) } else { .None }
+                return Natural { w: .Some(snap(s.w)), h: .Some(snap(s.h)), ratio }
+            }
+            let (w, h) = (attr_px(e.doc, x.node, "width"), attr_px(e.doc, x.node, "height"))
+            if e.doc.node(x.node).space == .Svg { return svg_size(e, x.node, w, h) }
+            // The attributes tell the shape of a picture that is still on its way.
+            let ratio: Option<f32> = if w is .Some(a) && h is .Some(c) && a > 0.0 && c > 0.0 { .Some(a / c) } else { .None }
+            Natural { w: .Some(0.0), h: .Some(0.0), ratio }
+        }
+        .Embed => {
+            let canvas = e.doc.is(x.node, "canvas")
+            let w = if canvas { attr_px(e.doc, x.node, "width") ?? 300.0 } else { 300.0 }
+            let h = if canvas { attr_px(e.doc, x.node, "height") ?? 150.0 } else { 150.0 }
+            let ratio: Option<f32> = if canvas && w > 0.0 && h > 0.0 { .Some(w / h) } else { .None }
+            Natural { w: .Some(w), h: .Some(h), ratio }
+        }
+        .Check => Natural { w: .Some(13.0), h: .Some(13.0) }
+        .Range => if e.doc.attr(x.node, "type") is .Some(t) && same(t, "color") { Natural { w: .Some(44.0), h: .Some(23.0) } } else { Natural { w: .Some(129.0), h: .Some(16.0) } }
+        .Meter => {
+            let em = e.style(b).text.font_size
+            Natural { w: .Some(snap(em * if e.doc.is(x.node, "progress") { 10.0 } else { 5.0 })), h: .Some(snap(em)) }
+        }
+        _ => Natural {}
+    }
+}
+
+/// The size of an `<svg>`: its attributes, and the shape of its `viewBox`.
+priv fn svg_size(e: Env, node: dom.NodeId, w: Option<f32>, h: Option<f32>) -> Natural {
+    let ratio = view_box_ratio(attr_text(e.doc, node, "viewBox"))
+    if ratio.is_none() && w is .Some(a) && h is .Some(c) && a > 0.0 && c > 0.0 { ratio = .Some(a / c) }
+    Natural { w, h, ratio }
+}
+
+priv fn view_box_ratio(view_box: str) -> Option<f32> {
+    let plain = view_box.replace(",", " ")
+    let parts: Vec<f64> = []
+    for p in std.text.split_views(plain, " ") { if !p.is_empty() { parts.push(std.num.parse_f64(p) ?? 0.0) } }
+    if parts.len() == 4 && parts[2] > 0.0 && parts[3] > 0.0 { .Some(within((parts[2] / parts[3]).to_f32(), 0.0001, 10000.0)) } else { .None }
+}
+
+/// The width and height that a control with text wants for its content: 20 characters for a field, 20 by 2 for a text area, its longest option for a list.
+priv fn field_size(e: Env, mut o: Out, b: u32) -> base.Size {
+    let x = e.box(b)
+    let f = e.font(b)
+    let line = line_height(e.style(b), f)
+    match x.control {
+        .Field => {
+            let count = if attr_px(e.doc, x.node, "size") is .Some(n) && n >= 1.0 { n.min(1000.0) } else { 20.0 }
+            base.Size { w: snap_up(count * f.zero), h: line }
+        }
+        .Area => {
+            let cols = if attr_px(e.doc, x.node, "cols") is .Some(n) && n >= 1.0 { n.min(1000.0) } else { 20.0 }
+            let rows = if attr_px(e.doc, x.node, "rows") is .Some(n) && n >= 1.0 { n.min(1000.0) } else { 2.0 }
+            base.Size { w: snap_up(cols * f.zero), h: snap(rows * line) }
+        }
+        _ => {
+            let own = if x.paragraph == NIL { 0.0 } else { paragraph_range(e, mut o, b).max }
+            // The arrow of a list needs room.
+            let more = if e.doc.is(x.node, "select") { 20.0 } else { 0.0 }
+            base.Size { w: snap_up(own.max(longest_option(e, x.node, f)) + more), h: line }
+        }
+    }
+}
+
+/// An estimate of the widest option of a `<select>`, from its number of characters: only the chosen one is measured.
+priv fn longest_option(e: Env, node: dom.NodeId, f: Font) -> f32 {
+    if !e.doc.is(node, "select") { return 0.0 }
+    let most: u64 = 0
+    let at = e.doc.following(node, node)
+    while !at.is_none() {
+        let n = e.doc.node(at)
+        if n.kind == .Text {
+            let count: u64 = 0
+            for _ in n.text.trim().chars() { count += 1 }
+            if count > most { most = count }
+        }
+        at = e.doc.following(at, node)
+    }
+    std.num.min(most, 200u64).to_f32() * f.zero * 0.9
+}

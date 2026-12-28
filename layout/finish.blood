@@ -1,0 +1,358 @@
+/// From pieces with relative places to the fragments of the page. Absolutely positioned boxes get their size here, because their containing block has to have its own first.
+namespace layout
+
+/// Lays out a document with text measured by `m`.
+pub fn build_with<M: Measure>(doc: dom.Document, styles: css.Styles, mut m: M, images: Images, view: base.Size) -> Tree {
+    let window = base.Size { w: at_least(snap(view.w), 0.0), h: at_least(snap(view.h), 0.0) }
+    if styles.list.is_empty() || styles.of.len() < doc.nodes.len() { return Tree { fragments: [Fragment { node: dom.DOCUMENT, style: 0, rect: base.Rect { w: window.w, h: window.h } }], size: window } }
+    let g = generate(doc, styles, images)
+    let lined = g.arrange(doc, styles)
+    let Measured { paragraphs, fonts, dots } = measure(mut g, doc, styles, mut m, lined)
+    let Gen { boxes, extra, strings, .. } = move g
+    let e = Env { doc, styles, images, window, boxes: move boxes, extra: move extra, strings: move strings, paragraphs: move paragraphs, fonts: move fonts, dots: move dots }
+    let o = Out.new(e.boxes.len())
+    let root = layout(e, mut o, 0, Space { base_w: window.w, base_h: .Some(window.h), room: window.w, set_w: .Some(window.w), set_h: .Some(window.h) })
+    let t = Finish { place: Vec.filled<Span>(e.boxes.len(), Span {}) }
+    t.emit(e, o, Pending { frag: root, x: 0.0, y: 0.0, parent: NIL, root_x: 0.0, root_y: 0.0, cb_w: window.w, cb_h: .Some(window.h) })
+    let next: u64 = 0
+    while next < t.absent.len() {
+        let a = t.absent[next]
+        next += 1
+        t.position(e, mut o, a)
+    }
+    t.measure_overflow(e, o)
+    let size = base.Size { w: window.w.max(t.reach_right), h: window.h.max(t.reach_bottom) }
+    let sticky = t.stick(e)
+    let rules: Vec<Rule> = []
+    for r in o.rules {
+        let .Some(at) = t.tables.get_cloned(r.frag) else { continue }
+        let corner = t.fragments[at.to_u64()].rect
+        rules.push(Rule { table: at, rect: r.rect.moved(corner.x, corner.y), vertical: r.vertical, border: r.border })
+    }
+    let Finish { fragments, .. } = move t
+    Tree { fragments: move fragments, size, rules: move rules, sticky: move sticky }
+}
+
+/// The first and last fragment of a box.
+@derive(Copy, Eq, Show)
+struct Span { first: u32 = NIL, last: u32 = NIL }
+
+/// A piece that is about to become a fragment.
+@derive(Copy)
+struct Pending {
+    frag: u32
+    x: f32, y: f32
+    parent: u32
+    /// The corner of the box that established the formatting context, for floats.
+    root_x: f32, root_y: f32
+    /// The content box of the containing block, for relative positions.
+    cb_w: f32, cb_h: Option<f32>
+}
+
+/// An absolutely positioned box, and the rectangle on the page where the flow would put it.
+@derive(Copy)
+struct Absent { box: u32, rect: base.Rect, across: Edge, along: Edge }
+
+struct Finish {
+    fragments: Vec<Fragment> = []
+    /// The piece, the parent and the box of each fragment.
+    pieces: Vec<u32> = []
+    parents: Vec<u32> = []
+    boxes: Vec<u32> = []
+    /// By box.
+    place: Vec<Span>
+    absent: Vec<Absent> = []
+    /// The fragments of tables with collapsed borders, by piece.
+    tables: Map<u32, u32> = Map.new<u32, u32>()
+    stack: Vec<Pending> = []
+    reach_right: f32 = 0.0
+    reach_bottom: f32 = 0.0
+}
+
+/// How far `position: relative` moves a box (CSS 2.2, 9.4.3).
+priv fn relative_shift(st: css.Computed, rtl: bool, w: f32, h: Option<f32>) -> base.Point {
+    let (left, right) = (side(st.inset[3], w), side(st.inset[1], w))
+    let top = if st.inset[0] is .Some(l) { px_of(l, h) } else { Option<f32>.None }
+    let bottom = if st.inset[2] is .Some(l) { px_of(l, h) } else { Option<f32>.None }
+    let x = if rtl && right is .Some(r) { -r } else if left is .Some(l) { l } else if right is .Some(r) { -r } else { 0.0 }
+    let y = if top is .Some(t) { t } else if bottom is .Some(b) { -b } else { 0.0 }
+    base.Point { x, y }
+}
+
+/// Makes the fragments of a piece and everything in it.
+fn Finish.emit(mut t: Finish, e: Env, o: Out, start: Pending) {
+    t.stack.push(start)
+    while t.stack.try_pop() is .Some(p) {
+        let g = o.frag(p.frag)
+        let x = e.box(g.box)
+        let at = p
+        if x.place == .Relative && !(g.piece is .Text { .. }) && x.kind != .Text {
+            let up = e.box(x.parent)
+            let by = relative_shift(e.style(g.box), up.kind != .Text && e.style(x.parent).text.direction == .Rtl, p.cb_w, p.cb_h)
+            at.x += by.x
+            at.y += by.y
+            at.root_x += by.x
+            at.root_y += by.y
+        }
+        if x.alone { at.root_x = at.x; at.root_y = at.y }
+        let id = t.fragments.len().to_u32()
+        let part = if g.piece is .Dots { .. } || g.piece is .Wrapper { Part.Anonymous } else { x.part }
+        t.fragments.push(Fragment { node: x.node, part, style: x.shown, rect: base.Rect { x: at.x, y: at.y, w: g.w, h: g.h }, border: g.border, padding: g.padding, content: content_of(e, g, at.x, at.y), order: x.order })
+        t.pieces.push(p.frag)
+        t.parents.push(p.parent)
+        t.boxes.push(g.box)
+        if p.parent != NIL { t.fragments[p.parent.to_u64()].children.push(id) }
+        if !(g.piece is .Dots { .. } | .Hyphen { .. } | .Wrapper) {
+            if t.place[g.box.to_u64()].first == NIL { t.place[g.box.to_u64()].first = id }
+            t.place[g.box.to_u64()].last = id
+        }
+        if x.kind == .Table { t.tables.insert(p.frag, id) }
+        if g.count == 0 { continue }
+        let inline = x.kind == .Inline
+        let cb_w = if inline { p.cb_w } else { g.w - across(g.border) - across(g.padding) }
+        let cb_h: Option<f32> = if inline { p.cb_h } else if g.firm { .Some(g.h - along(g.border) - along(g.padding)) } else { .None }
+        let i = g.first + g.count
+        while i > g.first {
+            i -= 1
+            let l = o.links[i.to_u64()]
+            match l.how {
+                .Inside => t.stack.push(Pending { frag: l.frag, x: at.x + l.x, y: at.y + l.y, parent: id, root_x: at.root_x, root_y: at.root_y, cb_w, cb_h })
+                .Float { .. } => t.stack.push(Pending { frag: l.frag, x: at.root_x + l.x, y: at.root_y + l.y, parent: id, root_x: at.root_x, root_y: at.root_y, cb_w, cb_h })
+                .Out { w, h, across, along } => t.absent.push(Absent { box: l.frag, rect: base.Rect { x: at.x + l.x, y: at.y + l.y, w, h }, across, along })
+            }
+        }
+    }
+}
+
+priv fn content_of(e: Env, g: Frag, x: f32, y: f32) -> Content {
+    match g.piece {
+        .Box | .Wrapper => Content.Box
+        .Replaced { x: dx, y: dy, w, h } => Content.Replaced { rect: base.Rect { x: x + dx, y: y + dy, w, h } }
+        .Text { paragraph, item, start, end, spread } => {
+            let p = e.paragraphs[paragraph.to_u64()]
+            let it = p.items[item.to_u64()]
+            Content.Text { runs: p.cut_runs(it, start, end, spread), baseline: e.font(g.box).ascent, start: p.origin(start), end: p.origin(end - 1) + 1 }
+        }
+        .Hyphen { paragraph, item } => {
+            let p = e.paragraphs[paragraph.to_u64()]
+            Content.Text { runs: p.shaped[p.items[item.to_u64()].hyphen.to_u64()].clone(), baseline: e.font(g.box).ascent, start: 0, end: 0 }
+        }
+        .Dots { style } => {
+            let runs = if e.dots.get_view(style) is .Some(d) { d.runs.clone() } else { [] }
+            Content.Text { runs: move runs, baseline: e.font(g.box).ascent, start: 0, end: 0 }
+        }
+    }
+}
+
+/// The glyphs of the bytes `start` to `end` of an item, with `spread` more behind each space.
+fn Paragraph.cut_runs(p: Paragraph, it: Item, start: u32, end: u32, spread: f32) -> Vec<text.Run> {
+    let out: Vec<text.Run> = []
+    if it.runs == NIL { return out }
+    let bytes: [u8] = p.text
+    let (from, to) = (start - it.start, end - it.start)
+    for r in p.shaped[it.runs.to_u64()] {
+        // Clusters go up in a run from left to right, and down in the others.
+        let count = r.glyphs.len()
+        let a = if r.rtl { count - glyphs_before(r, to) } else { glyphs_before(r, from) }
+        let b = if r.rtl { count - glyphs_before(r, from) } else { glyphs_before(r, to) }
+        if a >= b { continue }
+        let glyphs: Vec<text.Glyph> = Vec.with_capacity<text.Glyph>(b - a)
+        let width: f32 = 0.0
+        for i in a..b {
+            let gl = r.glyphs[i]
+            let at = it.start + gl.cluster
+            let more = if spread != 0.0 && at.to_u64() < bytes.len() && bytes[at.to_u64()] == 32 { spread } else { 0.0 }
+            let advance = finite(gl.advance) + more
+            width += advance
+            glyphs.push(text.Glyph { cluster: p.origin(at), advance, ..gl })
+        }
+        let length = it.end - it.start
+        let (lo, hi) = (std.num.max(start, it.start + std.num.min(r.start, length)), std.num.min(end, it.start + std.num.min(r.end, length)))
+        out.push(text.Run { face: r.face, size: r.size, rtl: r.rtl, glyphs: move glyphs, width, start: p.origin(lo), end: if hi > lo { p.origin(hi - 1) + 1 } else { p.origin(lo) } })
+    }
+    out
+}
+
+/// How many glyphs of a run come from bytes before `at`.
+priv fn glyphs_before(r: text.Run, at: u32) -> u64 {
+    let count = r.glyphs.len()
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let g = if r.rtl { r.glyphs[count - 1 - mid] } else { r.glyphs[mid] }
+        if g.cluster < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Whether absolutely positioned descendants count from this box, or only fixed ones.
+priv fn holds(e: Env, b: u32, fixed: bool) -> bool {
+    let x = e.box(b)
+    if x.part == .Anonymous || x.kind is .Text { return false }
+    if !(e.style(b).transform.is_none()) && x.kind != .Inline { return true }
+    !fixed && x.place != .Static
+}
+
+/// The containing block of an absolutely positioned box: its fragment and its rectangle (CSS 2.2, 10.1).
+fn Finish.containing(t: Finish, e: Env, b: u32) -> (u32, base.Rect) {
+    let fixed = e.box(b).place == .Fixed
+    let up = e.box(b).parent
+    while up != NIL && up != 0 && !holds(e, up, fixed) { up = e.box(up).parent }
+    let window = base.Rect { w: e.window.w, h: e.window.h }
+    if up == NIL || up == 0 { return (0, window) }
+    let s = t.place[up.to_u64()]
+    if s.first == NIL { return (0, window) }
+    let f = t.fragments[s.first.to_u64()]
+    let r = f.rect
+    let inner = base.Rect { x: r.x + f.border.left, y: r.y + f.border.top, w: at_least(r.w - across(f.border), 0.0), h: at_least(r.h - along(f.border), 0.0) }
+    if s.last != s.first {
+        // An inline box in several pieces: from the start of the first to the end of the last.
+        let last = t.fragments[s.last.to_u64()]
+        inner.w = at_least(last.rect.right() - last.border.right - inner.x, 0.0)
+        inner.h = at_least(last.rect.bottom() - last.border.bottom - inner.y, 0.0)
+    }
+    (s.first, inner)
+}
+
+/// One axis of an absolutely positioned box (CSS 2.2, 10.3.7 and 10.6.4).
+@derive(Copy)
+struct Axis {
+    /// The containing block.
+    from: f32, size: f32
+    lo: Option<f32>, hi: Option<f32>
+    /// Margins, `None` for `auto`.
+    before: Option<f32>, after: Option<f32>
+    /// Where the flow would put it.
+    at: f32, length: f32, edge: Edge
+}
+
+/// The size that is left for the border box.
+fn Axis.room(a: Axis) -> f32 {
+    let m = (a.before ?? 0.0) + (a.after ?? 0.0)
+    let rest = if a.lo.is_none() && a.hi.is_none() {
+        match a.edge {
+            .Start => a.from + a.size - a.at
+            .End => a.at + a.length - a.from
+            .Center => a.size
+        }
+    } else { a.size - (a.lo ?? 0.0) - (a.hi ?? 0.0) }
+    at_least(rest - m, 0.0)
+}
+
+/// Where a border box of `size` starts. `back` is for text from right to left, where the other side gives way.
+fn Axis.start(a: Axis, size: f32, back: bool) -> f32 {
+    let (before, after) = (a.before ?? 0.0, a.after ?? 0.0)
+    if a.lo is .Some(lo) {
+        if a.hi is .Some(hi) {
+            let free = a.size - lo - hi - size - before - after
+            if a.before.is_none() && a.after.is_none() { return a.from + lo + (if free > 0.0 { snap(free / 2.0) } else if back { free } else { 0.0 }) }
+            if a.before.is_none() { return a.from + lo + free }
+            if back && !(a.after.is_none()) { return a.from + a.size - hi - after - size }
+        }
+        return a.from + lo + before
+    }
+    if a.hi is .Some(hi) { return a.from + a.size - hi - after - size }
+    match a.edge {
+        .Start => a.at + before
+        .End => a.at + a.length - size - after
+        .Center => snap(a.at + (a.length - size - before - after) / 2.0) + before
+    }
+}
+
+priv fn side(l: Option<css.Length>, base: f32) -> Option<f32> { if l is .Some(v) { .Some(px(v, base)) } else { .None } }
+
+/// Sizes and places an absolutely positioned box, now that its containing block is there.
+fn Finish.position(mut t: Finish, e: Env, mut o: Out, a: Absent) {
+    let (parent, cb) = t.containing(e, a.box)
+    let st = e.style(a.box)
+    let x = e.box(a.box)
+    let f = frame_of(st, cb.w)
+    let across = Axis { from: cb.x, size: cb.w, lo: side(st.inset[3], cb.w), hi: side(st.inset[1], cb.w), before: side(st.margin[3], cb.w), after: side(st.margin[1], cb.w), at: a.rect.x, length: a.rect.w, edge: a.across }
+    let along = Axis { from: cb.y, size: cb.h, lo: side(st.inset[0], cb.h), hi: side(st.inset[2], cb.h), before: side(st.margin[0], cb.w), after: side(st.margin[2], cb.w), at: a.rect.y, length: a.rect.h, edge: a.along }
+    let base_h: Option<f32> = .Some(cb.h)
+    let space = Space { base_w: cb.w, base_h, room: across.room() + (across.before ?? 0.0) + (across.after ?? 0.0), fit: true }
+    if x.kind != .Replaced {
+        let fills = !x.shrinks()
+        // With both sides given, `auto` fills the space between them.
+        if st.height == .Auto && along.lo.is_some() && along.hi.is_some() && fills && !(st.aspect_ratio.is_some() && !(st.width == .Auto && !(across.lo.is_some() && across.hi.is_some()))) {
+            space.set_h = .Some(clamp_height(st, f, along.room(), base_h))
+        }
+        let w = if st.width == .Auto && across.lo.is_some() && across.hi.is_some() && fills && !(st.aspect_ratio.is_some() && (space.set_h.is_some() || !(st.height == .Auto))) { clamp_width(e, mut o, a.box, across.room(), cb.w, across.room(), f.across()) } else { used_width(e, mut o, a.box, space) }
+        space.set_w = .Some(w)
+    }
+    let frag = layout(e, mut o, a.box, space)
+    let g = o.frag(frag)
+    let rtl = e.style(x.parent).text.direction == .Rtl
+    let (left, top) = (across.start(g.w, rtl), along.start(g.h, false))
+    t.emit(e, o, Pending { frag, x: left, y: top, parent, root_x: left, root_y: top, cb_w: cb.w, cb_h: base_h })
+}
+
+/// Finds out how far the content of every scroll container and of the page reaches (CSS Overflow 3, 2.2).
+fn Finish.measure_overflow(mut t: Finish, e: Env, o: Out) {
+    let count = t.fragments.len()
+    // The right and bottom end of each fragment with what isn't clipped inside of it.
+    let ends: Vec<base.Point> = [base.Point { x: f.rect.right(), y: f.rect.bottom() } for f in t.fragments]
+    let i = count
+    while i > 1 {
+        i -= 1
+        let g = o.frag(t.pieces[i])
+        let x = e.box(g.box)
+        let f = t.fragments[i]
+        let own = f.rect
+        let edge = base.Point { x: own.right() - f.border.right, y: own.bottom() - f.border.bottom }
+        if x.scrolls && !(g.piece is .Text { .. } | .Dots { .. } | .Hyphen { .. }) {
+            let (left, top) = (own.x + f.border.left, own.y + f.border.top)
+            let w = ends[i].x.max(edge.x) - left
+            let h = ends[i].y.max(edge.y).max(own.y + g.natural) - top
+            // What only touches the outer edge of the border doesn't scroll.
+            if ends[i].x <= own.right() { w = edge.x - left }
+            if ends[i].y <= own.bottom() { h = (edge.y - top).max(g.natural - f.border.top) }
+            t.fragments[i].scroll = .Some(base.Size { w: at_least(w, 0.0), h: at_least(h, 0.0) })
+            ends[i] = base.Point { x: own.right(), y: own.bottom() }
+        } else if clips(e.style(g.box)) && x.kind != .Text {
+            ends[i] = base.Point { x: own.right(), y: own.bottom() }
+        }
+        // Fixed boxes don't scroll, so they don't make the page larger.
+        if x.place == .Fixed && t.parents[i] == 0 { continue }
+        let up = t.parents[i].to_u64()
+        ends[up].x = ends[up].x.max(ends[i].x)
+        ends[up].y = ends[up].y.max(ends[i].y)
+    }
+    t.reach_right = ends[0].x
+    t.reach_bottom = ends[0].y
+}
+
+priv fn clips(st: css.Computed) -> bool { st.overflow_x == .Clip && st.overflow_y == .Clip }
+
+/// Collects what moves sticky boxes.
+fn Finish.stick(t: Finish, e: Env) -> Vec<Sticky> {
+    let out: Vec<Sticky> = []
+    for b in 0..e.boxes.len() {
+        if e.boxes[b].place != .Sticky || t.place[b].first == NIL { continue }
+        let st = e.style(b.to_u32())
+        for at in t.place[b].first..=t.place[b].last {
+            let f = t.fragments[at.to_u64()]
+            if f.order != e.boxes[b].order { continue }
+            // Its containing block: the next block around it, or the table of a cell or row.
+            let in_table = is_table_part(e.boxes[b].kind)
+            let up = t.parents[at.to_u64()]
+            while up != 0 && up != NIL && !holds_flow(t.fragments[up.to_u64()], e, t.boxes[up.to_u64()], in_table) { up = t.parents[up.to_u64()] }
+            let scroller = up
+            while scroller != 0 && scroller != NIL && t.fragments[scroller.to_u64()].scroll.is_none() { scroller = t.parents[scroller.to_u64()] }
+            if up == NIL || scroller == NIL { continue }
+            let c = t.fragments[up.to_u64()]
+            let m = margins_of(st, c.rect.w)
+            let limit = base.Rect { x: c.rect.x + c.border.left + c.padding.left + m.left, y: c.rect.y + c.border.top + c.padding.top + m.top, w: at_least(c.rect.w - across(c.border) - across(c.padding) - across(m), 0.0), h: at_least(c.rect.h - along(c.border) - along(c.padding) - along(m), 0.0) }
+            if c.scroll is .Some(s) { limit.w = limit.w.max(s.w - across(c.padding) - across(m)); limit.h = limit.h.max(s.h - along(c.padding) - along(m)) }
+            let port = t.fragments[scroller.to_u64()].rect
+            out.push(Sticky { fragment: at, scroller, inset: [side(st.inset[0], port.h), side(st.inset[1], port.w), side(st.inset[2], port.h), side(st.inset[3], port.w)], rect: f.rect, limit })
+        }
+    }
+    out
+}
+
+priv fn holds_flow(f: Fragment, e: Env, b: u32, in_table: bool) -> bool {
+    let k = e.box(b).kind
+    if in_table { k == .Table } else { k != .Inline && f.part != .Anonymous }
+}

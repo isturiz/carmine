@@ -1,0 +1,162 @@
+/// The state of a block formatting context (CSS 2.2, 9.4.1): how far the content reaches, the margins that wait to collapse, and the floats. Places count from the border box of the box that established it.
+namespace layout
+
+priv const NOWHERE: f32 = -1.0e9
+
+/// The margin box of a float that has its place.
+@derive(Copy, Eq, Show)
+struct Placed {
+    left: bool
+    x0: f32, y0: f32, x1: f32, y1: f32
+    /// The lowest bottom of the floats up to this one, so that a search from the end can stop early.
+    reach: f32
+}
+
+/// A float that has a size but not yet a place.
+@derive(Copy, Eq, Show)
+struct Floating { serial: u32, left: bool, clear: css.Clear, w: f32, h: f32, dx: f32, dy: f32, x0: f32, x1: f32 }
+
+struct Flow {
+    /// The bottom of what came last. `strut` hangs below it.
+    y: f32 = 0.0
+    strut: Strut = Strut {}
+    /// Clearance: the next thing goes no higher.
+    clear_to: f32 = NOWHERE
+    /// The margins in `strut` belong to a box with clearance, so they don't leave the parent through its bottom.
+    sealed: bool = false
+    floats: Vec<Placed> = []
+    /// Floats in boxes whose own place still depends on margins to come.
+    waiting: Vec<Floating> = []
+    /// By serial, the corners of the border boxes.
+    spots: Vec<base.Point> = []
+    /// No float may be higher than the one before it.
+    last_top: f32 = NOWHERE
+    low_left: f32 = NOWHERE
+    low_right: f32 = NOWHERE
+}
+
+/// Fixes the place of the next thing: margins collapse up to here. Returns it.
+fn Flow.settle(mut f: Flow) -> f32 {
+    f.y = (f.y + f.strut.sum()).max(f.clear_to)
+    f.strut = Strut {}
+    f.clear_to = NOWHERE
+    f.sealed = false
+    f.release(f.y)
+    f.y
+}
+
+/// Places the waiting floats at `y` or below.
+fn Flow.release(mut f: Flow, y: f32) {
+    if f.waiting.is_empty() { return }
+    let waiting = std.mem.take(mut f.waiting)
+    for w in waiting { f.place(w, y) }
+}
+
+/// The space between the floats that touch `y` to `y + h`, inside `x0` to `x1`.
+fn Flow.band(f: Flow, y: f32, h: f32, x0: f32, x1: f32) -> (f32, f32) {
+    let (l, r) = (x0, x1)
+    let i = f.floats.len()
+    let end = y + h.max(0.0)
+    while i > 0 {
+        i -= 1
+        let p = f.floats[i]
+        if p.reach <= y { break }
+        if p.y1 <= y || (p.y0 >= end && p.y0 > y) { continue }
+        if p.left { l = l.max(p.x1) } else { r = r.min(p.x0) }
+    }
+    (l, r)
+}
+
+/// The first bottom of a float below `y`, or `y` when there's none.
+fn Flow.next_bottom(f: Flow, y: f32) -> f32 {
+    let best = FAR
+    let i = f.floats.len()
+    while i > 0 {
+        i -= 1
+        let p = f.floats[i]
+        if p.reach <= y { break }
+        if p.y1 > y && p.y1 < best { best = p.y1 }
+    }
+    if best == FAR { y } else { best }
+}
+
+/// Whether a float reaches below `y`.
+fn Flow.has_floats(f: Flow, y: f32) -> bool { !f.floats.is_empty() && f.floats[f.floats.len() - 1].reach > y }
+
+/// The bottom of the floats that `clear` names.
+fn Flow.lowest(f: Flow, clear: css.Clear) -> f32 {
+    match clear {
+        .None => NOWHERE
+        .Left => f.low_left
+        .Right => f.low_right
+        .Both => f.low_left.max(f.low_right)
+    }
+}
+
+/// Gives a float its place, at `from` or below (CSS 2.2, 9.5.1).
+fn Flow.place(mut f: Flow, w: Floating, from: f32) {
+    let y = from.max(f.last_top).max(f.lowest(w.clear))
+    let x: f32 = 0.0
+    while true {
+        let (l, r) = f.band(y, 0.0, w.x0, w.x1)
+        x = if w.left { l } else { r - w.w }
+        if w.w <= r - l + SLACK || (l <= w.x0 && r >= w.x1) { break }
+        let next = f.next_bottom(y)
+        if next <= y { break }
+        y = next
+    }
+    f.last_top = y
+    f.spots[w.serial.to_u64()] = base.Point { x: x + w.dx, y: y + w.dy }
+    let bottom = y + w.h
+    if w.left { f.low_left = f.low_left.max(bottom) } else { f.low_right = f.low_right.max(bottom) }
+    if w.w <= 0.0 || w.h <= 0.0 { return }
+    let reach = if f.floats.is_empty() { bottom } else { f.floats[f.floats.len() - 1].reach.max(bottom) }
+    f.floats.push(Placed { left: w.left, x0: x, y0: y, x1: x + w.w, y1: bottom, reach })
+}
+
+/// Lays out a float and pushes its link. It gets its place now if `y` is known, else when the margins around it are.
+priv fn flow_float(e: Env, mut o: Out, mut f: Flow, c: u32, cb: Cb, y: Option<f32>) -> Floating {
+    let st = e.style(c)
+    let m = margins_of(st, cb.w)
+    let frag = layout(e, mut o, c, Space { base_w: cb.w, base_h: cb.h, room: cb.w, fit: true })
+    let g = o.frag(frag)
+    let serial = f.spots.len().to_u32()
+    f.spots.push(base.Point {})
+    o.stack.push(Link { frag, x: 0.0, y: 0.0, how: How.Float { serial } })
+    let w = Floating { serial, left: st.float == .Left, clear: st.clear, w: g.w + across(m), h: g.h + along(m), dx: m.left, dy: m.top, x0: cb.x, x1: cb.x + cb.w }
+    if y is .Some(at) { f.place(w, at) } else { f.waiting.push(w) }
+    w
+}
+
+/// Writes the places of all floats of a formatting context into their links. `mark` is where its floats start.
+fn Flow.land(f: Flow, mut o: Out, mark: u64) {
+    for i in mark..o.floats.len() {
+        let (serial, link) = o.floats[i]
+        let at = f.spots[serial.to_u64()]
+        o.links[link.to_u64()].x = at.x
+        o.links[link.to_u64()].y = at.y
+    }
+    o.floats.truncate(mark)
+}
+
+/// The content box of a containing block: its left edge in the formatting context, its width, and its height if that is known.
+@derive(Copy, Eq, Show)
+struct Cb { x: f32, w: f32, h: Option<f32> }
+
+/// The first and last baseline in a box, in the formatting context.
+@derive(Copy, Eq, Show)
+struct Baselines { first: Option<f32> = .None, last: Option<f32> = .None }
+
+fn Baselines.note(mut b: Baselines, at: f32) {
+    if b.first.is_none() { b.first = .Some(at) }
+    b.last = .Some(at)
+}
+
+/// Notes the baselines of a piece at `y`.
+fn Baselines.join(mut b: Baselines, g: Frag, y: f32) {
+    if g.baseline is .Some(at) && b.first.is_none() { b.first = .Some(y + at) }
+    if g.last_baseline is .Some(at) { b.last = .Some(y + at) }
+}
+
+/// A baseline seen from the top of the box.
+priv fn below(at: Option<f32>, top: f32) -> Option<f32> { if at is .Some(y) { .Some(y - top) } else { .None } }

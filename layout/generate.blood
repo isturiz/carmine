@@ -1,0 +1,416 @@
+/// From the document to boxes (CSS Display 3), one box for each element that has one. The walk keeps its own stack, so deep documents can't overflow the program's.
+namespace layout
+
+/// The names of the elements that layout treats in a special way, as atoms of one document.
+struct Tags {
+    br: base.Atom, wbr: base.Atom, img: base.Atom, svg: base.Atom, video: base.Atom, canvas: base.Atom, iframe: base.Atom, embed: base.Atom, object: base.Atom
+    input: base.Atom, textarea: base.Atom, select: base.Atom, button: base.Atom, progress: base.Atom, meter: base.Atom
+    ol: base.Atom, ul: base.Atom, menu: base.Atom, li: base.Atom, details: base.Atom, summary: base.Atom, fieldset: base.Atom, legend: base.Atom, html: base.Atom, body: base.Atom
+}
+
+priv fn tag(doc: dom.Document, name: str) -> base.Atom { doc.names.find(name) ?? base.Atom { ix: NIL } }
+
+fn Tags.of(doc: dom.Document) -> Tags {
+    Tags {
+        br: tag(doc, "br"), wbr: tag(doc, "wbr"), img: tag(doc, "img"), svg: tag(doc, "svg"), video: tag(doc, "video"), canvas: tag(doc, "canvas"), iframe: tag(doc, "iframe"), embed: tag(doc, "embed"), object: tag(doc, "object")
+        input: tag(doc, "input"), textarea: tag(doc, "textarea"), select: tag(doc, "select"), button: tag(doc, "button"), progress: tag(doc, "progress"), meter: tag(doc, "meter")
+        ol: tag(doc, "ol"), ul: tag(doc, "ul"), menu: tag(doc, "menu"), li: tag(doc, "li"), details: tag(doc, "details"), summary: tag(doc, "summary"), fieldset: tag(doc, "fieldset"), legend: tag(doc, "legend"), html: tag(doc, "html"), body: tag(doc, "body")
+    }
+}
+
+/// Boxes while they are being made.
+struct Gen {
+    boxes: Vec<Box>
+    extra: Vec<css.Computed>
+    /// For a style, the one of anonymous boxes in it.
+    anonymous: Map<u32, u32>
+    strings: Vec<str>
+    /// How many styles the cascade made.
+    styled: u32
+    /// The next number of each list.
+    counts: Map<u32, i32>
+}
+
+fn Gen.style(g: Gen, styles: css.Styles, b: u32) -> view css.Computed {
+    let at = g.boxes[b.to_u64()].style.to_u64()
+    if at < styles.list.len() { styles.list[at] } else { g.extra[at - styles.list.len()] }
+}
+
+fn Gen.push(mut g: Gen, b: Box) -> u32 {
+    let id = g.boxes.len().to_u32()
+    g.boxes.push(b)
+    id
+}
+
+/// Makes `child` the last child of `parent`.
+fn Gen.attach(mut g: Gen, parent: u32, child: u32) {
+    let (p, c) = (parent.to_u64(), child.to_u64())
+    g.boxes[c].parent = parent
+    g.boxes[c].next = NIL
+    let last = g.boxes[p].last
+    if last == NIL { g.boxes[p].first = child } else { g.boxes[last.to_u64()].next = child }
+    g.boxes[p].last = child
+}
+
+/// The style of an anonymous box inside a box with style `of`: what is inherited, and nothing else.
+fn Gen.anonymous_style(mut g: Gen, styles: css.Styles, of: u32) -> u32 {
+    if g.anonymous.get_cloned(of) is .Some(s) { return s }
+    let text = if of < g.styled { styles.list[of.to_u64()].text.clone() } else { g.extra[(of - g.styled).to_u64()].text.clone() }
+    let id = g.styled + g.extra.len().to_u32()
+    g.extra.push(css.Computed { text: move text, display: css.Display.Block })
+    g.anonymous.insert(of, id)
+    // An anonymous box in an anonymous box inherits the same.
+    g.anonymous.insert(id, id)
+    id
+}
+
+/// An anonymous box for children of `parent`, not attached yet.
+fn Gen.wrapper(mut g: Gen, styles: css.Styles, parent: u32, kind: Kind) -> u32 {
+    let p = g.boxes[parent.to_u64()]
+    let (node, style, shown) = (p.node, p.style, p.shown)
+    let own = g.anonymous_style(styles, style)
+    g.push(Box { kind, node, part: Part.Anonymous, style: own, shown, alone: kind is .Table | .Cell | .Caption })
+}
+
+/// A text box whose text isn't in the document.
+fn Gen.string(mut g: Gen, move text: str, like: Box) -> u32 {
+    let string = g.strings.len().to_u32()
+    g.strings.push(move text)
+    g.push(Box { kind: Kind.Text, node: like.node, part: like.part, style: like.style, shown: like.shown, inline_level: true, string })
+}
+
+@derive(Copy)
+struct Step {
+    /// The next node to look at.
+    next: dom.NodeId
+    /// Where its boxes go.
+    into: u32
+    /// The element whose children these are.
+    owner: dom.NodeId
+    /// The list that items belong to.
+    list: dom.NodeId
+    depth: u32
+    /// Only `<summary>` is shown of a closed `<details>`.
+    closed: bool = false
+}
+
+/// The kind of a box with this `display`.
+priv fn kind_of(d: css.Display) -> Kind {
+    match d {
+        .Block | .InlineBlock | .FlowRoot | .ListItem | .None | .Contents => Kind.Block
+        .Inline => Kind.Inline
+        .Flex | .InlineFlex => Kind.Flex
+        .Grid | .InlineGrid => Kind.Grid
+        .Table | .InlineTable => Kind.Table
+        .TableRowGroup | .TableHeaderGroup | .TableFooterGroup => Kind.RowGroup
+        .TableRow => Kind.Row
+        .TableCell => Kind.Cell
+        .TableColumn => Kind.Column
+        .TableColumnGroup => Kind.ColumnGroup
+        .TableCaption => Kind.Caption
+    }
+}
+
+priv fn is_table_part(k: Kind) -> bool { k is .RowGroup | .Row | .Cell | .Caption | .ColumnGroup | .Column }
+
+/// The box of an element or pseudo-element with style `style`, before it's known what its parent is.
+priv fn box_for(st: css.Computed, node: dom.NodeId, part: Part, style: u32) -> Box {
+    let out = st.position is .Absolute | .Fixed
+    let float = if out { css.Float.None } else { st.float }
+    let kind = kind_of(st.display)
+    let inline_level = st.display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable
+    // CSS 2.2, 9.7: floats and absolutely positioned boxes are blocks.
+    if out || !(float is .None) {
+        if kind is .Inline || is_table_part(kind) { kind = Kind.Block }
+        inline_level = false
+    }
+    let clips = !(st.overflow_x is .Visible | .Clip) || !(st.overflow_y is .Visible | .Clip)
+    let scrolls = clips && !(kind is .Inline | .Row | .RowGroup | .Column | .ColumnGroup | .Table)
+    let alone = out || !(float is .None) || scrolls || kind is .Flex | .Grid | .Table | .Cell | .Caption || st.display is .InlineBlock | .FlowRoot
+    Box { kind, node, part, style, shown: style, inline_level, alone, scrolls, float, place: st.position }
+}
+
+/// Turns a box into a block, as a child of a flex or grid container is.
+fn Box.blockify(mut b: Box) {
+    if b.kind is .Inline || is_table_part(b.kind) { b.kind = Kind.Block }
+    b.inline_level = false
+    b.alone = true
+    b.float = css.Float.None
+}
+
+/// Attaches the box of an element and gives its number.
+fn Gen.place(mut g: Gen, into: u32, b: Box) -> u32 {
+    let mine = b
+    let parent = g.boxes[into.to_u64()].kind
+    if parent is .Flex | .Grid { mine.blockify() }
+    let id = g.push(mine)
+    g.attach(into, id)
+    id
+}
+
+/// How many boxes a box of this kind needs when its parent is not the one it wants: the anonymous table around a cell counts, too.
+priv fn levels(kind: Kind, parent: Kind) -> u32 {
+    match kind {
+        .Cell => if parent is .Row { 1 } else { 4 }
+        .Row => if parent is .RowGroup | .Table { 2 } else { 4 }
+        .RowGroup | .Caption | .Column | .ColumnGroup => if parent is .Table { 1 } else { 3 }
+        // Blocks beside text get an anonymous block between them and their parent.
+        _ => 2
+    }
+}
+
+/// `::before` or `::after` of an element, if it has one.
+fn Gen.pseudo(mut g: Gen, styles: css.Styles, node: dom.NodeId, part: Part, into: u32) {
+    let found = if part == .Before { styles.before.get_cloned(node.ix) } else { styles.after.get_cloned(node.ix) }
+    let .Some(s) = found else { return }
+    let st = styles.list[s.to_u64()]
+    let .Some(content) = st.content else { return }
+    if st.display == .None { return }
+    let b = if st.display == .Contents { into } else { g.place(into, box_for(st, node, part, s)) }
+    if content.is_empty() { return }
+    let like = Box { style: s, shown: s, node, part, ..g.boxes[b.to_u64()] }
+    let t = g.string(content.clone(), like)
+    g.attach(b, t)
+}
+
+/// All boxes of a document, still without the anonymous ones that `arrange` adds. Box 0 is the document's.
+priv fn generate(doc: dom.Document, styles: css.Styles, images: Images) -> Gen {
+    let g = Gen { boxes: Vec.with_capacity<Box>(doc.nodes.len() + 1), extra: [], anonymous: Map.new<u32, u32>(), strings: [], styled: styles.list.len().to_u32(), counts: Map.new<u32, i32>() }
+    let t = Tags.of(doc)
+    // The document has no style, but what is around the root element has to have one.
+    let top = g.styled + g.extra.len().to_u32()
+    g.extra.push(css.Computed { display: css.Display.Block })
+    g.anonymous.insert(top, top)
+    let _ = g.push(Box { kind: Kind.Block, node: dom.DOCUMENT, style: top, shown: std.num.min(styles.of[0], g.styled - 1), alone: true })
+    let stack: Vec<Step> = [Step { next: doc.node(dom.DOCUMENT).first, into: 0, owner: dom.DOCUMENT, list: dom.DOCUMENT, depth: 0 }]
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let node = stack[top].next
+        let (into, depth, list, closed, owner) = (stack[top].into, stack[top].depth, stack[top].list, stack[top].closed, stack[top].owner)
+        if node.is_none() {
+            if owner != dom.DOCUMENT { g.pseudo(styles, owner, Part.After, into) }
+            stack.truncate(top)
+            continue
+        }
+        let n = doc.node(node)
+        stack[top].next = n.next
+        if n.kind == .Text {
+            if closed || n.text.is_empty() { continue }
+            // Text directly in the document would have no style.
+            if owner == dom.DOCUMENT { continue }
+            let s = styles.of[owner.at()]
+            let id = g.push(Box { kind: Kind.Text, node, style: s, shown: s, inline_level: true })
+            g.attach(into, id)
+            continue
+        }
+        if n.kind != .Element { continue }
+        let html = n.space == .Html
+        if closed && !(html && n.name == t.summary) { continue }
+        let s = styles.of[node.at()]
+        let st = styles.list[s.to_u64()]
+        if st.display == .None { continue }
+        let control = if html || n.name == t.svg { control_of(doc, t, node) } else { Control.None }
+        if html && n.name == t.br {
+            let id = g.push(Box { kind: Kind.LineBreak, node, style: s, shown: s, inline_level: true })
+            g.attach(into, id)
+            continue
+        }
+        if html && n.name == t.wbr {
+            let id = g.push(Box { kind: Kind.WordBreak, node, style: s, shown: s, inline_level: true })
+            g.attach(into, id)
+            continue
+        }
+        if control == .Field && doc.attr(node, "type") is .Some(ty) && same(ty, "hidden") { continue }
+        let lists = if html && (n.name == t.ol || n.name == t.ul || n.name == t.menu) { node } else { list }
+        let below = Step { next: n.first, into, owner: node, list: lists, depth, closed: html && n.name == t.details && doc.attr(node, "open").is_none() }
+        if owner == dom.DOCUMENT {
+            // The root element is a block with a formatting context of its own.
+            let b = box_for(st, node, Part.Itself, s)
+            b.blockify()
+            b.scrolls = false
+            if b.place is .Static | .Sticky { b.place = css.Position.Static }
+            below.into = g.place(into, b)
+            below.depth = 1
+            g.pseudo(styles, node, Part.Before, below.into)
+            stack.push(below)
+            continue
+        }
+        let up = g.boxes[into.to_u64()].kind
+        let b = box_for(st, node, Part.Itself, s)
+        // `display: contents` has no meaning for replaced elements and controls: they vanish.
+        if st.display == .Contents && !(control is .None | .Legend | .Fieldset | .Button) { continue }
+        let more = levels(b.kind, up)
+        let leaf = control is .Picture | .Embed | .Check | .Range | .Meter
+        if st.display == .Contents || (depth + more > MAX_DEPTH && !leaf) {
+            g.pseudo(styles, node, Part.Before, into)
+            stack.push(below)
+            continue
+        }
+        b.control = control
+        // Overflow of the body belongs to the window while the root has none of its own.
+        if html && n.name == t.body && b.scrolls {
+            let root = doc.node(node).parent
+            let above = styles.list[styles.of[root.at()].to_u64()]
+            if above.overflow_x == .Visible && above.overflow_y == .Visible {
+                b.scrolls = false
+                b.alone = !b.in_flow() || !(st.display is .Block | .ListItem)
+            }
+        }
+        if control == .Picture && !images.sizes.contains(node.ix) && lacks_size(st) && doc.attr(node, "alt") is .Some(alt) && !alt.is_empty() {
+            // HTML, 15.4.2: a picture that isn't there is its text.
+            b.control = Control.None
+            let id = g.place(into, b)
+            let like = g.boxes[id.to_u64()]
+            let text = g.string(alt.to_owned(), like)
+            g.attach(id, text)
+            continue
+        }
+        if leaf {
+            b.kind = Kind.Replaced
+            b.alone = true
+            let _ = g.place(into, b)
+            continue
+        }
+        if control is .Field | .Area | .Select {
+            b.kind = Kind.Block
+            b.alone = true
+            b.scrolls = !(control == .Select)
+            let id = g.place(into, b)
+            let shown = shown_text(doc, node)
+            if !shown.is_empty() {
+                let like = g.boxes[id.to_u64()]
+                let text = g.string(move shown, like)
+                g.attach(id, text)
+            }
+            continue
+        }
+        if control is .Button | .Fieldset | .Legend {
+            if b.kind is .Inline { b.kind = Kind.Block; b.inline_level = b.in_flow() }
+            b.alone = true
+        }
+        let id = g.place(into, b)
+        if st.display == .ListItem { g.mark(doc, styles, node, id, list) }
+        g.pseudo(styles, node, Part.Before, id)
+        below.into = id
+        below.depth = depth + more
+        stack.push(below)
+    }
+    g
+}
+
+/// Whether a picture gets no size from its style.
+priv fn lacks_size(st: css.Computed) -> bool { st.width == .Auto && st.height == .Auto }
+
+/// Equality without regard to ASCII case. `lower` is in lower case.
+priv fn same(a: str, lower: str) -> bool {
+    if a.len() != lower.len() { return false }
+    for i in 0..a.len() {
+        let c = a.byte(i)
+        let l = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if l != lower.byte(i) { return false }
+    }
+    true
+}
+
+/// Gives a list item its marker: the first box inside, or one beside the item.
+fn Gen.mark(mut g: Gen, doc: dom.Document, styles: css.Styles, node: dom.NodeId, item: u32, list: dom.NodeId) {
+    let own = g.boxes[item.to_u64()].style
+    let s = styles.marker.get_cloned(node.ix) ?? own
+    let st = styles.list[s.to_u64()]
+    let n = g.ordinal(doc, node, list)
+    let inside = styles.list[own.to_u64()].text.marker_inside
+    let words = if st.content is .Some(c) { c.clone() } else { marker_text(styles.list[own.to_u64()].text.marker, n) }
+    if words.is_empty() { return }
+    // The space between marker and text isn't dropped at the end of the marker's line.
+    words = words.replace(" ", "\u{a0}")
+    let like = Box { style: s, shown: s, part: Part.Marker, ..g.boxes[item.to_u64()] }
+    if inside {
+        let text = g.string(move words, like)
+        g.attach(item, text)
+        return
+    }
+    let own = g.anonymous_style(styles, s)
+    let holder = g.push(Box { kind: Kind.Block, node, part: Part.Marker, style: own, shown: s, parent: item, alone: true })
+    let text = g.string(move words, like)
+    g.attach(holder, text)
+    g.boxes[item.to_u64()].marker = holder
+}
+
+/// The number of a list item (HTML, 4.4.8).
+fn Gen.ordinal(mut g: Gen, doc: dom.Document, node: dom.NodeId, list: dom.NodeId) -> i32 {
+    let down = doc.is(list, "ol") && !(doc.attr(list, "reversed").is_none())
+    let n = if doc.attr(node, "value") is .Some(v) && whole(v) is .Some(set) { set } else {
+        if g.counts.get_cloned(list.ix) is .Some(next) { next } else if doc.attr(list, "start") is .Some(v) && whole(v) is .Some(set) { set } else if down {
+            let items: i32 = 0
+            let at = doc.node(list).first
+            while !at.is_none() {
+                if doc.is(at, "li") { items += 1 }
+                at = doc.node(at).next
+            }
+            items
+        } else { 1 }
+    }
+    g.counts.insert(list.ix, if down { n - 1 } else { n + 1 })
+    n
+}
+
+/// An integer at the start of an attribute, within a million.
+priv fn whole(s: str) -> Option<i32> {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && (b[i] == 32 || (b[i] >= 9 && b[i] <= 13)) { i += 1 }
+    let minus = i < b.len() && b[i] == 45
+    if i < b.len() && (b[i] == 45 || b[i] == 43) { i += 1 }
+    let from = i
+    let n: i32 = 0
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 {
+        n = std.num.min(n * 10 + (b[i] - 48).to_i32(), 1000000)
+        i += 1
+    }
+    if i == from { .None } else { .Some(if minus { -n } else { n }) }
+}
+
+/// The text of a marker, with the space after it (CSS Lists 3 and CSS Counter Styles 3).
+priv fn marker_text(m: css.Marker, n: i32) -> str {
+    match m {
+        .None => ""
+        .Disc => "\u{2022} "
+        .Circle => "\u{25e6} "
+        .Square => "\u{25aa} "
+        .Decimal => "$n. "
+        .LowerAlpha => "${letters(n, 97u8)}. "
+        .UpperAlpha => "${letters(n, 65u8)}. "
+        .LowerRoman => "${roman(n, false)}. "
+        .UpperRoman => "${roman(n, true)}. "
+    }
+}
+
+/// `a` to `z`, then `aa`. Numbers below 1 are decimal.
+priv fn letters(n: i32, first: u8) -> str {
+    if n < 1 { return "$n" }
+    let digits: Vec<u8> = []
+    let left = n
+    while left > 0 {
+        left -= 1
+        digits.push(first + (left % 26).to_u8())
+        left = left / 26
+    }
+    digits.reverse()
+    std.text.from_utf8(digits) ?? ""
+}
+
+priv fn roman(n: i32, upper: bool) -> str {
+    if n < 1 || n > 3999 { return "$n" }
+    let values: [i32; 13] = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+    let low: [str; 13] = ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"]
+    let high: [str; 13] = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
+    let out = ""
+    let left = n
+    for i in 0..13u64 {
+        while left >= values[i] {
+            out.push(if upper { high[i] } else { low[i] })
+            left -= values[i]
+        }
+    }
+    out
+}

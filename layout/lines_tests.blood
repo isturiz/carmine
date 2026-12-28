@@ -1,0 +1,167 @@
+namespace layout
+
+test "white space collapses across inline boxes" {
+    let p = page("<div id=a>  one <b> two </b>\n\t three  </div>")
+    assert p.words("a") == "one @0,0 | two @40,0 | three@80,0"
+}
+
+test "lines break at spaces and drop them" {
+    let p = page("<div id=a style='width:100px'>aaa bbbb cc dddddddddddd e</div>")
+    assert p.words("a") == "aaa bbbb@0,0 | cc@0,20 | dddddddddddd@0,40 | e@0,60"
+    assert p.at("a") == "0 0 100 80"
+}
+
+test "a word that spans inline boxes isn't broken" {
+    let p = page("<div id=a style='width:80px'>aaa bb<b>bb</b>bb cc</div>")
+    assert p.words("a") == "aaa@0,0 | bb@0,20 | bb@20,20 | bb@40,20 | cc@0,40"
+}
+
+test "bytes of the text node survive collapsed white space" {
+    let p = page("<div id=a style='width:60px'>  ab   cd  efg </div>")
+    let spans: Vec<(u32, u32, u32)> = []
+    for f in p.tree.fragments { if f.content is .Text { runs, start, end, .. } { spans.push((start, end, runs[0].glyphs[0].cluster)) } }
+    // "  ab   cd  efg ": ab at 2, cd at 7, efg at 11. The space of the first line comes from byte 4.
+    assert spans == [(2, 9, 2), (11, 14, 11)]
+    for f in p.tree.fragments {
+        if f.content is .Text { runs, start, .. } && start == 2 { assert [g.cluster for g in runs[0].glyphs] == [2, 3, 4, 7, 8] }
+    }
+}
+
+test "white-space values" {
+    let p = page("<div id=a style='white-space:nowrap;width:50px'>aaa  bbb ccc</div><div id=b style='white-space:pre;width:50px'>aaa  bbb\nc</div><div id=c style='white-space:pre-wrap;width:60px'>aaa  bbb\nc</div><div id=d style='white-space:pre-line;width:200px'>aaa  bbb \n  c</div>")
+    assert p.words("a") == "aaa bbb ccc@0,0"
+    assert p.words("b") == "aaa  bbb@0,20 | c@0,40"
+    assert p.words("c") == "aaa  @0,60 | bbb@0,80 | c@0,100"
+    assert p.words("d") == "aaa bbb@0,120 | c@0,140"
+}
+
+test "tabs reach the next multiple of eight spaces" {
+    let p = page("<pre id=a>a\tb\t\tc</pre>")
+    assert p.words("a") == "a@0,0 | b@80,0 | c@240,0"
+}
+
+test "line breaks and break opportunities" {
+    let p = page("<div id=a>one<br>two<br><br>three<br></div><div id=b style='width:50px'>aaaa<wbr>bbbb</div><div id=c style='width:50px'>aaa&shy;bbb</div>")
+    assert p.words("a") == "one@0,0 | two@0,20 | three@0,60"
+    assert p.at("a") == "0 0 800 80"
+    assert p.words("b") == "aaaa@0,80 | bbbb@0,100"
+    assert p.words("c") == "aaa\u{ad}@0,120 | -@30,120 | bbb@0,140"
+}
+
+test "long words break only where the style allows it" {
+    let p = page("<div id=a style='width:50px;overflow-wrap:break-word'>a bbbbbbbb</div><div id=b style='width:50px;word-break:break-all'>a bbbbbbbb</div><div id=c style='float:left;overflow-wrap:break-word;width:min-content'>a bbbb</div>")
+    assert p.words("a") == "a@0,0 | bbbbb@0,20 | bbb@0,40"
+    assert p.words("b") == "a bbb@0,60 | bbbbb@0,80"
+    assert p.at("c") == "0 100 40 40"
+}
+
+test "alignment" {
+    let p = page("<div id=a style='text-align:center'>abcd</div><div id=b style='text-align:right'>abcd  </div><div id=c style='text-align:end;direction:rtl'>abcd</div><div id=d style='direction:rtl'>abcd</div><div id=e style='text-align:justify;width:100px'>aa bb cc dd ee</div>")
+    assert p.words("a") == "abcd@380,0"
+    assert p.words("b") == "abcd@760,20"
+    assert p.words("c") == "abcd@0,40"
+    assert p.words("d") == "abcd@760,60"
+    let widths: Vec<(str, str)> = []
+    for f in p.tree.fragments { if f.rect.y >= 80.0 && f.content is .Text { runs, .. } { widths.push((plain(f.rect.w), plain(runs[0].glyphs[2].advance))) } }
+    // Two spaces share the 20 px that "aa bb cc" leaves of 100.
+    assert widths == [("100", "20"), ("50", "10")]
+}
+
+test "text-indent counts for the first line" {
+    let p = page("<div id=a style='text-indent:30px;width:100px'>aaa bbb ccc</div><div id=b style='text-indent:30px;float:left'>aaa</div>")
+    assert p.words("a") == "aaa bbb@30,0 | ccc@0,20"
+    assert p.at("b") == "0 40 60 20"
+}
+
+test "margin, border and padding of an inline box that wraps" {
+    let p = page("<div style='width:100px'>aa <span id=s style='margin:0 5px;border:2px;padding:3px'>bbb ccc dd</span> e</div>")
+    // Text is 20 high; border and padding reach over the line without making it higher.
+    assert p.at("s") == "35 -5 35 30, 0 15 65 30"
+    let f = [(f.border.left, f.border.right) for f in p.tree.fragments if f.node == p.node("s")]
+    assert f == [(2.0, 0.0), (0.0, 2.0)]
+}
+
+test "line-height puts half of the leading on each side" {
+    let p = page("<div id=a style='line-height:40px'>ab</div><div id=b style='line-height:10px'>ab</div><div id=c>ab<span style='line-height:50px'>cd</span></div>")
+    assert p.at("a") == "0 0 800 40"
+    assert p.words("a") == "ab@0,10"
+    assert p.words("b") == "ab@0,35"
+    assert p.at("c") == "0 50 800 50"
+    assert p.words("c") == "ab@0,65 | cd@20,65"
+}
+
+test "vertical-align" {
+    // The strut reaches 16 above and 4 below the baseline.
+    let p = page("<div id=a>x<img id=i style='width:10px;height:50px'></div><div id=b>x<img id=j style='width:10px;height:50px;vertical-align:middle'></div><div id=c>x<img id=k style='width:10px;height:50px;vertical-align:top'><img id=l style='width:10px;height:10px;vertical-align:bottom'></div><div id=d>x<sup id=m style='vertical-align:super'>y</sup><sub id=n style='vertical-align:sub'>z</sub></div><div id=e><img id=o style='width:10px;height:10px;vertical-align:5px'>")
+    assert p.at("a") == "0 0 800 54"
+    assert p.at("i") == "10 0 10 50"
+    // Its middle is 5 px (half of the x-height) above the baseline: 30 above, 20 below.
+    assert p.at("b") == "0 54 800 50"
+    assert p.words("b") == "x@0,68"
+    assert p.at("j") == "10 54 10 50"
+    assert p.at("c") == "0 104 800 50"
+    assert p.words("c") == "x@0,104"
+    assert p.at("k") == "10 104 10 50"
+    assert p.at("l") == "20 144 10 10"
+    // 7 px up and 5 px down.
+    assert p.at("d") == "0 154 800 32"
+    assert p.words("d") == "x@0,161 | y@10,154 | z@20,166"
+    assert p.at("o") == "0 187 10 10"
+}
+
+test "inline blocks stand on their last baseline" {
+    let p = page("<div id=a>x<div id=b style='display:inline-block;width:50px;padding:5px;margin:2px'>one two</div>y</div><div>x<div id=c style='display:inline-block;overflow:hidden;height:30px'>one</div></div><div>x<div id=d style='display:inline-block;height:30px;width:30px'></div></div>")
+    // Its last line has its baseline 5 + 20 + 16 = 41 below its top.
+    assert p.at("b") == "12 2 60 50"
+    assert p.words("a") == "x@0,27 | one@17,7 | two@17,27 | y@74,27"
+    assert p.at("a") == "0 0 800 54"
+    assert p.at("c") == "10 54 30 30"
+    assert p.at("d") == "10 88 30 30"
+}
+
+test "lines go around floats" {
+    let p = page("<div id=a style='width:200px'><div id=f style='float:left;width:100px;height:30px'></div>aaa bbb ccc ddd eee fff ggg</div>")
+    assert p.words("a") == "aaa bbb@100,0 | ccc ddd@100,20 | eee fff ggg@0,40"
+    let q = page("<div id=a style='width:200px'><div style='float:left;width:150px;height:30px'></div>aaaaaaaa bb</div>")
+    assert q.words("a") == "aaaaaaaa bb@0,30"
+}
+
+test "a float in the middle of a line" {
+    let p = page("<div id=a style='width:200px'>aaa <div id=f style='float:left;width:50px;height:10px'></div>bbb</div><div id=b style='width:100px'>aaa bbb <div id=g style='float:right;width:50px;height:10px'></div>ccc ddd</div>")
+    assert p.at("f") == "0 0 50 10"
+    assert p.words("a") == "aaa @50,0 | bbb@90,0"
+    // No room beside the first line, so it goes below it.
+    assert p.at("g") == "50 40 50 10"
+    assert p.words("b") == "aaa bbb@0,20 | ccc@0,40 | ddd@0,60"
+}
+
+test "text-overflow" {
+    let p = page("<div id=a style='width:80px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis'>abcdefghijkl</div>")
+    let all = [(p.shown(f), plain(f.rect.x)) for f in p.tree.fragments if f.content is .Text { .. }]
+    assert all == [("abcdefg", "0"), ("\u{2026}", "70")]
+}
+
+test "empty inline boxes have a place and no line" {
+    let p = page("<div id=a><a id=t></a></div><div id=b>one<a id=u></a></div>")
+    assert p.at("a") == "0 0 800 0"
+    assert p.at("t") == "0 0 0 20"
+    assert p.at("u") == "30 0 0 20"
+}
+
+test "quirks mode gives height only to text" {
+    let small = "<div id=a><span style='font-size:10px'>x</span></div>"
+    assert page(small).at("a") == "0 0 800 20"
+    assert page(small, .{ quirks: true }).at("a") == "0 0 800 10"
+}
+
+test "generated content" {
+    let p = page("<p id=a before='« ' after='!'>hi</p>")
+    let all = [(p.shown(f), f.part, plain(f.rect.x)) for f in p.tree.fragments if f.content is .Text { .. }]
+    assert all == [("« ", Part.Before, "0"), ("hi", Part.Itself, "20"), ("!", Part.After, "40")]
+}
+
+test "letter and word spacing" {
+    let p = page("<span id=a style='letter-spacing:2px'>abc</span><span id=b style='word-spacing:5px'>a b</span>")
+    assert p.at("a") == "0 0 36 20"
+    assert p.at("b") == "36 0 35 20"
+}

@@ -1,0 +1,104 @@
+/// The box tree: what the document's elements become before anything has a size. Boxes live in one arena and name each other by index; box 0 is the document's.
+namespace layout
+
+/// How deep boxes may nest. Elements further down give their children to the box above them, as `display: contents` does, so all text stays on the page.
+pub const MAX_DEPTH: u32 = 400u32
+
+@derive(Copy, Eq, Show)
+enum Kind {
+    /// A block container, whatever its place outside.
+    Block
+    Inline, Text
+    /// `<br>` and `<wbr>`.
+    LineBreak, WordBreak
+    Flex, Grid
+    Table, RowGroup, Row, Cell, Caption, ColumnGroup, Column
+    /// Content with a size of its own, such as an image.
+    Replaced
+}
+
+/// What an HTML element is besides its `display`.
+@derive(Copy, Eq, Show)
+enum Control { None, Picture, Embed, Button, Field, Area, Select, Check, Range, Meter, Legend, Fieldset }
+
+@derive(Copy, Eq, Show)
+struct Box {
+    kind: Kind
+    node: dom.NodeId
+    part: Part = Part.Itself
+    /// Its style in `Env`, and the one in `css.Styles.list` that goes into the fragments.
+    style: u32
+    shown: u32
+    parent: u32 = NIL
+    first: u32 = NIL
+    last: u32 = NIL
+    next: u32 = NIL
+    /// It takes part in lines.
+    inline_level: bool = false
+    /// It lays out its content on its own: floats and margins neither enter nor leave.
+    alone: bool = false
+    /// It clips its content and can scroll. False for the root, whose overflow belongs to the window.
+    scrolls: bool = false
+    float: css.Float = css.Float.None
+    place: css.Position = css.Position.Static
+    control: Control = Control.None
+    /// Its lines in `Env.paragraphs`, when its children are inline.
+    paragraph: u32 = NIL
+    /// The box of a marker outside of it.
+    marker: u32 = NIL
+    /// The text of a text box that isn't in the document, in `Env.strings`.
+    string: u32 = NIL
+    /// Its place in painting order, before `z-index`.
+    order: u32 = 0
+}
+
+fn Box.is_out(b: Box) -> bool { b.place is .Absolute | .Fixed }
+fn Box.is_floating(b: Box) -> bool { !(b.float is .None) }
+/// Whether it's neither a float nor positioned out of the flow.
+fn Box.in_flow(b: Box) -> bool { !b.is_out() && !b.is_floating() }
+/// Inline-level, but one piece for the line.
+fn Box.is_atomic(b: Box) -> bool { b.inline_level && !(b.kind is .Inline | .Text | .LineBreak | .WordBreak) }
+
+/// What the font of a style contributes, in pixels.
+@derive(Copy, Eq, Show)
+struct Font {
+    known: bool = false
+    ascent: f32 = 0.0
+    descent: f32 = 0.0
+    /// The height of a line when `line-height` is `normal`.
+    normal: f32 = 0.0
+    x_height: f32 = 0.0
+    /// The advances of a space and of the digit zero.
+    space: f32 = 0.0
+    zero: f32 = 0.0
+}
+
+/// Everything that stays as it is while boxes get their sizes.
+struct Env {
+    doc: view dom.Document
+    styles: view css.Styles
+    images: view Images
+    window: base.Size
+    boxes: Vec<Box>
+    /// Styles of anonymous boxes. Their numbers follow those of `styles.list`.
+    extra: Vec<css.Computed>
+    strings: Vec<str>
+    paragraphs: Vec<Paragraph>
+    /// By style.
+    fonts: Vec<Font>
+    dots: Map<u32, Dots>
+}
+
+fn Env.box(e: Env, b: u32) -> view Box { e.boxes[b.to_u64()] }
+
+fn Env.style(e: Env, b: u32) -> view css.Computed { e.style_at(e.boxes[b.to_u64()].style) }
+
+fn Env.style_at(e: Env, s: u32) -> view css.Computed {
+    let at = s.to_u64()
+    let count = e.styles.list.len()
+    if at < count { e.styles.list[at] } else { e.extra[at - count] }
+}
+
+fn Env.font(e: Env, b: u32) -> Font { e.fonts[e.boxes[b.to_u64()].style.to_u64()] }
+
+fn Env.quirky(e: Env) -> bool { e.doc.quirks == .Yes }

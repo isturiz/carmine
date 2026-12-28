@@ -1,0 +1,226 @@
+/// The widths that content has of itself: as narrow as it can be, and without breaking a line (CSS Sizing 3, 5). They don't depend on the space, so each box is measured once.
+namespace layout
+
+/// The border box of a box, by its content alone.
+priv fn range(e: Env, mut o: Out, b: u32) -> Range {
+    if o.ranges[b.to_u64()] is .Some(r) { return r }
+    // Percentages of the padding count as 0 until the container has a width.
+    let r = range_with(e, mut o, b, frame_of(e.style(b), 0.0))
+    o.ranges[b.to_u64()] = .Some(r)
+    r
+}
+
+/// The same with a border and padding that are known.
+priv fn range_with(e: Env, mut o: Out, b: u32, f: Frame) -> Range {
+    let own = frame_of(e.style(b), 0.0).across()
+    if o.ranges[b.to_u64()] is .Some(r) { return Range { min: r.min - own + f.across(), max: r.max - own + f.across() } }
+    let x = e.box(b)
+    let inner = if x.control is .Field | .Area | .Select {
+        let w = field_size(e, mut o, b).w
+        Range { min: w, max: w }
+    } else {
+        match x.kind {
+            .Replaced => {
+                let w = replaced_size(e, mut o, b, Space { base_w: 0.0, room: 0.0 }).w - own
+                Range { min: w, max: w }
+            }
+            .Flex => flex_range(e, mut o, b)
+            .Grid => grid_range(e, mut o, b)
+            .Table => table_range(e, mut o, b)
+            _ => if x.paragraph == NIL { block_range(e, mut o, b) } else { paragraph_range(e, mut o, b) }
+        }
+    }
+    let r = Range { min: inner.min + own, max: inner.max.max(inner.min) + own }
+    o.ranges[b.to_u64()] = .Some(r)
+    Range { min: r.min - own + f.across(), max: r.max - own + f.across() }
+}
+
+/// What a box adds to the width of its container: its margin box, with the sizes that its style sets.
+priv fn contribution(e: Env, mut o: Out, b: u32) -> Range {
+    let r = outer(e, mut o, b)
+    let m = margins_of(e.style(b), 0.0)
+    Range { min: r.min + across(m), max: r.max + across(m) }
+}
+
+/// The same without its margins.
+priv fn outer(e: Env, mut o: Out, b: u32) -> Range {
+    let st = e.style(b)
+    let across = frame_of(st, 0.0).across()
+    let replaced = e.box(b).kind == .Replaced
+    let r = match st.width {
+        .Set { to } if to.percent == 0.0 => {
+            let w = boxed(st, px(to, 0.0), across)
+            Range { min: w, max: w }
+        }
+        .Set { .. } => {
+            let r = range(e, mut o, b)
+            // A replaced element with a percentage gives way to its container (CSS Sizing 3, 5.2.2).
+            if replaced || e.box(b).control is .Field | .Area | .Select { Range { min: across, max: r.max } } else { r }
+        }
+        .MinContent => {
+            let r = range(e, mut o, b)
+            Range { min: r.min, max: r.min }
+        }
+        .MaxContent => {
+            let r = range(e, mut o, b)
+            Range { min: r.max, max: r.max }
+        }
+        _ => range(e, mut o, b)
+    }
+    if replaced && needs_base(st.max_width) { r.min = across }
+    let hi = simple(e, mut o, b, st.max_width, across) ?? FAR
+    let lo = simple(e, mut o, b, st.min_width, across) ?? across
+    Range { min: within(r.min, lo, hi), max: within(r.max, lo, hi) }
+}
+
+/// A limit that doesn't depend on the container.
+priv fn simple(e: Env, mut o: Out, b: u32, x: css.Extent, across: f32) -> Option<f32> {
+    match x {
+        .Set { to } => if to.percent == 0.0 { .Some(boxed(e.style(b), px(to, 0.0), across)) } else { .None }
+        .MinContent => .Some(range(e, mut o, b).min)
+        .MaxContent => .Some(range(e, mut o, b).max)
+        _ => .None
+    }
+}
+
+/// The content of a block container with blocks: the widest of them, with floats side by side.
+priv fn block_range(e: Env, mut o: Out, b: u32) -> Range {
+    let r = Range {}
+    // Floats beside each other, on the left and on the right.
+    let (left, right) = (0.0f32, 0.0f32)
+    let at = e.box(b).first
+    while at != NIL {
+        let c = e.box(at)
+        if !c.is_out() {
+            let own = contribution(e, mut o, at)
+            r.min = r.min.max(own.min)
+            let clear = e.style(at).clear
+            if clear is .Left | .Both { r.max = r.max.max(left + right); left = 0.0 }
+            if clear is .Right | .Both { r.max = r.max.max(left + right); right = 0.0 }
+            if c.float == .Left { left += own.max.max(0.0) } else if c.float == .Right { right += own.max.max(0.0) } else if c.alone {
+                r.max = r.max.max(left + right + own.max)
+                left = 0.0
+                right = 0.0
+            } else { r.max = r.max.max(own.max) }
+        }
+        at = c.next
+    }
+    r.max = r.max.max(left + right)
+    r
+}
+
+/// The horizontal margin, border and padding at one end of an inline box.
+priv fn inline_edge(st: css.Computed, base: f32, left: bool) -> f32 {
+    let f = frame_of(st, base)
+    if left { margin(st, 3, base) + f.left() } else { margin(st, 1, base) + f.right() }
+}
+
+/// A width that grows along a line, and how much of its end is white space that a line end would drop.
+@derive(Copy)
+struct Extended { w: f32 = 0.0, blank: f32 = 0.0 }
+
+fn Extended.solid(x: Extended) -> f32 { x.w - x.blank }
+
+/// Adds the bytes `from` to `to` of a text.
+fn Extended.add(mut x: Extended, p: Paragraph, it: Item, from: u32, to: u32) {
+    if from == to { return }
+    let w = p.advance(from, to)
+    let end = p.trimmed(it, from, to)
+    x.w += w
+    x.blank = if end == from { x.blank + w } else { p.advance(end, to) }
+}
+
+/// Adds something that isn't text.
+fn Extended.put(mut x: Extended, w: f32) {
+    x.w += w
+    x.blank = 0.0
+}
+
+/// The content of a block container with lines.
+priv fn paragraph_range(e: Env, mut o: Out, b: u32) -> Range {
+    let p = e.paragraphs[e.box(b).paragraph.to_u64()]
+    let r = Range {}
+    let indent = px(e.style(b).text.text_indent, 0.0)
+    // The current line without breaks, and the current piece that can't be broken.
+    let line = Extended { w: indent }
+    let word = Extended { w: indent }
+    for it in p.items {
+        match it.kind {
+            .Text => {
+                let from = it.start
+                let next = p.stop_after(from)
+                while next < p.stops.len() && p.stops[next] <= it.end {
+                    word.add(p, it, from, p.stops[next])
+                    r.min = r.min.max(word.solid())
+                    word = Extended {}
+                    from = p.stops[next]
+                    next += 1
+                }
+                word.add(p, it, from, it.end)
+                line.add(p, it, it.start, it.end)
+            }
+            .Open | .Close => {
+                let w = inline_edge(e.style(it.box), 0.0, it.kind == .Open)
+                line.w += w
+                word.w += w
+            }
+            .Atomic | .Tab | .WordBreak => {
+                if it.kind == .Atomic {
+                    let c = contribution(e, mut o, it.box)
+                    line.put(c.max)
+                    word.put(c.min)
+                } else if it.kind == .Tab {
+                    let w = tab_stop(line.w, e.font(it.box).space) - line.w
+                    line.put(w)
+                    word.put(w)
+                }
+                if p.stops_at(it.end) {
+                    r.min = r.min.max(word.solid())
+                    word = Extended {}
+                }
+            }
+            .Float => {
+                let c = contribution(e, mut o, it.box)
+                line.w += c.max.max(0.0)
+                r.min = r.min.max(c.min)
+            }
+            .Block | .Newline => {
+                r.max = r.max.max(line.solid())
+                r.min = r.min.max(word.solid())
+                line = Extended {}
+                word = Extended {}
+                if it.kind == .Block {
+                    let c = contribution(e, mut o, it.box)
+                    r.max = r.max.max(c.max)
+                    r.min = r.min.max(c.min)
+                }
+            }
+            .Out => {}
+        }
+    }
+    Range { min: snap_up(r.min.max(word.solid())), max: snap_up(r.max.max(line.solid())) }
+}
+
+fn Paragraph.stops_at(p: Paragraph, at: u32) -> bool {
+    if at == 0 { return false }
+    let i = p.stop_after(at - 1)
+    i < p.stops.len() && p.stops[i] == at
+}
+
+/// Where a line from `from` ends that breaks at `to`: before the spaces there, if they don't take up room.
+fn Paragraph.trimmed(p: Paragraph, it: Item, from: u32, to: u32) -> u32 {
+    if it.spaces == .Keep { return to }
+    let bytes: [u8] = p.text
+    let end = to
+    while end > from && bytes[(end - 1).to_u64()] == 32 { end -= 1 }
+    end
+}
+
+/// The next tab stop after `x`: every eight spaces, at least half a space away.
+priv fn tab_stop(x: f32, space: f32) -> f32 {
+    let step = space * 8.0
+    if !(step > 0.0) { return x }
+    let n = floor(x / step) + 1.0
+    let at = n * step
+    snap(if at - x < space / 2.0 { at + step } else { at })
+}

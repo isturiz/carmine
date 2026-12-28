@@ -1,44 +1,79 @@
 /// The result of layout, and the way in to it.
 namespace layout
 
-/// Which box of a node a fragment is.
+/// Which box of a node a fragment is. `Anonymous` has no box in the document: its style is its parent's and only the inherited part of it holds, so it has no background or border.
 @derive(Copy, Eq, Show) pub enum Part { Itself, Before, After, Marker, Anonymous }
 
 @derive(Eq, Show)
 pub enum Content {
     /// A box with children.
     Box
-    /// Glyphs of a text node. The baseline is `baseline` below the fragment's top. `start` and `end` are bytes of the node's text.
+    /// Glyphs of a text node. The baseline is `baseline` below the fragment's top. `start` and `end` are bytes of the node's text, and so are the bytes in `runs`. For text that isn't in the document (markers, generated content, form controls) they are bytes of what `shown_text` returns.
     Text { runs: Vec<text.Run>, baseline: f32, start: u32, end: u32 }
-    /// An image, form control or other content that has a size of its own.
+    /// An image, form control or other content that has a size of its own. `rect` is where the content goes, which may reach out of the box.
     Replaced { rect: base.Rect }
 }
 
-/// A piece of a box. An inline box that wraps has one for each line.
+/// A piece of a box. An inline box that wraps has one for each line, and only its first and last piece have a border and padding at the sides.
 @derive(Eq, Show)
 pub struct Fragment {
     pub node: dom.NodeId
     pub part: Part = Part.Itself
-    /// The place of its style in `css.Styles.list`.
+    /// The place of its style in `css.Styles.list`. Text has the style of its parent.
     pub style: u32
     /// The border box, from the top left corner of the page.
     pub rect: base.Rect
     pub border: base.Edges = base.Edges {}
     pub padding: base.Edges = base.Edges {}
     pub content: Content = Content.Box
+    /// Boxes and text inside. An absolutely positioned box is a child of its containing block, not of its parent, so that clipping and scrolling follow this tree. A fixed box is a child of the page or of a transformed box.
     pub children: Vec<u32> = []
     /// The size of what is inside, when it can scroll.
     pub scroll: Option<base.Size> = .None
+    /// Its place in document order, with the `order` property applied. Positioned boxes with equal `z-index` are painted by it.
+    pub order: u32 = 0
 }
 
-/// All fragments of a page. The first is the root; children come after their parents.
-pub struct Tree { pub fragments: Vec<Fragment>, pub size: base.Size }
+/// A piece of a collapsed table border. The fragments of such a table and its cells have half of the width in `border`; these are painted in their place.
+@derive(Copy, Eq, Show)
+pub struct Rule { pub table: u32, pub rect: base.Rect, pub vertical: bool, pub border: css.Border }
+
+/// What moves a `position: sticky` box while its scroll container scrolls.
+@derive(Eq, Show)
+pub struct Sticky {
+    pub fragment: u32
+    /// The fragment that scrolls. 0 is the page.
+    pub scroller: u32
+    /// Top, right, bottom, left.
+    pub inset: [Option<f32>; 4]
+    /// The box where the flow puts it, and the space that it may not leave.
+    pub rect: base.Rect
+    pub limit: base.Rect
+}
+
+/// How far the box moves when `view` is the visible part of the scroller's content, in page coordinates: for the page the window moved by its scroll position, else the scroller's padding box moved by its own.
+pub fn Sticky.shift(s: Sticky, view: base.Rect) -> base.Point {
+    let dx: f32 = 0.0
+    let dy: f32 = 0.0
+    if s.inset[2] is .Some(b) { dy = within(view.bottom() - b - s.rect.bottom(), s.limit.y - s.rect.y, 0.0).min(0.0) }
+    if s.inset[0] is .Some(t) && view.y + t > s.rect.y + dy { dy = (view.y + t - s.rect.y).min((s.limit.bottom() - s.rect.bottom()).max(0.0)) }
+    if s.inset[1] is .Some(r) { dx = within(view.right() - r - s.rect.right(), s.limit.x - s.rect.x, 0.0).min(0.0) }
+    if s.inset[3] is .Some(l) && view.x + l > s.rect.x + dx { dx = (view.x + l - s.rect.x).min((s.limit.right() - s.rect.right()).max(0.0)) }
+    base.Point { x: dx, y: dy }
+}
+
+/// All fragments of a page. The first is the root, as large as the window; children come after their parents. `size` is what can be scrolled to.
+pub struct Tree {
+    pub fragments: Vec<Fragment>
+    pub size: base.Size
+    pub rules: Vec<Rule> = []
+    pub sticky: Vec<Sticky> = []
+}
 
 /// Sizes of images that have arrived, by node, in CSS pixels.
 pub struct Images { pub sizes: Map<u32, base.Size> }
 
 /// Lays out a document in a window of `view` CSS pixels.
 pub fn build(doc: dom.Document, styles: css.Styles, mut fonts: text.Fonts, images: Images, view: base.Size) -> Tree {
-    let _ = (doc.revision, styles.list.len(), images.sizes.len(), fonts.pick(text.Query { families: [] }))
-    Tree { fragments: [Fragment { node: dom.DOCUMENT, style: 0, rect: base.Rect { w: view.w, h: view.h } }], size: view }
+    build_with(doc, styles, mut fonts, images, view)
 }

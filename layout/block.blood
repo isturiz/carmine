@@ -1,0 +1,257 @@
+/// Block layout (CSS 2.2, 9.4.1 and 10.6): blocks one below the other, with margins that collapse.
+namespace layout
+
+/// Lays out a block container that has a formatting context of its own.
+priv fn layout_block(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
+    let st = e.style(b)
+    let x = e.box(b)
+    let fr = frame_of(st, s.base_w)
+    let w = used_width(e, mut o, b, s)
+    let set = first_of(s.set_h, given_height(st, fr, w, s.base_h))
+    let inner_h = inside_height(e, s, fr, set)
+    let f = Flow { y: fr.top() }
+    let mark = o.stack.len()
+    let floats = o.floats.len()
+    let top: Option<f32> = .Some(0.0)
+    let lines = Baselines {}
+    flow_children(e, mut o, mut f, b, Cb { x: fr.left(), w: at_least(w - fr.across(), 0.0), h: inner_h }, mut top, mut lines)
+    // A formatting context reaches around its floats, and its last margin stays inside (10.6.7).
+    let natural = (f.y + f.strut.sum()).max(f.low_left).max(f.low_right) + fr.bottom()
+    if x.control is .Field | .Area | .Select { natural = control_height(e, mut o, b, natural, fr) }
+    let h = if s.set_h is .Some(h) { at_least(h, 0.0) } else { settled_height(st, x, fr, set, natural, s.base_h) }
+    let tail = root_height(e, b, s, h)
+    if tail > h { h = tail }
+    // The label of a button is in its middle.
+    if x.control is .Button | .Select | .Field && h > natural {
+        let drop = snap((h - natural) / 2.0)
+        for i in mark..o.stack.len() { if o.stack[i].y != SAME { o.stack[i].y += drop } }
+        for i in 0..f.spots.len() { f.spots[i].y += drop }
+        if lines.first is .Some(at) { lines.first = .Some(at + drop) }
+        if lines.last is .Some(at) { lines.last = .Some(at + drop) }
+    }
+    place_marker(e, mut o, b, fr, w, 0.0, 0.0, mut lines)
+    let leans = o.leaned || x.control is .Button | .Select | .Field
+    let id = o.close(mark, 0.0, 0.0, Frag { box: b, w, h, border: fr.border, padding: fr.padding, baseline: lines.first, last_baseline: lines.last, natural, firm: inner_h.is_some(), leans })
+    f.land(mut o, floats)
+    id
+}
+
+/// The height from the style, before limits, or from `aspect-ratio` and the width.
+priv fn given_height(st: css.Computed, fr: Frame, w: f32, base: Option<f32>) -> Option<f32> { first_of(set_height(st, fr, base), ratio_height(st, fr, w)) }
+
+/// The height that percentages of the children count from, if there is one.
+priv fn inside_height(e: Env, s: Space, fr: Frame, set: Option<f32>) -> Option<f32> {
+    if set is .Some(h) && (s.set_h.is_none() || s.firm) { return .Some(at_least(h - fr.along(), 0.0)) }
+    // Quirks mode looks further up (Quirks Mode Standard, 3.5).
+    if e.quirky() && s.set_h.is_none() { s.base_h } else { .None }
+}
+
+/// The height with limits. One from `aspect-ratio` is at least as large as the content.
+priv fn settled_height(st: css.Computed, x: Box, fr: Frame, set: Option<f32>, natural: f32, base: Option<f32>) -> f32 {
+    let h = set ?? natural
+    if set.is_some() && !(st.height is .Set { .. }) && !x.scrolls && st.min_height == .Auto { h = h.max(natural) }
+    clamp_height(st, fr, h, base)
+}
+
+/// The least height of the root and the body in quirks mode, where they fill the window (Quirks Mode Standard, 3.6 and 3.7).
+priv fn root_height(e: Env, b: u32, s: Space, h: f32) -> f32 {
+    let x = e.box(b)
+    if !e.quirky() || !(x.parent == 0 || (x.parent != NIL && e.box(x.parent).parent == 0)) || x.part != .Itself || !x.in_flow() { return h }
+    if x.parent != 0 && !e.doc.is(x.node, "body") { return h }
+    if !(e.style(b).height is .Auto) { return h }
+    let .Some(room) = s.base_h else { return h }
+    h.max(room - along(margins_of(e.style(b), s.base_w)))
+}
+
+/// Lays out the children of `b` in the formatting context `f`. `top` is the top of `b`'s border box, or `None` while margins can still move it.
+priv fn flow_children(e: Env, mut o: Out, mut f: Flow, b: u32, cb: Cb, mut top: Option<f32>, mut lines: Baselines) {
+    if e.box(b).paragraph != NIL {
+        flow_lines(e, mut o, mut f, b, cb, mut top, mut lines)
+        return
+    }
+    let at = e.box(b).first
+    while at != NIL {
+        flow_child(e, mut o, mut f, b, at, cb, mut top, mut lines)
+        at = e.box(at).next
+    }
+}
+
+/// Lays out one block-level child, a float or an absolutely positioned box.
+priv fn flow_child(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut top: Option<f32>, mut lines: Baselines) {
+    let x = e.box(c)
+    if x.is_out() {
+        o.stack.push(static_link(e, b, c, cb, if top.is_some() { f.y + f.strut.sum() } else { SAME }))
+        return
+    }
+    if x.is_floating() {
+        let y: Option<f32> = if top.is_some() { .Some(f.y + f.strut.sum()) } else { .None }
+        let _ = flow_float(e, mut o, mut f, c, cb, y)
+        return
+    }
+    let clear = e.style(c).clear
+    if clear != .None { f.clear(clear, margin(e.style(c), 0, cb.w), mut top) }
+    if x.alone { flow_alone(e, mut o, mut f, b, c, cb, mut top, mut lines) } else { flow_block(e, mut o, mut f, b, c, cb, mut top, mut lines) }
+}
+
+/// The link of an absolutely positioned box where it would be in the flow.
+priv fn static_link(e: Env, b: u32, c: u32, cb: Cb, y: f32) -> Link {
+    let rtl = e.style(b).text.direction == .Rtl
+    Link { frag: c, x: cb.x, y, how: How.Out { w: cb.w, h: 0.0, across: if rtl { Edge.End } else { Edge.Start }, along: Edge.Start } }
+}
+
+/// Clearance (CSS 2.2, 9.5.2) for a box whose top margin is `m`.
+fn Flow.clear(mut f: Flow, clear: css.Clear, m: f32, mut top: Option<f32>) {
+    // Floats inside the same unsettled parent: their place, and so the parent's, has to be known first.
+    if top.is_none() && f.waiting.find_index({ w => clear == .Both || w.left == (clear == .Left) }).is_some() { top = .Some(f.settle()) }
+    let edge = f.lowest(clear)
+    if edge > f.y + f.strut.with(m) {
+        // The clearance comes between the margins of this box and what is above it.
+        if top.is_none() { top = .Some(f.settle()) }
+        f.y += f.strut.sum()
+        f.strut = Strut {}
+        f.clear_to = edge
+    }
+}
+
+/// The left edge of a block's border box between `left` and `right` (10.3.3). `m` has `auto` margins as 0.
+priv fn block_x(st: css.Computed, rtl: bool, left: f32, right: f32, w: f32, m: base.Edges) -> f32 {
+    let rest = right - left - w - across(m)
+    let (auto_left, auto_right) = (st.margin[3].is_none(), st.margin[1].is_none())
+    if rest > 0.0 {
+        if auto_left && auto_right { return snap(left + rest / 2.0) }
+        if auto_left { return left + rest }
+        if auto_right { return left + m.left }
+    }
+    if rtl { right - m.right - w } else { left + m.left }
+}
+
+/// A block that shares its parent's formatting context.
+priv fn flow_block(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut above: Option<f32>, mut lines: Baselines) {
+    o.work += 1
+    let st = e.style(c)
+    let x = e.box(c)
+    let fr = frame_of(st, cb.w)
+    let m = margins_of(st, cb.w)
+    let s = Space { base_w: cb.w, base_h: cb.h, room: cb.w }
+    if cb.h.is_none() && leans_on(st) { o.leaned = true }
+    let w = used_width(e, mut o, c, s)
+    let left = block_x(st, e.style(b).text.direction == .Rtl, cb.x, cb.x + cb.w, w, m)
+    let set = given_height(st, fr, w, cb.h)
+    let inner = Cb { x: left + fr.left(), w: at_least(w - fr.across(), 0.0), h: inside_height(e, s, fr, set) }
+    f.strut.add(m.top)
+    let top: Option<f32> = .None
+    if fr.top() > 0.0 {
+        top = .Some(f.settle())
+        f.y += fr.top()
+    }
+    let mark = o.stack.len()
+    let own = Baselines {}
+    flow_children(e, mut o, mut f, c, inner, mut top, mut own)
+    let piece = Frag { box: c, w, h: 0.0, border: fr.border, padding: fr.padding, firm: inner.h.is_some() }
+    if top.is_none() {
+        let h = settled_height(st, x, fr, set, fr.along(), cb.h)
+        if x.marker != NIL { h = h.max(line_height(e.style(x.marker), e.font(x.marker))) }
+        if h > 0.0 { top = .Some(f.settle()) } else {
+            // Nothing in it keeps its margins apart, so they collapse through it (8.3.1).
+            let at = f.y + f.strut.sum()
+            let cleared = f.clear_to > at
+            if cleared { at = f.clear_to }
+            if above.is_some() { f.release(at) }
+            let id = o.close(mark, left, at, piece)
+            o.stack.push(Link { frag: id, x: left, y: if above.is_some() { at } else { SAME } })
+            if cleared {
+                f.y = at - f.strut.sum()
+                f.sealed = true
+            }
+            f.clear_to = NOWHERE
+            f.strut.add(m.bottom)
+            return
+        }
+    }
+    let at = top ?? 0.0
+    if above.is_none() { above = .Some(at) }
+    let through = fr.bottom() == 0.0 && set.is_none() && !f.sealed
+    let natural = (if through { f.y } else { f.y + f.strut.sum() }) - at + fr.bottom()
+    natural = natural.max(fr.along())
+    if x.marker != NIL { place_marker(e, mut o, c, fr, w, left, at, mut own) }
+    if x.marker != NIL && natural == fr.along() { natural += line_height(e.style(x.marker), e.font(x.marker)) }
+    let h = settled_height(st, x, fr, set, natural, cb.h).max(root_height(e, c, s, 0.0))
+    if !through || h != natural { f.strut = Strut {} }
+    f.y = at + h
+    f.sealed = false
+    f.strut.add(m.bottom)
+    lines.join(Frag { baseline: own.first, last_baseline: own.last, ..piece }, 0.0)
+    let id = o.close(mark, left, at, Frag { h, baseline: below(own.first, at), last_baseline: below(own.last, at), ..piece })
+    o.stack.push(Link { frag: id, x: left, y: at })
+}
+
+/// A block-level box with a formatting context of its own, which has to stay clear of floats (9.5).
+priv fn flow_alone(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut above: Option<f32>, mut lines: Baselines) {
+    let st = e.style(c)
+    let m = margins_of(st, cb.w)
+    let rtl = e.style(b).text.direction == .Rtl
+    f.strut.add(m.top)
+    let y = f.settle()
+    if above.is_none() { above = .Some(y) }
+    if cb.h.is_none() && leans_on(st) { o.leaned = true }
+    let s = Space { base_w: cb.w, base_h: cb.h, room: cb.w }
+    let (left, right) = (cb.x, cb.x + cb.w)
+    let frag = NIL
+    let x: f32 = 0.0
+    if f.has_floats(y) {
+        // Beside the floats if there's room, else below some of them.
+        let tries: u32 = 0
+        while frag == NIL {
+            let (l, r) = f.band(y, 0.0, left, right)
+            if (l <= left && r >= right && !f.has_floats(y)) || tries > 12 {
+                if tries > 12 { y = y.max(f.low_left).max(f.low_right) }
+                break
+            }
+            tries += 1
+            // Its margins may lie under a float, its border box may not.
+            let (from, to) = (l.max(left + m.left), r.min(right - m.right))
+            let id = layout(e, mut o, c, Space { room: to - from + across(m), ..s })
+            let g = o.frag(id)
+            let (l2, r2) = f.band(y, g.h, left, right)
+            let (from2, to2) = (l2.max(left + m.left), r2.min(right - m.right))
+            if g.w <= to2 - from2 + SLACK {
+                let around = base.Edges {}
+                x = block_x(st, rtl, from2, to2, g.w, around)
+                frag = id
+                break
+            }
+            let next = f.next_bottom(y)
+            if next <= y { break }
+            y = next
+        }
+    }
+    if frag == NIL {
+        frag = layout(e, mut o, c, s)
+        x = block_x(st, rtl, left, right, o.frag(frag).w, m)
+    }
+    let g = o.frag(frag)
+    lines.join(g, y)
+    o.stack.push(Link { frag, x, y })
+    f.y = y + g.h
+    f.strut.add(m.bottom)
+}
+
+/// Puts the marker of a list item beside its first line, or at its top. The item's border box is `w` wide and starts at `left` and `top`.
+priv fn place_marker(e: Env, mut o: Out, b: u32, fr: Frame, w: f32, left: f32, top: f32, mut lines: Baselines) {
+    let marker = e.box(b).marker
+    if marker == NIL { return }
+    let id = layout(e, mut o, marker, Space { base_w: 0.0, room: FAR, fit: true })
+    let g = o.frag(id)
+    let y = top + fr.top()
+    if g.baseline is .Some(own) {
+        if lines.first is .Some(at) { y = at - own } else { lines.note(y + own) }
+    }
+    let x = if e.style(b).text.direction == .Rtl { left + w - fr.right() } else { left + fr.left() - g.w }
+    o.stack.push(Link { frag: id, x, y })
+}
+
+/// Fields are one line high even when they're empty, and a text area is as high as its rows.
+priv fn control_height(e: Env, mut o: Out, b: u32, natural: f32, fr: Frame) -> f32 {
+    let size = field_size(e, mut o, b)
+    if e.box(b).control == .Area { size.h + fr.along() } else { natural.max(size.h + fr.along()) }
+}

@@ -1,0 +1,154 @@
+/// Used widths and heights (CSS 2.2, 10.3 to 10.7, and CSS Sizing 3). All results are border boxes unless they say otherwise.
+namespace layout
+
+/// A definite size from a style as a border box: `frame` is border and padding in that direction.
+priv fn boxed(st: css.Computed, size: f32, frame: f32) -> f32 {
+    if st.sizing == .Border { at_least(size, frame) } else { at_least(size, 0.0) + frame }
+}
+
+/// A width from a style, when it doesn't leave the choice to the box. `room` is what the margin box may fill.
+priv fn extent(e: Env, mut o: Out, b: u32, x: css.Extent, base: f32, room: f32, frame: f32) -> Option<f32> {
+    match x {
+        .Auto => .None
+        .Set { to } => .Some(boxed(e.style(b), px(to, base), frame))
+        .MinContent => .Some(range(e, mut o, b).min)
+        .MaxContent => .Some(range(e, mut o, b).max)
+        .FitContent { limit } => {
+            let r = range(e, mut o, b)
+            let most = if limit is .Some(l) { boxed(e.style(b), px(l, base), frame) } else { room }
+            .Some(within(most, r.min, r.max.max(r.min)))
+        }
+    }
+}
+
+/// Applies `min-width` and `max-width`.
+priv fn clamp_width(e: Env, mut o: Out, b: u32, w: f32, base: f32, room: f32, frame: f32) -> f32 {
+    let st = e.style(b)
+    let hi = extent(e, mut o, b, st.max_width, base, room, frame) ?? FAR
+    let lo = extent(e, mut o, b, st.min_width, base, room, frame) ?? frame
+    within(w, lo, hi)
+}
+
+/// Whether a box with `width: auto` is as wide as its content where a block would fill its container.
+fn Box.shrinks(b: Box) -> bool { b.kind is .Table | .Replaced || b.control is .Button | .Field | .Area | .Select | .Legend }
+
+/// The width of a box that isn't replaced.
+priv fn used_width(e: Env, mut o: Out, b: u32, s: Space) -> f32 {
+    if s.set_w is .Some(w) { return at_least(w, 0.0) }
+    let st = e.style(b)
+    let f = frame_of(st, s.base_w)
+    let m = margins_of(st, s.base_w)
+    let room = s.room - across(m)
+    let w = if extent(e, mut o, b, st.width, s.base_w, room, f.across()) is .Some(w) { w } else if ratio_width(st, f, s) is .Some(w) { w } else if s.fit || e.box(b).shrinks() {
+        let r = range_with(e, mut o, b, f)
+        within(room, r.min, r.max.max(r.min))
+    } else { room }
+    clamp_width(e, mut o, b, w, s.base_w, room, f.across())
+}
+
+/// The width that `aspect-ratio` gives when only the height is known.
+priv fn ratio_width(st: css.Computed, f: Frame, s: Space) -> Option<f32> {
+    let .Some(r) = st.aspect_ratio else { return .None }
+    let .Some(h) = first_of(s.set_h, set_height(st, f, s.base_h)) else { return .None }
+    if !(r > 0.0) { return .None }
+    let tall = clamp_height(st, f, h, s.base_h)
+    .Some(if st.sizing == .Border { snap(tall * r).max(f.across()) } else { snap((tall - f.along()) * r) + f.across() })
+}
+
+/// The height that `aspect-ratio` gives for a width.
+priv fn ratio_height(st: css.Computed, f: Frame, w: f32) -> Option<f32> {
+    let .Some(r) = st.aspect_ratio else { return .None }
+    if !(r > 0.0) { return .None }
+    .Some(if st.sizing == .Border { snap(w / r).max(f.along()) } else { snap((w - f.across()) / r) + f.along() })
+}
+
+/// The height a style sets, if it doesn't depend on the content.
+priv fn set_height(st: css.Computed, f: Frame, base: Option<f32>) -> Option<f32> {
+    let .Set { to } = st.height else { return .None }
+    let .Some(h) = px_of(to, base) else { return .None }
+    .Some(boxed(st, h, f.along()))
+}
+
+/// Applies `min-height` and `max-height`. A percentage of an unknown height has no effect.
+priv fn clamp_height(st: css.Computed, f: Frame, h: f32, base: Option<f32>) -> f32 { within(h, least_height(st, f, base), most_height(st, f, base)) }
+
+priv fn least_height(st: css.Computed, f: Frame, base: Option<f32>) -> f32 {
+    if st.min_height is .Set { to } && px_of(to, base) is .Some(v) { boxed(st, v, f.along()) } else { f.along() }
+}
+
+priv fn most_height(st: css.Computed, f: Frame, base: Option<f32>) -> f32 {
+    if st.max_height is .Set { to } && px_of(to, base) is .Some(v) { boxed(st, v, f.along()) } else { FAR }
+}
+
+/// Whether a height in the style is a percentage, so that it depends on the containing block's.
+priv fn leans_on(st: css.Computed) -> bool { needs_base(st.height) || needs_base(st.min_height) || needs_base(st.max_height) }
+priv fn needs_base(x: css.Extent) -> bool { if x is .Set { to } { to.percent != 0.0 } else { false } }
+
+/// The size of a replaced element's border box (CSS 2.2, 10.3.2, 10.4 and 10.6.2).
+priv fn replaced_size(e: Env, mut o: Out, b: u32, s: Space) -> base.Size {
+    let st = e.style(b)
+    let f = frame_of(st, s.base_w)
+    let (wide, tall) = (f.across(), f.along())
+    let n = natural_size(e, b)
+    let ratio: Option<f32> = if st.aspect_ratio is .Some(r) && r > 0.0 { .Some(r) } else { n.ratio }
+    let room = s.room - across(margins_of(st, s.base_w))
+    // `min-content` and the like are the natural size here.
+    let hi_w = (fixed(st, st.max_width, .Some(s.base_w), wide) ?? FAR) - wide
+    let lo_w = (fixed(st, st.min_width, .Some(s.base_w), wide) ?? wide) - wide
+    let hi_h = most_height(st, f, s.base_h) - tall
+    let lo_h = least_height(st, f, s.base_h) - tall
+    let set_w: Option<f32> = if s.set_w is .Some(w) { .Some(at_least(w - wide, 0.0)) } else if fixed(st, st.width, .Some(s.base_w), wide) is .Some(w) { .Some(within(w - wide, lo_w, hi_w)) } else { .None }
+    let set_h: Option<f32> = if s.set_h is .Some(h) { .Some(at_least(h - tall, 0.0)) } else if set_height(st, f, s.base_h) is .Some(h) { .Some(within(h - tall, lo_h, hi_h)) } else { .None }
+    let (w, h) = match (set_w, set_h) {
+        (.Some(w), .Some(h)) => (w, h)
+        (.Some(w), .None) => {
+            let h = if ratio is .Some(r) { snap(w / r) } else { n.h ?? 150.0 }
+            (w, within(h, lo_h, hi_h))
+        }
+        (.None, .Some(h)) => {
+            let w = if ratio is .Some(r) { snap(h * r) } else { n.w ?? 300.0 }
+            (within(w, lo_w, hi_w), h)
+        }
+        (.None, .None) => {
+            let w = if n.w is .Some(w) { w } else if ratio is .Some(r) { if n.h is .Some(h) { snap(h * r) } else { at_least(room - wide, 0.0) } } else { 300.0 }
+            let h = if n.h is .Some(h) && (n.w.is_some() || ratio.is_none()) { h } else if ratio is .Some(r) { snap(w / r) } else { 150.0 }
+            if ratio is .Some(r) && w > 0.0 && h > 0.0 { fit_ratio(w, h, r, lo_w, hi_w, lo_h, hi_h) } else { (within(w, lo_w, hi_w), within(h, lo_h, hi_h)) }
+        }
+    }
+    let _ = o.work
+    base.Size { w: w + wide, h: h + tall }
+}
+
+/// A size from a style that needs no layout, as a border box.
+priv fn fixed(st: css.Computed, x: css.Extent, base: Option<f32>, frame: f32) -> Option<f32> {
+    let .Set { to } = x else { return .None }
+    let .Some(v) = px_of(to, base) else { return .None }
+    .Some(boxed(st, v, frame))
+}
+
+/// The table of CSS 2.2, 10.4: a size that breaks limits is changed so that it keeps its shape if it can.
+priv fn fit_ratio(w: f32, h: f32, r: f32, lo_w: f32, hi_w: f32, lo_h: f32, hi_h: f32) -> (f32, f32) {
+    let (top_w, top_h) = (hi_w.max(lo_w), hi_h.max(lo_h))
+    if w > top_w && h > top_h {
+        return if top_w / w <= top_h / h { (top_w, snap(top_w / r).max(lo_h)) } else { (snap(top_h * r).max(lo_w), top_h) }
+    }
+    if w < lo_w && h < lo_h {
+        return if lo_w / w <= lo_h / h { (snap(lo_h * r).min(top_w), lo_h) } else { (lo_w, snap(lo_w / r).min(top_h)) }
+    }
+    if w < lo_w && h > top_h { return (lo_w, top_h) }
+    if w > top_w && h < lo_h { return (top_w, lo_h) }
+    if w > top_w { return (top_w, snap(top_w / r).max(lo_h)) }
+    if w < lo_w { return (lo_w, snap(lo_w / r).min(top_h)) }
+    if h > top_h { return (snap(top_h * r).max(lo_w), top_h) }
+    if h < lo_h { return (snap(lo_h * r).min(top_w), lo_h) }
+    (w, h)
+}
+
+priv fn layout_replaced(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
+    let st = e.style(b)
+    let f = frame_of(st, s.base_w)
+    let size = replaced_size(e, mut o, b, s)
+    if leans_on(st) && s.base_h.is_none() { o.leaned = true }
+    let (w, h) = (at_least(size.w - f.across(), 0.0), at_least(size.h - f.along(), 0.0))
+    o.add(Frag { box: b, w: size.w, h: size.h, border: f.border, padding: f.padding, piece: Piece.Replaced { x: f.left(), y: f.top(), w, h } })
+}

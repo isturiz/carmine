@@ -1,0 +1,101 @@
+/// The numbers of layout: CSS pixels as `f32`, limited and rounded to 1/64, so that sums stay exact up to 262,144 px.
+namespace layout
+
+/// No index.
+priv const NIL: u32 = 0xffffffffu32
+/// Longer lengths are cut off here, so that no sum of them reaches infinity.
+priv const FAR: f32 = 16000000.0
+/// What two widths may differ by and still count as equal when something has to fit.
+priv const SLACK: f32 = 0.02
+
+/// `x` cut to 1/64 px towards zero. Something that isn't a number is 0.
+priv fn snap(x: f32) -> f32 {
+    let c = if x > FAR { FAR } else if x >= -FAR { x } else if x < 0.0 { -FAR } else { 0.0 }
+    (c * 64.0).to_i32().to_f32() / 64.0
+}
+
+/// `x` rounded up to 1/64 px.
+priv fn snap_up(x: f32) -> f32 {
+    let s = snap(x)
+    if s < x && x < FAR { s + 0.015625 } else { s }
+}
+
+priv fn floor(x: f32) -> f32 {
+    let t = snap(x).to_i32().to_f32()
+    if t > x { t - 1.0 } else { t }
+}
+
+priv fn round(x: f32) -> f32 { floor(x + 0.5) }
+
+/// A length in pixels, with percentages of `base`.
+priv fn px(l: css.Length, base: f32) -> f32 {
+    if l.percent == 0.0 { snap(l.px) } else { snap(l.px + l.percent / 100.0 * base) }
+}
+
+/// A length whose percentages need a size that may not be known.
+priv fn px_of(l: css.Length, base: Option<f32>) -> Option<f32> {
+    if l.percent == 0.0 { return .Some(snap(l.px)) }
+    if base is .Some(b) { .Some(px(l, b)) } else { .None }
+}
+
+/// `a`, or `b` if there's no `a`.
+priv fn first_of(a: Option<f32>, b: Option<f32>) -> Option<f32> { if a.is_some() { a } else { b } }
+
+/// `x` between `lo` and `hi`. `lo` wins, as `min-width` does.
+priv fn within(x: f32, lo: f32, hi: f32) -> f32 {
+    let capped = if x > hi { hi } else { x }
+    if capped < lo { lo } else { capped }
+}
+
+priv fn at_least(x: f32, lo: f32) -> f32 { if x < lo { lo } else { x } }
+
+/// What four edges take away from a width, and from a height.
+priv fn across(e: base.Edges) -> f32 { e.left + e.right }
+priv fn along(e: base.Edges) -> f32 { e.top + e.bottom }
+
+/// The border and padding of a box, in pixels.
+@derive(Copy, Eq, Show)
+struct Frame { border: base.Edges = base.Edges {}, padding: base.Edges = base.Edges {} }
+
+fn Frame.left(f: Frame) -> f32 { f.border.left + f.padding.left }
+fn Frame.right(f: Frame) -> f32 { f.border.right + f.padding.right }
+fn Frame.top(f: Frame) -> f32 { f.border.top + f.padding.top }
+fn Frame.bottom(f: Frame) -> f32 { f.border.bottom + f.padding.bottom }
+fn Frame.across(f: Frame) -> f32 { f.left() + f.right() }
+fn Frame.along(f: Frame) -> f32 { f.top() + f.bottom() }
+
+priv fn border_width(b: css.Border) -> f32 {
+    if b.style is .None | .Hidden { 0.0 } else { at_least(snap(b.width), 0.0) }
+}
+
+/// Border and padding of a style. Percentages count from the width of the containing block, on all four sides.
+priv fn frame_of(st: css.Computed, base: f32) -> Frame {
+    Frame {
+        border: base.Edges { top: border_width(st.border[0]), right: border_width(st.border[1]), bottom: border_width(st.border[2]), left: border_width(st.border[3]) }
+        padding: base.Edges { top: at_least(px(st.padding[0], base), 0.0), right: at_least(px(st.padding[1], base), 0.0), bottom: at_least(px(st.padding[2], base), 0.0), left: at_least(px(st.padding[3], base), 0.0) }
+    }
+}
+
+/// The margins of a style, with `auto` as 0.
+priv fn margins_of(st: css.Computed, base: f32) -> base.Edges {
+    base.Edges { top: margin(st, 0, base), right: margin(st, 1, base), bottom: margin(st, 2, base), left: margin(st, 3, base) }
+}
+
+priv fn margin(st: css.Computed, side: u64, base: f32) -> f32 {
+    if st.margin[side] is .Some(l) { px(l, base) } else { 0.0 }
+}
+
+/// Adjoining margins (CSS 2.2, 8.3.1): the largest positive one and the most negative one add up.
+@derive(Copy, Eq, Show)
+struct Strut { plus: f32 = 0.0, minus: f32 = 0.0 }
+
+fn Strut.add(mut s: Strut, m: f32) {
+    if m > s.plus { s.plus = m }
+    if m < s.minus { s.minus = m }
+}
+fn Strut.sum(s: Strut) -> f32 { s.plus + s.minus }
+fn Strut.with(s: Strut, m: f32) -> f32 { s.plus.max(m) + s.minus.min(m) }
+
+/// A width or height range.
+@derive(Copy, Eq, Show)
+struct Range { min: f32 = 0.0, max: f32 = 0.0 }

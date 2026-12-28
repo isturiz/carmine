@@ -1,0 +1,220 @@
+/// Anonymous boxes: every container ends up with children it can lay out. Table parts get the tables, rows and cells they miss (CSS 2.2, 17.2.1), and text beside blocks gets a block of its own (9.2.1.1).
+namespace layout
+
+/// Whether a box is text that would collapse to nothing at the edge of a line.
+fn Gen.is_blank(g: Gen, doc: dom.Document, styles: css.Styles, b: u32) -> bool {
+    let x = g.boxes[b.to_u64()]
+    if x.kind != .Text { return false }
+    let ws = g.style(styles, b).text.white_space
+    if ws is .Pre | .PreWrap | .BreakSpaces { return false }
+    let s: view str = if x.string == NIL { doc.node(x.node).text } else { g.strings[x.string.to_u64()] }
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c == 10 && ws == .PreLine { return false }
+        if !(c == 32 || c == 9 || c == 10 || c == 13 || c == 12) { return false }
+    }
+    true
+}
+
+fn Gen.children(g: Gen, b: u32, mut into: Vec<u32>) {
+    into.clear()
+    let at = g.boxes[b.to_u64()].first
+    while at != NIL {
+        into.push(at)
+        at = g.boxes[at.to_u64()].next
+    }
+}
+
+fn Gen.set_children(mut g: Gen, b: u32, kids: Vec<u32>) {
+    let at = b.to_u64()
+    g.boxes[at].first = NIL
+    g.boxes[at].last = NIL
+    for k in kids { g.attach(b, k) }
+}
+
+/// Adds all anonymous boxes, numbers the boxes in document order and returns the block containers whose children are inline.
+fn Gen.arrange(mut g: Gen, doc: dom.Document, styles: css.Styles) -> Vec<u32> {
+    let lined: Vec<u32> = []
+    let todo: Vec<u32> = [0]
+    let kids: Vec<u32> = []
+    let made: Vec<u32> = []
+    let count: u32 = 0
+    while todo.try_pop() is .Some(b) {
+        let at = b.to_u64()
+        g.boxes[at].order = count
+        count += 1
+        if g.boxes[at].first != NIL {
+            match g.boxes[at].kind {
+                .Table | .RowGroup | .Row | .ColumnGroup => g.arrange_table(doc, styles, b, mut kids, mut made)
+                _ => {
+                    g.wrap_table_parts(doc, styles, b, mut kids, mut made)
+                    match g.boxes[at].kind {
+                        .Flex | .Grid => g.arrange_items(doc, styles, b, mut kids, mut made)
+                        .Block | .Cell | .Caption => if g.arrange_block(doc, styles, b, mut kids, mut made) { lined.push(b) }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        g.children(b, mut kids)
+        for i in 0..kids.len() { todo.push(kids[kids.len() - 1 - i]) }
+        let marker = g.boxes[at].marker
+        if marker != NIL { todo.push(marker) }
+    }
+    lined
+}
+
+/// Puts what a table, row group or row can't hold into the parts it's missing, and drops white space between parts.
+fn Gen.arrange_table(mut g: Gen, doc: dom.Document, styles: css.Styles, b: u32, mut kids: Vec<u32>, mut made: Vec<u32>) {
+    let kind = g.boxes[b.to_u64()].kind
+    g.children(b, mut kids)
+    made.clear()
+    // The anonymous box that takes the current run of children.
+    let open = NIL
+    let open_kind = Kind.Block
+    for k in kids {
+        let c = g.boxes[k.to_u64()]
+        let wants = match kind {
+            .Table => if c.kind is .RowGroup | .Caption | .ColumnGroup | .Column { Kind.Table } else if c.kind == .Row { Kind.RowGroup } else { Kind.Row }
+            .RowGroup => if c.kind == .Row { Kind.Table } else { Kind.Row }
+            .Row => if c.kind == .Cell { Kind.Table } else { Kind.Cell }
+            _ => if c.kind == .Column { Kind.Table } else { continue }
+        }
+        // `Kind.Table` stands for a child that is right as it is.
+        if wants == .Table || c.is_out() {
+            if !(c.is_out()) { open = NIL }
+            made.push(k)
+            continue
+        }
+        if g.is_blank(doc, styles, k) {
+            // White space stays inside a run, where it may separate words.
+            if open != NIL && open_kind != .RowGroup { g.attach(open, k) }
+            continue
+        }
+        if open == NIL || open_kind != wants {
+            open = g.wrapper(styles, b, wants)
+            open_kind = wants
+            made.push(open)
+        }
+        g.attach(open, k)
+    }
+    g.set_children(b, made)
+}
+
+/// Gives rows, cells and other parts outside of a table a table of their own.
+fn Gen.wrap_table_parts(mut g: Gen, doc: dom.Document, styles: css.Styles, b: u32, mut kids: Vec<u32>, mut made: Vec<u32>) {
+    let found = false
+    let at = g.boxes[b.to_u64()].first
+    while at != NIL && !found {
+        found = is_table_part(g.boxes[at.to_u64()].kind)
+        at = g.boxes[at.to_u64()].next
+    }
+    if !found { return }
+    g.children(b, mut kids)
+    made.clear()
+    let inline_level = g.boxes[b.to_u64()].kind == .Inline
+    let open = NIL
+    // White space after a part, which belongs to the table only if another part follows.
+    let spaces: Vec<u32> = []
+    for k in kids {
+        if is_table_part(g.boxes[k.to_u64()].kind) {
+            if open == NIL {
+                open = g.wrapper(styles, b, Kind.Table)
+                g.boxes[open.to_u64()].inline_level = inline_level
+                made.push(open)
+            }
+            spaces.clear()
+            g.attach(open, k)
+            continue
+        }
+        if open != NIL && g.is_blank(doc, styles, k) { spaces.push(k); continue }
+        for s in spaces { made.push(s) }
+        spaces.clear()
+        open = NIL
+        made.push(k)
+    }
+    for s in spaces { made.push(s) }
+    g.set_children(b, made)
+}
+
+/// The items of a flex or grid container: text gets a block, and `order` puts them in place.
+fn Gen.arrange_items(mut g: Gen, doc: dom.Document, styles: css.Styles, b: u32, mut kids: Vec<u32>, mut made: Vec<u32>) {
+    g.children(b, mut kids)
+    made.clear()
+    let open = NIL
+    let ordered = false
+    for k in kids {
+        let c = g.boxes[k.to_u64()]
+        if c.kind is .Text | .LineBreak | .WordBreak {
+            if open == NIL {
+                if g.is_blank(doc, styles, k) { continue }
+                open = g.wrapper(styles, b, Kind.Block)
+                g.boxes[open.to_u64()].alone = true
+                made.push(open)
+            }
+            g.attach(open, k)
+            continue
+        }
+        open = NIL
+        if g.style(styles, k).order != 0 { ordered = true }
+        made.push(k)
+    }
+    if ordered {
+        let keyed = [(if g.boxes[k.to_u64()].part == .Anonymous { 0 } else { g.style(styles, k).order }, k) for k in made]
+        keyed.sort_by({ a, c => a.0.cmp(c.0) })
+        made.clear()
+        for k in keyed { made.push(k.1) }
+    }
+    g.set_children(b, made)
+}
+
+/// The children of a block container: all inline, or all blocks. Returns whether they are inline. Floats and absolutely positioned boxes fit with both.
+fn Gen.arrange_block(mut g: Gen, doc: dom.Document, styles: css.Styles, b: u32, mut kids: Vec<u32>, mut made: Vec<u32>) -> bool {
+    let (blocks, lines, blanks) = (false, false, false)
+    let at = g.boxes[b.to_u64()].first
+    while at != NIL {
+        let c = g.boxes[at.to_u64()]
+        if c.in_flow() {
+            if !c.inline_level { blocks = true } else if g.is_blank(doc, styles, at) { blanks = true } else { lines = true }
+        }
+        at = c.next
+    }
+    if !blocks && lines { return true }
+    if !lines && !blanks { return false }
+    g.children(b, mut kids)
+    made.clear()
+    if !lines {
+        for k in kids { if g.boxes[k.to_u64()].kind != .Text || !g.is_blank(doc, styles, k) { made.push(k) } }
+        g.set_children(b, made)
+        return false
+    }
+    // Runs of inline children, each in a block if there's more in it than white space.
+    let run: Vec<u32> = []
+    let solid = false
+    for k in kids {
+        let c = g.boxes[k.to_u64()]
+        if c.in_flow() && !c.inline_level {
+            g.close_run(doc, styles, b, mut run, solid, mut made)
+            solid = false
+            made.push(k)
+            continue
+        }
+        if c.in_flow() && !solid { solid = !g.is_blank(doc, styles, k) }
+        run.push(k)
+    }
+    g.close_run(doc, styles, b, mut run, solid, mut made)
+    g.set_children(b, made)
+    false
+}
+
+fn Gen.close_run(mut g: Gen, doc: dom.Document, styles: css.Styles, b: u32, mut run: Vec<u32>, solid: bool, mut made: Vec<u32>) {
+    if solid {
+        let block = g.wrapper(styles, b, Kind.Block)
+        for k in run { g.attach(block, k) }
+        made.push(block)
+    } else {
+        for k in run { if !g.is_blank(doc, styles, k) { made.push(k) } }
+    }
+    run.clear()
+}

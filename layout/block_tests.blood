@@ -1,0 +1,197 @@
+namespace layout
+
+test "blocks fill their container and stack" {
+    let p = page("<div id=a style='height:50px'></div><div id=b style='margin:10px 20px;padding:5px;border:1px;height:30px'></div>")
+    assert p.at("a") == "0 0 800 50"
+    assert p.at("b") == "20 60 760 42"
+}
+
+test "widths, box-sizing and auto margins" {
+    let p = page("<div id=a style='width:200px;padding:10px;margin:0 auto'></div><div id=b style='width:200px;padding:10px;box-sizing:border-box;margin-left:auto'></div><div id=c style='width:50%;height:1px;margin-right:auto;margin-left:30px'></div><div id=d style='width:900px;margin:0 auto'></div><div style='direction:rtl'><div id=e style='width:100px'></div></div>")
+    assert p.at("a") == "290 0 220 20"
+    assert p.at("b") == "600 20 200 20"
+    assert p.at("c") == "30 40 400 1"
+    assert p.at("d") == "0 41 900 0"
+    assert p.at("e") == "700 41 100 0"
+}
+
+test "min and max sizes, and percentages" {
+    let p = page("<div id=a style='max-width:300px;min-height:20px'></div><div id=b style='max-width:100px;min-width:200px;height:50px;max-height:30px'></div><div style='height:200px'><div id=c style='height:50%'></div><div id=d style='height:calc(50% - 20px);padding:10%'></div></div><div><div id=e style='height:50%'></div></div>")
+    assert p.at("a") == "0 0 300 20"
+    assert p.at("b") == "0 20 200 30"
+    assert p.at("c") == "0 50 800 100"
+    assert p.at("d") == "0 150 800 240"
+    assert p.at("e") == "0 250 800 0"
+}
+
+test "aspect-ratio" {
+    let p = page("<div id=a style='width:200px;aspect-ratio:2'></div><div id=b style='height:100px;aspect-ratio:0.5'></div><div id=c style='width:100px;aspect-ratio:10;overflow:visible'><div style='height:60px'></div></div><div id=d style='width:120px;padding:10px;aspect-ratio:2;box-sizing:border-box'></div>")
+    assert p.at("a") == "0 0 200 100"
+    assert p.at("b") == "0 100 50 100"
+    assert p.at("c") == "0 200 100 60"
+    assert p.at("d") == "0 260 120 60"
+}
+
+test "sibling margins collapse to the largest, negative ones subtract" {
+    let p = page("<div id=a style='height:10px;margin-bottom:20px'></div><div id=b style='height:10px;margin-top:30px;margin-bottom:30px'></div><div id=c style='height:10px;margin-top:-10px;margin-bottom:-20px'></div><div id=d style='height:10px;margin-top:-5px'></div>")
+    assert p.at("a") == "0 0 800 10"
+    assert p.at("b") == "0 40 800 10"
+    assert p.at("c") == "0 70 800 10"
+    assert p.at("d") == "0 60 800 10"
+}
+
+test "margins collapse with the first and last child" {
+    let p = page("<div id=a style='margin:10px 0'><div id=b style='margin:30px 0 40px;height:10px'></div></div><div id=c style='height:10px;margin-top:20px'></div>")
+    assert p.at("a") == "0 30 800 10"
+    assert p.at("b") == "0 30 800 10"
+    assert p.at("c") == "0 80 800 10"
+}
+
+test "border, padding and a formatting context keep margins apart" {
+    let p = page("<div id=a style='padding-top:1px'><div id=b style='margin:30px 0;height:10px'></div></div><div id=c style='overflow:hidden'><div id=d style='margin:30px 0;height:10px'></div></div><div id=e style='border-bottom:2px'><div id=f style='margin:5px 0;height:10px'></div></div>")
+    assert p.at("a") == "0 0 800 41"
+    assert p.at("b") == "0 31 800 10"
+    assert p.at("c") == "0 71 800 70"
+    assert p.at("d") == "0 101 800 10"
+    assert p.at("e") == "0 146 800 17"
+    assert p.at("f") == "0 146 800 10"
+}
+
+test "margins go through empty blocks" {
+    let p = page("<div id=a style='height:10px'></div><div id=b style='margin:20px 0 30px'><div style='margin:40px 0 25px'></div></div><div id=c style='height:10px;margin-top:5px'></div>")
+    assert p.at("c") == "0 50 800 10"
+    // Its top is where a bottom border would hold it: 20 and 40 collapse.
+    assert p.at("b") == "0 50 800 0"
+}
+
+test "a parent with a height keeps the margin of its last child" {
+    let p = page("<div id=a style='height:30px'><div style='height:10px;margin-bottom:50px'></div></div><div id=b style='height:5px'></div><div id=c style='min-height:40px'><div style='height:10px;margin-bottom:50px'></div></div><div id=d style='height:5px'></div>")
+    assert p.at("a") == "0 0 800 30"
+    assert p.at("b") == "0 30 800 5"
+    assert p.at("c") == "0 35 800 40"
+    assert p.at("d") == "0 75 800 5"
+}
+
+test "floats stand side by side and wrap" {
+    let p = page("<div style='width:300px'><div id=a style='float:left;width:100px;height:50px'></div><div id=b style='float:left;width:150px;height:30px'></div><div id=c style='float:left;width:100px;height:20px'></div><div id=d style='float:right;width:60px;height:20px'></div><div id=e style='float:left;width:200px;height:10px'></div></div>")
+    assert p.at("a") == "0 0 100 50"
+    assert p.at("b") == "100 0 150 30"
+    assert p.at("c") == "100 30 100 20"
+    assert p.at("d") == "240 30 60 20"
+    assert p.at("e") == "0 50 200 10"
+}
+
+test "floats don't stretch a block but do stretch a formatting context" {
+    let p = page("<div id=a><div style='float:left;width:10px;height:50px'></div></div><div id=b style='clear:left;overflow:hidden'><div style='float:left;width:10px;height:50px;margin:5px'></div></div>")
+    assert p.at("a") == "0 0 800 0"
+    assert p.at("b") == "0 50 800 60"
+}
+
+test "clearance" {
+    let p = page("<div style='float:left;width:10px;height:50px'></div><div style='float:right;width:10px;height:80px'></div><div id=a style='clear:left;height:10px;margin-top:20px'></div><div id=b style='clear:both;height:10px'></div><div id=c style='clear:both;height:10px;margin-top:10px'></div>")
+    assert p.at("a") == "0 50 800 10"
+    assert p.at("b") == "0 80 800 10"
+    assert p.at("c") == "0 100 800 10"
+}
+
+test "an empty block that clears makes its parent reach around floats" {
+    let p = page("<div id=a><div style='float:left;width:10px;height:50px'></div><div style='clear:both'></div></div><div id=b style='height:10px'></div><div id=c after='' after-style='display:table;clear:both'><div style='float:left;width:10px;height:50px'></div></div><div id=d style='height:10px'></div>")
+    assert p.at("a") == "0 0 800 50"
+    assert p.at("b") == "0 50 800 10"
+    assert p.at("c") == "0 60 800 50"
+    assert p.at("d") == "0 110 800 10"
+}
+
+test "a float goes with the collapsed margin of the parents that it opens" {
+    let p = page("<div id=a style='margin-top:10px'><div id=f style='float:left;width:20px;height:20px'></div><div id=b style='margin-top:50px;height:10px'></div></div>")
+    assert p.at("a") == "0 50 800 10"
+    assert p.at("f") == "0 50 20 20"
+    assert p.at("b") == "0 50 800 10"
+}
+
+test "a float after a margin comes below it" {
+    let p = page("<div style='border-top:1px'><div style='height:10px;margin-bottom:20px'></div><div id=f style='float:left;width:20px;height:20px'></div><div id=b style='margin-top:50px;height:10px'></div></div>")
+    assert p.at("f") == "0 31 20 20"
+    assert p.at("b") == "0 61 800 10"
+}
+
+test "formatting contexts stay beside floats, or go below them" {
+    let p = page("<div style='float:left;width:300px;height:100px'></div><div id=a style='overflow:hidden;height:20px'></div><div id=b style='overflow:hidden;width:600px;height:20px'></div>")
+    assert p.at("a") == "300 0 500 20"
+    assert p.at("b") == "0 100 600 20"
+}
+
+test "shrink to fit" {
+    let p = page("<div id=a style='float:left'>hello you</div><div style='width:60px;clear:left'><div id=b style='float:left'>hello you</div></div><div id=c style='float:left;clear:left;min-width:100px;padding:5px'>hi</div>")
+    assert p.at("a") == "0 0 90 20"
+    assert p.at("b") == "0 20 60 40"
+    assert p.at("c") == "0 60 110 30"
+}
+
+test "intrinsic width keywords" {
+    let p = page("<div id=a style='width:min-content'>hello to you</div><div id=b style='width:max-content'>hello to you</div><div id=c style='width:fit-content'>hello</div><div style='width:80px'><div id=d style='width:fit-content'>hello to you</div></div><div id=e style='width:50px;min-width:max-content'>hello to you</div>")
+    assert p.at("a") == "0 0 50 60"
+    assert p.at("b") == "0 60 120 20"
+    assert p.at("c") == "0 80 50 20"
+    assert p.at("d") == "0 100 80 40"
+    assert p.at("e") == "0 140 120 20"
+}
+
+test "display none, contents and flow-root" {
+    let p = page("<div id=a style='display:none;height:10px'>x</div><div style='display:contents;padding:50px'><div id=b style='height:10px'></div></div><div id=c style='display:flow-root'><div style='margin:10px;height:5px'></div></div>")
+    assert p.at("a") == ""
+    assert p.at("b") == "0 0 800 10"
+    assert p.at("c") == "0 10 800 25"
+}
+
+test "text beside blocks gets anonymous blocks" {
+    let p = page("<div id=a>one<div id=b style='height:10px'></div> two <div id=c style='height:10px'></div>  </div>")
+    assert p.at("a") == "0 0 800 60"
+    assert p.at("b") == "0 20 800 10"
+    assert p.at("c") == "0 50 800 10"
+    assert p.words("a") == "one@0,0 | two@0,30"
+}
+
+test "a block inside an inline box breaks the line around it" {
+    let p = page("<div id=a><span id=s>one<div id=b style='height:10px;margin:5px 0'></div>two</span> three</div>")
+    assert p.at("b") == "0 25 800 10"
+    assert p.words("a") == "one@0,0 | two@0,40 |  three@30,40"
+    assert p.at("a") == "0 0 800 60"
+}
+
+test "margins of a block in an inline box collapse with the parent's" {
+    let p = page("<div id=a style='margin-top:10px'><span><div id=b style='margin-top:30px;height:10px'></div></span></div>")
+    assert p.at("a") == "0 30 800 10"
+    assert p.at("b") == "0 30 800 10"
+}
+
+test "list items" {
+    let p = page("<ol style='margin:0'><li id=a>one</li><li id=b value=9>two</li><li id=c></li><li id=d style='list-style-position:inside'>x</li></ol><ul><li id=e>dot</li></ul>")
+    assert p.at("a") == "40 0 760 20"
+    assert p.at("c") == "40 40 760 20"
+    let marks = [(p.shown(f), plain(f.rect.right()), plain(f.rect.y)) for f in p.tree.fragments if f.part == .Marker && f.content is .Text { .. }]
+    assert marks == [("1.\u{a0}", "40", "0"), ("9.\u{a0}", "40", "20"), ("10.\u{a0}", "40", "40"), ("11.\u{a0}", "80", "60"), ("\u{2022}\u{a0}", "40", "80")]
+}
+
+test "markers count in letters and roman numbers" {
+    assert marker_text(.LowerAlpha, 1) == "a. "
+    assert marker_text(.UpperAlpha, 27) == "AA. "
+    assert marker_text(.LowerAlpha, 0) == "0. "
+    assert marker_text(.LowerRoman, 1994) == "mcmxciv. "
+    assert marker_text(.UpperRoman, 4000) == "4000. "
+}
+
+test "a closed details element shows only its summary" {
+    let p = page("<details id=a><summary>more</summary>hidden</details><details id=b open><summary>less</summary>shown</details>")
+    assert p.words("a") == "more@0,0"
+    assert p.words("b") == "less@0,20 | shown@0,40"
+}
+
+test "in quirks mode the body fills the window and percentages look further up" {
+    let p = page("<div id=a style='width:10px'><div id=b style='height:50%'></div></div>", .{ quirks: true })
+    assert p.at("b") == "0 0 10 300"
+    let body = p.tree.fragments[2]
+    assert show_rect(body.rect) == "0 0 800 600"
+    let q = page("<div id=a style='width:10px'><div id=b style='height:50%'></div></div>")
+    assert q.at("b") == "0 0 10 0"
+}
