@@ -1,0 +1,47 @@
+# web
+
+What a page's scripts see besides the language: the document as objects, events, timers, fetch. The language is in `js`, whose README explains the words used here (host object, `Host`, the collector's hook).
+
+## How a call finds its code
+
+The interfaces come from the standards, in Web IDL. `web/idl` reads them and writes `tables.blood`, `names.blood` and `dispatch.blood`; nobody edits these three. From the tables, `faces.blood` builds a prototype and a constructor for each interface when a document gets its scripts. A call then goes this way:
+
+1. `bind.blood` looks up the member, checks that `this` is an object of its interface, and has `convert.blood` turn the arguments into the types that the IDL asks for, with their defaults.
+2. What needs no code of its own is answered from the tables: attributes that reflect a content attribute (`[Reflect]`, about 280 of them) and constants. `on...` handlers and the attributes that an event gets from its constructor are in the tables too, and will be answered from there once there are events.
+3. Everything else goes to an arm in a function `impl_...`.
+
+A member without an arm **isn't there**: `'foo' in element` is false, as in a browser that lacks it. Pages test for that, so never add an arm that only pretends. The generator prints what an interface still lacks.
+
+## Adding a member or an interface
+
+1. Build the generator while everything still compiles: `blood build web.idl.main -o build/idl`. (Afterwards the workspace doesn't load until the tables know your new names.)
+2. Write arms. A file of `web` has one function `fn impl_NAME(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw }`, where NAME is the file's, and in its `match op` one arm for each member:
+
+   | Arm | For |
+   |---|---|
+   | `NODE_FIRST_CHILD` | getting `Node.firstChild`, or calling an operation |
+   | `SET_NODE_TEXT_CONTENT` | setting an attribute |
+   | `NEW_URL_SEARCH_PARAMS` | the constructor |
+
+   The name is that of the interface **or mixin** that declares the member: `PARENT_NODE_APPEND`, not `ELEMENT_APPEND`. An arm that the IDL doesn't know is an error.
+3. Run `build/idl FOLDER`, where FOLDER is `interfaces/` of web-platform-tests (`third_party/wpt/interfaces` by default). It finds the arms, numbers them and writes the tables. After a merge conflict in the three files, run it again instead of resolving it.
+
+An interface exists as soon as it has an arm, or when the code names it (`I_HTML_DIV_ELEMENT`), or when it inherits from `Event` or `HTMLElement`. Files of IDL that are read are listed in `web/idl/main.blood`.
+
+## In an arm
+
+- `me` is the object that the member was called on. For nodes and what belongs to a node, `node_in(me)` is the node; `class_in(me)` is its interface.
+- `vm.arg(a, i)` is converted already. A string is a string value (`text_of`), a number a number (`v.as_f64()`), a node an object of the right interface (`node_of`; `dom.NONE` for null). An optional argument without a default is undefined when it is missing. Unions, sequences and overloads that differ come as they are. `read_dict(vm, v, D_EVENT_INIT)` reads a dictionary, and `EVENT_INIT_BUBBLES` is the place of a field in what it gives.
+- `wrap(vm, node)` gives the object of a node, always the same one; `vm.string(s)` a string.
+- `fail dom_error(mut vm, "NotFoundError", "...")` throws a `DOMException`, `fail vm.type_error("...")` a `TypeError`.
+- `world(vm) { w => ... }` opens the state: the document and all that belongs to it. Keep it short, and never call a script, `wrap` or anything else with `vm` inside. A script can do anything in between, so look again at what you knew before you called one.
+- What a script can't do by itself asks the page around it, through the service `Page`.
+- Changes of attributes go through `attrs.blood`, never straight to `dom.Document`: mutation records and custom elements will depend on that. For changes of the tree there will be such a place too.
+
+## Objects that aren't nodes
+
+`HostData.class` is the interface and `slot` a number of your choice. Something that belongs to a node puts the node in the low 32 bits. Something with data of its own gets a `js.Slab` in `World`, and three more places know of it, all in `wrap.blood`: `trace_object` (what it keeps alive), `forget_object` (it is gone, free its place), and for objects that must stay the same as long as their node, `World.kept`.
+
+## For the page
+
+`open` gives a document its scripts, `Scripts.run` runs one, `Scripts.document` lends the document out between scripts, `close` gives it back. The page implements `Page`: clock, console, and whether a script has taken too long.

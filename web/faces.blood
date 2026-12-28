@@ -1,0 +1,163 @@
+/// Building the interfaces: a prototype and a constructor for each, with the members that the tables say, as Web IDL section 3.7 wants.
+///
+/// The number of a function says what it does. Below `CALL_MAKER` it is twice the row in `ROWS`, plus 1 for setting; from there on the constructor of an interface; from `CALL_INNER` on a function of `inner.blood` that is on no prototype.
+namespace web
+
+const CALL_MAKER: u32 = 0x10_0000
+const CALL_INNER: u32 = 0x20_0000
+
+/// Numbers in `FACES` for each interface.
+const FACE_SIZE: u64 = 9
+/// `FF_...` and `RF_...` of the tables.
+const FF_GLOBAL: u32 = 1
+const FF_NAMESPACE: u32 = 2
+const FF_HTML: u32 = 4
+const FF_EVENT: u32 = 8
+const FF_HIDDEN: u32 = 16
+const RF_UNFORGEABLE: u64 = 1
+const RF_UNSCOPABLE: u64 = 2
+const RF_REPLACEABLE: u64 = 4
+const RF_STATIC: u64 = 8
+const RF_FORWARD: u64 = 16
+
+const FACE_NAME: u64 = 0
+const FACE_PARENT: u64 = 1
+const FACE_FIRST: u64 = 3
+const FACE_END: u64 = 4
+const FACE_FLAGS: u64 = 5
+const FACE_MAKE: u64 = 6
+const FACE_MAKE_SIG: u64 = 7
+const FACE_INIT: u64 = 8
+
+@inline
+fn face(f: u32, what: u64) -> u32 { FACES[f.to_u64() * FACE_SIZE + what] }
+fn face_name(f: u32) -> str { TEXTS[face(f, FACE_NAME).to_u64()] }
+
+fn row_name(row: u64) -> str { TEXTS[row & 0xffff] }
+fn row_kind(row: u64) -> u32 { (row >> 16u64 & 15).to_u32() }
+fn row_flags(row: u64) -> u64 { row >> 20u64 & 255 }
+fn row_get(row: u64) -> u32 { (row >> 28u64 & 1023).to_u32() }
+fn row_set(row: u64) -> u32 { (row >> 38u64 & 1023).to_u32() }
+fn row_extra(row: u64) -> u32 { (row >> 48u64).to_u32() }
+
+/// How many interfaces there are, with the empty one.
+fn face_count() -> u32 { (FACES.len() / FACE_SIZE).to_u32() }
+
+/// Makes all interfaces for the current realm and puts them on its global object, which becomes the window.
+fn build_faces(mut vm: js.Vm) {
+    let g = vm.realms[vm.realm.to_u64()].global
+    let floor = vm.heap.scoped.len()
+    let protos = Vec.filled<u32>(face_count().to_u64(), 0)
+    let makers = Vec.filled<u32>(face_count().to_u64(), 0)
+    for f in 1..face_count() {
+        let flags = face(f, FACE_FLAGS)
+        let parent = face(f, FACE_PARENT)
+        let name = face_name(f)
+        if (flags & FF_NAMESPACE) != 0 {
+            let o = vm.new_object()
+            vm.heap.keep(js.Value.obj(o))
+            vm.put_tag(o, name)
+            add_members(mut vm, o, 0, f, false)
+            vm.put_named(g, name, js.Value.obj(o), js.HIDDEN)
+            continue
+        }
+        let above = if parent != 0 { protos[parent.to_u64()] } else if f == I_DOM_EXCEPTION { vm.proto(js.I_ERROR_PROTO) } else { vm.proto(js.I_OBJECT_PROTO) }
+        let proto = vm.new_object_of(above)
+        vm.heap.keep(js.Value.obj(proto))
+        let sig = SIGS[face(f, FACE_MAKE_SIG).to_u64()]
+        let maker = vm.host_constructor(CALL_MAKER + f, name, sig & 255, proto, if parent != 0 { makers[parent.to_u64()] } else { 0 })
+        vm.heap.keep(js.Value.obj(maker))
+        protos[f.to_u64()] = proto
+        makers[f.to_u64()] = maker
+        // The members of the window are its own, 3.7.3.
+        add_members(mut vm, if (flags & FF_GLOBAL) != 0 { g } else { proto }, maker, f, (flags & FF_GLOBAL) != 0)
+        vm.put_tag(proto, name)
+        if (flags & FF_HIDDEN) == 0 { vm.put_named(g, name, js.Value.obj(maker), js.HIDDEN) }
+    }
+    vm.heap.set_proto(g, protos[I_WINDOW.to_u64()])
+    world(vm) { w =>
+        w.protos = protos.clone()
+        w.makers = makers.clone()
+    }
+    vm.heap.scoped.truncate(floor)
+}
+
+/// Adds the members of an interface to an object: its prototype, or the object itself when they are `all` its own. `maker` gets the static ones.
+fn add_members(mut vm: js.Vm, object: u32, maker: u32, f: u32, all: bool) {
+    let hidden: Vec<js.Key> = []
+    for i in face(f, FACE_FIRST)..face(f, FACE_END) {
+        let row = ROWS[i.to_u64()]
+        let flags = row_flags(row)
+        if !all && (flags & RF_UNFORGEABLE) != 0 { continue }
+        add_member(mut vm, if (flags & RF_STATIC) != 0 { maker } else { object }, maker, i)
+        if (flags & RF_UNSCOPABLE) != 0 { hidden.push(vm.heap.key(row_name(row))) }
+    }
+    if hidden.is_empty() { return }
+    let list = vm.new_object_of(0)
+    for k in hidden { vm.heap.put(list, k, js.TRUE, js.PLAIN) }
+    vm.put_named(object, "@@unscopables", js.Value.obj(list), js.CONFIGURABLE)
+}
+
+/// Adds the members that each object of an interface has itself (`[LegacyUnforgeable]`).
+fn add_own(mut vm: js.Vm, object: u32, f: u32) {
+    let at = f
+    while at != 0 {
+        for i in face(at, FACE_FIRST)..face(at, FACE_END) { if (row_flags(ROWS[i.to_u64()]) & RF_UNFORGEABLE) != 0 { add_member(mut vm, object, 0, i) } }
+        at = face(at, FACE_PARENT)
+    }
+}
+
+priv fn add_member(mut vm: js.Vm, object: u32, maker: u32, i: u32) {
+    let row = ROWS[i.to_u64()]
+    let name = row_name(row)
+    let is_fixed = (row_flags(row) & RF_UNFORGEABLE) != 0
+    match row_kind(row) {
+        K_CONST => {
+            let v = js.Value.from_u32(SIGS[row_extra(row).to_u64()])
+            vm.put_named(object, name, v, js.ENUMERABLE)
+            if maker != 0 { vm.put_named(maker, name, v, js.ENUMERABLE) }
+        }
+        K_METHOD => {
+            let f = vm.host_function(i * 2, name, SIGS[row_extra(row).to_u64()] & 255, js.UNDEFINED, js.UNDEFINED, js.UNDEFINED)
+            vm.put_named(object, name, f, if is_fixed { js.ENUMERABLE } else { js.PLAIN })
+        }
+        K_ITERATOR => share(mut vm, object, "values", "@@iterator", js.HIDDEN),
+        K_VALUES => {
+            share(mut vm, object, "values", "@@iterator", js.HIDDEN)
+            for n in ["entries", "keys", "values", "forEach"] { share(mut vm, object, n, n, js.PLAIN) }
+        }
+        // Not there until events and pairs are.
+        K_PAIRS | K_HANDLER | K_FIELD | K_NONE => {}
+        _ => {
+            let get = vm.host_function(i * 2, "get $name", 0, js.UNDEFINED, js.UNDEFINED, js.UNDEFINED)
+            let set = if can_set(row) { vm.host_function(i * 2 + 1, "set $name", 1, js.UNDEFINED, js.UNDEFINED, js.UNDEFINED) } else { js.UNDEFINED }
+            let k = vm.heap.key(name)
+            vm.heap.put_accessor(object, k, get, set, if is_fixed { js.ENUMERABLE } else { js.ENUMERABLE | js.CONFIGURABLE })
+        }
+    }
+}
+
+priv fn can_set(row: u64) -> bool {
+    match row_kind(row) {
+        K_ATTRIBUTE => row_set(row) != 0 || (row_flags(row) & (RF_FORWARD | RF_REPLACEABLE)) != 0,
+        K_REFLECT => SIGS[row_extra(row).to_u64()] != R_TOKENS || (row_flags(row) & RF_FORWARD) != 0,
+        K_FIELD => false,
+        _ => true,
+    }
+}
+
+/// Lists have the very functions of arrays, 3.7.9.
+priv fn share(mut vm: js.Vm, object: u32, from: str, name: str, attrs: u8) {
+    let k = vm.heap.key(from)
+    let f = vm.heap.find_own(vm.proto(js.I_ARRAY_PROTO), k.id())
+    if f.ok { let v = vm.slot_value(vm.proto(js.I_ARRAY_PROTO), f.slot); vm.put_named(object, name, v, attrs) }
+}
+
+/// The prototype for `new target`, 3.7.6 and the like: what `target.prototype` says if it is an object.
+fn proto_for(mut vm: js.Vm, target: js.Value, f: u32) -> u32 needs { js.Host } fails { js.Throw } {
+    if target.is_object() {
+        let p = vm.get_atom(target, js.A_PROTOTYPE)?
+        if p.is_object() { return p.handle() }
+    }
+    world(vm) { w => w.protos[f.to_u64()] }
+}

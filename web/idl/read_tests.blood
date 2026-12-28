@@ -1,0 +1,70 @@
+namespace web.idl
+
+fn library(text: str) -> std.Result<Library, Wrong> {
+    let lib = Library { blocks: Map.new<str, Block>() }
+    match try lib.read(text) { .Ok(_) => .Ok(move lib), .Err(e) => .Err(e) }
+}
+
+test "interfaces, mixins, dictionaries and types" {
+    let text = "// a comment
+[Exposed=(Window,Worker), Global=Window] interface A : B {
+  constructor(optional D init = {});
+  const unsigned short X = 0x10; /* another */
+  [CEReactions, Reflect=\"max-length\"] readonly attribute (Node or DOMString)? _long;
+  static sequence<unsigned long long> f(any... rest);
+  stringifier;
+  iterable<USVString, B?>;
+  getter Element? item(unsigned long index);
+};
+partial interface A { undefined g([EnforceRange] optional long x = -1); };
+interface mixin M { attribute boolean on; };
+A includes M;
+dictionary D { required DOMString b; long a = 3; };
+enum E { \"one\", \"two\" };
+typedef (E or D) T;
+callback F = undefined (any x);"
+    let .Ok(lib) = library(text) else { assert false; return }
+    let .Some(a) = lib.blocks.get_view("A") else { assert false; return }
+    assert a.parent == "B" && extra(a.extras, "Exposed") is .Some(e) && e == "Window Worker" && a.mixins == ["M"]
+    assert a.members.len() == 8
+    assert a.members[1].value == "0x10" && a.members[2].name == "long" && a.members[2].ty.name == "or" && a.members[2].ty.nullable && a.members[2].readonly
+    assert extra(a.members[2].extras, "Reflect") is .Some(r) && r == "\"max-length\""
+    assert a.members[3].is_static && a.members[3].ty.args[0].name == "unsigned long long" && a.members[3].params[0].variadic
+    assert a.members[4].name == "toString" && a.members[5].sort == .Iterable && a.members[5].ty.args[1].nullable && a.members[6].special == "getter"
+    assert a.members[7].params[0].default == "-1" && has(a.members[7].params[0].ty.extras, "EnforceRange")
+    let .Some(d) = lib.blocks.get_view("D") else { assert false; return }
+    assert d.members[0].required && d.members[1].value == "3"
+    assert lib.blocks.get_view("E") is .Some(x) && x.values == ["one", "two"]
+}
+
+test "constants are named after members" {
+    assert constant("insertAdjacentHTML") == "INSERT_ADJACENT_HTML"
+    assert constant("HTMLLIElement") == "HTMLLI_ELEMENT"
+    assert constant("XMLHttpRequest") == "XML_HTTP_REQUEST"
+}
+
+test "arms are only looked for in functions that implement" {
+    let text = "fn other() {\n        NOT_THIS => 1,\n}\nfn impl_x() {\n        A_B | SET_A_B => 2,\n        \"text\" => 3,\n        C => 4,\n}\n"
+    assert arms_in(text) == ["A_B", "SET_A_B", "C"]
+}
+
+@overflow(wrap)
+fn next_random(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33u64
+}
+
+test "types can't nest without end" {
+    assert library("typedef ${std.text.repeat("(", 100000)}") is .Err(e) && e.what.contains("too deep")
+    assert library("typedef ${std.text.repeat("sequence<", 40)}A${std.text.repeat(">", 40)} B;") is .Ok(_)
+}
+
+test "any row of words ends in a library or a reason" {
+    let words = ["interface", "mixin", "partial", "dictionary", "A", "B", "{", "}", ";", "(", ")", "[", "]", "<", ">", "?", ",", "=", "optional", "attribute", "readonly", "static", "getter", "sequence", "or", "long", "unsigned", "\"s\"", "enum", "typedef", "callback", "includes", "...", "constructor", "iterable", "const", "-1", "\""]
+    let state: u64 = 7
+    for _ in 0..20000 {
+        let text = if next_random(mut state) % 2 == 0 { "interface A { undefined f(" } else { "" }
+        for _ in 0..next_random(mut state) % 30 { text.push("${words[next_random(mut state) % words.len()]} ") }
+        match library(text) { .Ok(lib) => assert lib.blocks.len() <= 30, .Err(e) => assert e.what.contains("near") }
+    }
+}

@@ -1,0 +1,58 @@
+/// `Node`, DOM section 4.4.
+namespace web
+
+fn impl_node(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let id = node_in(me)
+    match op {
+        NODE_NODE_TYPE => js.Value.int(world(vm) { w =>
+            match w.doc.node(id).kind { .Element => 1, .Text => 3, .Instruction => 7, .Comment => 8, .Document => 9, .Doctype => 10, .Fragment => 11 }
+        }),
+        NODE_NODE_NAME => { let s = world(vm) { w => w.node_name(id) }; vm.string(s) }
+        NODE_IS_CONNECTED => js.Value.bool(world(vm) { w => w.doc.is_connected(id) }),
+        NODE_OWNER_DOCUMENT => if id == dom.DOCUMENT { js.NULL } else { wrap(mut vm, dom.DOCUMENT) },
+        NODE_PARENT_NODE => { let n = world(vm) { w => w.doc.node(id).parent }; wrap(mut vm, n) }
+        NODE_PARENT_ELEMENT => {
+            let n = world(vm) { w => let p = w.doc.node(id).parent; if !p.is_none() && w.doc.node(p).kind == .Element { p } else { dom.NONE } }
+            wrap(mut vm, n)
+        }
+        NODE_FIRST_CHILD => { let n = world(vm) { w => w.doc.node(id).first }; wrap(mut vm, n) }
+        NODE_LAST_CHILD => { let n = world(vm) { w => w.doc.node(id).last }; wrap(mut vm, n) }
+        NODE_PREVIOUS_SIBLING => { let n = world(vm) { w => w.doc.node(id).prev }; wrap(mut vm, n) }
+        NODE_NEXT_SIBLING => { let n = world(vm) { w => w.doc.node(id).next }; wrap(mut vm, n) }
+        NODE_HAS_CHILD_NODES => js.Value.bool(world(vm) { w => !w.doc.node(id).first.is_none() }),
+        NODE_CONTAINS => {
+            let other = node_of(vm, vm.arg(a, 0))
+            js.Value.bool(!other.is_none() && world(vm) { w => w.contains(id, other) })
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+/// Whether `inner` is `outer` or below it in the same tree.
+fn World.contains(w: World, outer: dom.NodeId, inner: dom.NodeId) -> bool {
+    let at = inner
+    while !at.is_none() {
+        if at == outer { return true }
+        at = w.doc.node(at).parent
+    }
+    false
+}
+
+fn World.node_name(w: World, id: dom.NodeId) -> str {
+    let n = w.doc.node(id)
+    match n.kind {
+        .Element => w.tag_name(id),
+        .Text => "#text",
+        .Comment => "#comment",
+        .Document => "#document",
+        .Fragment => "#document-fragment",
+        .Doctype | .Instruction => w.doc.names.text(n.name).to_owned(),
+    }
+}
+
+/// "HTML-uppercased qualified name", 4.9.
+fn World.tag_name(w: World, id: dom.NodeId) -> str {
+    let n = w.doc.node(id)
+    let name = w.doc.names.text(n.name)
+    if n.space == .Html { std.text.ascii_upper_str(name.to_owned()) } else { name.to_owned() }
+}

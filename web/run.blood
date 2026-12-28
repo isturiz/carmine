@@ -1,0 +1,88 @@
+/// What the page around a document calls.
+namespace web
+
+/// The scripts of one document.
+pub struct Scripts { vm: js.Vm }
+
+/// Gives a document its scripts. The document stays with them until `close`; `document` lends it out. `page` is a number that `Page` gets back, `key` and `random` are drawn by the caller.
+pub fn open(move doc: dom.Document, page: u64, url: str, key: std.crypto.SipKey, random: u64) -> Scripts {
+    let vm = js.Vm.new(js.VmOptions { key, random })
+    vm.host_data = std.hot.box_new<World>(World.new(move doc, page, url))
+    build_faces(mut vm)
+    Scripts { vm: move vm }
+}
+
+/// Runs a script as `<script>` does, and the jobs that it leaves. What goes wrong is reported to the console.
+pub fn Scripts.run(mut s: Scripts, source: str, url: str, line: u32 = 1) needs { Page } {
+    provide { js.Host.Web } {
+        if !(try s.vm.run_script(source, url, line)).is_ok() { report(mut s.vm) }
+        checkpoint(mut s.vm)
+        release(mut s.vm)
+    }
+}
+
+/// Runs a script for tests and the command line: what its last expression gives as text, or the message of the exception.
+pub fn Scripts.evaluate(mut s: Scripts, source: str) -> std.Result<str, str> needs { Page } {
+    provide { js.Host.Web } {
+        let r: std.Result<str, str> = match try s.vm.run_script(source, "evaluate") {
+            .Ok(v) => .Ok(if v.is_string() { s.vm.heap.text(v.handle()) } else { s.vm.show_value(v) }),
+            .Err(_) => .Err(error_text(mut s.vm)),
+        }
+        checkpoint(mut s.vm)
+        release(mut s.vm)
+        r
+    }
+}
+
+/// Opens the document for `f`, between scripts.
+pub fn Scripts.document<R: ?Discard>(mut s: Scripts, f: |mut dom.Document| -> R from { f }) -> R {
+    let w = std.hot.box_take<World>(s.vm.host_data)
+    defer std.hot.box_put<World>(s.vm.host_data, move w)
+    f(mut w.doc)
+}
+
+/// Ends the scripts and gives the document back.
+pub fn close(move s: Scripts) -> dom.Document {
+    let w = std.hot.box_take<World>(s.vm.host_data)
+    move w.doc
+}
+
+/// Nothing runs any more, so nothing is held for a caller.
+fn release(mut vm: js.Vm) { vm.heap.scoped.clear() }
+
+/// "Perform a microtask checkpoint", 8.1.7.3.
+fn checkpoint(mut vm: js.Vm) needs { js.Host, Page } {
+    while true {
+        match try vm.run_job() {
+            .Ok(more) => if !more { break },
+            .Err(_) => {
+                report(mut vm)
+                if vm.stopped { break }
+            }
+        }
+    }
+    vm.resume_scripts()
+    for r in vm.take_rejections() {
+        if r.handled { continue }
+        vm.thrown = r.reason
+        let text = error_text(mut vm)
+        Page.console(page_of(vm.host_data), "error", "Uncaught (in promise) ${text.replace("Uncaught ", "")}")
+    }
+}
+
+/// "Report an exception": the one in `vm.thrown`.
+fn report(mut vm: js.Vm) needs { js.Host, Page } {
+    let text = error_text(mut vm)
+    Page.console(page_of(vm.host_data), "error", text)
+}
+
+/// The exception in `vm.thrown` with the place it came from, for the console.
+priv fn error_text(mut vm: js.Vm) -> str {
+    let v = vm.thrown
+    if vm.host_of(v) is .Some(h) && h.class == I_DOM_EXCEPTION {
+        let (name, message) = world(vm) { w => (w.errors.items[h.slot].name.clone(), w.errors.items[h.slot].message.clone()) }
+        return "Uncaught $name: $message"
+    }
+    let e = vm.error_info(v)
+    if e.line == 0 { e.message } else { "${e.message} (${e.url}:${e.line}:${e.column})" }
+}

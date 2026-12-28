@@ -1,0 +1,58 @@
+/// `Document`, DOM section 4.5 and HTML section 3.1.
+namespace web
+
+fn impl_document(mut vm: js.Vm, op: u32, _me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    match op {
+        DOCUMENT_DOCUMENT_ELEMENT => { let n = world(vm) { w => w.root() }; wrap(mut vm, n) }
+        DOCUMENT_HEAD => { let n = world(vm) { w => w.child_of_root("head") }; wrap(mut vm, n) }
+        DOCUMENT_BODY => { let n = world(vm) { w => w.body() }; wrap(mut vm, n) }
+        DOCUMENT_URL | DOCUMENT_DOCUMENT_URI => { let s = world(vm) { w => w.url.clone() }; vm.string(s) }
+        DOCUMENT_CREATE_ELEMENT => {
+            let name = std.text.ascii_lower_str(text_of(mut vm, vm.arg(a, 0)))
+            if !is_name(name) { fail dom_error(mut vm, "InvalidCharacterError", "The tag name provided ('$name') is not a valid name") }
+            let n = world(vm) { w => w.doc.create_element(name) }
+            wrap(mut vm, n)
+        }
+        DOCUMENT_CREATE_TEXT_NODE => {
+            let s = text_of(mut vm, vm.arg(a, 0))
+            let n = world(vm) { w => w.doc.create_text(s) }
+            wrap(mut vm, n)
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+/// The element that is the root of the document, or `dom.NONE`.
+fn World.root(w: World) -> dom.NodeId {
+    let at = w.doc.node(dom.DOCUMENT).first
+    while !at.is_none() && w.doc.node(at).kind != .Element { at = w.doc.node(at).next }
+    at
+}
+
+/// The first child of `<html>` with a name.
+fn World.child_of_root(w: World, tag: str) -> dom.NodeId {
+    let r = w.root()
+    if r.is_none() || !w.doc.is(r, "html") { return dom.NONE }
+    let at = w.doc.node(r).first
+    while !at.is_none() && !w.doc.is(at, tag) { at = w.doc.node(at).next }
+    at
+}
+
+/// "The body element": a `<body>` or a `<frameset>`.
+fn World.body(w: World) -> dom.NodeId {
+    let r = w.root()
+    if r.is_none() || !w.doc.is(r, "html") { return dom.NONE }
+    let at = w.doc.node(r).first
+    while !at.is_none() && !w.doc.is(at, "body") && !w.doc.is(at, "frameset") { at = w.doc.node(at).next }
+    at
+}
+
+/// "Valid element local name", DOM section 1.4: begins with a letter and has no space, `/` or `>`, or begins with `:`, `_` or a character beyond ASCII and has only characters of names.
+fn is_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.is_empty() { return false }
+    let c = b[0]
+    if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' { return !b.any({ x => is_html_space(x) || x == 0 || x == '/' || x == '>' }) }
+    if c != ':' && c != '_' && c < 0x80 { return false }
+    b.all({ x => x >= 0x80 || x >= 'a' && x <= 'z' || x >= 'A' && x <= 'Z' || x >= '0' && x <= '9' || x == '-' || x == '.' || x == ':' || x == '_' })
+}

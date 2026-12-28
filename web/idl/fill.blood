@@ -1,0 +1,251 @@
+/// The rows of an interface, and the types in them as numbers.
+namespace web.idl
+
+fn Maker.fill(mut m: Maker, f: u64) {
+    let name = m.faces[f].name.clone()
+    let Option.Some(b) = m.lib.blocks.get_view(name) else { return }
+    let members: Vec<Member> = b.members.clone()
+    let flags: u32 = 0
+    if has(b.extras, "Global") { flags |= FF_GLOBAL }
+    if has(b.extras, "LegacyNoInterfaceObject") { flags |= FF_HIDDEN }
+    if b.sort == .Namespace { flags |= FF_NAMESPACE }
+    let mixins = b.mixins.clone()
+    for x in mixins { if m.lib.blocks.get_view(x) is .Some(mixin) { members.append_move(mixin.members.clone()) } }
+    if m.descends(name, "Event") { flags |= FF_EVENT }
+    let makers: Vec<Member> = members.filter({ x => x.sort == .Constructor })
+    if makers.any({ x => has(x.extras, "HTMLConstructor") }) { flags |= FF_HTML }
+    let init: u64 = 0
+    if (flags & FF_EVENT) != 0 && makers.len() > 0 && makers[0].params.len() == 2 { init = m.dict(makers[0].params[1].ty.name.clone()) + 1 }
+    let c = constant(name)
+    m.faces[f].flags = flags
+    m.faces[f].init = init
+    m.faces[f].make = m.arm("NEW_$c")
+    m.faces[f].make_sig = if makers.is_empty() { 0 } else { m.shape(makers) }
+    if !makers.is_empty() && m.faces[f].make == 0 && (flags & (FF_HTML | FF_EVENT)) == 0 { m.missing.push("new $name") }
+    m.faces[f].first = m.rows.len()
+    let done: Vec<str> = []
+    let is_iterable = members.any({ x => x.sort == .Iterable })
+    for x in members {
+        let row = Row { face: f, name: x.name.clone(), kind: K_METHOD, flags: row_flags(x), get: 0, set: 0, extra: 0 }
+        let arm = "${constant(x.owner)}_${constant(x.name)}"
+        match x.sort {
+            .Const => {
+                row.kind = K_CONST
+                row.extra = m.sig([number(x.value)])
+                m.rows.push(move row)
+            }
+            .Iterable => if x.ty.args.len() == 1 {
+                row.kind = K_VALUES
+                m.rows.push(move row)
+            } else {
+                row.kind = K_PAIRS
+                row.get = m.arm("PAIRS_$c")
+                if row.get == 0 { m.missing.push("$name: iteration") } else { m.rows.push(move row) }
+            },
+            .Attribute => m.attribute(f, x, arm, move row),
+            .Operation | .Stringifier => {
+                if x.special == "getter" && !is_iterable && x.params.len() == 1 && x.params[0].ty.name == "unsigned long" { m.rows.push(Row { face: f, name: "", kind: K_ITERATOR, flags: 0, get: 0, set: 0, extra: 0 }) }
+                if x.name.is_empty() || done.contains(arm) { continue }
+                done.push(arm.clone())
+                row.get = m.arm(arm)
+                if row.get == 0 { m.missing.push("$name.${x.name}()"); continue }
+                row.extra = m.shape(members.filter({ y => y.sort == x.sort && y.name == x.name && y.is_static == x.is_static }))
+                m.rows.push(move row)
+            }
+            _ => {}
+        }
+    }
+    m.faces[f].end = m.rows.len()
+}
+
+priv fn row_flags(x: Member) -> u64 {
+    let f: u64 = 0
+    if has(x.extras, "LegacyUnforgeable") { f |= RF_UNFORGEABLE }
+    if has(x.extras, "Unscopable") { f |= RF_UNSCOPABLE }
+    if has(x.extras, "Replaceable") { f |= RF_REPLACEABLE }
+    if x.is_static { f |= RF_STATIC }
+    f
+}
+
+fn Maker.attribute(mut m: Maker, f: u64, x: Member, arm: str, move row: Row) {
+    let name = m.faces[f].name.clone()
+    row.kind = K_ATTRIBUTE
+    row.get = m.arm(arm)
+    row.set = m.arm("SET_$arm")
+    if row.get == 0 && x.ty.name.ends_with("EventHandler") {
+        row.kind = K_HANDLER
+        row.extra = m.text(x.name[2..x.name.len()].clone())
+        m.rows.push(move row)
+        return
+    }
+    let reflection = m.reflection(x)
+    if row.get == 0 && reflection != 0 && !has(x.extras, "ReflectSetter") {
+        row.kind = K_REFLECT
+        row.extra = reflection
+        m.rows.push(move row)
+        return
+    }
+    if row.get == 0 && (m.faces[f].flags & FF_EVENT) != 0 {
+        // The attributes that carry what the constructor's dictionary gave.
+        let at = m.faces[f].init
+        if at > 0 && m.dicts[at - 1].fields.find_index({ y => y.0 == x.name }) is .Some(i) {
+            row.kind = K_FIELD
+            row.extra = i
+            m.rows.push(move row)
+            return
+        }
+    }
+    if row.get == 0 { m.missing.push("$name.${x.name}"); return }
+    if extra(x.extras, "PutForwards") is .Some(to) {
+        row.flags |= RF_FORWARD
+        row.extra = m.text(to)
+    } else if row.set != 0 { row.extra = m.sig([1 | 0x100, m.type_of(x.ty, x.extras), 0]) } else if reflection != 0 && !x.readonly {
+        row.kind = K_REFLECT_SETTER
+        row.extra = reflection
+    } else if !x.readonly { m.missing.push("$name.${x.name}, setting it") }
+    if x.stringifies { m.rows.push(Row { face: f, name: "toString", kind: K_METHOD, flags: row.flags, get: row.get, set: 0, extra: m.sig([0]) }) }
+    m.rows.push(move row)
+}
+
+/// What `[Reflect]` and its like ask for: how, the type for setting, the content attribute, the value without one, and the bounds. 0 if there is nothing or it isn't known how.
+fn Maker.reflection(mut m: Maker, x: Member) -> u64 {
+    let given = extra(x.extras, "Reflect") ?? extra(x.extras, "ReflectSetter") ?? extra(x.extras, "ReflectURL") ?? (if x.extras.any({ e => e.name.starts_with("Reflect") }) { "" } else { "-" })
+    if given == "-" { return 0 }
+    let content = if given.is_empty() { std.text.ascii_lower_str(x.name) } else { given.replace("\"", "") }
+    let how: str = match x.ty.name {
+        "DOMString" | "USVString" => if has(x.extras, "ReflectURL") { "R_URL" } else if x.ty.nullable { "R_NULLABLE" } else { "R_STRING" },
+        "boolean" => "R_BOOLEAN",
+        "long" => "R_LONG",
+        "unsigned long" => "R_ULONG",
+        "double" => "R_DOUBLE",
+        "DOMTokenList" => "R_TOKENS",
+        _ => "",
+    }
+    if how.is_empty() { return 0 }
+    let (low, high): (u32, u32) = (0, 0)
+    if has(x.extras, "ReflectPositive") || has(x.extras, "ReflectPositiveWithFallback") { if how == "R_DOUBLE" { low = 2 } else { how = "R_POSITIVE" } }
+    if has(x.extras, "ReflectNonNegative") { low = 1 }
+    if extra(x.extras, "ReflectRange") is .Some(r) {
+        how = "R_CLAMPED"
+        let ends = r.split(" ")
+        low = number(ends[0])
+        high = number(ends[ends.len() - 1])
+    }
+    let kind = REFLECTIONS.find_index({ r => r == how }) ?? 0
+    let default = if extra(x.extras, "ReflectDefault") is .Some(d) { m.default(d) } else { 0 }
+    if has(x.extras, "ReflectPositive") { high = 1 }
+    m.sig([kind.to_u32(), m.type_of(x.ty, x.extras), m.text(content).to_u32(), default, low, high])
+}
+
+/// How operations with one name are called: how many arguments they need and take at most, and the types. Where overloads differ, the arm looks at the value itself.
+fn Maker.shape(mut m: Maker, all: Vec<Member>) -> u64 {
+    let required: u64 = 1000
+    let types: Vec<u32> = []
+    let defaults: Vec<u32> = []
+    let bits: u32 = 0
+    for x in all {
+        let need: u64 = 0
+        for i in 0..x.params.len() {
+            let p = x.params[i]
+            let t = m.type_of(p.ty, p.ty.extras)
+            if p.optional { t |= TF_OPTIONAL } else if !p.variadic { need += 1 }
+            if p.variadic { bits |= 0x10000 }
+            let d = m.default(p.default)
+            if i < types.len() { if types[i] != t { types[i] = T_RAW | TF_OPTIONAL; defaults[i] = 0 } } else { types.push(t); defaults.push(d) }
+        }
+        required = std.num.min(required, need)
+        if x.ty.name == "Promise" { bits |= 0x20000 }
+    }
+    let row: Vec<u32> = [required.to_u32() | types.len().to_u32() << 8u32 | bits]
+    for i in 0..types.len() { row.push(types[i]); row.push(defaults[i]) }
+    m.sig(row)
+}
+
+fn Maker.type_of(mut m: Maker, ty: Ty, extras: Vec<Extra>) -> u32 {
+    let flags: u32 = if ty.nullable { TF_NULLABLE } else { 0 }
+    if has(ty.extras, "LegacyNullToEmptyString") || has(extras, "LegacyNullToEmptyString") { flags |= TF_EMPTY_NULL }
+    if has(ty.extras, "EnforceRange") || has(extras, "EnforceRange") { flags |= TF_ENFORCE }
+    if has(ty.extras, "Clamp") || has(extras, "Clamp") { flags |= TF_CLAMP }
+    if NAMES.find_index({ n => n == ty.name }) is .Some(i) { return i.to_u32() | flags }
+    if ty.name == "undefined" { return flags }
+    if ty.name == "object" { return T_OBJECT | flags }
+    if ty.name == "or" {
+        // Trusted types aren't there, so only the string is left.
+        let rest = ty.args.filter({ a => !a.name.starts_with("Trusted") })
+        if rest.len() < ty.args.len() && rest.len() == 1 { return m.type_of(rest[0], []) | flags }
+        if rest.is_empty() { return T_STRING | flags }
+        return T_RAW | flags
+    }
+    let Option.Some(b) = m.lib.blocks.get_view(ty.name) else { return T_RAW | flags }
+    match b.sort {
+        .Typedef => {
+            let to = b.ty.clone()
+            m.type_of(to, []) | flags
+        }
+        .Callback => T_CALLBACK | flags | (if has(b.extras, "LegacyTreatNonObjectAsNull") { TF_NULLABLE } else { 0 }),
+        .Interface | .Namespace | .Mixin => T_INTERFACE | flags | (m.face_of.get_cloned(ty.name) ?? 0).to_u32() << 16u32,
+        .CallbackInterface => T_CALLBACK_INTERFACE | flags,
+        .Enum => {
+            let list = std.text.join(b.values, "|")
+            T_ENUM | flags | m.text("|$list|").to_u32() << 16u32
+        }
+        .Dictionary => T_DICT | flags,
+    }
+}
+
+/// A value for a missing argument: 1 true, 2 false, 3 null, 4 a number, 5 a text, 6 the empty string, 7 an empty dictionary or list. What the number or text is stands above the lowest 3 bits.
+fn Maker.default(mut m: Maker, text: str) -> u32 {
+    match text {
+        "" => 0,
+        "true" => 1,
+        "false" => 2,
+        "null" => 3,
+        "{}" | "[]" => 7,
+        "\"\"" => 6,
+        _ => {
+            let whole: Option<u64> = try std.num.parse_u64(text)
+            if whole is .Some(n) && n < 100000000 { return 4 | n.to_u32() << 3u32 }
+            5 | m.text(text.replace("\"", "")).to_u32() << 3u32
+        }
+    }
+}
+
+priv fn number(text: str) -> u32 {
+    let t = text.trim()
+    if t.starts_with("0x") {
+        let n: u32 = 0
+        for i in 2..t.len() {
+            let c = t.byte(i)
+            n = n << 4u32 | (if c >= 'a' { c - 'a' + 10 } else if c >= 'A' { c - 'A' + 10 } else { c - '0' }).to_u32()
+        }
+        return n
+    }
+    (std.num.parse_u64(t) ?? 0).to_u32()
+}
+
+/// The number of a dictionary. Its fields are those that it inherits, then its own by name, as section 3.2.18 converts them.
+fn Maker.dict(mut m: Maker, name: str) -> u64 {
+    if m.dict_of.get_cloned(name) is .Some(i) { return i }
+    let chain: Vec<str> = []
+    let at = name.clone()
+    while !at.is_empty() {
+        chain.push(at.clone())
+        at = if m.lib.blocks.get_view(at) is .Some(b) { b.parent.clone() } else { "" }
+    }
+    let fields: Vec<(str, u32, u32)> = []
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let Option.Some(b) = m.lib.blocks.get_view(chain[i]) else { continue }
+        let own = b.members.clone()
+        own.sort_by({ p, q => p.name.cmp(q.name) })
+        for x in own {
+            let t = m.type_of(x.ty, x.extras) | (if x.required { TF_REQUIRED } else { 0 })
+            fields.push((x.name.clone(), t, m.default(x.value)))
+        }
+    }
+    let n = m.dicts.len()
+    m.dicts.push(Dict { name: name.clone(), fields })
+    m.dict_of.insert(name.clone(), n)
+    n
+}

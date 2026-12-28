@@ -1,0 +1,129 @@
+/// Nodes as objects. A node has one object for as long as a script can see it, and none before a script asks.
+///
+/// A host object is an interface and a number: `HostData.class` is the interface (`I_...`), `slot` for nodes their index. `me`, which the arms get, holds both.
+namespace web
+
+fn me_of(class: u32, slot: u64) -> u64 { class.to_u64() << 48u64 | slot }
+fn class_in(me: u64) -> u32 { (me >> 48u64).to_u32() }
+
+/// The node of an object that stands for one, or belongs to one.
+fn node_in(me: u64) -> dom.NodeId { dom.NodeId { ix: (me & 0xffff_ffff).to_u32() } }
+
+/// Whether interface `x` is `y` or inherits from it.
+@inline
+fn is_a(x: u32, y: u32) -> bool { x >= y && x <= FACES[y.to_u64() * 9 + 2] }
+
+/// The object of a node, null for `dom.NONE`.
+pub fn wrap(mut vm: js.Vm, id: dom.NodeId) -> js.Value {
+    if id.is_none() { return js.NULL }
+    let (old, face, proto) = world(vm) { w =>
+        w.reach_node(id.at())
+        let o = w.objects[id.at()]
+        if o != 0 { (o, 0u32, 0u32) } else {
+            let f = w.face_of(id)
+            (0u32, f, w.protos[f.to_u64()])
+        }
+    }
+    if old != 0 {
+        let v = js.Value.obj(old)
+        vm.heap.keep(v)
+        return v
+    }
+    let v = vm.new_host_object(proto, face, id.at(), false)
+    world(vm) { w =>
+        w.objects[id.at()] = v.handle()
+        w.bits[id.at()] |= NB_OBJECT
+    }
+    if face == I_DOCUMENT { add_own(mut vm, v.handle(), face) }
+    v
+}
+
+/// The node of a value that was converted to the type of a node, `dom.NONE` for null.
+pub fn node_of(vm: js.Vm, v: js.Value) -> dom.NodeId { if vm.host_of(v) is .Some(h) && is_a(h.class, I_NODE) { dom.NodeId { ix: h.slot.to_u32() } } else { dom.NONE } }
+
+/// The interface that a node's object has.
+fn World.face_of(mut w: World, id: dom.NodeId) -> u32 {
+    let n = w.doc.node(id)
+    match n.kind {
+        .Document => I_DOCUMENT,
+        .Doctype => I_DOCUMENT_TYPE,
+        .Text => I_TEXT,
+        .Comment => I_COMMENT,
+        .Instruction => I_PROCESSING_INSTRUCTION,
+        .Fragment => if n.role == .Shadow { I_SHADOW_ROOT } else { I_DOCUMENT_FRAGMENT },
+        .Element => match n.space {
+            .Html => w.face_of_tag(n.name),
+            .Svg => I_SVG_ELEMENT,
+            .MathMl => I_MATH_ML_ELEMENT,
+            .Other => I_ELEMENT,
+        },
+    }
+}
+
+priv fn World.face_of_tag(mut w: World, name: base.Atom) -> u32 {
+    let i = name.ix.to_u64()
+    if i >= w.tag_faces.len() { w.tag_faces.append_move(Vec.filled<u16>(i + 64 - w.tag_faces.len(), 0)) }
+    if w.tag_faces[i] == 0 { w.tag_faces[i] = face_of_name(w.doc.names.text(name)).to_u16() }
+    w.tag_faces[i].to_u32()
+}
+
+// The collector's side
+
+/// Notes everything that a script can reach by way of a node: its whole tree, with shadow trees, hosts and contents of templates.
+fn World.mark_tree(mut w: World, from: dom.NodeId, mut t: js.Tracer) {
+    if from.at() >= w.doc.nodes.len() { return }
+    w.reach_node(w.doc.nodes.len() - 1)
+    if w.marks[from.at()] == w.round { return }
+    let top = from
+    while true {
+        let n = w.doc.nodes[top.at()]
+        let up = if !n.parent.is_none() { n.parent } else if n.role == .Shadow || n.role == .Contents { n.content } else { dom.NONE }
+        if up.is_none() { break }
+        top = up
+    }
+    let todo: Vec<dom.NodeId> = [top]
+    while todo.try_pop() is .Some(id) {
+        // Down the row of siblings, so that long rows don't fill the list.
+        let at = id
+        while !at.is_none() {
+            let i = at.at()
+            if w.marks[i] == w.round { break }
+            w.marks[i] = w.round
+            if w.bits[i] != 0 { w.mark_node(i, mut t) }
+            let n = w.doc.nodes[i]
+            if !n.first.is_none() { todo.push(n.first) }
+            if !n.content.is_none() { todo.push(n.content) }
+            at = n.next
+        }
+    }
+}
+
+priv fn World.mark_node(mut w: World, i: u64, mut t: js.Tracer) {
+    if (w.bits[i] & NB_OBJECT) != 0 { t.value(js.Value.obj(w.objects[i])) }
+    if (w.bits[i] & NB_KEPT) != 0 { for k in 0..KEPT_KINDS { if w.kept.get_cloned(i << 8u64 | k) is .Some(o) { t.value(js.Value.obj(o)) } } }
+}
+
+fn trace_roots(data: u64, mut t: js.Tracer) {
+    std.hot.with_box_mut<World, ()>(data) { w =>
+        w.round += 1
+        for o in w.protos { if o != 0 { t.value(js.Value.obj(o)) } }
+        for o in w.makers { if o != 0 { t.value(js.Value.obj(o)) } }
+        w.mark_tree(dom.DOCUMENT, mut t)
+    }
+}
+
+/// An object was reached: what it stands for keeps other objects alive.
+fn trace_object(data: u64, class: u32, slot: u64, mut t: js.Tracer) { if is_a(class, I_NODE) { std.hot.with_box_mut<World, ()>(data) { w => w.mark_tree(node_in(slot), mut t) } } }
+
+fn forget_object(data: u64, class: u32, slot: u64) {
+    std.hot.with_box_mut<World, ()>(data) { w =>
+        if is_a(class, I_NODE) {
+            w.objects[slot] = 0
+            w.bits[slot] &= ~NB_OBJECT
+        }
+        if class == I_DOM_EXCEPTION { w.errors.drop_at(slot.to_u32()) }
+    }
+}
+
+/// Kinds of objects that a node keeps.
+const KEPT_KINDS: u64 = 16

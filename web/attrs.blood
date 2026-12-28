@@ -1,0 +1,17 @@
+/// Changing attributes. Everything that does goes through here, so that what has to follow a change follows it.
+namespace web
+
+fn attr_of(vm: js.Vm, node: dom.NodeId, name: str) -> Option<str> { world(vm) { w => if w.doc.attr(node, name) is .Some(v) { .Some(v.to_owned()) } else { .None } } }
+
+/// Sets an attribute without a namespace, or takes it away with `None`.
+fn change_attr(mut vm: js.Vm, node: dom.NodeId, name: str, value: Option<str>) needs { js.Host, Page } {
+    world(vm) { w =>
+        if value is .Some(v) { w.doc.set_attr(node, name, v) } else {
+            let i = node.at()
+            if w.doc.names.find(name) is .Some(atom) && w.doc.nodes[i].attrs.find_index({ x => x.name == atom }) is .Some(at) {
+                let _ = w.doc.nodes[i].attrs.try_remove(at)
+                w.doc.revision += 1
+            }
+        }
+    }
+}

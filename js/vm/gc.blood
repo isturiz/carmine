@@ -267,7 +267,7 @@ priv fn Vm.is_marked_any(vm: Vm, v: Value) -> bool {
     }
 }
 
-priv fn Vm.sweep(mut vm: Vm) {
+priv fn Vm.sweep(mut vm: Vm) needs { Host } {
     let c = vm.heap.color
     vm.sweep_weak()
     vm.kept.clear()
@@ -278,7 +278,9 @@ priv fn Vm.sweep(mut vm: Vm) {
         // After an addition `holder` is a shape. It dies on its own if no object has it any more.
         if s.shape > 2 && s.holder != 0 && !vm.site_holder_lives(s) { vm.sites[i].shape = 0 }
     }
-    vm.heap.sweep(c, mut vm.freed)
+    let freed: Vec<HostData> = []
+    vm.heap.sweep(c, mut freed)
+    for f in freed { Host.freed(vm.host_data, f.class, f.slot) }
 }
 
 priv fn Vm.site_holder_lives(vm: Vm, s: Site) -> bool {

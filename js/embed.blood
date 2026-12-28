@@ -59,9 +59,6 @@ pub fn Vm.host_of(vm: Vm, v: Value) -> Option<HostData> {
     if r.class != C_HOST { .None } else { .Some(vm.heap.hosts.items[r.data.to_u64()]) }
 }
 
-/// Host objects that were collected since the last call. The embedder forgets what it knows of them.
-pub fn Vm.take_freed(mut vm: Vm) -> Vec<HostData> { std.mem.take(mut vm.freed) }
-
 /// Puts a function into the queue of jobs, as `queueMicrotask` does.
 pub fn Vm.queue_microtask(mut vm: Vm, f: Value, arg: Value) { vm.jobs.push_back(Job.Call { f, arg }) }
 

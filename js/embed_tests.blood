@@ -1,7 +1,7 @@
 namespace js
 
 /// The state of the smallest embedder.
-struct TestState { log: Vec<str>, stop: bool, kept: Value }
+struct TestState { log: Vec<str>, stop: bool, kept: Value, gone: Vec<u64> }
 
 /// Function 1 gives the slot of a host object, 2 adds to the log, 3 calls its argument.
 layer Host.Small: Host {
@@ -19,6 +19,7 @@ layer Host.Small: Host {
     fn import_meta(mut _vm: Vm, _module: u32, _object: u32) {}
     fn trace_roots(data: u64, mut t: Tracer) { t.value(std.hot.with_box<TestState, Value>(data) { s => s.kept }) }
     fn trace(_data: u64, _class: u32, _slot: u64, mut _t: Tracer) {}
+    fn freed(data: u64, _class: u32, slot: u64) { std.hot.with_box_mut<TestState, ()>(data) { s => s.gone.push(slot) } }
 }
 
 fn small_call(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Throw } {
@@ -35,7 +36,7 @@ fn small_call(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { Thro
 
 fn small_vm() -> Vm {
     let vm = Vm.new(VmOptions { key: std.crypto.SipKey.from_bytes([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]) })
-    vm.host_data = std.hot.box_new<TestState>(TestState { log: [], stop: false, kept: UNDEFINED })
+    vm.host_data = std.hot.box_new<TestState>(TestState { log: [], stop: false, kept: UNDEFINED, gone: [] })
     let g = vm.realms[0].global
     vm.define_host(g, [("log", 2, 1), ("callBack", 3, 1)], PLAIN)
     vm
@@ -81,9 +82,9 @@ test "the collector reports host objects that are gone, and keeps what the embed
         for i in 0..10u64 { let _ = vm.new_host_object(0, 1, i, false) }
         vm.heap.scoped.clear()
         vm.collect()
-        let gone = vm.take_freed()
-        assert gone.len() == 10
-        for h in gone { assert h.slot < 10 }
+        let gone = std.hot.with_box<TestState, Vec<u64>>(vm.host_data) { s => s.gone.clone() }
+        gone.sort()
+        assert gone == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
         assert vm.host_of(kept) is .Some(_)
     }
 }

@@ -1,0 +1,67 @@
+/// What the scripts of a document share: the document, the objects that stand for its nodes, and what those objects need.
+///
+/// It lies in a `std.hot` box whose handle is `js.Vm.host_data`. The box is opened with `world` for a moment only, and never while a script can run: what a script calls opens it again.
+namespace web
+
+/// What only the page around the document knows or can do. `page` is the number that it gave to `open`.
+pub service Page {
+    /// Milliseconds since 1970.
+    fn now(page: u64) -> f64
+    /// Minutes that local time is ahead of UTC at that UTC time.
+    fn utc_offset(page: u64, at: f64) -> f64
+    /// Whether the script that runs has taken too long. Asked often, so it should be quick.
+    fn is_overdue(page: u64) -> bool
+    /// A line for the console: `level` is `log`, `warn`, `error` and so on.
+    fn console(page: u64, level: str, text: str)
+}
+
+pub struct World {
+    pub doc: dom.Document
+    pub page: u64
+    /// The address of the document.
+    pub url: str
+    /// The object of each node that has one, by the index of the node, or 0.
+    objects: Vec<u32>
+    /// What there is for each node, `NB_...`.
+    bits: Vec<u8>
+    /// The last collection that reached each node.
+    marks: Vec<u32>
+    round: u32
+    /// Objects that a node always gives the same, such as `classList`: by node and `KEPT_...`.
+    kept: Map<u64, u32>
+    /// The prototype and the constructor of each interface.
+    protos: Vec<u32>
+    makers: Vec<u32>
+    /// The interface of HTML elements by their name, as far as it was asked for. 0 is unknown.
+    tag_faces: Vec<u16>
+    /// Exceptions of the class `DOMException`: name and message.
+    errors: js.Slab<DomError>
+}
+
+/// The node has an object.
+const NB_OBJECT: u8 = 1
+/// The node has objects in `World.kept`.
+const NB_KEPT: u8 = 2
+
+@derive(std.Default)
+struct DomError { name: str, message: str }
+
+fn World.new(move doc: dom.Document, page: u64, url: str) -> World {
+    World {
+        doc: move doc, page, url: url.clone(), objects: [], bits: [], marks: [], round: 0, kept: Map.new<u64, u32>(), protos: [], makers: [], tag_faces: []
+        errors: std.Default.default<js.Slab<DomError>>()
+    }
+}
+
+/// Opens the box for `f`, in which no script may run.
+@inline
+fn world<R: ?Discard>(vm: js.Vm, f: |mut World| -> R from { f }) -> R { std.hot.with_box_mut<World, R>(vm.host_data, f) }
+
+/// Makes the lists that are kept by node as long as the document.
+fn World.reach_node(mut w: World, i: u64) {
+    if i < w.objects.len() { return }
+    let more = w.doc.nodes.len() - w.objects.len()
+    w.objects.append_move(Vec.filled<u32>(more, 0))
+    w.bits.append_move(Vec.filled<u8>(more, 0))
+    w.marks.append_move(Vec.filled<u32>(more, 0))
+}
