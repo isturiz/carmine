@@ -86,9 +86,12 @@ priv fn clips(o: css.Overflow) -> bool { !(o is .Visible) }
 priv fn turned(t: css.Transform, s: css.Computed, r: base.Rect) -> Matrix {
     let ox = (r.x + s.origin_x.resolve(r.w)).to_f64()
     let oy = (r.y + s.origin_y.resolve(r.h)).to_f64()
-    let m = Matrix { a: t.a.to_f64(), b: t.b.to_f64(), c: t.c.to_f64(), d: t.d.to_f64(), e: t.e.resolve(r.w).to_f64(), f: t.f.resolve(r.h).to_f64() }
+    let m = Matrix { a: tidy(t.a), b: tidy(t.b), c: tidy(t.c), d: tidy(t.d), e: t.e.resolve(r.w).to_f64(), f: t.f.resolve(r.h).to_f64() }
     Matrix { e: -ox, f: -oy }.then(m).then(Matrix { e: ox, f: oy })
 }
+
+/// A full turn leaves a sine of 0.0000002, which would keep a box off the pixels that it covers exactly without the turn.
+priv fn tidy(v: f32) -> f64 { let whole = std.f64.round(v.to_f64()); if std.f64.abs(v.to_f64() - whole) < 1.0e-6 { whole } else { v.to_f64() } }
 
 /// First pass: a place for every fragment, and which layer paints it.
 struct Sorter {
@@ -242,7 +245,8 @@ priv fn sort_one(mut s: Sorter, mut l: List, styles: css.Styles, tree: layout.Tr
     } else if inline || f.part is .Marker { s.layers[c.layer.to_u64()].lines.push(Piece.Box { f: v.f }) }
     else {
         s.layers[c.layer.to_u64()].blocks.push(v.f)
-        if replaced { s.layers[c.layer.to_u64()].lines.push(Piece.Body { f: v.f }) }
+        // What else is drawn in the box: a picture, or the arrow of a list.
+        if replaced || (st.native && !anonymous) { s.layers[c.layer.to_u64()].lines.push(Piece.Body { f: v.f }) }
     }
     let both = if inline && ends.get_cloned(f.node.ix) is .Some((a, b)) { Ends { left: a == v.f, right: b == v.f } } else { Ends {} }
     let corners = if anonymous { 0u32 } else { l.corners_of(st, f.rect, both) }
@@ -504,10 +508,15 @@ priv fn List.draw_fragment(mut l: List, s: Sorter, styles: css.Styles, tree: lay
 /// The picture of a replaced fragment, clipped to the inside of its box.
 priv fn List.draw_body(mut l: List, s: Sorter, doc: dom.Document, styles: css.Styles, tree: layout.Tree, ix: u32, mute: bool, mut shapes: Shapes) {
     let f = tree.fragments[ix.to_u64()]
-    let .Replaced { rect } = f.content else { return }
-    if mute || !(styles.list[f.style.to_u64()].text.visibility is .Visible) { return }
+    let st = styles.list[f.style.to_u64()]
+    if mute || !(st.text.visibility is .Visible) { return }
     let own = s.own[ix.to_u64()]
     let place = own.place
+    let .Replaced { rect } = f.content else {
+        let box_ = inside(f.rect, f.border)
+        if f.part is .Itself && f.content is .Box && control_file(doc, st, f.node, box_.w.to_f64(), box_.h.to_f64()) is .Some(bytes) { l.add(What.Drawing { at: l.keep(move bytes, mut shapes) }, box_, place, f.node, ix) }
+        return
+    }
     let corners = l.inner_corners(own.corners, f.rect, sum(f.border, f.padding))
     let room = inside(f.rect, sum(f.border, f.padding))
     // A picture that covers its box can be larger than it.
@@ -518,7 +527,8 @@ priv fn List.draw_body(mut l: List, s: Sorter, doc: dom.Document, styles: css.St
     }
     let n = doc.node(f.node)
     if n.kind is .Element && n.space == .Svg { l.add(What.Drawing { at: l.drawing_of(doc, styles, f.node, mut shapes) }, rect, place, f.node, ix); return }
-    l.add(What.Picture { sharp: styles.list[f.style.to_u64()].text.pixelated }, rect, place, f.node, ix)
+    if control_file(doc, st, f.node, rect.w.to_f64(), rect.h.to_f64()) is .Some(bytes) { l.add(What.Drawing { at: l.keep(move bytes, mut shapes) }, rect, place, f.node, ix); return }
+    l.add(What.Picture { sharp: st.text.pixelated }, rect, place, f.node, ix)
 }
 
 priv fn List.draw_last(mut l: List, s: Sorter, styles: css.Styles, tree: layout.Tree, ix: u32) {

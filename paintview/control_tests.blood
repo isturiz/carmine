@@ -1,0 +1,65 @@
+/// Form controls, from markup to pixels.
+namespace paintview
+
+priv fn controls(body: str) -> Shot { drawn(plain_controls(body)) }
+priv fn plain_controls(body: str) -> str { "<style>input, select, progress, meter { margin: 0; display: block; accent-color: #0000ff } select { width: 60px; height: 20px }</style>$body" }
+
+/// Pixels that aren't the page's background, inside a rectangle.
+priv fn Shot.ink(s: Shot, x0: u32, y0: u32, x1: u32, y1: u32) -> u64 { let n: u64 = 0; for y in y0..y1 { for x in x0..x1 { if s.at(x, y) != SKIN { n += 1 } } }; n }
+
+test "a checkbox has a tick when it is on, in the colour of the page" {
+    let off = controls("<input type=checkbox>")
+    assert off.at(6, 6) == SKIN && off.at(6, 0) == 0x767676 && off.ink(0, 0, 13, 13) < 70 && off.ink(13, 0, 60, 40) == 0
+    let on = controls("<input type=CHECKBOX checked>")
+    assert on.at(6, 1) == BLUE && on.at(1, 6) == BLUE && on.at(5, 9) != BLUE && on.at(9, 11) == BLUE && on.ink(0, 0, 13, 13) > 160
+    // A bright colour gets a dark tick.
+    let bright = drawn("<input type=checkbox checked style='margin: 0; display: block; width: 26px; height: 26px; accent-color: yellow'>")
+    assert bright.at(11, 17) < 0x505050 && bright.at(20, 23) == 0xffff00
+}
+
+test "radio buttons are round, and disabled controls pale" {
+    let on = controls("<input type=radio checked>")
+    assert on.at(6, 6) == SKIN && on.at(6, 1) == BLUE && on.at(0, 0) == SKIN && on.at(12, 12) == SKIN
+    let off = controls("<input type=radio disabled checked>")
+    let c = off.at(6, 1)
+    assert c != BLUE && c != SKIN && (c & 255) == (c >> 16)
+}
+
+test "a list has an arrow at its end, unless the page wants to look after that" {
+    // Inside of its border.
+    let s = controls("<select></select>")
+    assert s.ink(42, 2, 58, 18) > 8 && s.ink(2, 2, 42, 18) == 0
+    let r = controls("<select dir=rtl><option></select>")
+    assert r.ink(2, 2, 18, 18) > 8 && r.ink(18, 2, 58, 18) == 0
+    assert controls("<select style='appearance: none'></select>").ink(2, 2, 58, 18) == 0 && controls("<select multiple style='overflow: hidden'></select>").ink(2, 2, 58, 18) == 0
+    // Whatever kind of box the list is.
+    assert controls("<div style='display: flex'><select></select></div>").ink(42, 2, 58, 18) == s.ink(42, 2, 58, 18)
+}
+
+@target(os: "macos")
+test "a list with a text has one arrow too" {
+    provide { std.sys.Host } {
+        let fonts = text.Fonts.new()
+        let _ = fonts.add(std.sys.Fs.read("/System/Library/Fonts/Supplemental/Georgia.ttf")?)?
+        let s = drawn_with(plain_controls("<select style='font-family: Georgia'><option>..........</select>"), move fonts)
+        // Above the dots there is nothing, up to the arrow.
+        assert s.ink(2, 11, 42, 18) > 8 && s.ink(2, 2, 42, 11) == 0 && s.ink(42, 2, 58, 18) == controls("<select></select>").ink(42, 2, 58, 18)
+    }
+}
+
+test "sliders and bars are filled up to their value" {
+    let p = controls("<progress value=30 max=60 style='width: 60px; height: 20px'></progress><meter min=10 max=20 value=15 style='width: 60px; height: 20px'></meter>")
+    assert p.at(15, 10) == BLUE && p.at(45, 10) != BLUE && p.at(45, 10) != SKIN
+    assert p.at(15, 30) == 0x2f9e44 && p.at(45, 30) == p.at(45, 10)
+    let r = controls("<input type=range value=25 style='width: 60px; height: 20px'><input type=range value=25 dir=rtl style='width: 60px; height: 20px'>")
+    assert r.at(3, 10) == BLUE && r.at(50, 10) != BLUE && r.at(19, 5) == BLUE && r.at(10, 30) != BLUE && r.at(57, 30) == BLUE
+    // Red, yellow and green of a scale that is best at its end.
+    let parts = "min=0 max=10 low=3 high=7 optimum=9 style='width: 60px; height: 10px'"
+    let m = controls("<meter value=2 $parts></meter><meter value=5 $parts></meter><meter value=9 $parts></meter>")
+    assert m.at(4, 5) == 0xd9363e && m.at(4, 15) == 0xf2b705 && m.at(4, 25) == 0x2f9e44
+}
+
+test "what a page writes into a value stays out of the drawing" {
+    let s = controls("<input type=color value=\"#f00'/><rect width='99' height='99' fill='lime\" style='padding: 0; border: 0; width: 20px; height: 20px'><progress value='1e999' max='-1'></progress><meter value=x min=9 max=1></meter><input type=range min=5 max=5 value=nan>")
+    assert s.at(10, 10) == 0 && s.at(30, 10) == SKIN
+}
