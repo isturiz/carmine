@@ -147,6 +147,11 @@ fn Builder.element(mut b: Builder, inside: str) {
     if name == "ul" { st.text.marker = .Disc; st.padding[3] = css.Length { px: 40.0 } }
     if name == "ol" { st.text.marker = .Decimal; st.padding[3] = css.Length { px: 40.0 } }
     if b.doc.attr(id, "style") is .Some(s) { declare(mut st, s) }
+    // As `css` does: positioning and floating make blocks of inline boxes.
+    if st.position is .Absolute | .Fixed || st.float != .None {
+        st.was_inline = st.display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable
+        st.display = match st.display { .Inline | .InlineBlock => css.Display.Block, .InlineFlex => css.Display.Flex, .InlineGrid => css.Display.Grid, .InlineTable => css.Display.Table, _ => st.display }
+    }
     let own = b.styles.list.len().to_u32()
     b.styles.list.push(st.clone())
     b.styles.of.push(own)

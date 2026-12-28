@@ -25,9 +25,9 @@ priv fn leading(st: css.Computed, f: Font) -> Reach {
     Reach { up, down: h - up }
 }
 
-/// Part of an item on a line. `x` and `w` have no margins in them for boxes, and `shift` is how far its baseline is below the line's.
+/// Part of an item on a line. `w` has the margins of a box in it, `shift` is how far its baseline is below the line's, and `after` is whether there's text or a box before it on the line.
 @derive(Copy)
-struct Bit { item: u32, start: u32, end: u32, w: f32, frag: u32 = NIL, group: u32 = 0, shift: f32 = 0.0, spread: f32 = 0.0, gone: bool = false }
+struct Bit { item: u32, start: u32, end: u32, w: f32, frag: u32 = NIL, group: u32 = 0, shift: f32 = 0.0, spread: f32 = 0.0, gone: bool = false, after: bool = false }
 
 /// An inline box that is open while its content is looked at. `group` is a set of boxes that are aligned with each other: 0 with the line's baseline, others with its top or bottom.
 @derive(Copy)
@@ -85,17 +85,8 @@ priv fn build_line(e: Env, mut o: Out, p: Paragraph, l: Lines, cut: Cut, y: f32)
     let rtl = st.text.direction == .Rtl
     let free = room - w
     let x = cut.left
-    if free > 0.0 {
-        let align = if cut.forced && st.text.text_align_last is .Some(a) { a } else { st.text.text_align }
-        match align {
-            .Start => if rtl { x += free }
-            .End => if !rtl { x += free }
-            .Left => {}
-            .Right => x += free
-            .Center => x = snap(x + free / 2.0)
-            .Justify => if cut.forced && st.text.text_align_last.is_none() { if rtl { x += free } } else { justify(p, mut bits, free) }
-        }
-    } else if rtl { x += free }
+    let align = line_align(st, cut.forced)
+    if align == .Justify && free > 0.0 { justify(p, mut bits, free) } else { x = snap(x + free_before(align, rtl, free)) }
     x += if rtl { 0.0 } else { indent }
     let cursor = place_bits(e, mut o, p, l, bits, carried, x, y, size)
     if end_piece != NIL {
@@ -107,17 +98,38 @@ priv fn build_line(e: Env, mut o: Out, p: Paragraph, l: Lines, cut: Cut, y: f32)
     Line { h: size.up + size.down, baseline: size.up, w }
 }
 
+/// How a line is aligned: the last one, and those before a forced break, may differ (CSS Text 3, 6).
+priv fn line_align(st: css.Computed, forced: bool) -> css.TextAlign {
+    let align = st.text.text_align
+    if !forced { return align }
+    st.text.text_align_last ?? (if align == .Justify { css.TextAlign.Start } else { align })
+}
+
+/// The part of the free space that goes to the left of a line. A line that is too long sticks out at its end.
+priv fn free_before(align: css.TextAlign, rtl: bool, free: f32) -> f32 {
+    if free <= 0.0 { return if rtl { free } else { 0.0 } }
+    match align {
+        .Start | .Justify => if rtl { free } else { 0.0 }
+        .End => if rtl { 0.0 } else { free }
+        .Left => 0.0
+        .Right => free
+        .Center => free / 2.0
+    }
+}
+
 /// The part of each item that is on the line, with its width.
 priv fn collect_bits(e: Env, mut o: Out, p: Paragraph, l: Lines, cut: Cut, mut bits: Vec<Bit>) {
     let cb = l.cb
     let x: f32 = if l.first { px(e.style(l.b).text.text_indent, cb.w) } else { 0.0 }
     let i = l.spot.item
     let last = if cut.end.item.to_u64() < p.items.len() && cut.end.at > p.items[cut.end.item.to_u64()].start { cut.end.item + 1 } else { cut.end.item }
+    let filled = false
     while i < last {
         let it = p.items[i.to_u64()]
         let start = if i == l.spot.item { std.num.max(it.start, l.spot.at) } else { it.start }
         let end = if i == cut.end.item { cut.end.at } else { it.end }
-        let bit = Bit { item: i, start, end, w: 0.0 }
+        let bit = Bit { item: i, start, end, w: 0.0, after: filled }
+        if it.kind is .Text | .Atomic | .Tab { filled = true }
         match it.kind {
             .Text => {
                 bit.w = p.advance(start, end)

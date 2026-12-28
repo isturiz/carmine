@@ -133,7 +133,7 @@ priv fn flow_between(e: Env, mut o: Out, mut f: Flow, p: Paragraph, mut l: Lines
         let it = p.items[i.to_u64()]
         let y: Option<f32> = if top.is_some() { .Some(f.y + f.strut.sum()) } else { .None }
         if it.kind == .Float && i >= l.floated { let _ = flow_float(e, mut o, mut f, it.box, cb, y) }
-        if it.kind == .Out { o.stack.push(static_link(e, l.b, it.box, cb, y ?? SAME)) }
+        if it.kind == .Out { o.stack.push(absent_link(e, f, l.b, it.box, cb, y, l.first)) }
         // Empty inline boxes have a place, which scripts and links to an anchor ask for.
         if it.kind == .Open && i + 1 < count && p.items[(i + 1).to_u64()].kind == .Close {
             let font = e.font(it.box)

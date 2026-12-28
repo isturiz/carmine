@@ -92,7 +92,7 @@ priv fn flow_children(e: Env, mut o: Out, mut f: Flow, b: u32, cb: Cb, mut top: 
 priv fn flow_child(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut top: Option<f32>, mut lines: Baselines) {
     let x = e.box(c)
     if x.is_out() {
-        o.stack.push(static_link(e, b, c, cb, if top.is_some() { f.y + f.strut.sum() } else { SAME }))
+        o.stack.push(absent_link(e, f, b, c, cb, if top.is_some() { .Some(f.y + f.strut.sum()) } else { .None }, false))
         return
     }
     if x.is_floating() {
@@ -109,6 +109,17 @@ priv fn flow_child(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut 
 priv fn static_link(e: Env, b: u32, c: u32, cb: Cb, y: f32) -> Link {
     let rtl = e.style(b).text.direction == .Rtl
     Link { frag: c, x: cb.x, y, how: How.Out { w: cb.w, h: 0.0, across: if rtl { Edge.End } else { Edge.Start }, along: Edge.Start } }
+}
+
+/// The link of an absolutely positioned box with no text or box beside it, at `y` if that's known. One that was inline would be alone on a line, which is aligned. `first` is whether that would be the first line.
+priv fn absent_link(e: Env, f: Flow, b: u32, c: u32, cb: Cb, y: Option<f32>, first: bool) -> Link {
+    if !is_out_of_line(e, c) { return static_link(e, b, c, cb, y ?? SAME) }
+    let (left, right) = if y is .Some(at) { f.band(at, 0.0, cb.x, cb.x + cb.w) } else { (cb.x, cb.x + cb.w) }
+    let st = e.style(b)
+    let rtl = st.text.direction == .Rtl
+    let indent = if first { px(st.text.text_indent, cb.w) } else { 0.0 }
+    let x = left + free_before(line_align(st, true), rtl, right - left - indent) + (if rtl { 0.0 } else { indent })
+    line_link(e, b, c, snap(x), y ?? SAME)
 }
 
 /// Clearance (CSS 2.2, 9.5.2) for a box whose top margin is `m`.

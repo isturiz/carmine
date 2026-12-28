@@ -28,6 +28,25 @@ test "the static position is where the box would have been" {
     assert p.at("c") == "0 105 20 20"
 }
 
+test "what was inline stays at its place in the line" {
+    // An icon behind a link, as `a::after { position: absolute }` without offsets makes it.
+    let p = page("<div style='width:100px'>aaa <a>bb</a><i id=i style='position:absolute;width:5px;height:5px'></i> cc dd</div>")
+    assert p.at("i") == "60 0 5 5"
+    let q = page("<div style='text-align:center;width:100px'><i id=a style='position:absolute;width:10px;height:5px'></i></div><div style='text-align:right;width:100px'><i id=b style='position:absolute;width:10px;height:5px'></i></div>")
+    // Alone it stands where an empty line would begin.
+    assert q.at("a") == "50 0 10 5"
+    assert q.at("b") == "100 0 10 5"
+}
+
+test "static positions in text from right to left" {
+    let p = page("<div style='direction:rtl;width:100px'>\u{5d0}\u{5d1}<i id=i style='position:absolute;width:5px;height:5px'></i>\u{5d2}</div><div style='direction:rtl;width:100px'><p id=a style='position:absolute;width:5px;height:5px'></p>\u{5d0}<p id=b style='position:absolute;width:5px;height:5px'></p></div>")
+    // Behind two letters from the right, with its right edge there.
+    assert p.at("i") == "75 0 5 5"
+    // A block before the text starts at the line's top, one behind it goes below. Both start at the right.
+    assert p.at("a") == "95 20 5 5"
+    assert p.at("b") == "95 40 5 5"
+}
+
 test "shrink to fit and auto margins of absolute boxes" {
     let p = page("<div style='position:relative;width:200px;height:100px'><div id=a style='position:absolute;left:150px'>aa bb cc</div><div id=b style='position:absolute;left:0;right:0;width:100px;margin:0 auto;height:10px'></div><div id=c style='position:absolute;inset:0;width:50px;height:50px;margin:auto'></div><div id=d style='position:absolute;right:0;top:0'>xyz</div><div id=e style='position:absolute;left:0;right:0;width:300px;margin:auto'></div></div>")
     assert p.at("a") == "150 0 50 40"

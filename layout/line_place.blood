@@ -5,8 +5,8 @@ namespace layout
 @derive(Copy)
 struct Opened { box: u32, mark: u64, x: f32, starts: bool, shift: f32 }
 
-/// Pushes a text, an atomic box or the link of an absolutely positioned one at `x`. `begun` is whether there's content before it.
-priv fn place_bit(e: Env, mut o: Out, l: Lines, it: Item, bit: Bit, x: f32, y: f32, size: Reach, begun: bool) {
+/// Pushes a text, an atomic box or the link of an absolutely positioned one at `x`.
+priv fn place_bit(e: Env, mut o: Out, l: Lines, it: Item, bit: Bit, x: f32, y: f32, size: Reach) {
     let cb = l.cb
     let baseline = y + size.up
     match it.kind {
@@ -25,13 +25,22 @@ priv fn place_bit(e: Env, mut o: Out, l: Lines, it: Item, bit: Bit, x: f32, y: f
         }
         .Out => {
             // Where it would be: an inline one here, a block on a line of its own.
-            let block = !(e.style(it.box).display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable)
-            let at = static_link(e, l.b, it.box, cb, if block && begun { y + size.up + size.down } else { y })
-            if !block { at.x = snap(x); at.how = How.Out { w: 0.0, h: 0.0, across: Edge.Start, along: Edge.Start } }
+            let at = if is_out_of_line(e, it.box) { line_link(e, l.b, it.box, snap(x), y) } else { static_link(e, l.b, it.box, cb, if bit.after { y + size.up + size.down } else { y }) }
             o.stack.push(at)
         }
         _ => {}
     }
+}
+
+/// Whether an absolutely positioned box was inline before it was positioned.
+priv fn is_out_of_line(e: Env, b: u32) -> bool {
+    let st = e.style(b)
+    st.was_inline || st.display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable
+}
+
+/// The link of an absolutely positioned box at a place in a line: its start edge would be there (CSS Positioned Layout 3, 3.5.1).
+priv fn line_link(e: Env, b: u32, c: u32, x: f32, y: f32) -> Link {
+    Link { frag: c, x, y, how: How.Out { w: 0.0, h: 0.0, across: if e.style(b).text.direction == .Rtl { Edge.End } else { Edge.Start }, along: Edge.Start } }
 }
 
 /// Pushes the pieces of a line, with inline boxes around their content. Returns where the last one ends.
@@ -42,7 +51,6 @@ priv fn place_bits(e: Env, mut o: Out, p: Paragraph, l: Lines, bits: Vec<Bit>, c
     let baseline = y + size.up
     let opened: Vec<Opened> = []
     for i in 0..l.open.len() { opened.push(Opened { box: l.open[i], mark: o.stack.len(), x, starts: false, shift: carried[i] }) }
-    let begun = false
     for bit in bits {
         let it = p.items[bit.item.to_u64()]
         if bit.gone { continue }
@@ -58,8 +66,7 @@ priv fn place_bits(e: Env, mut o: Out, p: Paragraph, l: Lines, bits: Vec<Bit>, c
                 }
             }
             _ => {
-                place_bit(e, mut o, l, it, bit, x, y, size, begun)
-                if it.kind is .Text | .Atomic { begun = true }
+                place_bit(e, mut o, l, it, bit, x, y, size)
             }
         }
         x += bit.w
