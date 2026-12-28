@@ -195,8 +195,16 @@ priv fn default_display(tag: str) -> css.Display {
     }
 }
 
-/// `12px`, `50%`, `2em` of 20 px, or `calc(50% - 12px)`.
+/// `12px`, `50%`, `2em` of 20 px, `calc(50% - 12px)`, or one with a limit: `min(50%,12px)`, `max(12px,50%)`.
 priv fn length(v: str) -> css.Length {
+    if v.starts_with("min(") || v.starts_with("max(") {
+        let inside = v[4..v.len() - 1].clone()
+        let parts = inside.split(",")
+        let limit = length(parts[1])
+        let bound = css.Bound { px: limit.px, percent: limit.percent }
+        let whole = length(parts[0])
+        return if v.starts_with("min(") { css.Length { high: bound, ..whole } } else { css.Length { low: bound, ..whole } }
+    }
     if v.starts_with("calc(") {
         let inside = v[5..v.len() - 1].clone()
         let parts = inside.split(" ")
