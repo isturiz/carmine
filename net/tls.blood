@@ -180,6 +180,8 @@ pub fn tls_error(host: str, e: tls.Error) -> Error {
         .Cert { fault, depth } => .Certificate { host: host.clone(), fault: certificate_fault(fault, depth) }
         // Servers without TLS 1.3 say so with an alert (RFC 8446, section 4.2.1) or answer in an older version.
         .Alert { code: 70, .. } => .Secure { host: host.clone(), fault: .OldVersion }
+        // Others say no more than that the handshake failed, or goodbye, as their first word. What we offer besides the version is what every server with TLS 1.3 has.
+        .Alert { code: 40, at: .ServerHello } | .Alert { code: 0, at: .ServerHello } => .Secure { host: host.clone(), fault: .OldVersion }
         .Alert { code, .. } => .Secure { host: host.clone(), fault: .Alert { code } }
         .Protocol { rule: .VersionDowngrade, .. } => .Secure { host: host.clone(), fault: .OldVersion }
         .Protocol { .. } => .Secure { host: host.clone(), fault: .Protocol }

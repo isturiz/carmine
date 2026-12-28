@@ -25,11 +25,11 @@ pub linear struct Loader {
     priv waker: std.sys.Waker
     priv events: std.sync.Channel<(LoadId, Event)>
     /// Taken by `wait`, for the next `poll`.
-    priv held: Vec<(LoadId, Event)>
+    priv held: std.sync.Mutex<Vec<(LoadId, Event)>>
     priv queued: std.sync.Shared<std.sync.Atomic<u64>>
     priv low: u64
     priv memory: std.sync.Shared<std.sync.Mutex<Memory>>
-    priv last: u64
+    priv last: std.sync.Atomic<u64>
     priv engine: std.sys.Thread<()>
     priv lookups: Vec<std.sys.Thread<()>>
 }
@@ -74,7 +74,7 @@ pub fn Loader.start(config: Config) -> Loader
         queued: std.sync.Shared.share(queued), memory: std.sync.Shared.share(memory)
     }
     match std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("carmine net") }, { move a => run_loader(move a) }) {
-        .Ok(engine) => Loader { commands: sink, waker, events, held: [], queued, low: config.limits.queue / 2, memory, last: 0, engine, lookups }
+        .Ok(engine) => Loader { commands: sink, waker, events, held: std.sync.Mutex.new<Vec<(LoadId, Event)>>([]), queued, low: config.limits.queue / 2, memory, last: std.sync.Atomic.new<u64>(0), engine, lookups }
         .Err(failed) => {
             let std.sys.Thread.SpawnError { arg, error } = failed
             drop_engine(move arg)
@@ -97,9 +97,8 @@ priv fn random_16() -> [u8; 16] needs { std.sys.Random } fails { std.sys.IoError
 }
 
 /// Begins to load. Whatever comes of it arrives through `poll` with this number.
-pub fn Loader.load(mut l: Loader, request: Request) -> LoadId {
-    l.last += 1
-    let id = LoadId { n: l.last }
+pub fn Loader.load(l: Loader, request: Request) -> LoadId {
+    let id = LoadId { n: l.last.fetch_add(1, .Relaxed) + 1 }
     l.send(.Start { id, request: request.clone() })
     id
 }
@@ -108,9 +107,10 @@ pub fn Loader.load(mut l: Loader, request: Request) -> LoadId {
 pub fn Loader.cancel(l: Loader, id: LoadId) { l.send(.Cancel { id }) }
 
 /// Moves everything that has arrived to the end of `into`, without waiting.
-pub fn Loader.poll(mut l: Loader, mut into: Vec<(LoadId, Event)>) {
+pub fn Loader.poll(l: Loader, mut into: Vec<(LoadId, Event)>) {
     let first = into.len()
-    for e in std.mem.take(mut l.held) { into.push(e.clone()) }
+    let held = l.held.with { mut h => std.mem.take(mut h) }
+    for e in move held { into.push(e) }
     let _ = l.events.drain(mut into)
     let taken: u64 = 0
     for i in first..into.len() { if into[i].1 is .Body { bytes, .. } { taken += bytes.len() } }
@@ -120,10 +120,10 @@ pub fn Loader.poll(mut l: Loader, mut into: Vec<(LoadId, Event)>) {
 }
 
 /// Waits until there is something to `poll`, for so many milliseconds at most. For programs without a loop of their own.
-pub fn Loader.wait(mut l: Loader, ms: u64) -> bool {
-    if !l.held.is_empty() { return true }
+pub fn Loader.wait(l: Loader, ms: u64) -> bool {
+    if l.held.with({ h => !h.is_empty() }) { return true }
     match l.events.recv_timeout(ms * MS) {
-        .Ok(e) => { l.held.push(e); true }
+        .Ok(e) => { l.held.with { mut h => h.push(e.clone()) }; true }
         .Err(_) => false
     }
 }
@@ -164,7 +164,8 @@ pub fn Loader.has_stopped(l: Loader) -> bool { l.engine.is_finished() && l.looku
 /// Ends everything and waits for it. A window calls `stop` first, and this once `has_stopped`. A program that is about to end needs neither.
 pub fn Loader.close(move l: Loader) {
     l.stop()
-    let Loader { commands, waker, events, queued, memory, engine, lookups, .. } = l
+    let Loader { commands, waker, events, held, queued, memory, engine, lookups, .. } = l
+    let _ = std.sync.Mutex.into_inner(move held)
     std.sys.Thread.join(move engine)
     std.Vec.drain_with(move lookups) { move t => std.sys.Thread.join(move t) }
     commands.release()

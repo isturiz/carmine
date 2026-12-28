@@ -121,19 +121,22 @@ test "many answers over one HTTP/2 connection" {
         let l = Loader.start(secure_config(now))?
         defer Loader.close(move l)
         let base = "https://example.test:${s.port}"
-        let many = load_all(mut l, [Request.page("$base/$i", .None) for i in 0..150])
+        let many = load_all(l, [Request.page("$base/$i", .None) for i in 0..150])
         for i in 0..150 { assert said(many[i]) == "answer to /$i" }
         assert many[0].head is .Some(h) && h.protocol is .Http2
         assert std.sync.Shared.with_mutex(s.log, { g => g.connections }) == 1
         // More than the window of the stream and of the connection.
-        let big = load_all(mut l, [Request.page("$base/big", .None) for _ in 0..4])
+        let big = load_all(l, [Request.page("$base/big", .None) for _ in 0..4])
         assert big.all { o => o.result is .Ok(r) && r.body.len() == 5000000 }
         let upload = Request { method: "POST", body: Vec.filled(3000000, 'y'), ..Request.page("$base/up", .None) }
-        assert said(load_one(mut l, upload)) == "answer to /up" && std.sync.Shared.with_mutex(s.log, { g => g.requests.contains("/up 3000000") })
-        assert said(load_one(mut l, Request.page("$base/refuse", .None))) == "answer to /refuse"
+        assert said(load_one(l, upload)) == "answer to /up" && std.sync.Shared.with_mutex(s.log, { g => g.requests.contains("/up 3000000") })
+        assert said(load_one(l, Request.page("$base/refuse", .None))) == "answer to /refuse"
         // The server says goodbye, and the next request finds another connection.
-        assert said(load_one(mut l, Request.page("$base/away", .None))) == "answer to /away" && said(load_one(mut l, Request.page("$base/after", .None))) == "answer to /after"
+        assert said(load_one(l, Request.page("$base/away", .None))) == "answer to /away" && said(load_one(l, Request.page("$base/after", .None))) == "answer to /after"
         assert std.sync.Shared.with_mutex(s.log, { g => g.connections }) == 2
+        // Requests that the goodbye overtakes are asked again.
+        let crossing = load_all(l, [Request.page("$base/$path", .None) for path in ["away", "x", "y", "z"]])
+        assert [said(o) for o in crossing] == ["answer to /away", "answer to /x", "answer to /y", "answer to /z"]
     }
 }
 
@@ -146,18 +149,18 @@ test "HTTP/1.1 over TLS, and strict transport security" {
         defer end_secure(move old)
         let l = Loader.start(secure_config(now))?
         defer Loader.close(move l)
-        let one = load_one(mut l, Request.page("https://example.test:${old.port}/", .None))
+        let one = load_one(l, Request.page("https://example.test:${old.port}/", .None))
         assert said(one) == "over http/1.1" && one.head is .Some(h) && h.protocol is .Http1
-        assert load_one(mut l, Request.page("http://example.test:${s.port}/a", .None)).result is .Err
-        assert said(load_one(mut l, Request.page("https://example.test:${s.port}/a", .None))) == "answer to /a"
+        assert load_one(l, Request.page("http://example.test:${s.port}/a", .None)).result is .Err
+        assert said(load_one(l, Request.page("https://example.test:${s.port}/a", .None))) == "answer to /a"
         // From now on, the address without encryption becomes the one with it.
-        let up = load_one(mut l, Request.page("http://example.test:${s.port}/b", .None))
+        let up = load_one(l, Request.page("http://example.test:${s.port}/b", .None))
         assert said(up) == "answer to /b" && up.head is .Some(g) && g.url == "https://example.test:${s.port}/b"
         assert l.take_host_changes().len() > 0
         // A picture for an encrypted page is loaded over an encrypted connection, and a script is not loaded at all.
         let page = "https://b.test/"
-        assert load_one(mut l, Request.resource("http://a.test:${s.port}/x", .Script, page)).result == .Err(.Blocked { why: .MixedContent })
-        assert load_one(mut l, Request.resource("http://a.test:${s.port}/x", .Image, page)).result == .Err(.Certificate { host: "a.test", fault: .WrongHost })
+        assert load_one(l, Request.resource("http://a.test:${s.port}/x", .Script, page)).result == .Err(.Blocked { why: .MixedContent })
+        assert load_one(l, Request.resource("http://a.test:${s.port}/x", .Image, page)).result == .Err(.Certificate { host: "a.test", fault: .WrongHost })
     }
 }
 
@@ -168,13 +171,13 @@ test "nothing is sent to a server with a bad certificate" {
         defer end_secure(move s)
         let l = Loader.start(secure_config(now))?
         defer Loader.close(move l)
-        let all = load_all(mut l, [Request.page("https://example.test:${s.port}/$i", .None) for i in 0..3])
+        let all = load_all(l, [Request.page("https://example.test:${s.port}/$i", .None) for i in 0..3])
         assert all.all { o => o.result == .Err(.Certificate { host: "example.test", fault: .Expired }) }
         let strangers = Loader.start(Config { roots: [], ..secure_config(now) })?
         defer Loader.close(move strangers)
         let good = serve_secure(true, [forge(Forged {}, now), forge(test_middle(), now)])?
         defer end_secure(move good)
-        assert load_one(mut strangers, Request.page("https://example.test:${good.port}/", .None)).result == .Err(.Certificate { host: "example.test", fault: .Untrusted })
+        assert load_one(strangers, Request.page("https://example.test:${good.port}/", .None)).result == .Err(.Certificate { host: "example.test", fault: .Untrusted })
         assert std.sync.Shared.with_mutex(s.log, { g => g.requests.len() }) == 0 && std.sync.Shared.with_mutex(good.log, { g => g.requests.len() }) == 0
     }
 }
@@ -188,6 +191,6 @@ test "a server that only speaks TLS 1.2" {
         defer stop_server(move server)
         let l = Loader.start(secure_config(now))?
         defer Loader.close(move l)
-        assert load_one(mut l, Request.page("https://example.test:${server.port}/", .None)).result == .Err(.Secure { host: "example.test", fault: .OldVersion })
+        assert load_one(l, Request.page("https://example.test:${server.port}/", .None)).result == .Err(.Secure { host: "example.test", fault: .OldVersion })
     }
 }

@@ -141,4 +141,9 @@ test "a small body can't become a huge one" {
     for (name, wire) in [("gzip", std.compress.gzip.compress(zeros)), ("zstd", std.compress.zstd.compress(zeros)), ("deflate", std.compress.deflate.deflate_zlib(zeros)), ("", zeros.clone())] {
         assert (name.clone(), try decoded(name, wire, 65536, 1000000)) == (name.clone(), .Err(.TooLarge))
     }
+    // It's noticed on the way, not at the end.
+    let d = BodyDecoder.new("", 10)
+    let out: Vec<u8> = []
+    d.push(b"0123456789", mut out)?
+    assert (try d.push(b"x", mut out)) == .Err(.TooLarge)
 }

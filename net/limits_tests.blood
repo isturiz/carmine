@@ -4,7 +4,7 @@ namespace net
 test "what other origins allow" {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let s = serve([
-            page_line("/open", "Access-Control-Allow-Origin: *\r\nX-A: 1\r\nX-B: 2\r\nAccess-Control-Expose-Headers: x-a\r\n", "open"), page_line("/closed", "", "closed"),
+            page_line("/open", "Access-Control-Allow-Origin: *\r\nX-A: 1\r\nX-B: 2\r\nAccess-Control-Expose-Headers: x-a\r\n", "open"), page_line("/closed", "", "closed"), page_line("/picture", "Content-Type: image/png\r\n", "png"),
             raw_line("OPTIONS /ask", "HTTP/1.1 204 x\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: PUT\r\nAccess-Control-Allow-Headers: x-mine\r\nAccess-Control-Max-Age: 100\r\n\r\n", .Keep),
             page_line("/ask", "Access-Control-Allow-Origin: *\r\n", "done"), page_line("OPTIONS /never", "", ""), page_line("/never", "Access-Control-Allow-Origin: *\r\n", ""),
             raw_line("OPTIONS /once", "HTTP/1.1 200 x\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: *\r\nAccess-Control-Max-Age: 0\r\nContent-Length: 0\r\n\r\n", .Keep), page_line("/once", "Access-Control-Allow-Origin: *\r\n", "done"),
@@ -16,30 +16,33 @@ test "what other origins allow" {
         let b = "http://b.test:${s.port}"
         let page = "http://a.test:${s.port}/page"
         let origin = "http://a.test:${s.port}"
-        let open = load_one(mut l, Request.resource("$b/open", .Fetch, page))
+        let open = load_one(l, Request.resource("$b/open", .Fetch, page))
         assert said(open) == "open" && open.head is .Some(h) && h.view == .Cors { with_cookies: false } && has_header(h.headers, "x-a") && !has_header(h.headers, "x-b")
         assert logged(server_log(s)[0], "Origin") == origin
         let blocked: Result<Reply, Error> = .Err(.Blocked { why: .CrossOrigin })
-        assert load_one(mut l, Request.resource("$b/closed", .Fetch, page)).result == blocked && load_one(mut l, Request.resource("$b/closed", .Font, page)).result == blocked
-        assert load_one(mut l, Request.resource("$b/sly", .Fetch, page)).result == blocked
-        assert load_one(mut l, Request { credentials: .Include, ..Request.resource("$b/open", .Fetch, page) }).result == blocked
-        assert load_one(mut l, Request { mode: .SameOrigin, ..Request.resource("$b/open", .Fetch, page) }).result == .Err(.Blocked { why: .NotSameOrigin })
+        assert load_one(l, Request.resource("$b/closed", .Fetch, page)).result == blocked && load_one(l, Request.resource("$b/closed", .Font, page)).result == blocked
+        assert load_one(l, Request.resource("$b/sly", .Fetch, page)).result == blocked
+        assert load_one(l, Request { credentials: .Include, ..Request.resource("$b/open", .Fetch, page) }).result == blocked
+        assert load_one(l, Request { mode: .SameOrigin, ..Request.resource("$b/open", .Fetch, page) }).result == .Err(.Blocked { why: .NotSameOrigin })
         // A picture may be shown, but nothing about it is told.
-        let picture = load_one(mut l, Request.resource("$b/open", .Image, page))
+        let picture = load_one(l, Request.resource("$b/open", .Image, page))
         assert picture.head is .Some(p) && p.view is .Opaque && p.headers.is_empty()
 
         let before = server_log(s).len()
         let put = Request { method: "PUT", headers: [("X-Mine", "1")], ..Request.resource("$b/ask", .Fetch, page) }
-        for _ in 0..2 { assert said(load_one(mut l, put)) == "done" }
+        for _ in 0..2 { assert said(load_one(l, put)) == "done" }
         let log = server_log(s)
         assert [log[i].split(" ")[0].clone() for i in before..log.len()] == ["OPTIONS", "PUT", "PUT"]
         assert logged(log[before], "Access-Control-Request-Method") == "PUT" && logged(log[before], "Access-Control-Request-Headers") == "x-mine" && logged(log[before], "Origin") == origin && logged(log[before], "X-Mine") == ""
-        assert load_one(mut l, Request { method: "DELETE", ..put.clone() }).result == blocked
-        assert load_one(mut l, Request { url: "$b/never", ..put.clone() }).result == blocked
+        assert load_one(l, Request { method: "DELETE", ..put.clone() }).result == blocked
+        assert load_one(l, Request { url: "$b/never", ..put.clone() }).result == blocked
         assert !server_log(s).any({ r => r.starts_with("PUT /never") || r.starts_with("DELETE") })
+        // An answer that can't be a script isn't given to the page as one.
+        let odd = Request.resource("$b/picture", .Script, page)
+        assert load_one(l, odd).result == .Err(.Blocked { why: .WrongType })
         // A permission for zero seconds is good for the request that asked for it.
-        assert said(load_one(mut l, Request { method: "PATCH", ..Request.resource("$b/once", .Fetch, page) })) == "done"
-        assert load_one(mut l, Request { method: "TRACE", ..put.clone() }).result == .Err(.Blocked { why: .Forbidden })
+        assert said(load_one(l, Request { method: "PATCH", ..Request.resource("$b/once", .Fetch, page) })) == "done"
+        assert load_one(l, Request { method: "TRACE", ..put.clone() }).result == .Err(.Blocked { why: .Forbidden })
     }
 }
 
@@ -53,10 +56,13 @@ test "a redirect between two other origins hides the page's" {
         defer Loader.close(move l)
         let r = Request { headers: [("Authorization", "secret")], ..Request.resource("http://a.test:${s.port}/", .Fetch, "http://a.test:${s.port}/") }
         // From its own origin the page's name is still told.
-        assert load_one(mut l, r).result == .Err(.Blocked { why: .CrossOrigin })
+        assert load_one(l, r).result == .Err(.Blocked { why: .CrossOrigin })
         assert logged(server_log(last)[0], "Origin") == "http://a.test:${s.port}" && logged(server_log(last)[0], "Authorization") == ""
+        // A page that is sent on to another origin doesn't take its password there.
+        assert said(load_one(l, Request { headers: [("Authorization", "secret")], ..Request.page("http://a.test:${s.port}/", .None) })) == "there"
+        assert logged(server_log(s)[1], "Authorization") == "secret" && logged(server_log(last)[1], "Authorization") == ""
         let far = Request.resource("http://b.test:${s.port}/", .Fetch, "http://a.test:${s.port}/")
-        assert said(load_one(mut l, far)) == "there" && logged(server_log(last)[1], "Origin") == "null"
+        assert said(load_one(l, far)) == "there" && logged(server_log(last)[2], "Origin") == "null"
     }
 }
 
@@ -69,7 +75,7 @@ test "servers that don't answer" {
         defer Loader.close(move l)
         let base = "http://a.test:${s.port}"
         // The last one speaks TLS to a server that doesn't.
-        let all = load_all(mut l, [Request.page("$base/hang", .None), Request.page("$base/half", .None), Request.page("$base/ok", .None), Request.page("https://a.test:${s.port}/", .None)])
+        let all = load_all(l, [Request.page("$base/hang", .None), Request.page("$base/half", .None), Request.page("$base/ok", .None), Request.page("https://a.test:${s.port}/", .None)])
         assert all[0].result == .Err(.Timeout { host: "a.test", phase: .Response }) && all[1].result == .Err(.Timeout { host: "a.test", phase: .Body })
         assert said(all[2]) == "fine" && all[3].result == .Err(.Timeout { host: "a.test", phase: .Connect })
     }
@@ -82,7 +88,7 @@ test "no way to the server" {
         config.hosts.push(("nobody.test", "no address"))
         let l = Loader.start(config)?
         defer Loader.close(move l)
-        let all = load_all(mut l, [Request.page("http://a.test:$port/", .None), Request.page("https://a.test:$port/", .None), Request.page("http://[::1]:$port/", .None), Request.page("http://nobody.test/", .None), Request.page("nonsense", .None), Request.page("http://a.test:25/", .None), Request.page("ftp://a.test/", .None)])
+        let all = load_all(l, [Request.page("http://a.test:$port/", .None), Request.page("https://a.test:$port/", .None), Request.page("http://[::1]:$port/", .None), Request.page("http://nobody.test/", .None), Request.page("nonsense", .None), Request.page("http://a.test:25/", .None), Request.page("ftp://a.test/", .None)])
         assert all[0].result == .Err(.Connect { host: "a.test", port, fault: .Refused }) && all[1].result == .Err(.Connect { host: "a.test", port, fault: .Refused }) && all[2].result == .Err(.Connect { host: "[::1]", port, fault: .Refused })
         assert all[3].result == .Err(.Name { host: "nobody.test", fault: .NotFound }) && all[4].result == .Err(.BadAddress { url: "nonsense" })
         assert all[5].result == .Err(.Blocked { why: .Port }) && all[6].result == .Err(.Blocked { why: .Scheme })
@@ -97,7 +103,7 @@ test "a second address is tried when the first is dead" {
         defer Loader.close(move l)
         // The server listens at 127.0.0.1 only, and `localhost` is ::1 too.
         assert [a.text() for a in dial_order(std.sys.SocketAddr.from_dns(["127.0.0.1", "10.0.0.1", "::1"], 80)?)] == ["10.0.0.1:80", "[::1]:80", "127.0.0.1:80"]
-        assert said(load_one(mut l, Request.page("http://localhost:${s.port}/", .None))) == "here"
+        assert said(load_one(l, Request.page("http://localhost:${s.port}/", .None))) == "here"
     }
 }
 
@@ -112,7 +118,7 @@ test "stopping a load" {
         until_requests(s, 6)
         for id in ids { l.cancel(id) }
         // All six places are free again.
-        assert said(load_one(mut l, Request.page("$base/ok", .None))) == "fine"
+        assert said(load_one(l, Request.page("$base/ok", .None))) == "fine"
         // Cancelled twice, it has nothing more to say: the next load's events come alone.
         l.cancel(ids[0])
         let next = l.load(Request.page("$base/ok", .None))
@@ -129,8 +135,18 @@ test "a kept connection that died is replaced" {
         defer end_server(move s)
         let l = Loader.start(test_config())?
         defer Loader.close(move l)
-        for _ in 0..5 { assert said(load_one(mut l, Request.page("http://a.test:${s.port}/", .None))) == "ok" }
+        for _ in 0..5 { assert said(load_one(l, Request.page("http://a.test:${s.port}/", .None))) == "ok" }
         assert server_connections(s).0 == 5
+        // This one takes the next request and closes over it.
+        let sly = serve([raw_line("/", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", .DropNext)])?
+        defer end_server(move sly)
+        let page = Request.page("http://a.test:${sly.port}/", .None)
+        for _ in 0..4 { assert said(load_one(l, page)) == "ok" }
+        assert server_connections(sly).0 > 1
+        // What could do harm twice isn't sent twice.
+        let form = Request { method: "POST", body: std.bytes.of_str("pay=1"), ..page.clone() }
+        let results = [load_one(l, form).result.clone() for _ in 0..4]
+        assert results.any { r => r == .Err(.BadResponse { host: "a.test", fault: .Empty }) }
     }
 }
 
@@ -146,7 +162,7 @@ test "nobody takes the events" {
         // It stops reading soon after the queue is full, however long nobody looks.
         let other = Loader.start(test_config())?
         defer Loader.close(move other)
-        for _ in 0..20 { assert load_one(mut other, Request.page("http://a.test:${s.port}/", .None)).result is .Ok }
+        for _ in 0..20 { assert load_one(other, Request.page("http://a.test:${s.port}/", .None)).result is .Ok }
         let events: Vec<(LoadId, Event)> = []
         l.poll(mut events)
         assert body_bytes(events) >= 100000 && body_bytes(events) < 1000000
@@ -161,16 +177,43 @@ test "addresses without a server" {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let l = Loader.start(test_config())?
         defer Loader.close(move l)
-        assert said(load_one(mut l, Request.page("data:text/html,<p>hi", .None))) == "<p>hi" && said(load_one(mut l, Request.page("about:blank", .None))) == ""
-        assert load_one(mut l, Request.page("data:text/html,x", .Some(Origin.parse("https://a.test")))).result == .Err(.Blocked { why: .Scheme })
-        let style = load_one(mut l, Request.resource("data:text/css,a{}", .Style, "https://a.test/"))
+        assert said(load_one(l, Request.page("data:text/html,<p>hi", .None))) == "<p>hi" && said(load_one(l, Request.page("about:blank", .None))) == ""
+        assert load_one(l, Request.page("data:text/html,x", .Some(Origin.parse("https://a.test")))).result == .Err(.Blocked { why: .Scheme })
+        let style = load_one(l, Request.resource("data:text/css,a{}", .Style, "https://a.test/"))
         assert said(style) == "a{}" && style.head is .Some(h) && header(h.headers, "content-type") == .Some("text/css")
         let dir = std.r#test.TempDir.with_prefix("carmine file")?
         defer dir.close_quiet()
         std.sys.Fs.write(dir.join("a b.html")?, std.bytes.of_str("local"))?
         let file = Request { files: true, ..Request.page("file://${dir.path().replace(" ", "%20")}/a%20b.html", .None) }
-        assert said(load_one(mut l, file)) == "local"
-        assert load_one(mut l, Request { files: false, ..file.clone() }).result == .Err(.Blocked { why: .Scheme })
-        assert load_one(mut l, Request { url: "file:///no/such/file", ..file.clone() }).result == .Err(.File { path: "/no/such/file", missing: true })
+        assert said(load_one(l, file)) == "local"
+        assert load_one(l, Request { files: false, ..file.clone() }).result == .Err(.Blocked { why: .Scheme })
+        assert load_one(l, Request { url: "file:///no/such/file", ..file.clone() }).result == .Err(.File { path: "/no/such/file", missing: true })
+    }
+}
+
+/// A server that says anything. Each load has to end, and the loader has to go on working.
+test "rubbish from a server ends in an answer or an error" (seed: u64) {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let parts: [str; 18] = [
+            "HTTP/1.1 200 OK\r\n", "HTTP/1.1 301 Moved\r\n", "HTTP/1.1 304 Same\r\n", "HTTP/1.1 100 Continue\r\n\r\n", "Location: /9\r\n", "Location: http://b.test/\r\n", "Content-Length: 5\r\n", "Content-Length: 99\r\n", "Transfer-Encoding: chunked\r\n",
+            "Content-Encoding: gzip\r\n", "Content-Encoding: br\r\n", "Set-Cookie: a=1; Max-Age=9\r\n", "Cache-Control: max-age=9\r\n", "\r\n", "5\r\nhello\r\n", "0\r\n\r\n", "\u{0}\u{1}\u{2}", "\n",
+        ]
+        let random = std.rand.seeded(seed)
+        let lines: Vec<Scripted> = []
+        for i in 0..40 {
+            let text = if random.below(5) == 0 { "" } else { parts[random.below(4)].clone() }
+            for _ in 0..random.below(8) { text.push(parts[random.below(18)]) }
+            lines.push(raw_line("/$i", text, if random.below(3) == 0 { .Hang } else { .Close }))
+        }
+        lines.push(page_line("/ok", "", "fine"))
+        let s = serve(lines)?
+        defer end_server(move s)
+        let l = Loader.start(Config { limits: Limits { connect_ms: 500, response_ms: 200, idle_ms: 200 }, ..test_config() })?
+        defer Loader.close(move l)
+        let base = "http://a.test:${s.port}"
+        let all = load_all(l, [Request.page("$base/$i", .None) for i in 0..40])
+        assert all.all { o => o.result != .Err(.Cancelled) }
+        // By another name, because a connection that this server let hang may look like a good one.
+        assert said(load_one(l, Request.page("http://b.test:${s.port}/ok", .None))) == "fine"
     }
 }

@@ -7,14 +7,14 @@ test "pages, one after the other and many at once" {
         let l = Loader.start(test_config())?
         defer Loader.close(move l)
         let base = "http://a.test:${s.port}"
-        let one = load_one(mut l, Request.page("$base/a#here", .None))
+        let one = load_one(l, Request.page("$base/a#here", .None))
         let .Some(head) = one.head else { assert false; return }
         assert head == ResponseHead { url: "$base/a#here", status: 200, headers: [("content-length", "5"), ("content-type", "text/html"), ("x-a", "1")], view: .Basic, from_cache: false, protocol: .Http1 }
         assert said(one) == "hello"
-        assert said(load_one(mut l, Request.page("$base/b", .None))) == ""
+        assert said(load_one(l, Request.page("$base/b", .None))) == ""
         // One connection did for both.
         assert server_connections(s) == (1, 1)
-        let many = load_all(mut l, [Request.page("$base/a", .None) for _ in 0..40])
+        let many = load_all(l, [Request.page("$base/a", .None) for _ in 0..40])
         assert many.all { o => said(o) == "hello" }
         assert server_connections(s).1 <= 6 && server_log(s).len() == 42
     }
@@ -37,17 +37,17 @@ test "redirects" {
         let l = Loader.start(test_config())?
         defer Loader.close(move l)
         let base = "http://a.test:${s.port}"
-        let one = load_one(mut l, Request.page("$base/1#part", .None))
+        let one = load_one(l, Request.page("$base/1#part", .None))
         assert said(one) == "there" && one.moves == ["$base/2#part", "$base/deep/3?x#part"]
         assert logged(server_log(s)[2], "Cookie") == "seen=1"
-        assert load_one(mut l, Request.page("$base/loop", .None)).result == .Err(.TooManyRedirects { url: "$base/loop" })
-        for path in ["file", "data"] { assert load_one(mut l, Request.page("$base/$path", .None)).result == .Err(.Blocked { why: .Scheme }) }
-        assert load_one(mut l, Request.page("$base/bad", .None)).result == .Err(.BadAddress { url: "http://[" })
-        assert said(load_one(mut l, Request.page("$base/none", .None))) == "hi"
+        assert load_one(l, Request.page("$base/loop", .None)).result == .Err(.TooManyRedirects { url: "$base/loop" })
+        for path in ["file", "data"] { assert load_one(l, Request.page("$base/$path", .None)).result == .Err(.Blocked { why: .Scheme }) }
+        assert load_one(l, Request.page("$base/bad", .None)).result == .Err(.BadAddress { url: "http://[" })
+        assert said(load_one(l, Request.page("$base/none", .None))) == "hi"
         // What happens to a form on its way.
         for (path, method, body) in [("303", "GET", ""), ("302", "GET", ""), ("307", "POST", "a=1"), ("308", "POST", "a=1")] {
             let form = Request { method: "POST", body: std.bytes.of_str("a=1"), headers: [("Content-Type", "application/x-www-form-urlencoded")], ..Request.page("$base/$path#old", .None) }
-            assert said(load_one(mut l, form)) == "ok"
+            assert said(load_one(l, form)) == "ok"
             let log = server_log(s)
             let last = log[log.len() - 1].clone()
             assert (path.clone(), last.starts_with("$method /echo "), last.ends_with("\r\n\r\n$body")) == (path.clone(), true, true)
@@ -63,10 +63,10 @@ test "what a request says" {
         let l = Loader.start(test_config())?
         defer Loader.close(move l)
         let base = "http://localhost:${s.port}"
-        let _ = load_one(mut l, Request.page("$base/", .None))
+        let _ = load_one(l, Request.page("$base/", .None))
         let r = Request.resource("$base/i", .Image, "$base/page?q#f")
         r.headers = [("Host", "bank.com"), ("Cookie", "stolen=1"), ("X-Mine", "1"), ("Accept", "x/y")]
-        let _ = load_one(mut l, r)
+        let _ = load_one(l, r)
         let log = server_log(s)
         assert log[0] == "GET / HTTP/1.1\r\nHost: localhost:${s.port}\r\nUser-Agent: $USER_AGENT\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8\r\nAccept-Language: es,en;q=0.8\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nUpgrade-Insecure-Requests: 1\r\nSec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Site: none\r\nSec-Fetch-User: ?1\r\nConnection: keep-alive\r\n\r\n"
         assert logged(log[1], "Host") == "localhost:${s.port}" && logged(log[1], "Cookie") == "" && logged(log[1], "X-Mine") == "1" && logged(log[1], "Accept") == "x/y"
@@ -91,20 +91,20 @@ test "compressed, in chunks, and cut off" {
         let l = Loader.start(test_config())?
         defer Loader.close(move l)
         let base = "http://a.test:${s.port}"
-        let whole = load_one(mut l, Request.page("$base/gz", .None))
+        let whole = load_one(l, Request.page("$base/gz", .None))
         assert said(whole) == text
         let .Some(head) = whole.head else { assert false; return }
         // The page sees neither the encoding nor the length that belongs to it.
         assert head.headers.is_empty()
-        assert said(load_one(mut l, Request.page("$base/chunks", .None))) == "Wikipedia" && said(load_one(mut l, Request.page("$base/end", .None))) == "to the end" && said(load_one(mut l, Request.page("$base/early", .None))) == "ok"
+        assert said(load_one(l, Request.page("$base/chunks", .None))) == "Wikipedia" && said(load_one(l, Request.page("$base/end", .None))) == "to the end" && said(load_one(l, Request.page("$base/early", .None))) == "ok"
         for (path, fault) in [("short", ResponseFault.CutOff), ("shortchunks", .CutOff), ("nothing", .Empty), ("ssh", .NotHttp), ("badgz", .BadEncoding)] {
-            assert (path.clone(), load_one(mut l, Request.page("$base/$path", .None)).result) == (path.clone(), .Err(.BadResponse { host: "a.test", fault }))
+            assert (path.clone(), load_one(l, Request.page("$base/$path", .None)).result) == (path.clone(), .Err(.BadResponse { host: "a.test", fault }))
         }
         // An answer that nobody asked for must not reach the next request.
-        assert said(load_one(mut l, Request.page("$base/extra", .None))) == "ok" && said(load_one(mut l, Request.page("$base/ok", .None))) == "fine"
+        assert said(load_one(l, Request.page("$base/extra", .None))) == "ok" && said(load_one(l, Request.page("$base/ok", .None))) == "fine"
         let small = Request { max_body: 1000, ..Request.page("$base/gz", .None) }
-        assert load_one(mut l, small).result == .Err(.TooLarge { limit: 1000 })
-        assert said(load_one(mut l, Request.page("$base/ok", .None))) == "fine"
+        assert load_one(l, small).result == .Err(.TooLarge { limit: 1000 })
+        assert said(load_one(l, Request.page("$base/ok", .None))) == "fine"
     }
 }
 
@@ -117,19 +117,19 @@ test "cookies and third parties" {
         let a = "http://a.test:${s.port}"
         let b = "http://b.test:${s.port}"
         let top = Origin.parse(a)
-        let _ = load_one(mut l, Request.page("$a/set", .None))
+        let _ = load_one(l, Request.page("$a/set", .None))
         // b.test tries to set and get cookies from inside a page of a.test, and then as a page of its own.
-        let _ = load_one(mut l, Request.resource("$b/set", .Image, "$a/"))
-        let _ = load_one(mut l, Request.page("$b/", .None))
-        let _ = load_one(mut l, Request.resource("$a/", .Image, "$a/"))
-        let _ = load_one(mut l, Request.resource("$a/", .Image, "$b/"))
-        let _ = load_one(mut l, Request { credentials: .Omit, ..Request.resource("$a/", .Image, "$a/") })
+        let _ = load_one(l, Request.resource("$b/set", .Image, "$a/"))
+        let _ = load_one(l, Request.page("$b/", .None))
+        let _ = load_one(l, Request.resource("$a/", .Image, "$a/"))
+        let _ = load_one(l, Request.resource("$a/", .Image, "$b/"))
+        let _ = load_one(l, Request { credentials: .Omit, ..Request.resource("$a/", .Image, "$a/") })
         let got = [logged(r, "Cookie") for r in server_log(s)]
         assert got == ["", "", "", "a=1; b=2", "", ""]
         assert l.page_cookies("$a/", top) == "b=2" && l.page_cookies("$a/", Origin.parse(b)) == ""
         l.set_page_cookie("d=4", "$a/", top)
         l.set_page_cookie("a=stolen", "$a/", top)
-        let _ = load_one(mut l, Request.page("$a/", .None))
+        let _ = load_one(l, Request.page("$a/", .None))
         let log = server_log(s)
         assert logged(log[log.len() - 1], "Cookie") == "a=1; b=2; d=4"
         assert l.take_cookie_changes().len() == 3 && l.take_cookie_changes().len() == 0
@@ -149,24 +149,24 @@ test "the cache" {
         defer Loader.close(move l)
         let base = "http://a.test:${s.port}"
         let count = server_log(s).len()
-        for path in ["fresh", "fresh", "moved", "moved"] { let _ = load_one(mut l, Request.page("$base/$path", .None)) }
+        for path in ["fresh", "fresh", "moved", "moved"] { let _ = load_one(l, Request.page("$base/$path", .None)) }
         assert server_log(s).len() == 2
-        let again = load_one(mut l, Request.page("$base/fresh", .None))
+        let again = load_one(l, Request.page("$base/fresh", .None))
         assert said(again) == "one" && again.head is .Some(h) && h.from_cache && h.protocol is .Local
         // Another site's tab can't tell that it was loaded.
-        let _ = load_one(mut l, Request.resource("$base/fresh", .Image, "http://b.test/"))
+        let _ = load_one(l, Request.resource("$base/fresh", .Image, "http://b.test/"))
         assert server_log(s).len() == 3
-        let _ = load_one(mut l, Request { cache: .Reload, ..Request.page("$base/fresh", .None) })
+        let _ = load_one(l, Request { cache: .Reload, ..Request.page("$base/fresh", .None) })
         assert server_log(s).len() == 4 && logged(server_log(s)[3], "Cache-Control") == "no-cache"
-        let _ = load_one(mut l, Request.page("$base/check", .None))
-        assert said(load_one(mut l, Request.page("$base/check", .None))) == "two"
+        let _ = load_one(l, Request.page("$base/check", .None))
+        assert said(load_one(l, Request.page("$base/check", .None))) == "two"
         assert logged(server_log(s)[5], "If-None-Match") == "\"v1\""
-        for _ in 0..2 { let _ = load_one(mut l, Request.page("$base/no", .None)) }
+        for _ in 0..2 { let _ = load_one(l, Request.page("$base/no", .None)) }
         assert server_log(s).len() == 8
-        for v in ["1", "1", "2"] { let _ = load_one(mut l, Request { headers: [("x-a", v.clone())], ..Request.page("$base/vary", .None) }) }
+        for v in ["1", "1", "2"] { let _ = load_one(l, Request { headers: [("x-a", v.clone())], ..Request.page("$base/vary", .None) }) }
         assert server_log(s).len() == 10 && count == 0
         l.clear_cache()
-        let _ = load_one(mut l, Request.page("$base/fresh", .None))
+        let _ = load_one(l, Request.page("$base/fresh", .None))
         assert server_log(s).len() == 11
     }
 }
@@ -185,9 +185,42 @@ test "an answer that still holds isn't sent again" {
         let l = Loader.start(Config { cache_folder: dir.path(), ..test_config() })?
         defer Loader.close(move l)
         for _ in 0..2 {
-            let o = load_one(mut l, Request.page("$base/", .None))
+            let o = load_one(l, Request.page("$base/", .None))
             assert said(o) == "kept" && o.head is .Some(h) && h.status == 200 && has_header(h.headers, "x-new")
         }
         assert server_log(s).len() == 1 && logged(server_log(s)[0], "If-None-Match") == "\"v1\""
+    }
+}
+
+/// What a window would do with the service.
+priv fn gather(urls: Vec<str>) -> Vec<Result<Reply, Error>> needs { Loads } {
+    let ids = [Loads.load(Request.page(u, .None)) for u in urls]
+    let out: Vec<Result<Reply, Error>> = [.Err(.Cancelled) for _ in urls]
+    let g = Gatherer {}
+    let left = ids.len()
+    for _ in 0..200000 {
+        if left == 0 { break }
+        let events: Vec<(LoadId, Event)> = []
+        Loads.poll(mut events)
+        for (id, event) in events { if g.take(id, event.clone()) is .Some(r) { out[ids.find_index({ i => i == id }) ?? 0] = r; left -= 1 } }
+    }
+    out
+}
+
+test "the window's service, scripted and real" {
+    let reply = Reply { url: "https://b.test/", status: 200, headers: [("content-type", "text/html")], body: std.bytes.of_str("hi") }
+    let answers: Vec<(str, Result<Reply, Error>)> = [("https://a.test/", .Ok(reply.clone())), ("https://bad.test/", .Err(.Cancelled))]
+    provide { Loads.Scripted(answers) } {
+        assert gather(["https://a.test/", "https://bad.test/", "https://none.test/"]) == [.Ok(reply.clone()), .Err(.Cancelled), .Err(.Name { host: "none.test", fault: .NotFound })]
+        let id = Loads.load(Request.page("https://a.test/", .None))
+        Loads.cancel(id)
+        let events: Vec<(LoadId, Event)> = []
+        Loads.poll(mut events)
+        assert events == [(id, Event.Failed { error: .Cancelled })]
+    }
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let l = Loader.start(test_config())?
+        defer Loader.close(move l)
+        provide { Loads.Live(l) } { assert gather(["data:,x"]) == [.Ok(Reply { url: "data:,x", status: 200, headers: [("content-type", "text/plain;charset=US-ASCII")], body: std.bytes.of_str("x") })] }
     }
 }

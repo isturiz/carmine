@@ -1,0 +1,63 @@
+/// Loading as the window sees it: a service, so that the window can be tested without a network.
+namespace net
+
+/// What a window asks for. No call waits.
+pub service Loads {
+    /// Begins to load. Whatever comes of it arrives through `poll` with this number.
+    fn load(request: Request) -> LoadId
+    fn cancel(id: LoadId)
+    /// Moves everything that has arrived to the end of `into`.
+    fn poll(mut into: Vec<(LoadId, Event)>)
+}
+
+/// The real thing.
+pub layer Loads.Live(loader: view Loader): Loads {
+    fn load(request: Request) -> LoadId { loader.load(request) }
+    fn cancel(id: LoadId) { loader.cancel(id) }
+    fn poll(mut into: Vec<(LoadId, Event)>) { loader.poll(mut into) }
+}
+
+/// Answers from a list of addresses, for tests. What isn't in it is a site that doesn't exist.
+pub layer Loads.Scripted(answers: view Vec<(str, Result<Reply, Error>)>): Loads {
+    let state: std.sync.Shared<std.sync.Mutex<Script>> = std.sync.Shared.new_mutex(Script {})
+    defer drop_script(move state)
+
+    fn load(request: Request) -> LoadId { std.sync.Shared.with_mutex(state, { mut s => s.answer(request, answers) }) }
+    fn cancel(id: LoadId) { std.sync.Shared.with_mutex(state, { mut s => s.cancel(id) }) }
+    fn poll(mut into: Vec<(LoadId, Event)>) {
+        let events = std.sync.Shared.with_mutex(state, { mut s => std.mem.take(mut s.events) })
+        for e in move events { into.push(e) }
+    }
+}
+
+priv fn drop_script(move s: std.sync.Shared<std.sync.Mutex<Script>>) { std.sync.Shared.release_mutex(move s) }
+
+priv struct Script { priv last: u64 = 0, priv events: Vec<(LoadId, Event)> = [] }
+
+fn Script.answer(mut s: Script, request: Request, answers: Vec<(str, Result<Reply, Error>)>) -> LoadId {
+    s.last += 1
+    let id = LoadId { n: s.last }
+    for a in answers {
+        if a.0 != request.url { continue }
+        match a.1 {
+            .Ok(r) => {
+                if r.url != request.url { s.events.push((id, .Redirected { url: r.url.clone() })) }
+                let progress = Progress { received: r.body.len(), total: .Some(r.body.len()) }
+                s.events.push((id, .Head { head: ResponseHead { url: r.url.clone(), status: r.status, headers: r.headers.clone(), view: .Basic, from_cache: false, protocol: .Local } }))
+                s.events.push((id, .Body { bytes: r.body.clone(), progress }))
+                s.events.push((id, .Done { progress }))
+            }
+            .Err(e) => s.events.push((id, .Failed { error: e.clone() }))
+        }
+        return id
+    }
+    let host = if parse_url(request.url) is .Some(u) { u.host.clone() } else { request.url.clone() }
+    s.events.push((id, .Failed { error: .Name { host, fault: .NotFound } }))
+    id
+}
+
+fn Script.cancel(mut s: Script, id: LoadId) {
+    let before = s.events.len()
+    s.events.retain({ e => e.0 != id })
+    if s.events.len() < before { s.events.push((id, .Failed { error: .Cancelled })) }
+}
