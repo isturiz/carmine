@@ -15,26 +15,25 @@ How many pages use a feature was counted in the HTML and the style sheets of 62 
 
 | Pages | Cause | Package | State |
 |---|---|---|---|
-| 57 of 62 | SVG files are never drawn, as `<img>` or as `url()` in a sheet: logos and icons | `page` | told |
+| 53 of 62 | a picture with `max-width: 100%`, or `width: 100%`, counts as 0 wide where its container fits its content: flex and grid items, floats, inline-blocks, table cells. Seen on two sites so far, a missing logo and missing book covers | `layout` | told |
 | 38 of 62 | `-webkit-font-smoothing: antialiased` isn't read, so text is bolder than in other browsers on a Mac | `css`, `layout` | told |
-| 22 of 71 | scripts (marked S) | `js`, `page` | under way |
+| 23 of 71 | scripts (marked S) | `js`, `page` | under way |
 | 20 of 62 | checkbox, radio, range, progress and meter are blank, and `<select>` (8) has no arrow | `paint` | told |
 | 15 of 62 | `clip-path: polygon()` is read and ignored | `css`, `paint` | told |
-| 14 of 62 | `<source media>` is passed over, and `srcset` without spaces after its commas (3) isn't read: the main pictures of a page are missing | `page` | under way |
 | 9 of 62 | triangles made of borders lose their tip when the opposite side is 0 | `paint` | told |
-| 9 of 62 | `unicode-range: U+0000-00FF, …` loses that first range, so fonts from Google Fonts load and show no letter | `css` | told |
 | 8 of 62 | `background-clip: text` isn't there, so text with `color: transparent` can't be seen at all; `-webkit-text-fill-color` (9) isn't read | `paint`, `css` | told |
 | 7 of 62 | a byte order mark at the start of a sheet swallows its first rule, usually `:root` or `@font-face` | `page` | told |
 | 7 of 62 | inside an inline `<svg>`, `clip-path="url(#id)"` does nothing, and `<image>`, `<text>` and a `stop-color` from CSS are missing | `paint` | told |
 | 4 of 62 | `<use href="file.svg#name">` points into another file | `page`, `paint` | told |
-| 2 | a shared connection ends and its loads hang; a handshake that the server closes isn't tried again, and the style sheet is lost | `net` | told |
+| 2 of 62 | `unicode-range: U+0000-00FF, …` loses that first range, so the font loads and shows no letter. Google Fonts writes it so for browsers it knows; to us it sends whole files without ranges | `css` | told |
 | 1 | `flex: 1` in a column of automatic height collapses to 0 when `overflow` or `min-height: 0` takes the automatic minimum away. The pattern is common | `layout` | told |
 | 1 | a flex item with `aspect-ratio` and a height shrinks below its width | `layout` | told |
-| 1 | a picture with `width: 100%` in a grid item that fits its content is 0 wide | `layout` | told |
 | 1 | the styles inside shadow trees don't apply | `css` | told |
 | 1 | `<button>` resets `white-space`, which it should inherit | `css` | told |
 
-Fixed since the first look, and seen on the sites: inline `<svg>` (37 of 62 pages), web fonts (51), masks (31), servers that speak only TLS 1.2 (5 of 102: elmundo.es, marca.com, gov.co, tildes.net and recetasgratis.net now open), positioned boxes that were inline and landed below their line, and private characters of icon fonts that showed as `fl` from a font of the system.
+Fixed since the first look, and seen on the sites: SVG files (57 of 62 pages), inline `<svg>` (37), `srcset` without spaces after its commas (3; the pictures of BBC News), loads that hung behind an address with a `}` (xataka.com took 30 s and takes 2.5 s), web fonts (51), masks (31), servers that speak only TLS 1.2 (5 of 102: elmundo.es, marca.com, gov.co, tildes.net and recetasgratis.net now open), positioned boxes that were inline and landed below their line, and private characters of icon fonts that showed as `fl` from a font of the system.
+
+`<source media>` (14 of 62) is read now too, but no site has shown it yet: the two that I had blamed on it have other causes.
 
 The large empty fields at the top of news sites are places for advertising. They are empty in any browser that doesn't run the scripts of the advertisers.
 
@@ -65,6 +64,7 @@ The large empty fields at the top of news sites are places for advertising. They
 
 <!-- must be as wide as the picture with that height -->
 <div style="display:grid"><a style="justify-self:center"><img src="cover.jpg" style="width:100%; height:100px"></a></div>
+<div style="display:flex"><a><img src="logo.svg" style="height:56px; max-width:100%"></a></div>
 
 <!-- one line: the button inherits nowrap -->
 <div style="white-space:nowrap; position:relative; width:0"><button style="position:absolute; right:0">Where is this?</button></div>
@@ -127,8 +127,8 @@ The table is of e34c990 and isn't changed row by row when a cause goes; the next
 | Site | Reads | What is wrong | Cause |
 |---|---|---|---|
 | mercadolibre.com.co | usable, S | icons are boxes; the large pictures are missing | byte order mark before `@font-face`; scripts |
-| falabella.com.co | usable, S | large pictures; the small ones are refused by their server (403) | `<source media>`; not ours |
-| casadellibro.com | usable | covers of the books; stars are bars; icons | picture in a grid item; `clip-path`; SVG |
+| falabella.com.co | usable, S | all pictures | their picture server refuses us (403) |
+| casadellibro.com | usable | covers of the books; stars are bars; icons | `width: 100%` in a grid item; `clip-path`; SVG |
 | thomann.de | good | icons of the shop's promises | SVG, also by `<use>` from a file |
 | bandcamp.com | usable, S | only the header and one sentence | scripts |
 
@@ -140,7 +140,7 @@ The table is of e34c990 and isn't changed row by row when a cause goes; the next
 | nhs.uk (an illness) | good | logo; arrows in the path are squares | SVG; `clip-path` |
 | usa.gov | good | search icon, icons of the topics; a box is cut off at its bottom | SVG; to be looked at again with them |
 | irs.gov | good | logo, icons | SVG |
-| european-union.europa.eu | usable | the large picture on top; logo | `<source media>`; SVG |
+| european-union.europa.eu | usable, S | the large picture on top; logo; search icon | hidden until scripts show it; `max-width: 100%` in a flex item; not found yet |
 | boe.es | good | crest | SVG |
 | sede.agenciatributaria.gob.es | good | icons beside the headings | SVG |
 | aemet.es | usable, S | the maps | scripts |
