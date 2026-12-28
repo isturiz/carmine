@@ -1,4 +1,4 @@
-/// SVG files as pictures, drawn by Blood's package `svg`.
+/// SVG files as pictures: their own size, and what is drawn of them at the size they are shown.
 namespace paint
 
 /// Longest side of an SVG picture in device pixels. Beyond that it is enlarged.
@@ -53,66 +53,39 @@ fn read_root(bytes: Vec<u8>) -> Root {
         while at < end && b[at] != quote { at += 1 }
         let value = b[start..at]
         at += 1
-        if name == "width" { r.w = length_in(value) }
-        else if name == "height" { r.h = length_in(value) }
-        else if name == "viewBox" {
-            let n = numbers_in(value)
-            if n.len() == 4 && n[2] > 0.0 && n[3] > 0.0 { r.view = .Some((n[0], n[1], n[2], n[3])) }
-        } else if name == "preserveAspectRatio" {
-            let words = std.text.from_utf8_slice(value) ?? ""
-            r.stretch = words.contains("none")
-            r.slice = words.contains("slice")
-            r.align_x = if words.contains("xMin") { 0.0 } else if words.contains("xMax") { 1.0 } else { 0.5 }
-            r.align_y = if words.contains("YMin") { 0.0 } else if words.contains("YMax") { 1.0 } else { 0.5 }
-        }
+        r.read(name, std.text.from_utf8_slice(value) ?? "")
     }
     r
 }
 
-priv fn is_space(c: u8) -> bool { c == 32u8 || (c >= 9u8 && c <= 13u8) }
-
-/// Numbers with spaces or commas between them.
-priv fn numbers_in(value: [u8]) -> Vec<f64> {
-    let out: Vec<f64> = []
-    let i: u64 = 0
-    while i < value.len && out.len() < 5 {
-        while i < value.len && (is_space(value[i]) || value[i] == 44u8) { i += 1 }
-        let from = i
-        while i < value.len && !is_space(value[i]) && value[i] != 44u8 { i += 1 }
-        if from == i { break }
-        let word = std.text.from_utf8_slice(value[from..i]) ?? ""
-        let n = std.num.parse_f64(word) ?? std.f64.NAN
-        if !std.f64.is_finite(n) { return [] }
-        out.push(n)
+/// One attribute of the element that makes a viewport.
+fn Root.read(mut r: Root, name: str, value: str) {
+    match name {
+        "width" => r.w = length_in(value)
+        "height" => r.h = length_in(value)
+        "viewBox" => {
+            let b: [u8] = value
+            let n: Vec<f64> = []
+            let at: u64 = 0
+            while n.len() < 5 && number_at(b, mut at) is .Some(v) { n.push(v) }
+            r.view = if n.len() == 4 && n[2] > 0.0 && n[3] > 0.0 { .Some((n[0], n[1], n[2], n[3])) } else { .None }
+        }
+        "preserveAspectRatio" => {
+            r.stretch = value.contains("none")
+            r.slice = value.contains("slice")
+            r.align_x = if value.contains("xMin") { 0.0 } else if value.contains("xMax") { 1.0 } else { 0.5 }
+            r.align_y = if value.contains("YMin") { 0.0 } else if value.contains("YMax") { 1.0 } else { 0.5 }
+        }
+        _ => ()
     }
-    out
 }
+
+fn is_space(c: u8) -> bool { c == 32u8 || (c >= 9u8 && c <= 13u8) }
 
 /// A length in CSS pixels. Percentages depend on what is around and count as missing, like everything unknown.
-priv fn length_in(value: [u8]) -> Option<f64> {
-    let words = std.text.from_utf8_slice(value) ?? ""
-    let word = words.trim()
-    let units: [(str, f64); 9] = [("px", 1.0), ("pt", 4.0 / 3.0), ("pc", 16.0), ("in", 96.0), ("cm", 96.0 / 2.54), ("mm", 96.0 / 25.4), ("em", 16.0), ("ex", 8.0), ("", 1.0)]
-    for (unit, by) in units {
-        if !word.ends_with(unit) { continue }
-        let digits = word[0..word.len() - unit.len()].clone()
-        let n = std.num.parse_f64(digits) ?? std.f64.NAN
-        return if std.f64.is_finite(n) && n >= 0.0 { .Some(n * by) } else { .None }
-    }
-    .None
-}
-
-/// Where the content of a file goes in a picture of `w` by `h` device pixels, `unit` of them to a CSS pixel (SVG 2, section 8).
-priv fn viewport_of(r: Root, w: f64, h: f64, unit: f64) -> svg.Viewport {
-    let (vx, vy, vw, vh, stretch): (f64, f64, f64, f64, bool) = match r.view {
-        .Some((x, y, bw, bh)) => (x, y, bw, bh, r.stretch)
-        // With a size and without a `viewBox`, a picture is stretched as if it had one of that size.
-        .None => if r.w is .Some(nw) && r.h is .Some(nh) && nw > 0.0 && nh > 0.0 { (0.0, 0.0, nw, nh, true) } else { (0.0, 0.0, w / unit, h / unit, true) }
-    }
-    let (sx, sy) = (w / vw, h / vh)
-    if !stretch { let s = if r.slice { std.f64.max(sx, sy) } else { std.f64.min(sx, sy) }; sx = s; sy = s }
-    let tf = svg.Transform { a: sx, b: 0.0, c: 0.0, d: sy, e: (w - vw * sx) * r.align_x - vx * sx, f: (h - vh * sy) * r.align_y - vy * sy }
-    svg.Viewport { width: w.to_u64(), height: h.to_u64(), root_tf: tf, ref_w: vw, ref_h: vh }
+priv fn length_in(value: str) -> Option<f64> {
+    if value.contains("%") { return .None }
+    if svg_length(value, 0.0) is .Some(v) && v >= 0.0 { .Some(v) } else { .None }
 }
 
 /// The natural size of a file, remembered by its address.
@@ -134,11 +107,6 @@ fn Album.vector(mut a: Album, node: u32, url: str, bytes: Vec<u8>, w: u32, h: u3
     let scale = steps.to_f64() / 1024.0
     let key = PictureKey { node, url: url.clone(), w: sw, h: sh, unit: steps }
     if a.places.get_cloned(key) is .Some(at) { return .Some(at) }
-    let canvas = try { svg.canvas_try_new(sw.to_u64(), sh.to_u64())? } catch { svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return .None }
-    let context = svg.svg_context_new()
-    svg.render_svg_into(bytes, viewport_of(read_root(bytes), sw.to_f64(), sh.to_f64(), scale), 0u32, false, mut canvas, mut context)
-    let drawn = svg.canvas_into_surface(move canvas)
-    let i = image.Image { w: sw, h: sh, pixels: std.mem.take(mut drawn.pixels) }
-    if !sound(i) { return .None }
-    .Some(a.keep(move key, converted(i)))
+    let drawn = svg_picture(bytes, sw, sh, scale)
+    .Some(a.keep(move key, move drawn))
 }

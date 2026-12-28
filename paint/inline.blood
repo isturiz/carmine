@@ -61,8 +61,8 @@ priv fn ids_of(doc: dom.Document) -> std.BTreeMap<str, u32> {
 
 priv struct Writer { out: std.bytes.Bytes, wanted: Vec<str> }
 
-/// Elements that draw nothing here, or that the package `svg` doesn't know.
-priv fn is_silent(tag: str) -> bool { tag is "style" | "script" | "title" | "desc" | "metadata" | "foreignObject" | "text" | "image" | "animate" | "animateTransform" | "animateMotion" | "set" }
+/// Elements that draw nothing here.
+priv fn is_silent(tag: str) -> bool { tag is "script" | "title" | "desc" | "metadata" | "foreignObject" | "text" | "image" | "animate" | "animateTransform" | "animateMotion" | "set" }
 
 /// An element with everything in it.
 priv fn Writer.element(mut w: Writer, doc: dom.Document, styles: css.Styles, node: dom.NodeId) {
@@ -83,11 +83,13 @@ priv fn Writer.children(mut w: Writer, doc: dom.Document, styles: css.Styles, ro
     let at = doc.node(root).first
     while !at.is_none() && at != root {
         let n = doc.node(at)
-        let shown = n.kind is .Element && n.space == .Svg && !is_silent(doc.names.text(n.name)) && w.out.len() < WRITTEN && !(styled(doc, styles, at) is .Some(k) && styles.list[k].display is .None)
+        let tag = if n.kind is .Element && n.space == .Svg { doc.names.text(n.name).to_owned() } else { "" }
+        let hidden = tag != "style" && styled(doc, styles, at) is .Some(k) && styles.list[k].display is .None
+        let shown = !tag.is_empty() && !is_silent(tag) && !hidden && w.out.len() < WRITTEN
         if shown {
             w.open(doc, styles, at, false)
             w.out.push_str(">")
-            if !n.first.is_none() { at = n.first; continue }
+            if tag == "style" { w.rules(doc, at) } else if !n.first.is_none() { at = n.first; continue }
             w.close(doc, at)
         }
         // On to the next one, closing what ends on the way.
@@ -99,6 +101,23 @@ priv fn Writer.children(mut w: Writer, doc: dom.Document, styles: css.Styles, ro
             w.close(doc, at)
         }
     }
+}
+
+/// A `<style>` in the drawing, for all that `Computed` doesn't have: gradients, dashes, clips.
+priv fn Writer.rules(mut w: Writer, doc: dom.Document, node: dom.NodeId) {
+    let at = doc.node(node).first
+    let words = ""
+    while !at.is_none() { words.push(doc.node(at).text); at = doc.node(at).next }
+    let b: [u8] = words
+    let (from, open): (u64, u64) = (0, 0)
+    let out = ""
+    for i in 0..b.len {
+        if b[i] == 123u8 { open = i + 1 }
+        if b[i] == 125u8 && open > from { out.push(words[from..open]); out.push(left_over(words[open..i].clone(), false)); from = i }
+    }
+    out.push(words[from..words.len])
+    w.wants(out)
+    w.out.push_str(out.replace("&", "&amp;").replace("<", "&lt;"))
 }
 
 /// The style of an element, if it has one. Inside of a hidden element, where drawings for `<use>` are kept, nothing has been computed, and its
@@ -117,21 +136,26 @@ priv fn Writer.open(mut w: Writer, doc: dom.Document, styles: css.Styles, node: 
     w.out.push_str("<")
     w.out.push_str(doc.names.text(n.name))
     if is_root { w.out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"") }
-    let (fill, stroke) = ("", "")
+    let (fill, stroke, style) = ("", "", "")
     let own = styled(doc, styles, node)
     for a in n.attrs {
         let name = doc.names.text(a.name)
         if name == "fill" { fill = a.value.clone() }
         if name == "stroke" { stroke = a.value.clone() }
         // The box has the size of the outer element. What is in `Computed` is written below, if there is any.
-        if name.starts_with("on") || name.starts_with("xmlns") || name == "class" || (is_root && name is "width" | "height" | "x" | "y") { continue }
+        if name.starts_with("on") || name.starts_with("xmlns") || (is_root && name is "width" | "height" | "x" | "y") { continue }
         if own.is_some() && name is "fill" | "stroke" | "stroke-width" | "color" | "opacity" | "visibility" | "display" { continue }
-        if name == "style" { w.attribute("style", if own.is_some() { left_over(a.value) } else { a.value.clone() }); continue }
+        if name == "style" { style = if own.is_some() { left_over(a.value, is_root) } else { a.value.clone() }; continue }
         if name is "href" | "xlink:href" && a.value.starts_with("#") { w.wanted.push(a.value[1..a.value.len()].clone()) }
         w.attribute(name, a.value)
     }
-    let .Some(k) = own else { return }
+    let .Some(k) = own else { if !style.is_empty() { w.attribute("style", style) }; return }
     let s = styles.list[k]
+    if s.transform is .Some(t) && !is_root {
+        // What the element says itself comes last, and counts.
+        style = "transform:translate(${t.e.px}px,${t.f.px}px) translate(${t.e.percent}%,${t.f.percent}%) matrix(${t.a},${t.b},${t.c},${t.d},0,0);transform-origin:${place_of(s.origin_x)} ${place_of(s.origin_y)};$style"
+    }
+    if !style.is_empty() { w.attribute("style", style) }
     let above: Option<u64> = if is_root || n.parent.is_none() { .None } else { styled(doc, styles, n.parent) }
     let new = above.is_none()
     let up = styles.list[above ?? k]
@@ -156,22 +180,26 @@ priv fn hex(c: base.Color) -> str {
     out.to_str() ?? "#000000ff"
 }
 
-/// The declarations of a `style` attribute that aren't in the computed values.
-priv fn left_over(style: str) -> str {
+/// The declarations of a `style` attribute that aren't in the computed values. The box of the outer element has done its own turns and masks.
+priv fn left_over(style: str, is_root: bool) -> str {
     let out = ""
     for part in style.split(";") {
         let at = part.find(":") ?? 0
         if at == 0 { continue }
         let name = part[0..at].clone().trim()
         if name is "fill" | "stroke" | "stroke-width" | "color" | "opacity" | "visibility" | "display" && !part.contains("url(") { continue }
+        if is_root && (name == "mask" || name == "clip-path" || name.starts_with("transform")) { continue }
         out.push(part)
         out.push(";")
     }
     out
 }
 
-priv fn Writer.attribute(mut w: Writer, name: str, value: str) {
-    // References to paints, clips and masks: `url(#id)`, perhaps in quotes.
+/// One side of `transform-origin`. The reader of the file takes one unit.
+priv fn place_of(l: css.Length) -> str { if l.has_percent() { "${l.percent}%" } else { "${l.px}px" } }
+
+/// Notes what a value refers to, paints, clips and masks: `url(#id)`, perhaps in quotes.
+priv fn Writer.wants(mut w: Writer, value: str) {
     let at = value.find("url(") ?? value.len()
     while at < value.len() {
         let end = value.find_from(")", at) ?? value.len()
@@ -179,6 +207,10 @@ priv fn Writer.attribute(mut w: Writer, name: str, value: str) {
         if inner.starts_with("#") { w.wanted.push(inner[1..inner.len()].clone()) }
         at = value.find_from("url(", end) ?? value.len()
     }
+}
+
+priv fn Writer.attribute(mut w: Writer, name: str, value: str) {
+    w.wants(value)
     w.out.push_str(" ")
     w.out.push_str(name)
     w.out.push_str("=\"")

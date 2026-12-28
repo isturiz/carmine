@@ -325,9 +325,9 @@ priv fn Areas.mark(mut a: Areas, row: u64, from: u64, to: u64) {
     if to.to_u32() > a.hi[row] { a.hi[row] = to.to_u32() }
 }
 
-/// Turns the sums of `line` into the row of a path that is filled wherever it winds around, and clears them. `left` is the pixel of the first sum.
+/// Turns the sums of `line` into the row of a path that is filled wherever it winds around, or where it does so an odd number of times, and clears them. `left` is the pixel of the first sum.
 @overflow(wrap)
-fn Row.path(mut row: Row, mut a: Areas, line: u64, left: i32) {
+fn Row.path(mut row: Row, mut a: Areas, line: u64, left: i32, odd: bool) {
     row.segs.clear()
     let lo = a.lo[line].to_u64()
     let hi = std.num.min(a.hi[line].to_u64(), a.w + 2)
@@ -346,19 +346,19 @@ fn Row.path(mut row: Row, mut a: Areas, line: u64, left: i32) {
             a.sums[base_at + x] = 0
             if quiet >= 16 {
                 row.masked(left, from, x - quiet)
-                row.push(left + (x - quiet).to_i32(), left + x.to_i32(), winding(sum).to_u32())
+                row.push(left + (x - quiet).to_i32(), left + x.to_i32(), winding(sum, odd).to_u32())
                 from = x
             }
             quiet = 0
             sum += d
         }
         let at = shift + x.to_i32()
-        if at >= 0 && at.to_u64() < row.mask.len() { row.mask[at.to_u64()] = winding(sum) }
+        if at >= 0 && at.to_u64() < row.mask.len() { row.mask[at.to_u64()] = winding(sum, odd) }
         x += 1
     }
     row.masked(left, from, end)
     for i in end..hi { a.sums[base_at + i] = 0 }
-    let rest = winding(sum).to_u32()
+    let rest = winding(sum, odd).to_u32()
     if end < a.w && rest != 0u32 { row.push(left + end.to_i32(), left + a.w.to_i32(), rest) }
 }
 
@@ -366,7 +366,8 @@ priv fn Row.masked(mut row: Row, left: i32, from: u64, to: u64) { if from < to {
 
 @inline
 @overflow(wrap)
-priv fn winding(sum: i32) -> u8 {
+priv fn winding(sum: i32, odd: bool) -> u8 {
     let v = if sum < 0 { 0i32 - sum } else { sum }
+    if odd { v = v & 131071i32; if v > ONE { v = 131072i32 - v } }
     if v >= ONE || v < 0 { 255u8 } else { ((v * 255 + 32768) >> 16i32).to_u8() }
 }

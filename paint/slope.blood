@@ -108,7 +108,7 @@ fn Frame.gradient(mut f: Frame, of: css.Background, tile: Span2, back: Matrix) -
             let (gx, gy) = (sin / length, -cos / length)
             let g0 = 0.5 - gx * (tile.x0 + w / 2.0) - gy * (tile.y0 + h / 2.0)
             let u = (gx * back.a + gy * back.b, gx * back.c + gy * back.d, gx * back.e + gy * back.f + g0)
-            f.ramp(placed(stops, length), repeating, false, u, (0.0, 0.0, 0.0))
+            f.ramp_along(placed(stops, length), repeating, u)
         }
         .Radial { circle, x, y, stops, repeating } => {
             if stops.is_empty() { return .None }
@@ -117,7 +117,7 @@ fn Frame.gradient(mut f: Frame, of: css.Background, tile: Span2, back: Matrix) -
             let (ax, ay) = (tile.x0 + cx, tile.y0 + cy)
             let u = (back.a / rx, back.c / rx, (back.e - ax) / rx)
             let v = (back.b / ry, back.d / ry, (back.f - ay) / ry)
-            f.ramp(placed(stops, rx), repeating, true, u, v)
+            f.ramp_around(placed(stops, rx), repeating, u, v)
         }
         _ => .None
     }
@@ -138,6 +138,11 @@ priv fn radii_of(reach: css.Reach, circle: bool, at: (f64, f64), size: (f64, f64
     }
     (std.f64.max(rx, 1.0e-4), std.f64.max(ry, 1.0e-4))
 }
+
+/// Colours along a line: `u` says how far a pixel is along it, as `x * u.0 + y * u.1 + u.2`.
+fn Frame.ramp_along(mut f: Frame, stops: Vec<Shade>, repeat: bool, u: (f64, f64, f64)) -> Option<Ink> { f.ramp(stops, repeat, false, u, (0.0, 0.0, 0.0)) }
+/// Colours by the distance from a point, which `u` and `v` give as its two parts.
+fn Frame.ramp_around(mut f: Frame, stops: Vec<Shade>, repeat: bool, u: (f64, f64, f64), v: (f64, f64, f64)) -> Option<Ink> { f.ramp(stops, repeat, true, u, v) }
 
 priv fn Frame.ramp(mut f: Frame, stops: Vec<Shade>, repeat: bool, radial: bool, u: (f64, f64, f64), v: (f64, f64, f64)) -> Option<Ink> {
     let n = stops.len()

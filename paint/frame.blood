@@ -10,6 +10,8 @@ enum Form {
     /// `rounds[at]` without `rounds[at + 1]`.
     Ring { at: u32 }
     Path { from: u32, to: u32 }
+    /// A path that is filled where it goes round an odd number of times.
+    Odd { from: u32, to: u32 }
     Blur { at: u32 }
 }
 
@@ -31,6 +33,18 @@ enum Op {
 
 @derive(Copy, Eq, Show)
 struct Task { op: Op, bounds: Pixels, cut: u32 }
+
+/// The pixels of all tasks after the one that opened a group.
+fn Frame.group_bounds(f: Frame, at: u64) -> Pixels {
+    let bounds = Pixels {}
+    let i = at + 1
+    while i < f.tasks.len() {
+        let t = f.tasks[i]
+        bounds = bounds.join(t.bounds)
+        i = if t.op is .Open { end, .. } { end.to_u64() + 1 } else { i + 1 }
+    }
+    bounds
+}
 
 /// A clip that isn't a rectangle of whole pixels. 0 is none. `form` is a `Round` or a `Path`.
 @derive(Copy, Eq, Show)

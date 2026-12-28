@@ -113,7 +113,7 @@ fn Frame.draw_task(f: Frame, s: Sources, t: Task, r: Pixels, mut out: [u8], mut 
                 for y in r.y0..r.y1 { let at = b.line(y); blend_flat(mut out[(at + b.col(r.x0)) * 4..(at + b.col(r.x1)) * 4], color) }
                 return
             }
-            if form is .Path { from, to } { b.sum_edges(f, from, to, r) }
+            if form is .Path { from, to } | .Odd { from, to } { b.sum_edges(f, from, to, r) }
             for y in r.y0..r.y1 {
                 f.cover_row(s, form, r, y, mut b)
                 f.finish_row(s, t.cut, ink, y, mut out, mut b)
@@ -155,7 +155,7 @@ priv fn Frame.cover_row(f: Frame, s: Sources, form: Form, r: Pixels, y: i32, mut
         .Box => { b.row.segs.clear(); b.row.segs.push(Seg { x0: r.x0, x1: r.x1, cover: 255 }) }
         .Round { at } => { b.row.round(f.rounds[at.to_u64()], y); b.row.trim(r) }
         .Ring { at } => { b.row.ring(f.rounds[at.to_u64()], f.rounds[at.to_u64() + 1], y); b.row.trim(r) }
-        .Path { .. } => b.row.path(mut b.areas, (y - r.y0).to_u64(), r.x0)
+        .Path { .. } | .Odd { .. } => b.row.path(mut b.areas, (y - r.y0).to_u64(), r.x0, form is .Odd { .. })
         .Blur { at } => f.blur_row(s, f.blurs[at.to_u64()], r, y, mut b)
     }
 }
@@ -331,14 +331,14 @@ priv fn Frame.cut_rows(f: Frame, cut: u32, mut b: Bench) -> u64 {
     while chain.try_pop() is .Some(ix) {
         let c = f.cuts[ix.to_u64()]
         let own = c.bounds.meet(Pixels { x0: f.x, y0: b.y0, x1: f.x + f.w, y1: b.y1 })
-        if c.form is .Path { from, to } && !own.is_empty() {
+        if c.form is .Path { from, to } | .Odd { from, to } && !own.is_empty() {
             areas.fit(own.width().to_u64(), own.height().to_u64())
             for i in from..to { areas.add(f.edges[i.to_u64()], own.x0, own.y0) }
         }
         for y in b.y0..b.y1 {
             let line = (y - b.y0).to_u64()
             row.segs.clear()
-            if y >= own.y0 && y < own.y1 { match c.form { .Round { at: k } => row.round(f.rounds[k.to_u64()], y), .Path { .. } => row.path(mut areas, (y - own.y0).to_u64(), own.x0), _ => () } }
+            if y >= own.y0 && y < own.y1 { match c.form { .Round { at: k } => row.round(f.rounds[k.to_u64()], y), .Path { .. } | .Odd { .. } => row.path(mut areas, (y - own.y0).to_u64(), own.x0, c.form is .Odd { .. }), _ => () } }
             let z = row.lay_cut(mut new.cover.slice_mut(line * b.w, (line + 1) * b.w), if first { .None } else { .Some(new.rows[line]) })
             if first { new.rows.push(z) } else { new.rows[line] = z }
         }

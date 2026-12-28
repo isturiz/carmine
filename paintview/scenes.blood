@@ -7,7 +7,7 @@ pub struct Scene { pub name: str, pub page: Sketch, pub pictures: paint.Pictures
 priv fn scene(name: str, move page: Sketch) -> Scene { Scene { name: name.clone(), page, pictures: no_pictures(), scrolls: no_scrolls(), marks: paint.Marks.new() } }
 
 pub fn all_scenes() -> Vec<Scene> {
-    [borders(), corners(), gradients(), shadows(), pictures(), backdrops(), transforms(), layers(), scrolling(), words(), vectors(), masks()]
+    [borders(), corners(), gradients(), shadows(), pictures(), backdrops(), transforms(), layers(), scrolling(), words(), vectors(), svg(), masks()]
 }
 
 const LINES: [(css.LineStyle, str); 8] = [(.Solid, "solid"), (.Double, "double"), (.Dashed, "dashed"), (.Dotted, "dotted"), (.Groove, "groove"), (.Ridge, "ridge"), (.Inset, "inset"), (.Outset, "outset")]
@@ -328,6 +328,31 @@ pub fn vectors() -> Scene {
     st.backgrounds[0].size = .Set { w: .Set { to: px(40.0) }, h: .Auto }
     st.background_color = rgb(0xeeeeee)
     let _ = s.page.block(1, rect(x, 10.0, 200.0, 200.0), move st)
+    move s
+}
+
+/// What a file can hold besides plain shapes, eight pictures of 100 by 100 in one.
+const SHEET: str = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 400 200">
+<style>.line{fill:none;stroke:#334;stroke-width:8} #dots .line{stroke-dasharray:0 12;stroke-linecap:round;stroke:#c33}</style>
+<defs><linearGradient id="s"><stop stop-color="#fd4"/><stop offset=".5" stop-color="#e43"/><stop offset="1" stop-color="#417"/></linearGradient>
+<radialGradient id="ball" cx=".35" cy=".35" r=".7" xlink:href="#s"/><linearGradient id="bars" xlink:href="#s" x2=".25" spreadMethod="reflect" gradientTransform="rotate(30)"/>
+<clipPath id="star"><path d="M50 5 61 38 96 38 68 59 79 93 50 72 21 93 32 59 4 38 39 38z"/></clipPath>
+<pattern id="check" width="20" height="20" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="10" height="10" fill="#07a"/><rect x="10" y="10" width="10" height="10" fill="#07a"/></pattern>
+<mask id="fade"><rect width="100" height="100" fill="url(#grey)"/></mask><linearGradient id="grey"><stop stop-color="#fff"/><stop offset="1"/></linearGradient>
+<symbol id="leaf" viewBox="0 0 10 10"><path d="M1 9C1 3 4 1 9 1c0 5-2 8-8 8zM1 9 6 4" fill="currentColor" stroke="#fff" stroke-width=".5"/></symbol></defs>
+<circle cx="50" cy="50" r="45" fill="url(#ball)"/>
+<rect x="105" y="5" width="90" height="90" rx="12" fill="url(#bars)"/>
+<g transform="translate(200)"><rect width="100" height="100" fill="url(#check)" clip-path="url(#star)"/></g>
+<g transform="translate(300)"><circle cx="50" cy="50" r="40" fill="#07a" mask="url(#fade)"/></g>
+<g transform="translate(0 100)"><path class="line" d="M15 80 50 20 85 80" stroke-linejoin="round" stroke-linecap="round"/><path class="line" d="M35 85 50 60 65 85" stroke-width="4"/></g>
+<g id="dots" transform="translate(100 100)"><circle class="line" cx="50" cy="50" r="38"/><path class="line" d="M25 50h50" style="stroke-dasharray:14 6 2 6;stroke-linecap:butt;stroke:#07a"/></g>
+<g transform="translate(200 100)" color="#283"><use href="#leaf" width="60" height="60"/><use href="#leaf" x="50" y="50" width="40" height="40" color="#8b2" opacity=".6"/></g>
+<g transform="translate(300 100)"><path fill-rule="evenodd" fill="#334" d="M50 10a40 40 0 1 1-.1 0zM50 30a20 20 0 1 0 .1 0z"/><path d="M50 90A40 40 0 0 1 10 50" class="line" style="stroke:#e43"/></g></svg>"##
+
+pub fn svg() -> Scene {
+    let s = scene("svg", Sketch.new(800.0, 400.0))
+    let at = s.page.picture(1, rect(0.0, 0.0, 800.0, 400.0), css.Computed { display: .Block })
+    s.pictures.vectors_by_node.insert(s.page.node(at).ix, std.bytes.of_str(SHEET))
     move s
 }
 
