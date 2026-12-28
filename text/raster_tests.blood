@@ -147,3 +147,35 @@ test "a glyph starts at its side bearing" {
         }
     }
 }
+
+/// The steps of CoreText for greys and for pure colours, where the next value of the channel is the first of another tone.
+test "the tone of a colour is its luminance in quarters" {
+    for (first, tone) in [(100u8, 1u8), (165, 2), (208, 3), (241, 4)] {
+        assert tone_of(base.Color { r: first, g: first, b: first, a: 255 }) == tone
+        assert tone_of(base.Color { r: first - 1u8, g: first - 1u8, b: first - 1u8, a: 255 }) == tone - 1u8
+    }
+    assert tone_of(base.Color { r: 201, g: 0, b: 0, a: 255 }) == 0u8 && tone_of(base.Color { r: 202, g: 0, b: 0, a: 255 }) == 1u8
+    assert tone_of(base.Color { r: 0, g: 116, b: 0, a: 255 }) == 0u8 && tone_of(base.Color { r: 0, g: 117, b: 0, a: 255 }) == 1u8
+    assert tone_of(base.Color { r: 0, g: 0, b: 255, a: 255 }) == 0u8 && tone_of(base.WHITE) == 4u8
+}
+
+test "light text has thicker strokes, and nothing else changes" {
+    let f = Fonts.new()
+    let _ = f.add(tiny_font())?
+    let black = f.pick(Query { families: ["Tiny"] }) ?? Face { ix: 0 }
+    let white = f.toned(black, base.WHITE)
+    assert white != black && f.toned(black, base.BLACK) == black && f.toned(white, base.BLACK) == black && f.toned(white, base.WHITE) == white
+    // `A` is 50 by 70 at this size, and at 10 pixels 5 by 7: 0.116 and 0.316 pixels more.
+    assert std.f32.abs(area(f.mask(black, A, 10.0, 0u8)) - 5.116 * 7.116) < 0.2
+    assert std.f32.abs(area(f.mask(white, A, 10.0, 0u8)) - 5.316 * 7.316) < 0.2
+    // From 51 pixels on, both have the most there is.
+    assert f.mask(black, A, 100.0, 0u8) == f.mask(white, A, 100.0, 0u8)
+    assert f.metrics(black, 16.0) == f.metrics(white, 16.0) && f.outline(black, A, 50.0) == f.outline(white, A, 50.0)
+    let thin = f.pick(Query { families: ["Tiny"], antialiased: true }) ?? black
+    assert f.toned(thin, base.WHITE) == thin
+    assert f.toned(Face { ix: 999 }, base.WHITE) == Face { ix: 999 }
+    // However many colours a page has, there are five tones of a face.
+    let before = f.instances.len()
+    for g in 0u32..256 { let _ = f.toned(black, base.Color { r: g.to_u8(), g: g.to_u8(), b: g.to_u8(), a: 255 }) }
+    assert f.instances.len() == before + 3
+}

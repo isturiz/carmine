@@ -38,7 +38,7 @@ struct Instance {
     drop: f32 = 0.0
 }
 
-@derive(Copy, Eq) struct Wanted { weight: u16, optical: u16, bold: bool = false, slant: bool = false, italic: bool = false, thin: bool = false }
+@derive(Copy, Eq) struct Wanted { weight: u16, optical: u16, bold: bool = false, slant: bool = false, italic: bool = false, thin: bool = false, tone: u8 = 0 }
 
 /// All faces a page can use, with their caches.
 pub struct Fonts {
@@ -224,8 +224,28 @@ priv fn Fonts.draw_mask(mut f: Fonts, key: MaskKey, size: f32) -> u64 {
     f.masks.keep(key, move mask)
 }
 
-/// How many pixels thicker macOS draws strokes than the font has them, for dark text on a light ground: 1.16% of the size, and never more than 0.595. Measured with CoreText on the stems of an `H` from 8 to 200 pixels. For light text on a dark ground it adds more, but the colour isn't known here.
-priv fn thickening(size: f32) -> f32 { std.num.min(size * 0.0116, 0.595) }
+/// How many pixels thicker macOS draws strokes than the font has them: 1.16% of the size, and for each tone 0.5% more, but never more than 0.595. Measured with CoreText on the stems of an `H` from 8 to 200 pixels.
+priv fn thickening(size: f32, tone: u8) -> f32 { std.num.min(size * (0.0116 + 0.005 * tone.to_f32()), 0.595) }
+
+/// How light a text is, from 0 to 4: its relative luminance in quarters. The colour behind it doesn't count, for macOS neither.
+priv fn tone_of(c: base.Color) -> u8 { std.f32.round((linear(c.r) * 0.2126 + linear(c.g) * 0.7152 + linear(c.b) * 0.0722) * 4.0).to_u8() }
+
+/// The light that a value of an sRGB colour stands for.
+priv fn linear(v: u8) -> f32 {
+    let c = v.to_f32() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+/// The face to draw a run with in this colour, since macOS gives light text thicker strokes. It has the same glyphs and widths as `face`, and differs only in the pictures that `mask` gives. The faces of a `Run` are those for black text.
+pub fn Fonts.toned(mut f: Fonts, face: Face, color: base.Color) -> Face {
+    if face.ix.to_u64() >= f.instances.len() { return face }
+    let from = f.instances[face.ix.to_u64()]
+    let (font, wanted) = (from.font, from.wanted)
+    let tone = tone_of(color)
+    // Thin text and pictures in colour are the same in every tone.
+    if wanted.tone == tone || wanted.thin || f.fonts[font.to_u64()].tables.sbix.is_there() { return face }
+    Face { ix: f.open(font, Wanted { tone, ..wanted }) }
+}
 
 priv fn drawn(font: Font, from: Instance, data: [u8], key: MaskKey, size: f32, mut canvas: Canvas) -> Mask {
     let shift = key.quarter.to_f32() / 4.0
@@ -243,7 +263,7 @@ priv fn drawn(font: Font, from: Instance, data: [u8], key: MaskKey, size: f32, m
     if from.wanted.bold { shape.embolden(font.units / std.num.clamp(24.0 + (size - 9.0) * 8.0 / 27.0, 24.0, 32.0)) }
     if from.wanted.slant { shape.lean() }
     if !from.wanted.thin {
-        let by = thickening(size) / scale
+        let by = thickening(size, from.wanted.tone) / scale
         shape.embolden(by)
         // What grows upwards leaves the baseline sharp.
         shape.lift(by / 2.0)

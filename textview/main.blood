@@ -55,11 +55,12 @@ priv fn options(args: Vec<str>) -> Options {
 priv fn draw(mut picture: image.Image, mut fonts: text.Fonts, runs: Vec<text.Run>, x: f32, y: i64, scale: f32, dark: bool) -> f32 {
     let pen = x
     for run in runs {
+        let face = fonts.toned(run.face, if dark { base.WHITE } else { base.BLACK })
         for g in run.glyphs {
             let at = (pen + g.dx) * scale
             let whole = std.f32.floor(at)
             let quarter = std.num.min((at - whole) * 4.0, 3.0).to_u8()
-            let mask = fonts.mask(run.face, g.id, run.size * scale, quarter)
+            let mask = fonts.mask(face, g.id, run.size * scale, quarter)
             let top = y - mask.top.to_i64() - std.f32.round(g.dy * scale).to_i64()
             for my in 0..mask.h.to_i64() {
                 for mx in 0..mask.w.to_i64() {
