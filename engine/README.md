@@ -25,6 +25,8 @@ They could use it too, for `screencast` and for a window of their own.
 
 `shadow-animation.patch` styles an animated element in a shadow tree by itself, as one in the document. Without it each step of an animation styled all of its outermost host again, which on reddit.com is the whole page: two spinners took 800 ms for each picture. Send it to them.
 
+`depth.patch` makes each child of a `preserve-3d` element a plane of its own, with all that is in it. Without it, placed elements two levels down were drawn where they would be without the transform. On duckduckgo.com the closed menu lay over the results. Send it to them.
+
 `fields.patch` draws the text of a field from where the field is scrolled to. The engine scrolls it, but always drew it from its start, so the end of a long text couldn't be seen. Send it to them.
 
 ## When a new version doesn't fit

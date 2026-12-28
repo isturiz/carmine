@@ -1,0 +1,28 @@
+diff --git a/pkg/paint/scene.blood b/pkg/paint/scene.blood
+index 49de76a..bbce182 100644
+--- a/pkg/paint/scene.blood
++++ b/pkg/paint/scene.blood
+@@ -236,6 +236,7 @@ priv fn stack_items(tree: layout.Tree, doc: dom.Document, st: css.Styles, mut sc
+                 doc.top_layer.lookup(tree.boxes[b].node.ix) ?? 0
+             } else { 0 }
+             let own = top != 0 || makes_context(tree, s, b) || preserve_depth(st,tree.boxes[b].style,s) || hides_back(st,tree.boxes[b].style)
++                || is_plane(tree,st,sc,b,ctx)
+             if own || !(s.position is .Static) {
+                 let ix = sc.items.len().to_u32()
+                 let z = if s.z_index is .Some(z) && (!(s.position is .Static) || is_flex_item(tree,b)) { z } else { 0 }
+@@ -283,6 +284,15 @@ priv fn stack_items(tree: layout.Tree, doc: dom.Document, st: css.Styles, mut sc
+     }
+ }
+ 
++/// Whether a box is a child of a preserve-3d element. It is a plane in the space of that one, and
++/// everything in it lies on it (css-transforms-2, "3D Rendering Contexts").
++priv fn is_plane(tree: layout.Tree, st: css.Styles, sc: Scene, b: u32, ctx: u32) -> bool {
++    if ctx == 0 || tree.boxes[b].kind is .Inline | .Break | .WordBreak { return false }
++    let up = tree.boxes[b].parent
++    while up != NONE && tree.boxes[up].node.is_none() && tree.boxes[up].parent != NONE { up = tree.boxes[up].parent }
++    up != NONE && sc.items[ctx].box == up && preserve_depth(st,tree.boxes[up].style,used_style(sc,st,tree.boxes[up].style))
++}
++
+ priv fn reverse_from(mut v: Vec<(u32, u32, u32)>, from: u64) {
+     let i = from
+     let j = v.len()

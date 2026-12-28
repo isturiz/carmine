@@ -28,7 +28,7 @@ pub fn run(move io: net.Handle, move asks: std.sync.Sink<Vec<u8>>) needs { Wire 
 /// Opens the engine.
 fn open(move io: net.Handle, move asks: std.sync.Sink<Vec<u8>>) -> web.Page {
     io.offline = false
-    let p = web.Page.open(move io, web.PageOptions { scripts: true, visuals: true, styles: true, native_depth: NATIVE_DEPTH })
+    let p = web.Page.open(move io, web.PageOptions { scripts: true, visuals: true, styles: true, native_depth: NATIVE_DEPTH, memory_limit: SCRIPT_MEMORY })
     p.host.tools.connect(move asks, .None)
     // With a session the engine asks before it opens a dialog, and it leaves navigation to us.
     p.host.tools.sessions.push(web.ToolSession { window: 0, ix: SESSION, sid: "", page: true })
@@ -36,6 +36,9 @@ fn open(move io: net.Handle, move asks: std.sync.Sink<Vec<u8>>) -> web.Page {
     p.host.tools.automated = false
     p
 }
+
+/// What the scripts of a page may keep. The 768 MiB that the engine allows were too little for a large shop. The browser process ends a page that really uses more than its `PAGE_MEMORY`, which is above this.
+priv const SCRIPT_MEMORY: u64 = 1024u64 * 1024u64 * 1024u64
 
 /// The number of our session with the engine's tools.
 pub const SESSION: u32 = 1

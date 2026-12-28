@@ -186,3 +186,20 @@ test "an animation in a shadow tree costs as much as any other" {
         }
     }
 }
+
+test "what is in a menu goes away with it, also in a space of its own" {
+    provide { Wire.Kept } {
+        // As duckduckgo.com does it: the list is on a plane, and its entries are placed.
+        for list in ["position: absolute; inset: 0; overflow: hidden auto", "position: static"] {
+            let html = "<style>body { margin: 0 } nav { position: fixed; top: 0; right: 0; width: 200px; height: 200px; background: #0a0; transform: translate3d(TO, 0, 0); transform-style: preserve-3d; backface-visibility: hidden } ul { margin: 0; padding: 0; $list } li { position: relative; list-style: none; height: 50px; background: red }</style><nav><ul><li></li></ul></nav>"
+            for (to, there) in [("220px", false), ("100px", true)] {
+                let d = sit_down(html.replace("TO", to))?
+                let (w, _, is) = Heard.picture()
+                let red: Vec<u64> = []
+                for i in 0..is.len() / 4 { if is[i * 4] == 255 && is[i * 4 + 1] == 0 { red.push(i % w.to_u64()) } }
+                if there { assert red.len() == 100 * 50 && red.all({ x => x >= 300 }) } else { assert red.is_empty() }
+                d.leave()
+            }
+        }
+    }
+}
