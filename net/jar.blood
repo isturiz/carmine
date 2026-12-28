@@ -1,0 +1,202 @@
+/// The cookies of one profile: which of them a site may set, and which go along with a request (RFC 6265bis, sections 5.7 and 5.8).
+namespace net
+
+/// Like Chromium's limits: for one registrable domain, and for all of them.
+priv const MAX_PER_SITE: u64 = 180
+priv const MAX_COOKIES: u64 = 3300
+/// How long a new cookie without `SameSite` also goes along with a form sent from another site (section 5.8.3).
+priv const LAX_GRACE: i64 = 120
+
+/// A list is enough: the limits keep it short, and looking at every cookie takes microseconds.
+pub struct CookieJar {
+    priv held: Vec<Held> = []
+    priv changes: Vec<net.kept.CookieChange> = []
+}
+
+/// `site` is the registrable domain, or the host where there is none, which the limits count by.
+priv struct Held { priv cookie: net.kept.Cookie, priv site: str }
+
+/// Who sets or asks for cookies. Requests of a page for another site's things don't get here at all: see `allows_cookies`.
+@derive(Copy, Eq, Show)
+pub struct CookieUse {
+    /// Whether the page that asks belongs to the same site as the address.
+    pub same_site: bool = true
+    /// A tab goes to the address, and doesn't only load something for a page.
+    pub navigation: bool = false
+    /// GET and HEAD, which change nothing.
+    pub safe: bool = true
+    /// `document.cookie`, which never sees `HttpOnly`.
+    pub script: bool = false
+}
+
+/// `kept` are the cookies of earlier runs.
+pub fn CookieJar.new(move kept: Vec<net.kept.Cookie>, now: i64) -> CookieJar {
+    let jar = CookieJar {}
+    for c in move kept { if !has_expired(c, now) && jar.held.len() < MAX_COOKIES { jar.held.push(Held { site: site_of_host(c.domain), cookie: c }) } }
+    jar
+}
+
+pub fn CookieJar.len(jar: CookieJar) -> u64 { jar.held.len() }
+
+/// What has changed since the last call, for the profile to keep. Session cookies are in it too.
+pub fn CookieJar.take_changes(mut jar: CookieJar) -> Vec<net.kept.CookieChange> { std.mem.take(mut jar.changes) }
+
+/// Stores what a `Set-Cookie` header from `url` asks for (section 5.7), or says `false` when the rules forbid it.
+pub fn CookieJar.set(mut jar: CookieJar, header: str, url: std.url.Url, how: CookieUse, now: i64) -> bool {
+    let .Some(w) = read_set_cookie(header, now) else { return false }
+    let host = cookie_host(url)
+    let safe_channel = Origin.of(url).is_trustworthy()
+    let domain = w.domain.clone() ?? ""
+    // A cookie for all of `com` would reach strangers. A site that is a public suffix itself may have cookies of its own.
+    if !domain.is_empty() && is_public_suffix(domain) {
+        if domain != host { return false }
+        domain = ""
+    }
+    if !domain.is_empty() && !domain_matches(host, domain) { return false }
+    let host_only = domain.is_empty()
+    let c = net.kept.Cookie {
+        name: w.name.clone()
+        value: w.value.clone()
+        domain: if host_only { host.clone() } else { domain }
+        host_only
+        path: w.path.clone() ?? default_path(url.path)
+        secure: w.secure
+        http_only: w.http_only
+        same_site: w.same_site
+        created: now
+        used: now
+        expires: w.expires
+    }
+    if c.secure && !safe_channel { return false }
+    if c.http_only && how.script { return false }
+    // An unencrypted answer can't replace or hide a cookie that came encrypted.
+    if !c.secure && !safe_channel && jar.hides_secure(c) { return false }
+    if !(c.same_site is .None) && !how.same_site && !how.navigation { return false }
+    if c.same_site is .None && !c.secure { return false }
+    if !prefix_holds(c, w.path, how) { return false }
+    let at = jar.index_of(c)
+    if at < jar.held.len() {
+        if jar.held[at].cookie.http_only && how.script { return false }
+        c.created = jar.held[at].cookie.created
+    }
+    // A date in the past is how sites delete cookies.
+    if has_expired(c, now) {
+        if at < jar.held.len() { jar.remove_at(at) }
+        return true
+    }
+    jar.changes.push(.Set { cookie: c.clone() })
+    let site = site_of_host(c.domain)
+    if at < jar.held.len() { jar.held[at].cookie = move c } else { jar.held.push(Held { cookie: c, site: site.clone() }) }
+    jar.make_room(site, now)
+    true
+}
+
+/// The value of the header `Cookie` for a request, or an empty text (section 5.8.3).
+pub fn CookieJar.header(mut jar: CookieJar, url: std.url.Url, how: CookieUse, now: i64) -> str {
+    let host = cookie_host(url)
+    let safe_channel = Origin.of(url).is_trustworthy()
+    let found: Vec<u64> = []
+    for i in 0..jar.held.len() {
+        let c = jar.held[i].cookie
+        let ours = if c.host_only { host == c.domain } else { domain_matches(host, c.domain) }
+        if !ours || !path_matches(url.path, c.path) || has_expired(c, now) { continue }
+        if (c.secure && !safe_channel) || (c.http_only && how.script) || !may_cross(c, how, now) { continue }
+        found.push(i)
+    }
+    for i in found { jar.held[i].cookie.used = now }
+    // Longer paths first, then older cookies.
+    found.sort_by({ (a: u64, b: u64) -> std.Ordering =>
+        let x = jar.held[a].cookie
+        let y = jar.held[b].cookie
+        if x.path.len() != y.path.len() { y.path.len().cmp(x.path.len()) } else if x.created != y.created { x.created.cmp(y.created) } else { a.cmp(b) }
+    })
+    let out = ""
+    for i in found {
+        let c = jar.held[i].cookie
+        if !out.is_empty() { out.push("; ") }
+        if !c.name.is_empty() { out.push(c.name); out.push("=") }
+        out.push(c.value)
+    }
+    out
+}
+
+/// Forgets cookies: all of them, or those of the site that `host` belongs to.
+pub fn CookieJar.clear(mut jar: CookieJar, host: Option<str>) {
+    let site: Option<str> = match host { .Some(h) => .Some(site_of_host(h)), .None => .None }
+    let at = jar.held.len()
+    while at > 0 {
+        at -= 1
+        if site is .None || site == .Some(jar.held[at].site.clone()) { jar.remove_at(at) }
+    }
+}
+
+/// The place of the cookie with the same identity (section 5.7, step 22), or the length.
+priv fn CookieJar.index_of(jar: CookieJar, c: net.kept.Cookie) -> u64 {
+    for i in 0..jar.held.len() {
+        let h = jar.held[i].cookie
+        if h.name == c.name && h.domain == c.domain && h.host_only == c.host_only && h.path == c.path { return i }
+    }
+    jar.held.len()
+}
+
+priv fn CookieJar.remove_at(mut jar: CookieJar, at: u64) {
+    let .Some(gone) = jar.held.try_remove(at) else { return }
+    let c = gone.cookie
+    jar.changes.push(.Removed { name: c.name, domain: c.domain, host_only: c.host_only, path: c.path })
+}
+
+/// Whether a secure cookie of the same name covers the place that `c` wants (section 5.7, step 13).
+priv fn CookieJar.hides_secure(jar: CookieJar, c: net.kept.Cookie) -> bool {
+    for h in jar.held {
+        let old = h.cookie
+        let near = domain_matches(old.domain, c.domain) || domain_matches(c.domain, old.domain)
+        if old.secure && old.name == c.name && near && path_matches(c.path, old.path) { return true }
+    }
+    false
+}
+
+/// Over a limit, goes what has expired, then what isn't secure, then what wasn't used for longest (section 5.7, step 25).
+priv fn CookieJar.make_room(mut jar: CookieJar, site: str, now: i64) {
+    let of_site = jar.held.count({ h => h.site == site })
+    if of_site <= MAX_PER_SITE && jar.held.len() <= MAX_COOKIES { return }
+    let only_site = of_site > MAX_PER_SITE
+    let worst: Option<u64> = .None
+    for i in 0..jar.held.len() {
+        if only_site && jar.held[i].site != site { continue }
+        let better = match worst { .Some(w) => goes_before(jar.held[i].cookie, jar.held[w].cookie, now), .None => true }
+        if better { worst = .Some(i) }
+    }
+    if worst is .Some(w) { jar.remove_at(w) }
+}
+
+priv fn goes_before(a: net.kept.Cookie, b: net.kept.Cookie, now: i64) -> bool {
+    if has_expired(a, now) != has_expired(b, now) { return has_expired(a, now) }
+    if a.secure != b.secure { return !a.secure }
+    a.used < b.used
+}
+
+/// Section 5.8.3, step 1, "same-site".
+priv fn may_cross(c: net.kept.Cookie, how: CookieUse, now: i64) -> bool {
+    if how.same_site || c.same_site is .None { return true }
+    if how.script || !how.navigation || c.same_site is .Strict { return false }
+    how.safe || (c.same_site is .Unset && now - c.created < LAX_GRACE)
+}
+
+/// A name can promise how its cookie was set, so that a server can rely on it (section 4.1.3). The promise holds in any case of letters.
+priv fn prefix_holds(c: net.kept.Cookie, path: Option<str>, how: CookieUse) -> bool {
+    // A cookie without a name could pass its value off as a name.
+    let name = lower(if c.name.is_empty() { c.value } else { c.name })
+    let host = name.starts_with("__host-")
+    let http = name.starts_with("__http-") || name.starts_with("__host-http-")
+    if !host && !http && !name.starts_with("__secure-") { return true }
+    if c.name.is_empty() || !c.secure { return false }
+    if http && (!c.http_only || how.script) { return false }
+    !host || (c.host_only && path == .Some("/"))
+}
+
+priv fn has_expired(c: net.kept.Cookie, now: i64) -> bool { if c.expires is .Some(t) { t <= now } else { false } }
+
+/// `[::1]` is `::1` in a cookie, but the brackets do no harm here, and no other form gets in.
+priv fn cookie_host(url: std.url.Url) -> str { without_dot(url.host).to_owned() }
+
+priv fn site_of_host(host: str) -> str { (registrable_domain(host) ?? host).to_owned() }

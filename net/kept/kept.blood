@@ -1,0 +1,53 @@
+/// What `net` learns from sites and `profile` keeps between runs. Times are seconds since 1970.
+namespace net.kept
+
+@derive(Copy, Eq, Show)
+pub enum SameSite {
+    /// The site didn't say, which counts as `Lax`, except for two minutes after the cookie was made.
+    Unset
+    None
+    Lax
+    Strict
+}
+
+/// A cookie (RFC 6265bis, section 5.7). `name`, `domain`, `host_only` and `path` together tell one from another.
+@derive(Eq, Show)
+pub struct Cookie {
+    pub name: str
+    pub value: str
+    /// Without a dot in front.
+    pub domain: str
+    /// For `domain` itself only, not for names below it.
+    pub host_only: bool = true
+    pub path: str = "/"
+    pub secure: bool = false
+    /// Out of reach for scripts.
+    pub http_only: bool = false
+    pub same_site: SameSite = .Unset
+    pub created: i64 = 0
+    pub used: i64 = 0
+    /// `None` ends with the session.
+    pub expires: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub enum CookieChange {
+    /// New, or in the place of the one with the same identity.
+    Set { cookie: Cookie }
+    Removed { name: str, domain: str, host_only: bool, path: str }
+}
+
+/// A host that asked to be visited with encryption only (RFC 6797).
+@derive(Eq, Show)
+pub struct SecureHost {
+    pub host: str
+    /// For the names below it as well.
+    pub subdomains: bool = false
+    pub expires: i64
+}
+
+@derive(Eq, Show)
+pub enum HostChange {
+    Set { host: SecureHost }
+    Removed { host: str }
+}

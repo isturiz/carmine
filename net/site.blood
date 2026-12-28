@@ -1,0 +1,146 @@
+/// Who an address belongs to: origins, sites and public suffixes.
+namespace net
+
+/// Scheme, host and port, or nothing that equals anything else (HTML, "Origin").
+@derive(Eq, Show)
+pub enum Origin {
+    Tuple { scheme: str, host: str, port: u16 }
+    /// Of `data:` pages and sandboxed frames. `n` tells them apart.
+    Opaque { n: u64 }
+}
+
+/// The origin of an address. Schemes without one give an opaque origin, which is never the same as another: compare with `same_as`.
+pub fn Origin.of(url: std.url.Url) -> Origin {
+    match default_port(url.scheme) {
+        .Some(port) => .Tuple { scheme: url.scheme.clone(), host: url.host.clone(), port: url.port ?? port }
+        .None => .Opaque { n: 0 }
+    }
+}
+
+/// The origin that `text`, an address or an origin, stands for.
+pub fn Origin.parse(text: str) -> Origin {
+    match parse_url(text) {
+        .Some(url) => Origin.of(url)
+        .None => .Opaque { n: 0 }
+    }
+}
+
+/// `https://example.com`, or `null`, as the header `Origin` says it.
+pub fn Origin.text(o: Origin) -> str {
+    match o {
+        .Tuple { scheme, host, port } => if default_port(scheme) == .Some(port) { "$scheme://$host" } else { "$scheme://$host:$port" }
+        .Opaque { .. } => "null"
+    }
+}
+
+/// An opaque origin is the same as itself only, so 0, which stands for any, is the same as none.
+pub fn Origin.same_as(a: Origin, b: Origin) -> bool {
+    match (a, b) {
+        (.Opaque { n: x }, .Opaque { n: y }) => x == y && x != 0
+        _ => a == b
+    }
+}
+
+/// The site: scheme and registrable domain (HTML, "obtain a site"). Pages of one site may share a process, cookies and cache.
+pub fn Origin.site(o: Origin) -> str {
+    match o {
+        .Tuple { scheme, host, .. } => "$scheme://${registrable_domain(host) ?? host}"
+        .Opaque { n } => "null:$n"
+    }
+}
+
+pub fn Origin.same_site(a: Origin, b: Origin) -> bool {
+    if a is .Opaque || b is .Opaque { return a.same_as(b) }
+    a.site() == b.site()
+}
+
+/// Whether what comes from here can't have been read or changed on the way (Secure Contexts, section 3.1). This computer itself counts.
+pub fn Origin.is_trustworthy(o: Origin) -> bool {
+    match o {
+        .Tuple { scheme, host, .. } => scheme == "https" || scheme == "wss" || is_loopback(host)
+        .Opaque { .. } => false
+    }
+}
+
+/// Whether a host is this computer: `localhost`, names below it, and the loopback addresses.
+pub fn is_loopback(host: str) -> bool {
+    host == "localhost" || host.ends_with(".localhost") || host == "[::1]" || (is_ip(host) && host.starts_with("127."))
+}
+
+/// A parsed host that is an address in digits. The URL parser has already brought every spelling of IPv4 into this form.
+pub fn is_ip(host: str) -> bool {
+    if host.starts_with("[") { return true }
+    let parts = host.split(".")
+    parts.len() == 4 && parts.all { p => !p.is_empty() && p.len() <= 3 && std.bytes.of_str(p).all { b => b >= '0' && b <= '9' } }
+}
+
+priv fn default_port(scheme: str) -> Option<u16> {
+    match scheme {
+        "http" | "ws" => .Some(80)
+        "https" | "wss" => .Some(443)
+        "ftp" => .Some(21)
+        _ => .None
+    }
+}
+
+priv fn parse_url(text: str) -> Option<std.url.Url> { try { .Some(std.url.parse(text)?) } catch { std.Malformed { .. } => .None } }
+
+/// The part of `host` below which anyone can register a name, such as `com` or `co.uk`, by the algorithm at https://github.com/publicsuffix/list/wiki/Format.
+pub fn public_suffix(host: str) -> view str from { host } {
+    let end = without_dot(host).len()
+    host[suffix_start(host[0..end])..end]
+}
+
+priv fn suffix_start(host: str) -> u64 {
+    let start: u64 = 0
+    loop {
+        let name = host[start..host.len()]
+        let next = start + label_end(name) + 1
+        let kind = suffix_kind(name)
+        // An exception is a registrable domain itself, so its suffix begins one label later.
+        if kind & 4 != 0 && next < host.len() { break next }
+        // No rule for any of it: the last label.
+        if kind & 1 != 0 || next > host.len() { break start }
+        // A wildcard covers the names one label below its own.
+        if suffix_kind(host[next..host.len()]) & 2 != 0 { break start }
+        start = next
+    }
+}
+
+/// The public suffix and one label more: what someone can register. `None` for a public suffix itself, an IP address or a name without dots.
+pub fn registrable_domain(host: str) -> Option<view str> from { host } {
+    let name = without_dot(host)
+    if is_ip(name) || name.is_empty() { return .None }
+    let suffix = public_suffix(name).len()
+    if suffix >= name.len() { return .None }
+    // `at` runs back from the dot before the suffix to the dot before the label.
+    let at = name.len() - suffix - 1
+    while at > 0 && name.byte(at - 1) != '.' { at -= 1 }
+    .Some(name[at..name.len()])
+}
+
+pub fn is_public_suffix(host: str) -> bool { !is_ip(host) && public_suffix(host).len() == without_dot(host).len() }
+
+/// A name may end in a dot, which changes nothing about whose it is.
+priv fn without_dot(host: str) -> view str from { host } { if host.ends_with(".") { host[0..host.len() - 1] } else { host } }
+
+priv fn label_end(name: str) -> u64 { std.bytes.find_byte(name, 0, name.len(), '.') }
+
+/// What the list says about exactly this name: 0, or the sum that `SUFFIXES` describes.
+priv fn suffix_kind(name: str) -> u8 {
+    let table: [u8] = SUFFIXES
+    // Every line from `low` on may be the one, and none from `high` on. Both are starts of lines.
+    let low: u64 = 1
+    let high = table.len()
+    while low < high {
+        let start = (low + high) / 2
+        while start > low && table[start - 1] != '\n' { start -= 1 }
+        let end = std.bytes.find_byte(table, start, table.len(), '\n')
+        match std.bytes.cmp(table[start + 1..end], name) {
+            .Equal => return table[start] - '0'
+            .Less => low = end + 1
+            .Greater => high = start
+        }
+    }
+    0
+}

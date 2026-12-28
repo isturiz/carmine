@@ -1,0 +1,168 @@
+namespace net
+
+priv const NOW: i64 = 1800000000
+
+priv fn u(text: str) -> std.url.Url fails { std.Malformed } { std.url.parse(text)? }
+
+/// A jar in which `url` has set each of `headers` by itself.
+priv fn jar_with(url: str, headers: Vec<str>) -> CookieJar fails { std.Malformed } {
+    let jar = CookieJar.new([], NOW)
+    for h in headers { let _ = jar.set(h, u(url)?, CookieUse {}, NOW) }
+    jar
+}
+
+priv fn sent(mut jar: CookieJar, url: str) -> str fails { std.Malformed } { jar.header(u(url)?, CookieUse {}, NOW) }
+
+test "dates as servers write them" {
+    let same = 784111777
+    for text in ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994", "06 nOvEmBeR 1994 8:49:37", "1994 06 Nov 08:49:37x"] {
+        assert (text.clone(), cookie_date(text)) == (text.clone(), .Some(same))
+    }
+    assert cookie_date("Thu, 01-Jan-1970 00:00:00 GMT") == .Some(0)
+    assert cookie_date("Tue, 29 Feb 2028 12:00:00 GMT") == .Some(1835438400)
+    assert cookie_date("Wed, 31 Dec 1969 23:59:59 GMT") == .Some(-1)
+    assert cookie_date("01 Jan 69 00:00:00") == .Some(3124224000)
+    for text in ["", "never", "30 Feb 2027 00:00:00", "32 Jan 2027 00:00:00", "01 Jan 2027 24:00:00", "01 Jan 2027", "01 Jan 1600 00:00:00", "01 Foo 2027 00:00:00"] {
+        assert (text.clone(), cookie_date(text)) == (text.clone(), .None)
+    }
+}
+
+test "any text gives a date or none" (seed: u64, mut t: std.Tape) {
+    let text = ""
+    for _ in 0..t.pick(12) { text.push(["1", "99999999999999999999", ":", "00:00:00", " ", "Jan", "feb", "é", "-", "31", "2027", "0"][t.pick(12)]) }
+    assert (cookie_date(text) ?? 0) >= -11644473600
+}
+
+test "what goes back to the server" {
+    let jar = jar_with("https://www.example.com/a/b", ["one=1", " two = 2 ; Path=/", "three=3; path=/a/b/", "four=a=b; Domain=example.com", "five", "=six", "; Path=/", "seven=\u{7}"])?
+    assert sent(mut jar, "https://www.example.com/a/b")? == "one=1; four=a=b; six; two=2"
+    assert sent(mut jar, "https://www.example.com/a/b/c")? == "three=3; one=1; four=a=b; six; two=2"
+    assert sent(mut jar, "https://www.example.com/")? == "two=2"
+    assert sent(mut jar, "https://www.example.com/ab")? == "two=2"
+    assert sent(mut jar, "https://example.com/a/")? == "four=a=b"
+    assert sent(mut jar, "https://other.example.com/a/")? == "four=a=b"
+    assert sent(mut jar, "https://example.org/a/")? == ""
+}
+
+test "a site can't set cookies for others" {
+    let jar = jar_with("https://www.example.co.uk/", [
+        "a=1; Domain=co.uk", "b=1; Domain=uk", "c=1; Domain=other.co.uk", "d=1; Domain=ww.example.co.uk", "e=1; Domain=xample.co.uk",
+        "f=1; Domain=.EXAMPLE.co.uk", "g=1; Domain=www.example.co.uk", "h=1; Domain=",
+    ])?
+    assert sent(mut jar, "https://www.example.co.uk/")? == "f=1; g=1; h=1"
+    assert sent(mut jar, "https://a.www.example.co.uk/")? == "f=1; g=1"
+    // Someone's page on a shared host.
+    let shared = jar_with("https://me.github.io/", ["a=1; Domain=github.io", "b=1"])?
+    assert sent(mut shared, "https://me.github.io/")? == "b=1"
+    let suffix = jar_with("https://github.io/", ["a=1; Domain=github.io"])?
+    assert sent(mut suffix, "https://github.io/")? == "a=1"
+    assert sent(mut suffix, "https://me.github.io/")? == ""
+    let numbers = jar_with("http://127.0.0.1/", ["a=1; Domain=0.0.1", "b=1; Domain=127.0.0.1"])?
+    assert sent(mut numbers, "http://127.0.0.1/")? == "b=1"
+}
+
+test "secure cookies stay on encrypted connections" {
+    let jar = jar_with("https://example.com/", ["a=1; Secure", "b=1"])?
+    assert sent(mut jar, "http://example.com/")? == "b=1"
+    // An answer that anyone on the way could have written can't set or replace one.
+    assert !jar.set("c=1; Secure", u("http://example.com/")?, CookieUse {}, NOW)
+    assert !jar.set("a=2", u("http://example.com/")?, CookieUse {}, NOW)
+    assert !jar.set("a=2; Domain=example.com", u("http://www.example.com/")?, CookieUse {}, NOW)
+    assert jar.set("a=2; Path=/x", u("https://example.com/")?, CookieUse {}, NOW)
+    assert jar.set("d=1; Secure", u("http://localhost/")?, CookieUse {}, NOW)
+}
+
+test "names that promise something" {
+    let no: Vec<str> = [
+        "__Secure-a=1", "__Host-a=1; Secure", "__Host-a=1; Secure; Path=/x", "__Host-a=1; Secure; Path=/; Domain=example.com", "__Host-a=1; Path=/",
+        "__hOsT-a=1; Path=/", "__Http-a=1; Secure", "=__Host-a=1; Secure; Path=/", "__Secure-a",
+    ]
+    for h in no { assert (h.clone(), jar_with("https://example.com/", [h.clone()])?.len()) == (h.clone(), 0) }
+    for h in ["__Secure-a=1; Secure", "__Host-a=1; Secure; Path=/", "__Http-a=1; Secure; HttpOnly"] { assert (h.clone(), jar_with("https://example.com/", [h.clone()])?.len()) == (h.clone(), 1) }
+}
+
+test "scripts don't see or touch HttpOnly" {
+    let site = u("https://example.com/")?
+    let jar = jar_with("https://example.com/", ["a=1; HttpOnly", "b=1"])?
+    let script = CookieUse { script: true }
+    assert jar.header(site, script, NOW) == "b=1"
+    assert !jar.set("a=2", site, script, NOW) && !jar.set("c=1; HttpOnly", site, script, NOW)
+    assert !jar.set("a=; Max-Age=0", site, script, NOW)
+    assert jar.set("b=2", site, script, NOW)
+    assert jar.header(site, CookieUse {}, NOW) == "a=1; b=2"
+}
+
+test "requests from other sites" {
+    let site = u("https://example.com/")?
+    let jar = jar_with("https://example.com/", ["none=1; SameSite=None; Secure", "lax=1; SameSite=Lax", "strict=1; SameSite=Strict", "unset=1", "odd=1; SameSite=Foo"])?
+    // `None` without `Secure` is refused.
+    assert !jar.set("x=1; SameSite=None", site, CookieUse {}, NOW)
+    assert jar.header(site, CookieUse { same_site: false }, NOW) == "none=1"
+    assert jar.header(site, CookieUse { same_site: false, navigation: true }, NOW) == "none=1; lax=1; unset=1; odd=1"
+    assert jar.header(site, CookieUse { same_site: false, navigation: true, safe: false }, NOW) == "none=1; unset=1; odd=1"
+    assert jar.header(site, CookieUse { same_site: false, navigation: true, safe: false }, NOW + 121) == "none=1"
+    // Nor can another site's request set the ones that are ours alone.
+    assert !jar.set("y=1", site, CookieUse { same_site: false }, NOW)
+    assert jar.set("y=1", site, CookieUse { same_site: false, navigation: true }, NOW)
+    assert jar.set("z=1; SameSite=None; Secure", site, CookieUse { same_site: false }, NOW)
+}
+
+test "cookies end" {
+    let site = u("https://example.com/")?
+    let jar = jar_with("https://example.com/", ["a=1; Max-Age=10", "b=1; Max-Age=10; Expires=Thu, 01 Jan 1970 00:00:00 GMT", "c=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT", "d=1; Max-Age=x", "e=1; Max-Age=99999999999999999999"])?
+    assert jar.header(site, CookieUse {}, NOW) == "a=1; b=1; d=1; e=1"
+    assert jar.header(site, CookieUse {}, NOW + 10) == "d=1; e=1"
+    assert jar.header(site, CookieUse {}, NOW + 400 * 86400) == "d=1"
+    let _ = jar.take_changes()
+    assert jar.set("a=; Max-Age=0", site, CookieUse {}, NOW)
+    assert jar.take_changes() == [net.kept.CookieChange.Removed { name: "a", domain: "example.com", host_only: true, path: "/" }]
+}
+
+test "a new value keeps the place of the old one" {
+    let site = u("https://example.com/")?
+    let jar = CookieJar.new([], NOW)
+    assert jar.set("a=1", site, CookieUse {}, NOW) && jar.set("b=1", site, CookieUse {}, NOW + 1) && jar.set("a=2", site, CookieUse {}, NOW + 2)
+    assert jar.header(site, CookieUse {}, NOW + 3) == "a=2; b=1"
+    // What the profile has kept makes the same jar.
+    let kept: Vec<net.kept.Cookie> = []
+    for c in jar.take_changes() { if c is .Set { cookie } { kept.retain({ k => k.name != cookie.name }); kept.push(cookie.clone()) } }
+    let again = CookieJar.new(kept, NOW + 3)
+    assert again.header(site, CookieUse {}, NOW + 3) == "a=2; b=1"
+}
+
+test "limits" {
+    let site = u("https://example.com/")?
+    let jar = CookieJar.new([], NOW)
+    assert !jar.set("a=${"x".repeat(4096)}", site, CookieUse {}, NOW)
+    assert jar.set("a=${"x".repeat(4095)}; Secure", site, CookieUse {}, NOW)
+    for i in 0..500 { let _ = jar.set("n$i=1", site, CookieUse {}, NOW + i.to_i64()) }
+    assert jar.len() == 180
+    // The secure one is older than all of them, and still there.
+    assert jar.header(site, CookieUse {}, NOW + 500).contains("xxxx")
+    for i in 0..4000 { let _ = jar.set("a=1", u("https://site$i.com/")?, CookieUse {}, NOW + 500) }
+    assert jar.len() == 3300
+    jar.clear(.Some("www.site3999.com"))
+    assert jar.len() == 3299
+    jar.clear(.None)
+    assert jar.len() == 0
+}
+
+test "any header leaves a jar that keeps its rules" (seed: u64, mut t: std.Tape) {
+    let jar = CookieJar.new([], NOW)
+    let words: [str; 24] = ["a", "=", ";", " ", "Domain=", "example.com", ".com", "Path=", "/", "Secure", "HttpOnly", "SameSite=", "None", "Lax", "Strict", "__Host-", "Max-Age=", "-1", "9", "Expires=", "1 Jan 2030 0:0:0", "é", "\t", "com"]
+    for _ in 0..20 {
+        let header = ""
+        for _ in 0..t.pick(14) { header.push(words[t.pick(24)]) }
+        let url = u(["https://example.com/a/b", "http://www.example.com/", "https://com/", "http://127.0.0.1/"][t.pick(4)])?
+        let how = CookieUse { same_site: t.pick(2) == 0, navigation: t.pick(2) == 0, script: t.pick(2) == 0 }
+        let _ = jar.set(header, url, how, NOW)
+    }
+    for h in jar.held {
+        let c = h.cookie
+        assert c.host_only || !is_public_suffix(c.domain)
+        assert !(c.same_site is .None) || c.secure
+        assert c.path.starts_with("/")
+        assert !c.name.starts_with("__Host-") || (c.secure && c.host_only && c.path == "/")
+        assert (c.expires ?? NOW + 1) <= NOW + MAX_AGE
+    }
+}
