@@ -173,6 +173,32 @@ priv fn linear(rgb: u32) -> f64 {
     if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
 }
 
+/// How light the darker and the lighter quarter of what can be seen of an icon are, from 0 to 1.
+@derive(Copy, Eq, Show)
+pub struct Tones { pub dark: f64, pub light: f64 }
+
+/// Measures an icon of straight RGBA. Pixels that can hardly be seen don't count.
+pub fn tones_of(pixels: Vec<u8>) -> Tones {
+    let seen: Vec<f64> = []
+    for i in 0..pixels.len() / 4 {
+        if pixels[i * 4 + 3] < 96 { continue }
+        seen.push(luminance(Ink { rgb: (pixels[i * 4].to_u32() << 16) | (pixels[i * 4 + 1].to_u32() << 8) | pixels[i * 4 + 2].to_u32() }))
+    }
+    if seen.is_empty() { return Tones { dark: 0.0, light: 1.0 } }
+    seen.sort_by { a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+    Tones { dark: seen[seen.len() / 4], light: seen[seen.len() - 1 - seen.len() / 4] }
+}
+
+/// Less than this between an icon and what is behind it, and it takes a second look to see it.
+priv const ICON_CONTRAST: f64 = 2.0
+
+/// Whether nothing of an icon stands out from `ground`.
+fn Tones.gets_lost(t: Tones, ground: Ink) -> bool {
+    let g = luminance(ground) + 0.05
+    for tone in [t.dark + 0.05, t.light + 0.05] { if (if tone > g { tone / g } else { g / tone }) >= ICON_CONTRAST { return false } }
+    true
+}
+
 /// The colour behind a site's letter, always the same one for a name.
 fn tint_for(tints: [Ink; 8], name: str) -> Ink {
     let sum: u64 = 0

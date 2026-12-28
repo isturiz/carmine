@@ -160,3 +160,30 @@ test "sizes read as in the Finder" {
 test "a long name keeps its beginning and its ending" {
     assert shorten("a.pdf", 34) == "a.pdf" && shorten("${"ñ".repeat(40)}.tar.gz", 34) == "${"ñ".repeat(19)}…${"ñ".repeat(7)}.tar.gz"
 }
+
+priv fn icon_in(rgb: u32, more: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // Half of it is clear, a tenth of the rest has another colour.
+    for i in 0..1024u64 {
+        let c = if i % 20 == 1 { more } else { rgb }
+        for shift in [16u32, 8, 0] { out.push(((c >> shift) & 255).to_u8()) }
+        out.push(if i % 2 == 1 { 255 } else { 0 })
+    }
+    out
+}
+
+test "an icon that its ground swallows gets a plate, and no other one does" {
+    for st in styles() {
+        let (light, dark) = (st.tokens.light.tab, st.tokens.dark.tab)
+        for (rgb, on_light, on_dark) in [(0x24292Fu32, false, true), (0x000000, false, true), (0xFFFFFF, true, false), (0x1F6FEB, false, false), (0xFF6600, false, false), (0x808080, false, false)] {
+            let t = tones_of(icon_in(rgb, 0xFF0000))
+            assert t.gets_lost(light) == on_light && t.gets_lost(dark) == on_dark
+        }
+    }
+    // Dark lines on a white square are seen everywhere.
+    let both: Vec<u8> = []
+    for i in 0..1024u64 { let c: u8 = if i % 3 == 0 { 20 } else { 250 }; for v in [c, c, c, 255u8] { both.push(v) } }
+    for st in styles() { assert !tones_of(both).gets_lost(st.tokens.light.tab) && !tones_of(both).gets_lost(st.tokens.dark.tab) }
+    // Nothing to see needs no plate, and a broken length ends well.
+    assert !tones_of([]).gets_lost(CLASSIC.tokens.dark.tab) && !tones_of([1, 2, 3]).gets_lost(CLASSIC.tokens.dark.tab)
+}

@@ -58,10 +58,14 @@ pub fn Look.say(l: Look, w: Word) -> str { l.lang.say(w) }
 /// Whether the window's native parts are light or dark.
 pub fn Look.theme(l: Look) -> ui.tokens.Theme { if l.dark { .Dark } else { .Light } }
 
+/// A site's icon in the window's memory, and how light it is.
+@derive(Copy, Eq, Show)
+pub struct SiteImage { pub image: ui.ImageId, pub tones: Tones }
+
 /// Pictures that the window has uploaded.
 pub struct Pictures {
     /// Icons of sites by `shell.site_key`.
-    pub icons: Map<str, ui.ImageId>
+    pub icons: Map<str, SiteImage>
     pub scenery: ui.ImageId = ui.ImageId.none()
     pub scenery_size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
     /// The page in front, and its size in points.
