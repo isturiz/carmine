@@ -85,7 +85,10 @@ priv fn ask(mut c: std.sys.IoChild, path: str, mut buffer: std.bytes.Bytes, limi
         .Late => Result { path: path.clone(), status: "TIMEOUT", why: "not done in time" },
         .Line { text } => {
             let parts = text.split("\t")
-            Result { path: path.clone(), status: parts[0].clone(), why: if parts.len() > 1 { parts[1].clone() } else { "" } }
+            let why = if parts.len() > 1 { parts[1].clone() } else { "" }
+            if parts.len() < 4 { return Result { path: path.clone(), status: parts[0].clone(), why } }
+            let (passed, total) = (std.num.parse_u64(parts[2]) ?? 0, std.num.parse_u64(parts[3]) ?? 0)
+            Result { path: path.clone(), status: if parts[0] == "PASS" { "PASS" } else { "FAIL $passed/$total" }, why, is_script: true, passed, total }
         }
     }
 }

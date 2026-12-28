@@ -1,0 +1,44 @@
+namespace wpt
+
+/// A suite with one test, and a harness that knows just enough.
+priv const HARNESS: str = r#"
+var all = [], done;
+function setup() {}
+function add_completion_callback(f) { done = f }
+function test(f, name) { try { f(); all.push({ status: 0, name }) } catch (e) { all.push({ status: 1, name, message: e.message + '\n\t!' }) } }
+addEventListener('load', () => setTimeout(() => done(all, { status: 0 }), 3000));
+"#
+
+priv fn score(path: str, text: str) -> Outcome fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        for folder in ["/w/resources", "/w/dom"] { std.sys.Fs.make_dir_all(folder)? }
+        for (name, body) in [("/w/resources/testharness.js", HARNESS), ("/w/dom/help.js", "var helped = 1"), ("/w/$path", text.clone())] { std.sys.write_text(name, body)? }
+        if is_script_file(path) { run_script_file("/w", path) } else { run_scripts("/w", path, []) }
+    }
+}
+
+priv const HEAD: str = "<!DOCTYPE html><script src=/resources/testharness.js></script><script src=/resources/testharnessreport.js></script>"
+
+test "a page with scripts gets a score, and waiting takes no time" {
+    let start = std.perf.now_ns()
+    let all = score("dom/a.html", "$HEAD<script src=help.js></script><script>test(() => { if (!helped) throw 1 }, 'one'); test(() => { throw new Error('no') }, 'two')</script>")?
+    assert all == .Scored { score: Score { passed: 1, total: 2, why: "two: no !" } }
+    assert std.perf.now_ns() - start < 2_000_000_000
+}
+
+test "scripts without a page get one" {
+    assert score("dom/a.any.js", "// META: title=x\n// META: script=help.js\ntest(() => { if (!helped || !GLOBAL.isWindow()) throw 1 }, 'one')")? == .Scored { score: Score { passed: 1, total: 1 } }
+    assert score("dom/a.any.js", "// META: global=worker\ntest(() => {}, 'one')")? == .Skip { kind: .Support }
+    assert kind_by_name("dom/a.any.js").is_none() && kind_by_name("dom/a.window.js").is_none() && kind_by_name("dom/resources/a.any.js") == .Some(Kind.Support)
+}
+
+test "a page that never ends says so, with what went wrong" {
+    let all = score("dom/a.html", "$HEAD<script>addEventListener('load', e => e.stopImmediatePropagation(), true); missing()</script>")?
+    assert all is .Scored { score: s } && !s.is_sound && s.total == 0 && s.why.starts_with("the tests never end (Uncaught ReferenceError: missing is not defined")
+}
+
+test "a page that is busy for ever is stopped" {
+    let text = read_results("", ["x"].to_vec(), true)
+    assert text.why == "too slow (x)" && !text.is_sound
+    assert read_results("0\t\n0\ta\t\n4\tb\t\n3\tc\t", [], false) == Score { passed: 1, total: 2, why: "c: not run" }
+}

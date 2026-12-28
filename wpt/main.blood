@@ -1,4 +1,4 @@
-/// Runs WPT's tests that need no scripts:
+/// Runs WPT's tests, those that compare pictures or sizes and those with `testharness.js`:
 ///
 ///     blood run --release wpt.main -- [--suite FOLDER] [--expected FOLDER] [--jobs N] [--seconds N] [--update] [-v] [--pictures FOLDER] [PATH...]
 ///
@@ -20,9 +20,9 @@ priv struct Options {
     paths: Vec<str> = []
 }
 
-/// What became of one test: `PASS`, `FAIL`, `CRASH`, `TIMEOUT` or `SKIP`. A crash is a result, too.
+/// What became of one file: `PASS`, `FAIL`, `CRASH`, `TIMEOUT` or `SKIP`. A crash is a result, too. A file with scripts has many tests, and `FAIL 3/5` says that three of five passed.
 @derive(Eq, Show)
-pub struct Result { pub path: str, pub status: str, pub why: str = "" }
+pub struct Result { pub path: str, pub status: str, pub why: str = "", pub is_script: bool = false, pub passed: u64 = 0, pub total: u64 = 0 }
 
 priv fn read_options(args: Vec<str>) -> Option<Options> {
     let o = Options {}

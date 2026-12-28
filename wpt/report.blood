@@ -17,6 +17,7 @@ priv struct Counts { html: Share = Share {}, xml: Share = Share {}, crashed: u64
 priv fn Counts.add(mut c: Counts, r: Result) {
     if r.status == "SKIP" { match r.why { "script" => { c.script += 1 }, "support" => {}, _ => { c.other += 1 } }; return }
     let good: u64 = if r.status == "PASS" { 1 } else { 0 }
+    if r.is_script { return }
     if is_xml(r.path) { c.xml.ran += 1; c.xml.passed += good } else { c.html.ran += 1; c.html.passed += good }
     if good == 1 && r.why == "blank" { c.blank += 1 }
     match r.status { "PASS" | "FAIL" => {}, "TIMEOUT" => { c.late += 1 }, _ => { c.crashed += 1 } }
@@ -67,16 +68,47 @@ pub fn table(results: Vec<Result>) -> str {
     out
 }
 
-/// A line of a list: `FAIL css/css-flexbox/a.html`.
+/// The files with scripts, folder by folder: how many passed whole, and how many of the tests in them.
+pub fn script_table(results: Vec<Result>) -> str {
+    let areas: Vec<(str, Share, Share)> = []
+    let (files, tests) = (Share {}, Share {})
+    for r in results {
+        if !r.is_script { continue }
+        let area = area_of(r.path)
+        if areas.is_empty() || areas[areas.len() - 1].0 != area { areas.push((area, Share {}, Share {})) }
+        let at = areas.len() - 1
+        let good: u64 = if r.status == "PASS" { 1 } else { 0 }
+        areas[at].1 = Share { ran: areas[at].1.ran + 1, passed: areas[at].1.passed + good }
+        areas[at].2 = Share { ran: areas[at].2.ran + r.total, passed: areas[at].2.passed + r.passed }
+        files = Share { ran: files.ran + 1, passed: files.passed + good }
+        tests = Share { ran: tests.ran + r.total, passed: tests.passed + r.passed }
+    }
+    if areas.is_empty() { return "" }
+    let out = "\nwith scripts                     files    pass           tests    pass\n"
+    if areas.len() > 1 { areas.push(("all", files, tests)) }
+    for (name, a, b) in areas {
+        let line = name.clone()
+        for _ in name.len()..30 { line.push(" ") }
+        out.push("$line${a.cells()}${b.cells()}\n")
+    }
+    out
+}
+
+/// A line of a list: `FAIL css/css-flexbox/a.html`, or `FAIL 3/5 dom/a.html`.
 priv fn known_failures(text: str) -> std.BTreeMap<str, str> {
     let out = std.BTreeMap.new<str, str>()
     for line in text.lines() {
         if line.is_empty() || line.starts_with("#") { continue }
         let at = line.find(" ") catch { std.NotFound { .. } => continue }
+        let next = line.find_from(" ", at + 1) ?? line.len()
+        if next < line.len() && is_score(line[at + 1..next]) { at = next }
         out.insert(line[at + 1..].clone(), line[0..at].clone())
     }
     out
 }
+
+/// `3/5`
+priv fn is_score(s: [u8]) -> bool { s.any({ c => c == '/' }) && s.all({ c => c == '/' || c >= '0' && c <= '9' }) }
 
 /// Compares with the lists, or writes them. Whether everything is as expected; `None` when a list can't be read or written.
 fn judge(results: Vec<Result>, o: Options) -> Option<bool> needs { std.sys.Fs, std.sys.Stdio } {
@@ -106,7 +138,7 @@ fn judge(results: Vec<Result>, o: Options) -> Option<bool> needs { std.sys.Fs, s
         if o.update && !write_list(file, text, known) { std.sys.Stdio.eprintln("can't write $file"); return .None }
         from = to
     }
-    std.sys.Stdio.write_out(table(results)) catch { std.sys.IoError { .. } => return .None }
+    std.sys.Stdio.write_out("${table(results)}${script_table(results)}") catch { std.sys.IoError { .. } => return .None }
     .Some(good)
 }
 

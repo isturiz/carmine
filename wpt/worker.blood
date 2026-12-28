@@ -1,11 +1,12 @@
 /// The child process: reads the paths of tests, one a line, and answers each with a line. Whatever a test does to it, only that test is lost.
 namespace wpt
 
-/// `PASS`, `PASS<tab>blank`, `FAIL<tab>why` or `SKIP<tab>kind`.
+/// `PASS`, `PASS<tab>blank`, `FAIL<tab>why` or `SKIP<tab>kind`. For a page with scripts, how many of its tests passed and how many there are comes behind.
 fn Outcome.line(o: Outcome) -> str {
     match o {
         .Pass { blank } => if blank { "PASS\tblank\n" } else { "PASS\n" },
         .Fail { why } => "FAIL\t${why.replace("\n", " ").replace("\t", " ")}\n",
+        .Scored { score: s } => "${if s.is_sound && s.passed == s.total && s.total > 0 { "PASS" } else { "FAIL" }}\t${s.why.replace("\n", " ").replace("\t", " ")}\t${s.passed}\t${s.total}\n",
         .Skip { kind } => "SKIP\t${kind_name(kind)}\n",
     }
 }

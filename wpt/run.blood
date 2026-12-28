@@ -8,6 +8,8 @@ pub enum Outcome {
     Fail { why: str }
     /// It isn't a test that runs here.
     Skip { kind: Kind }
+    /// Its scripts have run.
+    Scored { score: Score }
 }
 
 /// What a worker keeps between tests: fonts, and the pictures of the last pages. Many tests share a reference.
@@ -33,12 +35,14 @@ pub fn Bench.new(root: str) -> Option<Bench> needs { std.sys.Fs } {
 
 pub fn Bench.run(mut b: Bench, path: str) -> Outcome needs { std.sys.Fs } {
     if kind_by_name(path) is .Some(kind) { return .Skip { kind } }
+    if is_script_file(path) { return run_script_file(b.root, path) }
     let Option.Some(url) = address_of(path) else { return .Fail { why: "no address" } }
     let Option.Some(page) = open_page(b.root, url) else { return .Fail { why: "no such file" } }
     let claims = claims_of(page.doc)
     match claims.kind {
         .Layout => check_layout(b, move page, claims),
         .Reference => b.check_reference(url, path),
+        .Script if claims.has_harness && !is_xml(path) => run_scripts(b.root, path, claims.variants),
         _ => .Skip { kind: claims.kind },
     }
 }
@@ -75,7 +79,7 @@ priv fn Bench.holds(mut b: Bench, url: base.Url, path: str, above: Vec<str>) -> 
         match result {
             .Pass { .. } => { if !other.mismatch { matched = true } }
             .Fail { why: reason } => { if other.mismatch { return result.clone() }; if why.is_empty() { why = reason.clone() } }
-            .Skip { .. } => return result.clone(),
+            .Skip { .. } | .Scored { .. } => return result.clone(),
         }
     }
     if has_match && !matched { .Fail { why } } else { .Pass { blank: is_blank(picture) } }

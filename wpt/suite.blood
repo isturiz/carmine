@@ -45,9 +45,12 @@ pub fn extension_of(path: str) -> str {
 
 pub fn is_xml(path: str) -> bool { match extension_of(path) { "xht" | "xhtml" | "xml" | "svg" => true, _ => false } }
 
+/// Whether a script is a test of its own, for which the server makes a page.
+pub fn is_script_file(path: str) -> bool { path.ends_with(".any.js") || path.ends_with(".window.js") }
+
 /// What the name alone says; `None` when the content decides. `path` is below the suite's root.
 pub fn kind_by_name(path: str) -> Option<Kind> {
-    match extension_of(path) { "html" | "htm" | "xht" | "xhtml" | "xml" | "svg" => {}, _ => return .Some(.Support) }
+    match extension_of(path) { "html" | "htm" | "xht" | "xhtml" | "xml" | "svg" => {}, _ => if !is_script_file(path) { return .Some(.Support) } }
     let folders = path.split("/")
     if folders.len() < 2 { return .Some(.Support) }
     let _ = folders.pop() ?? ""
@@ -83,6 +86,10 @@ pub struct Claims {
     pub selectors: Vec<str> = []
     /// Scripts other than those calls.
     pub has_scripts: bool = false
+    /// It uses `testharness.js`.
+    pub has_harness: bool = false
+    /// What is put after the address, when the page wants to run more than once.
+    pub variants: Vec<str> = []
 }
 
 priv fn attr(doc: dom.Document, id: dom.NodeId, name: str) -> str { if doc.attr(id, name) is .Some(v) { v.to_owned() } else { "" } }
@@ -110,6 +117,8 @@ pub fn claims_of(doc: dom.Document) -> Claims {
                 if (rel == "match" || rel == "mismatch") && doc.attr(at, "href").is_some() { c.others.push(Other { href: attr(doc, at, "href").trim(), mismatch: rel == "mismatch" }) }
             } else if doc.is(at, "meta") && attr(doc, at, "name") == "fuzzy" {
                 if read_fuzzy(attr(doc, at, "content")) is .Some(f) { c.fuzzy.push(f.clone()) }
+            } else if doc.is(at, "meta") && attr(doc, at, "name") == "variant" {
+                c.variants.push(attr(doc, at, "content"))
             } else if doc.names.text(n.name) == "script" && (n.space == .Html || n.space == .Svg) && is_script_type(attr(doc, at, "type")) {
                 match attr(doc, at, "src") {
                     "/resources/testharness.js" => { has_harness = true }
@@ -123,6 +132,7 @@ pub fn claims_of(doc: dom.Document) -> Claims {
         at = doc.following(at, dom.DOCUMENT)
     }
     c.has_scripts = has_scripts
+    c.has_harness = has_harness
     c.kind = if has_harness { if checks_layout && !has_scripts && !c.selectors.is_empty() { .Layout } else { .Script } } else if c.others.is_empty() { .Support } else if has_scripts { .Script } else { .Reference }
     c
 }

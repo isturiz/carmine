@@ -1,0 +1,212 @@
+/// Tests with `testharness.js`: the page is read and its scripts run, as in the page process, until the harness says that it's done.
+///
+/// The clock of such a page jumps to the next thing that is due, so a test that waits for seconds takes none, and one that waits for what never comes ends at once.
+namespace wpt
+
+/// What the page's scripts ask of the world around them.
+priv struct Stage {
+    /// When the page began, by the clock of this computer, and how much waiting was skipped, in milliseconds.
+    start: u64
+    skipped: f64 = 0.0
+    asked: Vec<(u64, web.Request)> = []
+    /// What went wrong outside of the tests.
+    lines: Vec<str> = []
+    is_over: bool = false
+}
+
+/// Pages begin at this moment, in milliseconds since 1970, so that a test gives the same each time.
+priv const BEGINNING: f64 = 1798329600000.0
+/// Scripts of one page run no longer than this, in nanoseconds.
+priv const SCRIPT_TIME: u64 = 5_000_000_000
+priv const FRAME: f64 = 16.0
+/// Rounds of the event loop, for a page that keeps itself busy.
+priv const MAX_ROUNDS: u64 = 200_000
+
+priv fn Stage.now(s: Stage) -> f64 { BEGINNING + (std.perf.now_ns() - s.start).to_f64() / 1000000.0 + s.skipped }
+
+layer web.Page.Suite: web.Page {
+    fn now(page: u64) -> f64 { std.hot.with_box<Stage, f64>(page) { s => s.now() } }
+    fn utc_offset(_page: u64, _at: f64) -> f64 { 0.0 }
+    fn is_overdue(page: u64) -> bool { std.hot.with_box<Stage, bool>(page) { s => std.perf.now_ns() - s.start > SCRIPT_TIME } }
+    fn console(page: u64, level: str, text: str) { std.hot.with_box_mut<Stage, ()>(page) { s => if level == "error" && s.lines.len() < 20 { s.lines.push(text.clone()) } } }
+    fn follow(_page: u64, _link: dom.NodeId) {}
+    fn submit(_page: u64, _form: dom.NodeId, _button: dom.NodeId) {}
+    fn fetch(page: u64, id: u64, r: web.Request) { std.hot.with_box_mut<Stage, ()>(page) { s => if r.url.ends_with(DONE) { s.is_over = true } else { s.asked.push((id, r.clone())) } } }
+    fn blocks_scripts(_page: u64) -> bool { false }
+}
+
+/// The address that our report asks for when all tests are done.
+priv const DONE: str = "/__done__.js"
+
+/// Takes the place of the suite's `testharnessreport.js`: puts the results into a text, a line for each test.
+priv const REPORT: str = r#"
+setup({ output: false });
+add_completion_callback(function (tests, harness) {
+    const plain = s => String(s === null || s === undefined ? '' : s).replace(/[\t\n\r]+/g, ' ');
+    const lines = [harness.status + '\t' + plain(harness.message)];
+    for (const t of tests) lines.push(t.status + '\t' + plain(t.name) + '\t' + plain(t.message));
+    Object.defineProperty(globalThis, '__results__', { value: lines.join('\n') });
+    const last = document.createElement('script');
+    last.src = '/__done__.js';
+    (document.head || document.documentElement || document).appendChild(last);
+});
+"#
+
+/// How the tests of one file did. `why` names those that failed.
+@derive(Eq, Show)
+pub struct Score { pub passed: u64 = 0, pub total: u64 = 0, pub is_sound: bool = true, pub why: str = "" }
+
+/// Runs a test in all its variants.
+fn run_scripts(root: str, path: str, variants: Vec<str>) -> Outcome needs { std.sys.Fs } {
+    let all = Score {}
+    let list = if variants.is_empty() { [""].to_vec() } else { variants.clone() }
+    for v in list {
+        let one = run_page(root, path, v)
+        all.passed += one.passed
+        all.total += one.total
+        all.is_sound = all.is_sound && one.is_sound
+        if !one.why.is_empty() { if !all.why.is_empty() { all.why.push(" | ") }; if !v.is_empty() { all.why.push("$v: ") }; all.why.push(one.why) }
+    }
+    .Scored { score: all }
+}
+
+/// Runs a script that is a test by itself, unless it's only for workers.
+fn run_script_file(root: str, path: str) -> Outcome needs { std.sys.Fs } {
+    let script = std.sys.Fs.read_text("$root/$path") catch { std.sys.IoError { .. } | std.Malformed { .. } => return .Fail { why: "no such file" } }
+    let variants: Vec<str> = []
+    for (name, value) in meta_of(script) {
+        if name == "variant" { variants.push(value.clone()) }
+        if name == "global" && !value.split(",").any({ g => g.trim() == "window" }) { return .Skip { kind: .Support } }
+    }
+    run_scripts(root, path, variants)
+}
+
+priv fn run_page(root: str, path: str, variant: str) -> Score needs { std.sys.Fs } {
+    let none = Score { is_sound: false, why: "no such file" }
+    let Option.Some(url) = address_of(page_name(path)) else { return none }
+    let full = "${url.href()}$variant"
+    let (bytes, charset): (Vec<u8>, Option<str>) = if path.ends_with(".js") {
+        let Option.Some(file) = wrapper(root, path) else { return none }
+        (std.bytes.of_str(file).view_of().to_vec(), .Some("utf-8"))
+    } else {
+        let Option.Some(file) = fetch(root, url) else { return none }
+        (file.bytes.clone(), file.charset.clone())
+    }
+    let page = std.hot.box_new<Stage>(Stage { start: std.perf.now_ns() })
+    provide { web.Page.Suite } {
+        let s = web.open(dom.Document.new(base.fixed_key()), page, full, base.fixed_key(), 1)
+        s.begin(markup.Options { scripting: true, charset: charset.clone() })
+        s.feed(bytes)
+        s.finish()
+        while true {
+            match s.read() {
+                .Script => if !answer_all(mut s, page, root) { break },
+                .Restart { encoding } => {
+                    let doc = dom.Document.new(base.fixed_key())
+                    s.swap(mut doc)
+                    s.begin(markup.Options { scripting: true, charset: .Some(encoding.name()) })
+                    s.feed(bytes)
+                    s.finish()
+                }
+                _ => break,
+            }
+        }
+        turn_loop(mut s, page, root)
+        let text = match s.evaluate("globalThis.__results__ || ''") { .Ok(t) => t, .Err(_) => "" }
+        let _ = web.close(move s)
+        let stage = std.hot.box_take<Stage>(page)
+        read_results(text, stage.lines, std.perf.now_ns() - stage.start > SCRIPT_TIME)
+    }
+}
+
+/// Runs what is left after the page is read, until the tests are done or nothing can happen any more.
+priv fn turn_loop(mut s: web.Scripts, page: u64, root: str) needs { std.sys.Fs, web.Page } {
+    let is_loaded = false
+    let next_frame: f64 = 0.0
+    for _ in 0..MAX_ROUNDS {
+        let _ = answer_all(mut s, page, root)
+        let (is_over, now, spent) = std.hot.with_box<Stage, (bool, f64, u64)>(page) { x => (x.is_over, x.now(), std.perf.now_ns() - x.start) }
+        if is_over || spent > SCRIPT_TIME { return }
+        if !is_loaded && !s.is_loading() { is_loaded = true; s.loaded(); continue }
+        let due = s.next_due()
+        let wants_frame = s.wants_frame()
+        if wants_frame && next_frame < now - FRAME { next_frame = now + FRAME }
+        if due.is_none() && !wants_frame { return }
+        let is_frame = wants_frame && (if due is .Some(t) { t > next_frame } else { true })
+        let at = if is_frame { next_frame } else { due ?? now }
+        if at > now { std.hot.with_box_mut<Stage, ()>(page) { x => x.skipped += at - now } }
+        if is_frame { next_frame = at + FRAME; s.frame() } else { s.turn() }
+    }
+}
+
+/// Gives the page every file that it has asked for. `false` when it asked for none.
+priv fn answer_all(mut s: web.Scripts, page: u64, root: str) -> bool needs { std.sys.Fs, web.Page } {
+    let asked = std.hot.with_box_mut<Stage, Vec<(u64, web.Request)>>(page) { x => std.mem.replace(mut x.asked, []) }
+    let any = !asked.is_empty()
+    for (id, r) in asked {
+        let answer: Option<web.Answer> = .None
+        if base.Url.parse(r.url) is .Some(u) {
+            if path_of(u) == .Some("resources/testharnessreport.js") { answer = .Some(web.Answer { status: 200, url: r.url.clone(), headers: [], body: std.bytes.of_str(REPORT).view_of().to_vec() }) }
+            else if fetch(root, u) is .Some(f) {
+                let kind = "text/javascript${if f.charset is .Some(c) { "; charset=$c" } else { "" }}"
+                answer = .Some(web.Answer { status: 200, url: r.url.clone(), headers: [("content-type", kind)], body: f.bytes.clone() })
+            } else { answer = .Some(web.Answer { status: 404, url: r.url.clone(), headers: [], body: [] }) }
+        }
+        s.answer(id, answer)
+    }
+    any
+}
+
+/// `a.any.js` is served inside of a page `a.any.html`.
+priv fn page_name(path: str) -> str { if path.ends_with(".js") { "${path[..path.len() - 3]}.html" } else { path.clone() } }
+
+/// What stands in `// META: name=value` at the top of a script.
+fn meta_of(script: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in script.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if !t.starts_with("//") { break }
+        let body = t[2..].clone().trim()
+        if !body.starts_with("META:") { continue }
+        let pair = body[5..].clone().trim()
+        let at = pair.find("=") ?? continue
+        let name = pair[..at].clone()
+        let value = pair[at + 1..].clone()
+        out.push((name, value))
+    }
+    out
+}
+
+/// The page that WPT's server makes around a script. `None` when there's no such file.
+priv fn wrapper(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let script = std.sys.Fs.read_text("$root/$path") catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let out = "<!doctype html><meta charset=utf-8>"
+    if path.ends_with(".any.js") { out.push("<script>self.GLOBAL = { isWindow: () => true, isWorker: () => false, isShadowRealm: () => false };</script>") }
+    out.push("<script src=\"/resources/testharness.js\"></script><script src=\"/resources/testharnessreport.js\"></script>")
+    for (name, value) in meta_of(script) { if name == "script" { out.push("<script src=\"$value\"></script>") } }
+    out.push("<div id=log></div><script src=\"/$path\"></script>")
+    .Some(out)
+}
+
+/// Reads what the report has written: `status message`, and then `status name message` for each test. The numbers are those of testharness.js.
+fn read_results(text: str, lines: Vec<str>, is_late: bool) -> Score {
+    let around = if lines.is_empty() { "" } else { " (${lines[0]})" }
+    if text.is_empty() { return Score { is_sound: false, why: if is_late { "too slow$around" } else { "the tests never end$around" } } }
+    let s = Score {}
+    let bad: Vec<str> = []
+    let rows = text.lines()
+    for i in 0..rows.len() {
+        let parts = rows[i].split("\t")
+        if i == 0 {
+            if parts[0] != "0" { s.is_sound = false; bad.push("the harness: ${if parts.len() > 1 { parts[1].clone() } else { "" }}$around") }
+            continue
+        }
+        // A test whose preconditions don't hold isn't one for us.
+        if parts[0] == "4" { continue }
+        s.total += 1
+        if parts[0] == "0" { s.passed += 1 } else { bad.push("${if parts.len() > 1 { parts[1].clone() } else { "" }}: ${match parts[0] { "2" => "too slow", "3" => "not run", _ => if parts.len() > 2 { parts[2].clone() } else { "" } }}") }
+    }
+    s.why = std.text.join(bad, " | ")
+    s
+}
