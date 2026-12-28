@@ -11,8 +11,10 @@ pub fn small_icon(bytes: Vec<u8>) -> Option<Vec<u8>> {
     let picture: Option<image.Image> = if is_ico(bytes) { best_of_ico(bytes, caps) } else if (try image.decode(bytes, caps)) is .Ok(i) { .Some(i) } else { drawn(bytes) }
     let .Some(p) = picture else { return .None }
     if p.w == 0 || p.h == 0 || p.w > MAX_ICON_SIDE || p.h > MAX_ICON_SIDE { return .None }
-    if p.w == ipc.ICON_SIDE && p.h == ipc.ICON_SIDE { return .Some(p.pixels.clone()) }
-    if (try image.resize(p, ipc.ICON_SIDE, ipc.ICON_SIDE)) is .Ok(small) { .Some(small.pixels.clone()) } else { .None }
+    let small = if p.w == ipc.ICON_SIDE && p.h == ipc.ICON_SIDE { p.pixels.clone() } else if (try image.resize(p, ipc.ICON_SIDE, ipc.ICON_SIDE)) is .Ok(r) { r.pixels.clone() } else { return .None }
+    // One without anything to see is none, and the site may have another.
+    for i in 0..small.len() / 4 { if small[i * 4 + 3] > 8 { return .Some(small) } }
+    .None
 }
 
 /// An SVG file at the size of an icon. Files don't say what they are, so this is for what no decoder knows.
