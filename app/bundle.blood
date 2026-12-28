@@ -77,7 +77,7 @@ pub fn main() -> u8 fails { std.sys.IoError, svg.Error, image.Error } {
         let blood = "${std.sys.Env.var("HOME").unwrap_or("")}/.blood/bin/blood"
         std.sys.Fs.make_dir_all("$app/Contents/MacOS")?
         std.sys.Fs.make_dir_all("$app/Contents/Resources")?
-        if !step(blood, ["build", "app.main", "-o", "$app/Contents/MacOS/$NAME"])? { return 1 }
+        if !step(blood, ["build", "--release", "app.main", "-o", "$app/Contents/MacOS/$NAME"])? { return 1 }
         std.sys.Fs.write("$app/Contents/Info.plist", std.bytes.of_str(info_plist()))?
         std.sys.Fs.write("$app/Contents/Resources/$NAME.icns", icon_file()?)?
         if !step("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", app.clone()])? { return 1 }
