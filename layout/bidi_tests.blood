@@ -15,12 +15,9 @@ test "a paragraph from right to left" {
 
 test "bytes and glyphs of text from right to left" {
     let p = page("<div id=a>אב</div>")
-    for f in p.tree.fragments {
-        if f.content is .Text { runs, start, end, .. } {
-            assert (start, end) == (0, 4)
-            assert runs[0].rtl && [g.cluster for g in runs[0].glyphs] == [2, 0]
-        }
-    }
+    let found: Vec<(u32, u32, bool, Vec<u32>)> = []
+    for f in p.tree.fragments { if f.content is .Text { runs, start, end, .. } { found.push((start, end, runs[0].rtl, [g.cluster for g in runs[0].glyphs])) } }
+    assert found == [(0, 4, true, [2, 0])]
 }
 
 test "inline boxes around text that runs both ways" {
