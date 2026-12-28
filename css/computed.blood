@@ -60,8 +60,9 @@ pub enum Display { None, Contents, Block, Inline, InlineBlock, FlowRoot, ListIte
 
 @derive(Copy, Eq, Show) pub enum FlexDirection { Row, RowReverse, Column, ColumnReverse }
 @derive(Copy, Eq, Show) pub enum FlexWrap { NoWrap, Wrap, WrapReverse }
-/// `align-*` and `justify-*` in one type. `Auto` is only for the `*-self` properties.
-@derive(Copy, Eq, Show) pub enum Align { Auto, Normal, Stretch, Start, End, Center, Baseline, SpaceBetween, SpaceAround, SpaceEvenly }
+/// `align-*` and `justify-*` in one type. `Auto` is only for the `*-self` properties. `Start` and `End` follow the writing mode; `FlexStart` and
+/// `FlexEnd` follow the flex container, which may be reversed; `Left` and `Right` are only in `justify-*`.
+@derive(Copy, Eq, Show) pub enum Align { Auto, Normal, Stretch, Start, End, Center, Baseline, SpaceBetween, SpaceAround, SpaceEvenly, FlexStart, FlexEnd, Left, Right, LastBaseline }
 
 /// One side of a `minmax()`.
 @derive(Copy, Eq, Show) pub enum Breadth { Auto, Set { to: Length }, Fr { of: f32 }, MinContent, MaxContent }
@@ -94,6 +95,9 @@ pub enum Image {
 /// The part of a box that a background is placed in or cut to.
 @derive(Copy, Eq, Show) pub enum Area { Border, Padding, Content, Text }
 
+/// How a mask is put together with the masks below it (css-masking-1, 7.6).
+@derive(Copy, Eq, Show) pub enum Composite { Add, Subtract, Intersect, Exclude }
+
 @derive(Copy, Eq, Show) pub enum BackgroundSize { Auto, Cover, Contain, Set { w: Extent, h: Extent } }
 
 @derive(Eq, Show)
@@ -113,6 +117,10 @@ pub struct Background {
     pub to_corner: bool = false
     /// Only for radial gradients.
     pub reach: Reach = Reach.FarthestCorner
+    /// Only for masks.
+    pub composite: Composite = Composite.Add
+    /// Only for masks: the brightness of the picture counts, and not its alpha.
+    pub luminance: bool = false
 }
 
 /// The angle of a linear gradient in a box of this size, in degrees: 0 goes up, 90 to the right.
@@ -170,6 +178,8 @@ pub struct Inherited {
     /// Whether a word may break anywhere when it doesn't fit (`overflow-wrap`, `word-break`).
     pub break_words: bool = false
     pub break_all: bool = false
+    /// With `break_words`: such a break also counts for the smallest width that the text can have (`overflow-wrap: anywhere`).
+    pub break_anywhere: bool = false
     pub direction: Direction = Direction.Ltr
     pub visibility: Visibility = Visibility.Visible
     pub cursor: Cursor = Cursor.Auto
@@ -184,6 +194,8 @@ pub struct Inherited {
     pub font_stretch: f32 = 100.0
     /// `font-feature-settings` and what `font-variant` asks for: a tag and its value.
     pub font_features: Vec<FontFeature> = []
+    /// `text_align` also places blocks and tables inside: `<center>`, `align` on a block, and `-webkit-center` and its like.
+    pub text_align_blocks: bool = false
     pub text_align_last: Option<TextAlign> = .None
     pub text_shadows: Vec<Shadow> = []
     pub hyphens: Hyphens = Hyphens.Manual
@@ -222,6 +234,8 @@ pub fn no_margin() -> [Option<Length>; 4] { [.Some(Length {}), .Some(Length {}),
 pub struct Computed {
     pub text: Inherited = Inherited {}
     pub display: Display = Display.Inline
+    /// `display` was inline-level before floating or positioning made a block of it. The static position depends on that.
+    pub was_inline: bool = false
     pub position: Position = Position.Static
     pub float: Float = Float.None
     pub clear: Clear = Clear.None
