@@ -17,6 +17,10 @@ browser process                         page process, one per site
 - A crash, a hang or too much memory ends one page. The window shows that and offers to reload.
 - Pages of different sites never share a process.
 
+## Two workspaces
+
+The project is moving to the engine of Blood Browser (`docs/DECISIONS.md`, 9). `engine/` is a Blood workspace of its own for the page process: the submodule `engine/blood-browser`, our patches in `engine/patches`, and what joins the engine to the browser. The root is the workspace of the browser process. Only `engine/ipc` and `engine/mac` belong to both. Until the page process of `engine/` shows pages in the window, the packages of our own engine below stay in the root and the program still uses them.
+
 ## Packages
 
 | Package | Holds | Capabilities |

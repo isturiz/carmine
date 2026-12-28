@@ -4,6 +4,8 @@ Newest last. Each entry: what, why, what would change it. Add an entry for a cho
 
 ## 1. Our own engine, not Blood Browser or blood-web (2026-12-27)
 
+*Replaced by 9.*
+
 The project's aim is a browser of its own, not a window around another engine. That costs far more work. It isn't a fork, and it takes ideas, not code, from other projects.
 
 ## 2. The window uses Blood's `ui` package (2026-12-27)
@@ -37,3 +39,17 @@ Certificates that are expired, not yet valid, for another host, self-signed, fro
 ## 8. What a person typed and ticked lives in `dom` (2026-12-28)
 
 HTML 4.10.18.1 keeps the value and checkedness of a control apart from its attributes, which are only the default. Styles, layout, typing, sending a form and scripts all need the same answer, so the state belongs to the document and not to one of them: `dom/controls.blood`.
+
+## 9. The engine is Blood Browser's, as a submodule (2026-12-28)
+
+Replaces 1, which had understood the user wrongly: they never wanted an engine of our own, only no copy of a finished browser. Blood Browser is headless, so the window, the tabs, the profile and the network stay ours. Its engine is written in Blood, is under the MIT licence, declares no capabilities, and is far ahead of ours: it reports 99.4% of test262 where ours had 86%. Our own engine is kept in the branch `own-engine`.
+
+**A submodule and not a package of Blood.** The compiler refuses a fetched package that declares names outside of its own namespace, and theirs, `engine`, declares `web` and `js`.
+
+**A workspace of its own, `engine/`, for the page process.** Page and browser are already two processes that only share `ipc`, so they can be two programs. Then each side can have its own version of Blood, and `css`, `net` and other names can exist on both. `ipc` and `mac` are in both workspaces and have to compile with both versions.
+
+**Patches for the time between two versions of Blood.** Blood breaks things between versions and Blood Browser moves later than we do: today it has 0.0.21, and 0.0.25 refuses to take a pin below 0.0.24. Differences like that will come again, and `engine/patches/` is their place. With today's patch 2,530 of the 2,531 tests in `engine/` pass inside Claude Code's sandbox; the last one looks at another process, which the sandbox forbids.
+
+**New versions come as pull requests.** The workflow `engine` looks daily, builds and tests, and proposes. Nothing is merged by itself, because it is code of others that nobody has audited.
+
+What would change it: Blood Browser stops, changes its licence, or takes a direction that a window can't follow. Then the last good version is a fork away.

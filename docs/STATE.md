@@ -15,16 +15,18 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 - [x] Each page runs in a process that can't open files or sockets, which tests prove. Killing it leaves the window working.
 - [ ] example.com, Hacker News, a long Wikipedia article, the DuckDuckGo results, a GitHub repository page, a BBC article and MDN are readable. *All seven load live and read well, with their fonts, pictures and icons.*
 - [ ] Links, scrolling, text fields, buttons and forms work with mouse and keyboard. Text can be selected and copied. *Built in `page`; to be tried live, and to be moved to the models in `page/edit*.blood`.*
-- [ ] Scripts run: the language, the DOM, events, timers and fetch, well enough for simple interactive pages and for sites that need a little script. *The language runs (`js`); nothing connects it to pages yet.*
+- [ ] Scripts run: the language, the DOM, events, timers and fetch, well enough for simple interactive pages and for sites that need a little script. *They will come with Blood Browser's engine.*
 - [ ] It is an app that opens from Finder. *`blood run app.bundle.main` builds it.*
 
 ## Next
 
-1. `web`: the DOM for scripts, events, timers, fetch, and their place in `page`.
-2. `paint`: masks and inline `<svg>`.
-3. `page`: web fonts, shadow trees, addresses in style sheets relative to the sheet, and the models of `page/edit*.blood`.
-4. Mouse, keys and text input in a live window.
-5. More sites, one by one, with `build/shot`.
+The engine is Blood Browser's from now on (`docs/DECISIONS.md`, 9). Don't go on with `js`, `web`, `css`, `layout`, `paint`, `text`, `markup` or `dom`: they stay only until step 3.
+
+1. `engine/page`: a page process around `web.Page`, locked in with `mac` like today's. It turns `ipc.ToPage` into calls of the engine, `net.Cmd` of the engine into requests to the browser process, and pictures into the shared memory. First aim: example.com in the window.
+2. The window starts that program. `Carmine.app` then holds two programs. Compare the sites in `docs/SITES.md` with both engines.
+3. Take our own engine and its runners out of the root workspace, and rewrite the phases of `docs/PLAN.md` that were about building one.
+4. Mouse, keys and text input in a live window, selecting, find in page.
+5. The engine paints the whole window for each frame, 7 to 18 ms at 2560x1600 on a small page. Scrolling at 120 Hz needs less.
 
 ## Done
 
