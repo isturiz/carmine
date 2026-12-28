@@ -39,6 +39,8 @@ priv struct Load {
     /// The head of the answer has arrived.
     priv answered: bool = false
     priv decoder: BodyDecoder
+    /// Looks ahead in a page's text.
+    priv early: Option<EarlyScan> = .None
     priv progress: Progress = Progress {}
     /// What will go into the cache once the body is complete.
     priv keep: Option<Stored> = .None
@@ -106,7 +108,7 @@ priv fn go(mut e: Engine, id: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.s
     }
     if e.loads[l].crossed && r.mode is .SameOrigin { return fail_load(mut e, id, .Blocked { why: .NotSameOrigin }) }
     let site = match r.top { .Some(t) if !(r.purpose is .Page) => t.site(), _ => target.site() }
-    e.loads[l].group = "$site ${url.scheme}://${url.host}:${port_of(url)}"
+    e.loads[l].group = group_key(site, url)
     e.loads[l].site = site.clone()
     e.loads[l].with_cookies = match r.credentials { .Omit => false, .Include => true, .SameOrigin => !e.loads[l].crossed }
     e.loads[l].answered = false
@@ -227,6 +229,7 @@ priv fn on_head(mut e: Engine, id: u64, head: Head, protocol: Protocol) -> bool 
     let total: Option<u64> = if header(head.headers, "content-length") is .Some(n) { try { .Some(std.num.parse_u64(n)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None } } else { .None }
     e.loads[l].progress = Progress { received: 0, total }
     e.loads[l].decoder = BodyDecoder.new(encoding, e.loads[l].request.max_body)
+    e.loads[l].early = if e.config.early_connections && e.loads[l].request.purpose is .Page && media_type(head.headers) == "text/html" { .Some(EarlyScan {}) } else { .None }
     show_head(mut e, id, head, protocol, false)
 }
 
@@ -302,7 +305,19 @@ priv fn on_body(mut e: Engine, id: u64, bytes: [u8], taken: u64) needs { Tls, st
         unhook(mut e, id)
         return fail_load(mut e, id, decode_error(e, l, fault))
     }
+    let origins = look_ahead(mut e, l, content)
+    let site = e.loads[l].site.clone()
     hand_over(mut e, l, content)
+    for o in origins { open_early(mut e, site, o) }
+}
+
+priv fn look_ahead(mut e: Engine, l: u64, content: [u8]) -> Vec<str> {
+    let taken = std.mem.replace(mut e.loads[l].early, Option<EarlyScan>.None)
+    if move taken is .Some(scan) {
+        let origins = early_origins(mut scan, content, e.loads[l].url)
+        e.loads[l].early = .Some(scan)
+        origins
+    } else { [] }
 }
 
 priv fn decode_error(e: Engine, l: u64, fault: DecodeFault) -> Error {

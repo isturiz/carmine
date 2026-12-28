@@ -1,0 +1,70 @@
+/// Finds the servers that a page will need while its text is still arriving, so that connections to them are open when the page asks. Nothing is loaded early: only the names, the greeting and the encryption are got out of the way.
+namespace net
+
+/// More servers than this are not worth it before the page has said what it really wants.
+priv const MAX_EARLY: u64 = 6
+/// How much of a page's text is looked at.
+priv const EARLY_TEXT: u64 = 524288
+/// A tag longer than this isn't waited for.
+priv const EARLY_TAG: u64 = 8192
+
+priv struct EarlyScan {
+    /// The start of a tag whose end hasn't arrived.
+    priv held: Vec<u8> = []
+    priv seen: u64 = 0
+    priv found: Vec<str> = []
+}
+
+/// Takes the next piece of a page's text and gives the origins that are new in it, such as `https://cdn.example.com`. `page` is where the page comes from.
+priv fn early_origins(mut s: EarlyScan, piece: [u8], page: std.url.Url) -> Vec<str> {
+    if s.seen >= EARLY_TEXT || s.found.len() >= MAX_EARLY { return [] }
+    s.seen += piece.len()
+    s.held.push_bytes(piece)
+    let out: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find_byte(s.held, at, s.held.len(), '<')
+        let end = std.bytes.find_byte(s.held, at, s.held.len(), '>')
+        if end == s.held.len() { break }
+        if early_address(s.held[at + 1..end]) is .Some(text) {
+            let origin: Option<str> = if (try page.resolve(text)) is .Ok(u) && u.scheme == "https" { .Some(u.origin()) } else { .None }
+            if origin is .Some(o) && o != page.origin() && !s.found.contains(o) && s.found.len() < MAX_EARLY { s.found.push(o.clone()); out.push(o.clone()) }
+        }
+        at = end + 1
+    }
+    s.held.consume(at)
+    if s.held.len() > EARLY_TAG { s.held.clear() }
+    out
+}
+
+/// The address in a tag that loads something for the page itself. A link that someone might follow isn't one.
+priv fn early_address(tag: [u8]) -> Option<str> {
+    let space = tag.find_index({ b => b == ' ' || b == '\n' || b == '\t' || b == '\r' }) ?? return .None
+    let name = lower(std.text.from_utf8_lossy(tag[0..space]))
+    if !(name == "link" || name == "script" || name == "img") { return .None }
+    let rest = std.text.from_utf8_lossy(tag[space..tag.len()])
+    if name == "link" {
+        let rel = lower(attribute(rest, "rel") ?? "").split(" ")
+        if !rel.any({ r => match r { "stylesheet" | "preload" | "modulepreload" | "preconnect" | "icon" => true, _ => false } }) { return .None }
+    }
+    // Pictures further down may never be needed.
+    if name == "img" && lower(attribute(rest, "loading") ?? "") == "lazy" { return .None }
+    attribute(rest, if name == "link" { "href" } else { "src" })
+}
+
+/// The value of an attribute, as far as a glance can tell: names inside other values may fool it, and then a connection is opened for nothing.
+priv fn attribute(tag: str, name: str) -> Option<str> {
+    let b: [u8] = tag
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find(b, from, b.len(), "$name=")
+        if at == b.len() { return .None }
+        from = at + name.len() + 1
+        if at == 0 || !(b[at - 1] == ' ' || b[at - 1] == '\n' || b[at - 1] == '\t' || b[at - 1] == '\r') { continue }
+        if from == b.len() { return .None }
+        let quote = b[from]
+        let start = if quote == '"' || quote == '\'' { from + 1 } else { from }
+        let end = if start > from { std.bytes.find_byte(b, start, b.len(), quote) } else { std.bytes.find_byte(b, start, b.len(), ' ') }
+        return .Some(tag[start..end].clone())
+    }
+}

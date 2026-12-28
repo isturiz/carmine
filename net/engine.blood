@@ -167,9 +167,21 @@ priv fn dispatch(mut e: Engine, key: str) needs { Tls, std.sys.Net, std.sys.Poll
         // Until the first connection tells whether the server speaks HTTP/2, more of them would be a waste.
         let enough = match e.groups[g].http2 { .Some(false) => e.config.limits.per_host, _ => 1 }
         if open >= enough || coming >= e.groups[g].waiting.len() { return }
-        if !open_conn(mut e, l) { return }
+        if !open_conn(mut e, key, e.loads[l].url.clone()) { return }
     }
 }
+
+/// Opens a connection that a page of `site` will need in a moment, unless there is one.
+priv fn open_early(mut e: Engine, site: str, origin: str) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let .Some(url) = parse_url(origin) else { return }
+    if !(may_load(url, .Script, .Some(Origin.parse(site))) is .Go) { return }
+    let key = group_key(site, url)
+    for i in 0..e.conns.len_linear() { if !(e.conns[i].stage is .Free) && e.conns[i].group == key { return } }
+    let _ = open_conn(mut e, key, url)
+}
+
+/// Connections are shared by the loads of one tab's site to one origin.
+priv fn group_key(site: str, url: std.url.Url) -> str { "$site ${url.scheme}://${url.host}:${port_of(url)}" }
 
 /// Whether a connection can work for one more load now.
 priv fn can_take(c: Conn, safe: bool, now: u64) -> bool {
@@ -181,8 +193,8 @@ priv fn can_take(c: Conn, safe: bool, now: u64) -> bool {
 
 // Connections.
 
-/// Opens a connection for the group of a load. `false` when there are too many already.
-priv fn open_conn(mut e: Engine, l: u64) -> bool needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+/// Opens a connection to the server of an address, for a group. `false` when there are too many already.
+priv fn open_conn(mut e: Engine, key: str, url: std.url.Url) -> bool needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let used: u64 = 0
     let slot = e.conns.len_linear()
     let idle: Option<u64> = .None
@@ -200,12 +212,11 @@ priv fn open_conn(mut e: Engine, l: u64) -> bool needs { Tls, std.sys.Net, std.s
         slot = i
     }
     if slot == e.conns.len_linear() { e.conns.push_linear(empty_conn(0)) }
-    let url = e.loads[l].url.clone()
     e.conns[slot].stage = .Naming
-    e.conns[slot].group = e.loads[l].group.clone()
+    e.conns[slot].group = key.clone()
     e.conns[slot].host = url.host.clone()
     e.conns[slot].secure = url.scheme == "https"
-    e.conns[slot].port = url.port ?? (if url.scheme == "https" { 443 } else { 80 })
+    e.conns[slot].port = port_of(url)
     e.conns[slot].deadline = e.now + e.config.limits.connect_ms * MS
     e.conns[slot].last_used = e.now
     find_address(mut e, slot)

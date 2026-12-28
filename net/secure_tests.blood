@@ -335,3 +335,24 @@ test "a server that wants another key first" {
         assert load_one(l, Request.page("https://example.test:${server.port}/", .None)).result is .Ok(r) && r.status == 200
     }
 }
+
+test "a connection is there before the page asks for it" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let now = std.sys.Clock.wall()
+        let s = serve_secure(true, [forge(Forged {}, now), forge(test_middle(), now)])?
+        defer end_secure(move s)
+        let html = "<link rel=stylesheet href=\"https://example.test:${s.port}/style\">"
+        // The rest of the page never comes, so nothing but its text can have opened the connection.
+        let front = serve([raw_line("/", "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1000\r\n\r\n$html", .Hang)])?
+        defer end_server(move front)
+        let l = Loader.start(secure_config(now))?
+        defer Loader.close(move l)
+        let page = "http://a.test:${front.port}/"
+        let _ = l.load(Request.page(page, .None))
+        for _ in 0..2000 { if std.sync.Shared.with_mutex(s.log, { g => g.connections }) > 0 { break }; std.sys.Clock.sleep(std.time.millis(1)) }
+        assert std.sync.Shared.with_mutex(s.log, { g => g.connections }) == 1
+        // What the page asks for then goes over that connection.
+        assert load_one(l, Request.resource("https://example.test:${s.port}/style", .Style, page)).result is .Ok
+        assert std.sync.Shared.with_mutex(s.log, { g => g.connections }) == 1
+    }
+}
