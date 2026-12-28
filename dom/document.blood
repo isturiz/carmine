@@ -1,4 +1,4 @@
-/// A document is a `Vec` of nodes that name each other by index. A removed node keeps its slot, so an id never changes its meaning.
+/// A document is a `Vec` of nodes that name each other by index. A removed node keeps its slot, so an id never changes its meaning, unless the embedder asks for the slots of lost nodes back (`reuse.blood`).
 namespace dom
 
 @derive(Copy, Eq, Hash, Show)
@@ -21,6 +21,22 @@ pub enum Kind { Document, Doctype, Element, Text, Comment, Fragment, Instruction
 @derive(Copy, Eq, Show)
 pub enum Quirks { No, Limited, Yes }
 
+/// What a node is in the trees that hang on other nodes: shadow trees and the contents of templates.
+@derive(Copy, Eq, Hash, Show)
+pub enum Role {
+    Plain
+    /// An element with a shadow root.
+    Host
+    /// A `Fragment` that is the shadow root of a host.
+    Shadow
+    /// A `Fragment` that is the contents of a `<template>`.
+    Contents
+    /// A `<slot>`. It only works as one inside a shadow tree.
+    Slot
+    /// Nothing: the slot of the arena waits for another node.
+    Free
+}
+
 /// The namespace of an attribute. Only the parser of foreign content and `setAttributeNS` make others than `None`.
 @derive(Copy, Eq, Hash, Show)
 pub enum AttrSpace { None, XLink, Xml, XmlNs }
@@ -32,6 +48,7 @@ pub struct Attr { pub name: base.Atom, pub value: str, pub space: AttrSpace = At
 pub struct Node {
     pub kind: Kind
     pub space: Space = Space.Html
+    pub role: Role = Role.Plain
     /// The tag of an element, the name of a doctype, the target of a processing instruction.
     pub name: base.Atom = base.Atom { ix: 0 }
     pub attrs: Vec<Attr> = []
@@ -42,7 +59,7 @@ pub struct Node {
     pub last: NodeId = NONE
     pub prev: NodeId = NONE
     pub next: NodeId = NONE
-    /// What a `<template>` holds: a `Fragment` that is no child of it, or of anything else.
+    /// The tree that hangs on this node without being its child: the contents of a `<template>`, or the shadow root of a host. In those two, it leads back to the element. `role` tells them apart.
     pub content: NodeId = NONE
 }
 
@@ -52,6 +69,18 @@ pub struct Document {
     pub quirks: Quirks = Quirks.No
     /// Goes up with every change to the tree, an attribute or a text.
     pub revision: u64 = 0
+    /// Every shadow root, by the index of its node.
+    pub shadows: Vec<Shadow> = []
+    /// What `HTMLSlotElement.assign` was given: a slot and its nodes.
+    priv by_hand: Vec<(NodeId, Vec<NodeId>)> = []
+    /// For each node its place among the assigned ones, as of `assigned_at`.
+    priv assigned: Vec<Assigned> = []
+    priv assigned_at: u64 = 0
+    /// Slots of the arena to use again, and how often each slot has been.
+    priv free: Vec<u32> = []
+    priv ages: Vec<u32> = []
+    /// Goes up when slots are given back. Whoever keeps something by the index of a node has to drop it then.
+    pub era: u32 = 0
 }
 
 pub fn Document.new(key: std.crypto.SipKey) -> Document {
@@ -61,6 +90,10 @@ pub fn Document.new(key: std.crypto.SipKey) -> Document {
 pub fn Document.node(d: Document, id: NodeId) -> view Node { d.nodes[id.at()] }
 
 priv fn Document.add(mut d: Document, move n: Node) -> NodeId {
+    if d.free.try_pop() is .Some(ix) {
+        d.nodes[ix.to_u64()] = move n
+        return NodeId { ix }
+    }
     let id = NodeId { ix: d.nodes.len().to_u32() }
     d.nodes.push(move n)
     id
@@ -68,13 +101,20 @@ priv fn Document.add(mut d: Document, move n: Node) -> NodeId {
 
 pub fn Document.create_element(mut d: Document, tag: str, space: Space = Space.Html) -> NodeId {
     let name = d.names.intern(tag)
-    d.add(Node { kind: .Element, space, name })
+    d.create_element_of(name, space, [])
 }
 
 pub fn Document.create_text(mut d: Document, text: str) -> NodeId { d.add(Node { kind: .Text, text: text.clone() }) }
 pub fn Document.create_comment(mut d: Document, text: str) -> NodeId { d.add(Node { kind: .Comment, text: text.clone() }) }
 
 pub fn Document.create_fragment(mut d: Document) -> NodeId { d.add(Node { kind: .Fragment }) }
+
+/// Gives a new `<template>` its contents, an empty `Fragment`.
+pub fn Document.create_contents(mut d: Document, template: NodeId) -> NodeId {
+    let id = d.add(Node { kind: .Fragment, role: .Contents, content: template })
+    d.nodes[template.at()].content = id
+    id
+}
 
 /// `<?target data?>`
 pub fn Document.create_instruction(mut d: Document, target: str, data: str) -> NodeId {
@@ -93,7 +133,8 @@ pub fn Document.create_doctype(mut d: Document, name: str, public_id: str = "", 
 
 /// An element with a name and attributes that are atoms of this document already.
 pub fn Document.create_element_of(mut d: Document, name: base.Atom, space: Space, move attrs: Vec<Attr>) -> NodeId {
-    d.add(Node { kind: .Element, space, name, attrs: move attrs })
+    let role: Role = if space == .Html && d.names.text(name) == "slot" { .Slot } else { .Plain }
+    d.add(Node { kind: .Element, space, role, name, attrs: move attrs })
 }
 
 /// Takes `child` out of its parent. Its own children stay with it.
@@ -109,7 +150,7 @@ pub fn Document.detach(mut d: Document, child: NodeId) {
     d.revision += 1
 }
 
-/// Puts `child` before `before`, or last when `before` is `NONE`. The caller has checked that `child` doesn't contain `parent`.
+/// Puts `child` before `before`, or last when `before` is `NONE`. The caller has checked with `includes` that `child` doesn't contain `parent`.
 pub fn Document.insert(mut d: Document, parent: NodeId, child: NodeId, before: NodeId = NONE) {
     d.detach(child)
     let prev = if before.is_none() { d.nodes[parent.at()].last } else { d.nodes[before.at()].prev }
