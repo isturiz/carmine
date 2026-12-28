@@ -229,7 +229,8 @@ pub fn Browser.patience(b: Browser) -> u64 {
     if b.held.is_empty() { 1000 } else { 50 }
 }
 
-fn Browser.mark_changed(mut b: Browser) { b.changed = true }
+/// Has every window drawn again at the next turn.
+fn Browser.redraw(mut b: Browser) { b.changed = true }
 fn Browser.icon(b: Browser, url: str) -> Option<Vec<u8>> { b.icons.get_cloned(url) }
 
 /// Whether windows have to be drawn again.
@@ -460,6 +461,12 @@ priv fn Browser.show(mut b: Browser, mut out: Vec<Need>) needs { Loader } {
 }
 
 priv const MAX_ICONS: u64 = 300
+
+/// Opens an address in a new tab of the first window, for programs that drive the browser without anyone in front of it.
+fn open_tab(mut b: Browser, url: str) {
+    let id = b.state.windows[0].id
+    b.state.run(id, .OpenInTab { url: url.clone(), behind: false }, mut b.effects)
+}
 
 /// Puts what someone pasted into a page.
 pub fn Browser.paste(mut b: Browser, tab: shell.TabId, text: str) { b.effects.push(.Send { tab, message: .Input { event: .Insert { text: text.clone() } } }) }

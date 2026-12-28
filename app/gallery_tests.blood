@@ -1,0 +1,29 @@
+namespace app.gallery
+
+priv fn is_invented(url: str) -> bool {
+    if url.is_empty() || url.starts_with("carmine:") { return true }
+    if url.starts_with("mailto:") { return url.contains("@") && url.split("?")[0].ends_with(".example") }
+    shell.Address.parse(url) is .Some(a) && a.host.ends_with(".example")
+}
+
+test "the published pictures show no site that exists" {
+    let seen: u64 = 0
+    for shot in shots() {
+        let s = stage(shot).s
+        let urls: Vec<str> = []
+        for b in s.bookmarks { urls.push(b.url.clone()) }
+        for v in s.visited { urls.push(v.url.clone()) }
+        for f in shell.favourites(s, 12) { urls.push(f.url.clone()) }
+        for w in s.windows { for t in w.tabs {
+            urls.push(t.url.clone())
+            urls.push(t.hover.clone())
+            for stop in t.stops { urls.push(stop.url.clone()) }
+            if t.going is .Some(g) { urls.push(g.url.clone()) }
+            if t.prompt is .Some(.OpenElsewhere { url, .. }) { urls.push(url.clone()) }
+            // Icons are letters that we draw, never the picture of a site.
+            assert t.icon.is_empty()
+        } }
+        for u in urls { if !is_invented(u) { let _ = dbg("${shot.name}: $u") }; assert is_invented(u); seen += 1 }
+    }
+    assert seen > 500
+}

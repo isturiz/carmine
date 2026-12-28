@@ -76,6 +76,7 @@ test "a page that ended says so and can be loaded again" {
     let (s, id) = page_at("https://a.test/")
     s.ended(id)
     assert s.windows[0].tab().content == .Ended && s.windows[0].tab().url == "https://a.test/"
+    assert s.windows[0].tab().shown_connection() == .None
     // What a dead process still had to say doesn't count.
     let _ = hear(mut s, id, .Title { text: "ghost" })
     assert s.windows[0].tab().title == ""

@@ -1,0 +1,34 @@
+/// How long the window takes to draw itself, off the screen: `blood run --release app.timing.main`.
+/// A frame at 120 Hz has 8.3 ms for this and for the page's picture together.
+namespace app.timing
+
+priv const ROUNDS: u64 = 300
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, ui.WindowHost, app.Pages.Drawn, app.Loader.Drawn, app.Store.Memory(app.Kept {}), app.Desk.Fixed } {
+        for style in ["classic", "side"] {
+            for tabs in [1u64, 8, 40] {
+                let b = app.Browser.start()
+                b.state.settings.style = style.clone()
+                let r = ui.app.Runner.open_headless<shell.WindowId, look.Msg>()
+                let pixels: Vec<u8> = []
+                for i in 0..tabs { app.open_tab(mut b, "https://site$i.test/") }
+                for _ in 0..20 { let _ = app.turn(mut b, mut r, mut pixels) }
+                if r.open_error_count() > 0 { std.sys.Stdio.eprintln("no GPU to draw with"); return 3 }
+                let times: Vec<u64> = []
+                for _ in 0..ROUNDS {
+                    b.redraw()
+                    let from = std.sys.Clock.now()
+                    let _ = app.turn(mut b, mut r, mut pixels)
+                    times.push(std.sys.Clock.now() - from)
+                }
+                times.sort()
+                r.close()
+                std.sys.Stdio.write_out("$style, $tabs tabs: median ${us(times[ROUNDS / 2])} us, 99 of 100 below ${us(times[ROUNDS * 99 / 100])} us\n")?
+            }
+        }
+    }
+    0
+}
+
+priv fn us(ns: u64) -> u64 { ns / 1000 }

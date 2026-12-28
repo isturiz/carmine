@@ -237,9 +237,9 @@ pub fn Tab.address(t: Tab) -> str {
     public_address(t.url)
 }
 
-/// How the address that is shown was reached. Unknown while another one is on its way.
+/// How the address that is shown was reached. Unknown while another one is on its way, and when no page is there to vouch for.
 pub fn Tab.shown_connection(t: Tab) -> Connection {
-    if t.going is .Some(g) && g.ours { .None } else { t.connection }
+    if !(t.content is .Site) || t.going is .Some(g) && g.ours { .None } else { t.connection }
 }
 
 priv fn public_address(url: str) -> str { if url == NEW_TAB { "" } else { url.clone() } }

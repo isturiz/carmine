@@ -48,15 +48,17 @@ priv fn shots() -> Vec<Shot> {
     out
 }
 
+/// Sites that don't exist. The pictures are published, so nobody's name, title or icon may be in them: `.example` is reserved for
+/// this (RFC 2606), and `gallery_tests` checks that nothing else is shown.
 priv const SITES: [(str, str); 8] = [
-    ("https://example.com/", "Example Domain")
-    ("https://en.wikipedia.org/wiki/Carmine", "Carmine - Wikipedia")
-    ("https://news.ycombinator.com/", "Hacker News")
-    ("https://developer.mozilla.org/en-US/docs/Web/CSS", "CSS: Cascading Style Sheets | MDN")
-    ("https://github.com/web-platform-tests/wpt", "web-platform-tests/wpt: Test suites for Web platform specs")
-    ("https://www.bbc.com/news", "BBC News - Home")
-    ("https://duckduckgo.com/?q=red+pigment", "red pigment at DuckDuckGo")
-    ("https://html.spec.whatwg.org/multipage/", "HTML Standard")
+    ("https://harbour.example/", "Harbour Almanac")
+    ("https://en.fieldnotes.example/wiki/Carmine", "Carmine - Field Notes")
+    ("https://lanterns.example/", "Lantern Makers")
+    ("https://docs.quillstone.example/en/guides/knots", "Knots, Bends and Hitches | Quillstone")
+    ("https://tessera.example/mosaics/winter", "tessera/winter: Tile patterns for long evenings")
+    ("https://www.eastgale.example/news", "Eastgale News - Home")
+    ("https://find.example/?q=red+pigment", "red pigment - Find")
+    ("https://orchard.example/varieties/", "Orchard Varieties")
 ]
 
 priv struct Stage { s: shell.State, shown: look.Shown, dark: bool, lang: look.Lang }
@@ -100,20 +102,20 @@ priv fn stage(shot: Shot) -> Stage {
         .MainMenu => s.run(id, .OpenMenu { menu: .Main }, mut out)
         .SiteCard => s.run(id, .OpenMenu { menu: .Site }, mut out)
         .PlainSiteCard => {
-            s.run(id, .Open { url: "http://neverssl.com/online" }, mut out)
-            arrive(mut s, "NeverSSL", .Page { url: "http://neverssl.com/online", connection: .Plain })
+            s.run(id, .Open { url: "http://plainwater.example/online" }, mut out)
+            arrive(mut s, "Plainwater", .Page { url: "http://plainwater.example/online", connection: .Plain })
             s.run(id, .OpenMenu { menu: .Site }, mut out)
         }
         .TabMenu => { shown.menu_x = 330.0; shown.menu_y = 30.0; s.run(id, .OpenMenu { menu: .Tab { tab: front } }, mut out) }
         .LinkMenu => {
             shown.menu_x = 520.0
             shown.menu_y = 380.0
-            s.said(front, .Hover { url: "https://en.wikipedia.org/wiki/Cochineal" }, mut out)
-            s.run(id, .OpenMenu { menu: .Page { link: "https://en.wikipedia.org/wiki/Cochineal" } }, mut out)
+            s.said(front, .Hover { url: "https://en.fieldnotes.example/wiki/Cochineal" }, mut out)
+            s.run(id, .OpenMenu { menu: .Page { link: "https://en.fieldnotes.example/wiki/Cochineal" } }, mut out)
         }
         .Suggestions => {
             s.run(id, .FocusAddress, mut out)
-            s.run(id, .TypeAddress { text: "wi" }, mut out)
+            s.run(id, .TypeAddress { text: "fi" }, mut out)
         }
         .Bookmarks => s.run(id, .TogglePanel { panel: .Bookmarks }, mut out)
         .History => s.run(id, .TogglePanel { panel: .History }, mut out)
@@ -122,9 +124,9 @@ priv fn stage(shot: Shot) -> Stage {
             s.run(id, .TypeFind { text: "cochineal" }, mut out)
             s.said(front, .Found { at: 3, of: 12 }, mut out)
         }
-        .Prompt => s.said(front, .Navigate { url: "mailto:info@example.com?subject=Carmine", method: "GET", body: [], content_type: "", new_tab: false, replace: false, by_user: true }, mut out)
+        .Prompt => s.said(front, .Navigate { url: "mailto:letters@fieldnotes.example?subject=Carmine", method: "GET", body: [], content_type: "", new_tab: false, replace: false, by_user: true }, mut out)
         .Certificate => {
-            s.run(id, .Open { url: "https://expired.badssl.com/" }, mut out)
+            s.run(id, .Open { url: "https://expired.harbour.example/" }, mut out)
             arrive(mut s, "", .Failed { why: .BadCertificate { why: .Expired } })
         }
         .NoSuchHost => {
@@ -133,7 +135,7 @@ priv fn stage(shot: Shot) -> Stage {
         }
         .Ended => s.ended(front)
         .Settings => s.run(id, .OpenSettings, mut out)
-        .Loading => s.run(id, .Open { url: "https://developer.mozilla.org/en-US/docs/Web/HTML" }, mut out)
+        .Loading => s.run(id, .Open { url: "https://docs.quillstone.example/en/guides/splices" }, mut out)
         .TabList => s.run(id, .OpenMenu { menu: .Tabs }, mut out)
     }
     Stage { s, shown, dark: shot.dark, lang: shot.lang }
