@@ -3,7 +3,7 @@ namespace css
 
 /// What a number counts. Units that are a fixed part of another are turned into it when they're read: `in` into `Px`, `turn` into `Deg`.
 @derive(Copy, Eq, Show)
-enum Unit { Number, Percent, Px, Em, Rem, Ex, Rex, Ch, Rch, Cap, Rcap, Ic, Ric, Lh, Rlh, Vw, Vh, Vmin, Vmax, Vi, Vb, Deg, Seconds, Dppx, Fr }
+enum Unit { Number, Percent, Px, Em, Rem, Ex, Rex, Ch, Rch, Cap, Rcap, Ic, Ric, Lh, Rlh, Vw, Vh, Vmin, Vmax, Vi, Vb, Cqw, Cqh, Cqi, Cqb, Cqmin, Cqmax, Deg, Seconds, Dppx, Fr }
 
 /// The type of a numeric value (css-values-4, 10.9). `Mixed` is a length with a percentage in it.
 @derive(Copy, Eq, Show)
@@ -22,15 +22,16 @@ pub fn Unit.is_fixed(u: Unit) -> bool { u is .Number | .Percent | .Px | .Deg | .
 @derive(Copy, Eq, Show)
 struct Quantity { pub v: f32, pub unit: Unit }
 
-/// The unit of a dimension. Units of containers count the window, as css-contain-3 says for elements without a container.
+/// The unit of a dimension.
 priv fn quantity(v: f64, unit: str) -> Option<Quantity> {
     let (u, by): (Unit, f64) = match std.text.ascii_lower_str(unit) {
         "px" => (.Px, 1.0), "em" => (.Em, 1.0), "rem" => (.Rem, 1.0), "vw" => (.Vw, 1.0), "vh" => (.Vh, 1.0), "deg" => (.Deg, 1.0), "s" => (.Seconds, 1.0), "ms" => (.Seconds, 0.001), "fr" => (.Fr, 1.0)
         "pt" => (.Px, 96.0 / 72.0), "pc" => (.Px, 16.0), "in" => (.Px, 96.0), "cm" => (.Px, 96.0 / 2.54), "mm" => (.Px, 96.0 / 25.4), "q" => (.Px, 96.0 / 101.6)
         "ex" => (.Ex, 1.0), "ch" => (.Ch, 1.0), "rex" => (.Rex, 1.0), "rch" => (.Rch, 1.0), "cap" => (.Cap, 1.0), "rcap" => (.Rcap, 1.0), "ic" => (.Ic, 1.0), "ric" => (.Ric, 1.0), "lh" => (.Lh, 1.0), "rlh" => (.Rlh, 1.0)
-        "svw" | "lvw" | "dvw" | "cqw" => (.Vw, 1.0), "svh" | "lvh" | "dvh" | "cqh" => (.Vh, 1.0)
-        "vmin" | "svmin" | "lvmin" | "dvmin" | "cqmin" => (.Vmin, 1.0), "vmax" | "svmax" | "lvmax" | "dvmax" | "cqmax" => (.Vmax, 1.0)
-        "vi" | "svi" | "lvi" | "dvi" | "cqi" => (.Vi, 1.0), "vb" | "svb" | "lvb" | "dvb" | "cqb" => (.Vb, 1.0)
+        "svw" | "lvw" | "dvw" => (.Vw, 1.0), "svh" | "lvh" | "dvh" => (.Vh, 1.0)
+        "vmin" | "svmin" | "lvmin" | "dvmin" => (.Vmin, 1.0), "vmax" | "svmax" | "lvmax" | "dvmax" => (.Vmax, 1.0)
+        "vi" | "svi" | "lvi" | "dvi" => (.Vi, 1.0), "vb" | "svb" | "lvb" | "dvb" => (.Vb, 1.0)
+        "cqw" => (.Cqw, 1.0), "cqh" => (.Cqh, 1.0), "cqi" => (.Cqi, 1.0), "cqb" => (.Cqb, 1.0), "cqmin" => (.Cqmin, 1.0), "cqmax" => (.Cqmax, 1.0)
         "grad" => (.Deg, 0.9), "rad" => (.Deg, 180.0 / std.f64.PI), "turn" => (.Deg, 360.0)
         "dpi" => (.Dppx, 1.0 / 96.0), "dpcm" => (.Dppx, 2.54 / 96.0), "dppx" | "x" => (.Dppx, 1.0)
         _ => return .None
@@ -49,6 +50,9 @@ struct Metrics {
     pub width: f32 = 0.0
     pub height: f32 = 0.0
     pub vertical: bool = false
+    /// The size of the containers around the element, or of the window where there are none (css-conditional-5, 5.6).
+    pub room_width: f32 = 0.0
+    pub room_height: f32 = 0.0
 }
 
 /// Without a font to measure, `ex`, `ch` and `cap` are what css-values-4 falls back to.
@@ -57,6 +61,8 @@ pub fn Metrics.px(m: Metrics, q: Quantity) -> f32 {
         .Em | .Ic => m.em, .Rem | .Ric => m.rem, .Ex | .Ch => m.em * 0.5, .Rex | .Rch => m.rem * 0.5, .Cap => m.em * 0.7, .Rcap => m.rem * 0.7, .Lh => m.lh, .Rlh => m.rlh
         .Vw => m.width / 100.0, .Vh => m.height / 100.0, .Vmin => std.f32.min(m.width, m.height) / 100.0, .Vmax => std.f32.max(m.width, m.height) / 100.0
         .Vi => (if m.vertical { m.height } else { m.width }) / 100.0, .Vb => (if m.vertical { m.width } else { m.height }) / 100.0
+        .Cqw => m.room_width / 100.0, .Cqh => m.room_height / 100.0, .Cqmin => std.f32.min(m.room_width, m.room_height) / 100.0, .Cqmax => std.f32.max(m.room_width, m.room_height) / 100.0
+        .Cqi => (if m.vertical { m.room_height } else { m.room_width }) / 100.0, .Cqb => (if m.vertical { m.room_width } else { m.room_height }) / 100.0
         _ => 1.0
     }
     tidy(q.v * one)

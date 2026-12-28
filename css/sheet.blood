@@ -17,8 +17,14 @@ priv const HAS_DIRECTION: u8 = 8
 priv const HAS_CUSTOM: u8 = 16
 priv const HAS_CONTENT: u8 = 32
 
-/// A condition around rules; `up` is the one around it. Place 0 is no condition.
-@derive(Copy) struct Cond { pub up: u32, pub query: u32 }
+/// A condition around rules; `up` is the one around it. Place 0 is no condition. One that asks for a container has its place in
+/// `Sheet.containers`, from 1.
+@derive(Copy) struct Cond { pub up: u32, pub query: u32, pub container: u32 = 0 }
+/// An `@container`: the name that the container has to have, or none, the question, and the directions that it asks about: 1 for the inline
+/// size, 2 for the block size, 4 for the width and 8 for the height.
+struct ContainerAsk { pub name: str, pub query: u32, pub axes: u8 }
+/// `style(--name: value)`. Without a value the property only has to have one.
+struct StyleAsk { pub name: str, pub value: Option<Kept> }
 /// A layer as this sheet names it; `up` is the one that it is in. Place 0 is no layer. An empty name is a layer of its own each time.
 struct LayerName { pub up: u32, pub name: str }
 
@@ -341,17 +347,57 @@ pub fn Sheet.at_rule(mut s: Sheet, name: str, mut i: In, at: Place) {
                 inner.layer = layer
                 if head.done() { s.group(mut body, inner) }
             }
+            "container" => { if s.container(mut head, at.cond) is .Some(c) { inner.cond = c; s.group(mut body, inner) } }
             "scope" => { if s.scope(mut head, at) is .Some(to) { s.block(mut body, Place { depth: inner.depth, ..to }) } }
             "font-face" => { if s.font_face(mut body) is .Some(f) { s.fonts.push(move f) } }
             "keyframes" | "-webkit-keyframes" => { let of = if head.kind() is .Ident | .Str { owned(head.text(head.token())) } else { "" }; s.keyframes(of, mut body, at.cond) }
             "property" => s.property(head, mut body)
-            // `@container` never holds: sizes of containers are only known in layout. The rest have nothing to say to this engine yet.
+            // The rest have nothing to say to this engine yet.
             _ => ()
         }
     } else if !has_block && name == "layer" {
         while layer_name(mut head) is .Some(n) { let _ = s.layer_named(n, at.layer); if !head.eat_kind(.Comma) { break } }
     }
     i.skip_rule()
+}
+
+/// `@container name (condition)`, of which one may be missing (css-conditional-5, 5.4). Returns the place of its condition.
+pub fn Sheet.container(mut s: Sheet, mut i: In, up: u32) -> Option<u32> {
+    let c = ContainerAsk { name: "", query: 0, axes: 0 }
+    if i.kind() == .Ident && !i.name().eq_ignore_ascii_case("not") {
+        if i.word() is .Some(w) && (w == .None || wide_of(w).is_some()) || i.name().eq_ignore_ascii_case("and") || i.name().eq_ignore_ascii_case("or") { return .None }
+        c.name = owned(i.name())
+        i.bump()
+        if i.done() { c.query = add_query(mut s.queries, .Known { yes: true }) }
+    } else if i.done() { return .None }
+    if !i.done() {
+        let first = s.queries.len()
+        c.query = condition(mut i, mut s.queries, 0, true, true)?
+        if !i.done() { return .None }
+        for n in first..s.queries.len() {
+            match s.queries[n] {
+                .Range { of, .. } => { c.axes |= match of { .Inline => 1, .Block => 2, .Width => 4, .Height => 8, _ => 3 } }
+                .Portrait => { c.axes |= 3 }
+                .Style { at } => { s.queries[n] = s.wish(i.from(at.to_u64()).inside()) }
+                _ => ()
+            }
+        }
+    }
+    let query = c.query
+    s.containers.push(move c)
+    s.conds.push(Cond { up, query, container: s.containers.len().to_u32() })
+    .Some(s.conds.len().to_u32() - 1)
+}
+
+/// What `style(..)` asks for. Only custom properties are known (css-conditional-5, 5.3).
+pub fn Sheet.wish(mut s: Sheet, all: In) -> Asked {
+    let i = all.from(all.at)
+    if i.kind() != .Ident || !i.name().starts_with("--") { return .Unknown }
+    let w = StyleAsk { name: owned(i.name()), value: .None }
+    i.bump()
+    if i.eat_kind(.Colon) { w.value = .Some(keep(i)) } else if !i.done() { return .Unknown }
+    s.wishes.push(move w)
+    .Style { at: s.wishes.len().to_u32() - 1 }
 }
 
 /// `@scope (start) to (end)` (css-cascade-6, 2.5). Inside, selectors stand below the root like nested rules below their parent, and the root

@@ -2,7 +2,7 @@
 namespace css
 
 /// A rule's declarations: a stretch of `decls` in the store of sheet `unit`.
-@derive(Copy) struct Block { pub unit: u32, pub from: u32, pub to: u32, pub flags: u8, pub origin: Origin, pub scope: u32 = 0 }
+@derive(Copy) struct Block { pub unit: u32, pub from: u32, pub to: u32, pub flags: u8, pub origin: Origin, pub scope: u32 = 0, pub ask: u32 = 0 }
 
 /// One selector in a bucket.
 @derive(Copy)
@@ -64,7 +64,12 @@ struct Program {
     pub traits: Traits = Traits {}
     /// The scopes of all sheets, with their lists in `sel`. Place 0 is none.
     pub scopes: Vec<Bounds> = []
+    /// The `@container` rules of all sheets, each with the one around it. Place 0 is none.
+    pub asks: Vec<Ask> = []
 }
+
+/// The `@container` at place `at` of the sheet `unit`.
+@derive(Copy) struct Ask { pub up: u32, pub unit: u32, pub at: u32 }
 
 /// A layer of all sheets together. `rank` is its place in the order: the later wins.
 struct Layer { pub up: u32, pub name: str, pub rank: u32 = 0 }
@@ -101,7 +106,7 @@ priv fn collect_units(sheets: Vec<view Sheet>, media: Media, mut layers: Vec<Lay
 priv fn add_units(s: view Sheet, media: Media, root: u32, layer: u32, depth: u32, tree: u32, mut all: Vec<Layer>, mut out: Vec<Loaded>) {
     if out.len() >= MAX_UNITS || depth > MAX_IMPORTS { return }
     let on: Vec<bool> = [true]
-    for n in 1..s.conds.len() { on.push(on[s.conds[n].up.to_u64()] && (holds(s.queries, s.conds[n].query, media) ?? false)) }
+    for n in 1..s.conds.len() { on.push(on[s.conds[n].up.to_u64()] && (s.conds[n].container != 0 || holds(s.queries, s.conds[n].query, media) ?? false)) }
     let layers: Vec<u32> = [layer]
     for n in 1..s.layers.len() { layers.push(layer_in(mut all, root, layers[s.layers[n].up.to_u64()], s.layers[n].name)) }
     for n in 0..s.import_rules.len() {
@@ -276,6 +281,7 @@ priv fn build(units: Vec<Loaded>, layers: Vec<Layer>, doc: dom.Document, folded:
     let one = Facts { class_from: [], classes: [], ids: [], folded: folded.clone(), quirks: true }
     let p = Program {}
     p.scopes.push(Bounds { up: 0 })
+    p.asks.push(Ask { up: 0, unit: 0, at: 0 })
     let (ids, classes, tags, attrs): (Vec<(u32, Entry)>, Vec<(u32, Entry)>, Vec<(u32, Entry)>, Vec<(u32, Entry)>) = ([], [], [], [])
     let order: u64 = 0
     let has_scopes = units.any({ u => u.sheet.scopes.len() > 1 })
@@ -301,6 +307,14 @@ priv fn build(units: Vec<Loaded>, layers: Vec<Layer>, doc: dom.Document, folded:
                 }
             }
         }
+        // For each condition the nearest `@container` that it's in.
+        let asks: Vec<u32> = [0]
+        for n in 1..s.conds.len() {
+            let c = s.conds[n]
+            let up = asks[c.up.to_u64()]
+            if c.container != 0 { p.asks.push(Ask { up, unit: u.to_u32(), at: c.container - 1 }); up = p.asks.len().to_u32() - 1 }
+            asks.push(up)
+        }
         let first_scope = p.scopes.len().to_u32() - 1
         for n in 1..s.scopes.len() {
             let b = s.scopes[n]
@@ -311,7 +325,7 @@ priv fn build(units: Vec<Loaded>, layers: Vec<Layer>, doc: dom.Document, folded:
             if !units[u].on[r.cond.to_u64()] { continue }
             let layer = std.num.min(layers[units[u].layers[r.layer.to_u64()].to_u64()].rank.to_u64(), LAST_LAYER)
             let block = p.blocks.len().to_u32()
-            p.blocks.push(Block { unit: u.to_u32(), from: r.from, to: r.to, flags: r.flags, origin: s.origin, scope: if r.scope == 0 { 0 } else { r.scope + first_scope } })
+            p.blocks.push(Block { unit: u.to_u32(), from: r.from, to: r.to, flags: r.flags, origin: s.origin, scope: if r.scope == 0 { 0 } else { r.scope + first_scope }, ask: asks[r.cond.to_u64()] })
             let l = p.sel.lists[lists + r.list.to_u64()]
             for x in l.from..l.to {
                 let sel = p.sel.all[x.to_u64()]
