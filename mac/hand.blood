@@ -52,6 +52,8 @@ pub service Hand {
     fn mouse(what: Button, x: f64, y: f64) -> bool
     /// Presses the key and lets it go.
     fn press(stroke: Stroke) -> bool
+    /// Holds a key down for so many repeats, and lets it go.
+    fn hold(code: u16, repeats: u64) -> bool
     /// Presses a letter with Command, wherever it is on the keyboard that is chosen on this Mac.
     fn command(letter: str, shift: bool) -> bool
     /// Lets the system's input methods work although the app isn't the active one.
@@ -60,6 +62,8 @@ pub service Hand {
 
 /// The window that an event is for, among the fields of an event that have a number and no name.
 priv const WINDOW_FIELD: u32 = 51
+/// `kCGKeyboardEventAutorepeat`.
+priv const REPEAT_FIELD: u32 = 8
 
 pub layer Hand.Live: Hand needs { Events } {
     fn mouse(what: Button, x: f64, y: f64) -> bool {
@@ -74,6 +78,13 @@ pub layer Hand.Live: Hand needs { Events } {
     fn press(stroke: Stroke) -> bool {
         let .Some(window) = own_window() else { return false }
         press_in(window, stroke)
+        true
+    }
+
+    fn hold(code: u16, repeats: u64) -> bool {
+        let .Some(window) = own_window() else { return false }
+        for n in 0..=repeats { put_key(window, code, true, 0, n > 0) }
+        put_key(window, code, false, 0, false)
         true
     }
 
@@ -95,14 +106,17 @@ pub layer Hand.Live: Hand needs { Events } {
 priv fn press_in(window: Object, stroke: Stroke) needs { Events } {
     // The bits of CGEventFlags.
     let keys = if stroke.shift { 1u64 << 17 } else { 0 } + if stroke.option { 1u64 << 19 } else { 0 } + if stroke.command { 1u64 << 20 } else { 0 }
-    for down in [true, false] {
-        // Only an event from below knows about an accent that waits for its letter.
-        let e = Events.new_key_event(.None, stroke.code, down)
-        Events.set_flags(e, keys)
-        Events.set_field(e, WINDOW_FIELD, Events.window_number(window))
-        Events.post(app(), Events.event_with(Events.events(), e), false)
-        Events.release(e)
-    }
+    for down in [true, false] { put_key(window, stroke.code, down, keys, false) }
+}
+
+/// Only an event from below AppKit knows about an accent that waits for its letter.
+priv fn put_key(window: Object, code: u16, down: bool, keys: u64, again: bool) needs { Events } {
+    let e = Events.new_key_event(.None, code, down)
+    Events.set_flags(e, keys)
+    Events.set_field(e, WINDOW_FIELD, Events.window_number(window))
+    if again { Events.set_field(e, REPEAT_FIELD, 1) }
+    Events.post(app(), Events.event_with(Events.events(), e), false)
+    Events.release(e)
 }
 
 /// The key that types this letter without modifiers. Its number is another one on a French keyboard than on a Spanish one.

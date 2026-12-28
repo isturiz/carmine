@@ -17,11 +17,22 @@ pub extern service AppKit {
     @objc("keyWindow") priv fn key_window(app: Object) -> Option<Object>
     @objc("currentEvent") priv fn current_event(app: Object) -> Option<Object>
     @objc("performWindowDragWithEvent:") priv fn drag(window: Object, event: Object)
+    @objc_class("NSUserDefaults") priv fn defaults() -> Object
+    @objc("standardUserDefaults") priv fn own_defaults(class: Object) -> Object
+    @objc("registerDefaults:") priv fn register(defaults: Object, values: Object)
+    @objc_class("NSDictionary") priv fn dictionaries() -> Object
+    @objc("dictionaryWithObject:forKey:") priv fn dictionary(class: Object, value: Object, key: Object) -> Object
+    @objc_class("NSNumber") priv fn numbers() -> Object
+    @objc("numberWithBool:") priv fn number(class: Object, value: bool) -> Object
+    @objc_class("NSString") priv fn kit_strings() -> Object
+    @objc("stringWithUTF8String:") priv fn kit_text(class: Object, from: std.ffi.CStr) -> Object
 }
 
 pub service Windows default Windows.Live {
     /// Keeps the title bar of every window from moving it. macOS begins a move at each press there, whatever lies under the mouse, so a tab in the title bar can't be dragged otherwise. Programs that arrange windows can still move them. Says how many windows there are.
     fn hold() -> u64
+    /// A letter that is held down repeats, instead of opening the system's popup with its accents: `ui` would add the accented letter and leave the plain one (`docs/compiler-bugs/ui-replacement-range.md`). It counts for this program only, and only when nobody has chosen otherwise. Called before the first window opens.
+    fn repeat_held_keys()
     /// Lets the window in front follow the mouse, whose button is down now. Says `false` when no window is in front.
     fn move_with_mouse() -> bool
 }
@@ -35,6 +46,14 @@ pub layer Windows.Live: Windows needs { AppKit } {
             if AppKit.is_movable(window) { AppKit.set_movable(window, false) }
         }
         n
+    }
+
+    fn repeat_held_keys() {
+        provide { std.mem.Arena } {
+            let name = std.ffi.CStr.from_str("ApplePressAndHoldEnabled") catch { std.Malformed { .. } => return }
+            let values = AppKit.dictionary(AppKit.dictionaries(), AppKit.number(AppKit.numbers(), false), AppKit.kit_text(AppKit.kit_strings(), name))
+            AppKit.register(AppKit.own_defaults(AppKit.defaults()), values)
+        }
     }
 
     fn move_with_mouse() -> bool {

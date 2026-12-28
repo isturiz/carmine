@@ -53,8 +53,8 @@ priv fn described(s: shell.State) -> str {
 
 /// What the hand does, one after the other.
 @derive(Copy, Eq, Show)
-priv enum Try { ClickTab, DragTab, ClickPlus, TypeAddress, Enter, ClickPage, TypeInPage, CommandT, CommandW }
-priv const KEYS: [Try; 5] = [.CommandT, .TypeAddress, .Enter, .TypeInPage, .CommandW]
+priv enum Try { ClickTab, DragTab, ClickPlus, TypeAddress, HoldInAddress, Enter, ClickPage, TypeInPage, HoldInPage, CommandT, CommandW }
+priv const KEYS: [Try; 7] = [.CommandT, .TypeAddress, .HoldInAddress, .Enter, .TypeInPage, .HoldInPage, .CommandW]
 priv const ALL: [Try; 9] = [.ClickTab, .DragTab, .ClickPlus, .TypeAddress, .Enter, .ClickPage, .TypeInPage, .CommandT, .CommandW]
 /// How long something may take to have an effect, in nanoseconds.
 priv const PATIENCE: u64 = 1_000_000_000
@@ -143,6 +143,8 @@ priv fn do_it(b: app.Browser, t: Try) needs { mac.Hand } {
             // d.test and Enter
             for code in [2u16, 47, 17, 14, 1, 17, 36] { let _ = mac.Hand.press(mac.Stroke { code }) }
         }
+        // A letter that has accents, so that macOS would offer them.
+        .HoldInAddress | .HoldInPage => { let _ = mac.Hand.hold(0, 3) }
         .ClickPage => click(b, page_spot(b))
         .CommandT => { let _ = mac.Hand.press(mac.Stroke { code: 17, command: true }) }
         .CommandW => { let _ = mac.Hand.press(mac.Stroke { code: 13, command: true }) }
@@ -162,6 +164,8 @@ priv fn came_true(b: app.Browser, t: Try, sent: u64, before: u64) -> bool needs 
         .Enter => sites.len() == 4 && sites[3] == "d.test" && w.focus is .Page && !w.tab().is_loading()
         .ClickPage => heard_since(sent).any({ e => e is .Down { x, y, button: 0, clicks: 1, .. } && (x, y) == IN_PAGE })
         .TypeInPage => typed_text(heard_since(sent)) == "ñaú@"
+        .HoldInAddress => w.tab().typed == .Some("ñaú@aaaa")
+        .HoldInPage => typed_text(heard_since(sent)) == "aaaa"
         .CommandT => sites[sites.len() - 1].is_empty() && w.focus is .Address
         .CommandW => w.tabs.len() == before - 1
     }
