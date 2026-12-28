@@ -57,8 +57,8 @@ test "lists keep what didn't run, and comments" {
 }
 
 test "the report counts everything that ran" {
-    let r = [Result { path: "css/a/1.html", status: "PASS", why: "blank" }, Result { path: "css/a/2.html", status: "CRASH" }, Result { path: "css/a/3.html", status: "TIMEOUT" }, Result { path: "css/b/1.html", status: "SKIP", why: "script" }, Result { path: "css/b/2.html", status: "SKIP", why: "support" }, Result { path: "css/b/3.html", status: "PASS" }]
+    let r = [Result { path: "css/a/1.html", status: "PASS", why: "blank" }, Result { path: "css/a/2.html", status: "CRASH" }, Result { path: "css/a/3.xht", status: "TIMEOUT" }, Result { path: "css/b/1.html", status: "SKIP", why: "script" }, Result { path: "css/b/2.html", status: "SKIP", why: "support" }, Result { path: "css/b/3.xhtml", status: "PASS" }]
     let lines = [std.text.join([w.clone() for w in l.split(" ") if !w.is_empty()], " ") for l in table(r.to_vec()).lines()]
-    assert lines[1] == "css/a 3 1 33.3% 0 1 1 0 0" && lines[2] == "css/b 1 1 100.0% 0 0 0 1 0" && lines[3] == "all 4 2 50.0% 0 1 1 1 0"
+    assert lines[1] == "css/a 2 1 50.0% 1 0 0.0% 1 1 0 0" && lines[2] == "css/b 0 0 - 1 1 100.0% 0 0 1 0" && lines[3] == "all 2 1 50.0% 2 1 50.0% 1 1 1 0"
     assert lines[4].starts_with("1 of the passes")
 }

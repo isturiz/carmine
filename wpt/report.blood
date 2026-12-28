@@ -7,24 +7,25 @@ pub fn area_of(path: str) -> str {
     if parts.len() > 2 { "${parts[0]}/${parts[1]}" } else { parts[0].clone() }
 }
 
+/// Tests of one kind of file: how many ran and how many of them passed.
 @derive(Copy)
-priv struct Counts { passed: u64 = 0, failed: u64 = 0, crashed: u64 = 0, late: u64 = 0, script: u64 = 0, other: u64 = 0, blank: u64 = 0 }
+priv struct Share { ran: u64 = 0, passed: u64 = 0 }
+
+/// HTML and XML files are counted apart, because they come from different parsers and mostly from different years.
+priv struct Counts { html: Share = Share {}, xml: Share = Share {}, crashed: u64 = 0, late: u64 = 0, script: u64 = 0, other: u64 = 0, blank: u64 = 0 }
 
 priv fn Counts.add(mut c: Counts, r: Result) {
-    match r.status {
-        "PASS" => { c.passed += 1; if r.why == "blank" { c.blank += 1 } }
-        "FAIL" => { c.failed += 1 }
-        "TIMEOUT" => { c.late += 1 }
-        "SKIP" => match r.why { "script" => { c.script += 1 }, "support" => {}, _ => { c.other += 1 } },
-        _ => { c.crashed += 1 }
-    }
+    if r.status == "SKIP" { match r.why { "script" => { c.script += 1 }, "support" => {}, _ => { c.other += 1 } }; return }
+    let good: u64 = if r.status == "PASS" { 1 } else { 0 }
+    if is_xml(r.path) { c.xml.ran += 1; c.xml.passed += good } else { c.html.ran += 1; c.html.passed += good }
+    if good == 1 && r.why == "blank" { c.blank += 1 }
+    match r.status { "PASS" | "FAIL" => {}, "TIMEOUT" => { c.late += 1 }, _ => { c.crashed += 1 } }
 }
 
 priv fn Counts.sum(mut c: Counts, d: Counts) {
-    c.passed += d.passed; c.failed += d.failed; c.crashed += d.crashed; c.late += d.late; c.script += d.script; c.other += d.other; c.blank += d.blank
+    c.html.ran += d.html.ran; c.html.passed += d.html.passed; c.xml.ran += d.xml.ran; c.xml.passed += d.xml.passed
+    c.crashed += d.crashed; c.late += d.late; c.script += d.script; c.other += d.other; c.blank += d.blank
 }
-
-priv fn Counts.ran(c: Counts) -> u64 { c.passed + c.failed + c.crashed + c.late }
 
 priv fn cell(text: str, width: u64) -> str {
     let out = ""
@@ -33,14 +34,17 @@ priv fn cell(text: str, width: u64) -> str {
     out
 }
 
+priv fn Share.cells(s: Share) -> str {
+    let part = if s.ran == 0 { "-" } else { let tenths = s.passed * 1000 / s.ran; "${tenths / 10}.${tenths % 10}%" }
+    "${cell("${s.ran}", 8)}${cell("${s.passed}", 8)}${cell(part, 8)}"
+}
+
 priv fn row(name: str, c: Counts) -> str {
-    let ran = c.ran()
-    let share = if ran == 0 { "-" } else { let tenths = c.passed * 1000 / ran; "${tenths / 10}.${tenths % 10}%" }
     let line = name.clone()
     for _ in name.len()..30 { line.push(" ") }
-    for n in [ran, c.passed] { line.push(cell("$n", 8)) }
-    line.push(cell(share, 8))
-    for n in [c.failed, c.crashed, c.late, c.script, c.other] { line.push(cell("$n", 8)) }
+    line.push(c.html.cells())
+    line.push(c.xml.cells())
+    for n in [c.crashed, c.late, c.script, c.other] { line.push(cell("$n", 8)) }
     line
 }
 
@@ -53,10 +57,10 @@ pub fn table(results: Vec<Result>) -> str {
         if areas.is_empty() || areas[areas.len() - 1].0 != area { areas.push((area, Counts {})) }
         areas[areas.len() - 1].1.add(r)
     }
-    let out = "folder                             run    pass            fail   crash timeout  script   other\n"
+    let out = "folder                            html    pass             xml    pass           crash timeout  script   other\n"
     for (name, c) in areas {
         if areas.len() > 1 { all.sum(c) }
-        if c.ran() + c.script + c.other > 0 { out.push("${row(name, c)}\n") }
+        if c.html.ran + c.xml.ran + c.script + c.other > 0 { out.push("${row(name, c)}\n") }
     }
     if areas.len() > 1 { out.push("${row("all", all)}\n") } else { for (_, c) in areas { all = c } }
     out.push("${all.blank} of the passes compare pages with nothing but one colour on them.\n")
