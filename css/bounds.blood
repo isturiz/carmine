@@ -1,0 +1,49 @@
+/// Which elements an `@scope` reaches (css-cascade-6, 2.5): those below one of its roots, without what its end cuts off.
+namespace css
+
+/// Scopes inside of scopes: this deep and no deeper.
+priv const MAX_BOUNDS: u32 = 12
+
+/// How many steps above `node` the nearest root stands with which it matches a selector of the scope `at`. `None` when there's none.
+pub fn Matcher.scoped(m: Matcher, mut memo: Memo, p: Program, at: u32, sel: Selector, node: u32) -> Option<u64> {
+    for root in m.roots(mut memo, p, at, node, 0) {
+        let own = Matcher { scope: root, ..m }
+        if !own.matches(mut memo, sel, node) { continue }
+        let steps: u64 = 0
+        let x = node
+        while x != root && x != NOWHERE { steps += 1; x = m.up(memo, x) }
+        return .Some(steps)
+    }
+    .None
+}
+
+/// The roots that have `node` in their scope, from the nearest out.
+pub fn Matcher.roots(m: Matcher, mut memo: Memo, p: Program, at: u32, node: u32, depth: u32) -> Vec<u32> {
+    // The rules of one scope come one after the other for the same element, and scopes in scopes ask about the same elements over and over.
+    let key = at.to_u64() << 32 | node.to_u64()
+    if memo.roots.get_cloned(key) is .Some(of) { return of }
+    let out: Vec<u32> = []
+    let b = p.scopes[at.to_u64()]
+    let x = node
+    while x != NOWHERE && depth < MAX_BOUNDS && memo.left > 0 {
+        if m.is_root(mut memo, p, at, x, depth) {
+            let own = Matcher { scope: x, ..m }
+            let inside = true
+            if b.end is .Some(list) { let y = node; while y != NOWHERE { if own.any(mut memo, list, y) { inside = false; break }; if y == x { break }; y = m.up(memo, y) } }
+            if inside { out.push(x) }
+        }
+        x = m.up(memo, x)
+    }
+    if memo.roots.len() > 20_000 { memo.roots.clear() }
+    memo.roots.insert(key, out.clone())
+    out
+}
+
+/// Whether a scope starts at an element. Inside of another scope the element has to be in that one, whose root is what `:scope` means here.
+pub fn Matcher.is_root(m: Matcher, mut memo: Memo, p: Program, at: u32, node: u32, depth: u32) -> bool {
+    let b = p.scopes[at.to_u64()]
+    let .Some(list) = b.start else { return if b.owner == NOWHERE { m.up(memo, node) == NOWHERE } else { node == b.owner } }
+    if b.up == 0 { return m.any(mut memo, list, node) }
+    for up in m.roots(mut memo, p, b.up, node, depth + 1) { let own = Matcher { scope: up, ..m }; if own.any(mut memo, list, node) { return true } }
+    false
+}

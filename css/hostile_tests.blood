@@ -111,6 +111,13 @@ test "shadow trees without measure" {
     assert q.of.len() == e.nodes.len()
 }
 
+test "scopes in scopes" {
+    let d = deep_page(400)
+    let open = many("@scope (div) to (.x) { ", 40)
+    let r = run_on(mut d, "div { height: 2px } $open div { width: 1px } ${many("}", 40)} @scope (.a) { div { width: 3px } }")
+    assert r.list[r.of[300].to_u64()].width == .Set { to: Length { px: 3.0 } } && r.list[r.of[300].to_u64()].height == .Set { to: Length { px: 2.0 } }
+}
+
 test "animations without measure" {
     let d = wide_page(20_000)
     let steps = ""

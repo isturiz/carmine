@@ -128,8 +128,12 @@ pub fn Run.take(mut r: Run, e: Env, of: Vec<Entry>, span: Span, node: u32, filte
         let x = of[n.to_u64()]
         if !may_have(filter, x.need[0]) || !may_have(filter, x.need[1]) || !may_have(filter, x.need[2]) { continue }
         let sel = e.program.sel.all[x.sel.to_u64()]
-        if !x.simple && !e.matcher.matches(mut r.memo, sel, node) { continue }
-        if sel.pseudo == .None { r.hits.push(Hit { key: x.key | bits, block: x.block }) } else { r.others.push((sel.pseudo, Hit { key: x.key | bits, block: x.block })) }
+        let key = x.key | bits
+        if e.program.scopes.len() > 1 && e.program.blocks[x.block.to_u64()].scope != 0 {
+            let .Some(steps) = e.matcher.scoped(mut r.memo, e.program, e.program.blocks[x.block.to_u64()].scope, sel, node) else { continue }
+            key |= (63 - std.num.min(steps, 62)) << NEAR_AT
+        } else if !x.simple && !e.matcher.matches(mut r.memo, sel, node) { continue }
+        if sel.pseudo == .None { r.hits.push(Hit { key, block: x.block }) } else { r.others.push((sel.pseudo, Hit { key, block: x.block })) }
     }
 }
 

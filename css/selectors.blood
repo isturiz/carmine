@@ -95,6 +95,8 @@ struct Around {
     /// Inside `:has()`: a combinator may come first, and `:has()` may not come again.
     pub relative: bool = false
     pub in_has: bool = false
+    /// Directly inside `@scope`: `:scope` anywhere says as much as `&` does.
+    pub scoped: bool = false
 }
 
 pub fn Selectors.name(mut s: Selectors, t: Token, low: bool) -> u32 {
@@ -139,7 +141,7 @@ pub fn Selectors.complex(mut s: Selectors, mut i: In, around: Around) -> Option<
     // A nested rule may start with a combinator; `&` is then meant before it (css-nesting-1, 3.1).
     let nested = around.parent.is_some() && around.depth == 0
     if nested && combinator(mut i) is .Some(j) { made.push(s.parent_compound(around.parent ?? 0, mut weight)); first = j }
-    let has_parent = !made.is_empty() || (nested && names_parent(i))
+    let has_parent = !made.is_empty() || (nested && (names_parent(i) || (around.scoped && names_scope(i))))
     if i.done() { return .None }
     while true {
         let c = s.compound(mut i, around, mut weight, mut pseudo)?
@@ -211,6 +213,12 @@ pub fn Selectors.single(mut s: Selectors, mut i: In, around: Around, mut weight:
 /// Whether `&` appears anywhere.
 priv fn names_parent(i: In) -> bool {
     for n in i.at..i.end { if i.list[n].kind == .Delim && i.list[n].mark == '&' { return true } }
+    false
+}
+
+/// Whether `:scope` appears anywhere.
+priv fn names_scope(i: In) -> bool {
+    for n in i.at + 1..i.end { if i.list[n].kind == .Ident && i.list[n - 1].kind == .Colon && i.text(i.list[n]).eq_ignore_ascii_case("scope") { return true } }
     false
 }
 
