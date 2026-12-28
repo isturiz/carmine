@@ -1,0 +1,8 @@
+# Cases of html5lib's suite "tree-scripted" that fail, written by `blood run html5lib.main -- tree-scripted --update`. Comments are kept.
+# The page's own script changes the tree while it's parsed, and `html5lib` runs no scripts. They can pass once a runner has `js` and `web`.
+scripted_adoption01.dat 1 "<p><b id=\"A\"><script>document.getElementById(\"A\").id = \"B\"</script></p>TEXT</b>" script-on
+scripted_ark.dat 1 "<p><font size=4><font size=4><font size=4><script>document.getElementsByTagName(\"font\")[2].setAttribute(\"size\", \"5\");</script><font size=4><p>X" script-on
+scripted_foster01.dat 1 "<table><tr><script>var t=document.querySelector('table');document.documentElement.remove();document.appendChild(t)</script><b>" script-on
+scripted_foster01.dat 2 "<table><tr><script>var t=document.querySelector('table');document.documentElement.remove();document.appendChild(t)</script>FOSTERTEXT" script-on
+scripted_webkit01.dat 1 "1<script>document.write(\"2\")</script>3" script-on
+scripted_webkit01.dat 2 "1<script>document.write(\"<script>document.write('2')</scr\"+ \"ipt><script>document.write('3')</scr\" + \"ipt>\")</script>4" script-on

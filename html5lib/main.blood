@@ -1,4 +1,8 @@
-/// `blood run html5lib.main -- THIRD_PARTY EXPECTED [SUITE] [-v] [--update]` runs the suites under `THIRD_PARTY` and compares what fails with the lists in `EXPECTED`. It exits with 1 when a case fails that isn't listed there, or when a listed one passes.
+/// Runs the public suites and compares what fails with the lists of known failures:
+///
+///     blood run html5lib.main -- [THIRD_PARTY [EXPECTED]] [SUITE] [-v] [--update]
+///
+/// `THIRD_PARTY` holds the suites and is `third_party` below the workspace root when it isn't given; `EXPECTED` is `tests/expected`. The program exits with 1 when a case fails that isn't listed, or when a listed one passes. `-v` shows the listed ones as well, and `--update` writes the lists.
 namespace html5lib
 
 /// What one suite did. A failing case is named by its place in the suite, so the lists in `tests/expected/` stay readable.
@@ -20,39 +24,73 @@ pub fn Report.check(mut r: Report, name: str, want: str, got: str) {
     r.details.push("--- $name\nwant: $want\ngot:  $got")
 }
 
-priv const SUITES: [str; 4] = ["url", "tokenizer", "tree", "encoding"]
+priv const SUITES: [str; 5] = ["url", "tokenizer", "tree", "tree-scripted", "encoding"]
+
+priv fn is_suite(name: str) -> bool {
+    for s in SUITES { if s == name { return true } }
+    false
+}
 
 priv fn run_suite(suite: str, root: str) -> Report needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     match suite {
         "url" => run_urls("$root/wpt/url/resources")?,
         "tokenizer" => run_tokenizer("$root/html5lib-tests/tokenizer")?,
-        "tree" => run_trees("$root/wpt/html/syntax/parsing/resources")?,
+        "tree" => run_trees("$root/wpt/html/syntax/parsing/resources", false)?,
+        "tree-scripted" => run_trees("$root/wpt/html/syntax/parsing/resources", true)?,
         "encoding" => run_encodings(root)?,
         _ => Report.new(suite),
     }
 }
 
+/// The folders a suite's cases come from, each with the revision that is checked out there.
+priv fn sources(suite: str, root: str) -> str needs { std.sys.Fs } {
+    let folders: Vec<str> = match suite { "tokenizer" => ["html5lib-tests"], "encoding" => ["wpt", "html5lib-tests"], _ => ["wpt"] }
+    std.text.join(["$f ${revision("$root/$f/.git")}" for f in folders], ", ")
+}
+
+priv fn revision(git: str) -> str needs { std.sys.Fs } {
+    let head = std.sys.Fs.read_text("$git/HEAD") ?? ""
+    let hash = if head.starts_with("ref: ") {
+        let name = head[5..].trim()
+        std.sys.Fs.read_text("$git/$name") ?? packed(std.sys.Fs.read_text("$git/packed-refs") ?? "", name)
+    } else { head }
+    if hash.len() < 8 { "at an unknown revision" } else { hash[0..8].clone() }
+}
+
+/// The line `HASH NAME` of Git's `packed-refs`.
+priv fn packed(refs: str, name: str) -> str {
+    for line in refs.lines() { if line.ends_with(" $name") { return line.clone() } }
+    ""
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let paths: Vec<str> = []
+        let only: Vec<str> = []
         let verbose = false
         let update = false
         for a in std.os.args() {
-            match a { "-v" => { verbose = true }, "--update" => { update = true }, _ => { paths.push(a.clone()) } }
+            match a {
+                "-v" => { verbose = true }
+                "--update" => { update = true }
+                _ => if is_suite(a) { only.push(a.clone()) } else { paths.push(a.clone()) },
+            }
         }
-        if paths.len() < 2 {
-            std.sys.Stdio.eprintln("usage: html5lib THIRD_PARTY EXPECTED [SUITE] [-v] [--update]")
+        if paths.len() > 2 {
+            std.sys.Stdio.eprintln("usage: html5lib [THIRD_PARTY [EXPECTED]] [SUITE] [-v] [--update]")
             return 2
         }
+        let root = if paths.len() > 0 { paths[0].clone() } else { "third_party" }
+        let lists = if paths.len() > 1 { paths[1].clone() } else { "tests/expected" }
         let bad = false
         for suite in SUITES {
-            if paths.len() > 2 && paths[2] != suite { continue }
-            let report = try { run_suite(suite, paths[0])? } catch {
+            if !only.is_empty() && !only.contains(suite) { continue }
+            let report = try { run_suite(suite, root)? } catch {
                 std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$suite: can't read $path: $kind"); return 2 }
                 std.Malformed { at } => { std.sys.Stdio.eprintln("$suite: test data isn't UTF-8 at byte $at"); return 2 }
                 std.json.Bad { .. } => { std.sys.Stdio.eprintln("$suite: test data isn't JSON"); return 2 }
             }
-            let list = "${paths[1]}/$suite.txt"
+            let list = "$lists/$suite.txt"
             // A suite without a list has no known failures.
             let listed = if std.sys.Fs.exists(list) ?? false { std.sys.Fs.read_text(list) catch { _ => { std.sys.Stdio.eprintln("can't read $list"); return 2 } } } else { "" }
             if update {
@@ -75,7 +113,7 @@ pub fn main() -> u8 {
             }
             for gone in known.items_view() { std.sys.Stdio.eprintln("passes now, but is listed: $gone") }
             if new > 0 || !known.is_empty() { bad = true }
-            std.sys.Stdio.eprintln("$suite: ${report.passed} of ${report.ran} pass, ${report.failed.len()} fail, $new of them not listed")
+            std.sys.Stdio.eprintln("$suite (${sources(suite, root)}): ${report.passed} of ${report.ran} pass, ${report.failed.len()} fail, $new of them not listed")
         }
         if bad { 1 } else { 0 }
     }

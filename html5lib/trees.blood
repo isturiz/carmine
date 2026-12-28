@@ -39,9 +39,11 @@ priv fn finished(sections: Map<str, str>) -> Case {
     Case { sections: out }
 }
 
-pub fn run_trees(dir: str) -> Report needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let r = Report.new("tree")
+/// `scripted`: the files `scripted_*.dat`, whose scripts change the page while it's parsed, instead of all the others. They are a suite of their own because nothing here runs scripts.
+pub fn run_trees(dir: str, scripted: bool) -> Report needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let r = Report.new(if scripted { "tree-scripted" } else { "tree" })
     for file in files_in(dir, ".dat")? {
+        if file.starts_with("scripted_") != scripted { continue }
         let n: u64 = 0
         for c in read_cases(std.sys.Fs.read_text("$dir/$file")?) {
             n += 1
