@@ -33,3 +33,7 @@ Blood has no `dyn`, which also speaks for styles as data and variants as enums.
 Counted with `openssl s_client`: 14 of the first 100 names in the Tranco list that answer TLS refuse version 1.3, and 15 of 70 sites in Spanish, a sample chosen by hand. Universities, banks and public services are among them, so leaving 1.2 out would close them to the people this browser is for. Only its safe part is built: ECDHE with an authenticated cipher and the extended master secret, no renegotiation, and protection against a downgrade.
 
 Certificates that are expired, not yet valid, for another host, self-signed, from an unknown issuer, for another use, issued by a leaf, badly signed or from an untrusted root are refused. Three of these were tested through the function that the handshake calls and not in a live handshake. **Revoked certificates are accepted**, because nothing checks revocation yet.
+
+## 8. What a person typed and ticked lives in `dom` (2026-12-28)
+
+HTML 4.10.18.1 keeps the value and checkedness of a control apart from its attributes, which are only the default. Styles, layout, typing, sending a form and scripts all need the same answer, so the state belongs to the document and not to one of them: `dom/controls.blood`.
