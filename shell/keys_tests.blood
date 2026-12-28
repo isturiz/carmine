@@ -1,0 +1,30 @@
+namespace shell
+
+test "the usual shortcuts do the usual things" {
+    let cmd = ipc.Keys { command: true }
+    let shifted = ipc.Keys { command: true, shift: true }
+    assert shortcut(Chord { key: .Char { ch: 't' }, keys: cmd }) == .Some(.NewTab)
+    assert shortcut(Chord { key: .Char { ch: 't' }, keys: shifted }) == .Some(.ReopenTab)
+    assert shortcut(Chord { key: .Char { ch: '9' }, keys: cmd }) == .Some(.PickTabAt { place: 9 })
+    assert shortcut(Chord { key: .Tab, keys: ipc.Keys { control: true, shift: true } }) == .Some(.PreviousTab)
+    assert shortcut(Chord { key: .Char { ch: ',' }, keys: cmd }) == .Some(.OpenSettings)
+}
+
+test "typing and editing stay with the page" {
+    assert shortcut(Chord { key: .Char { ch: 't' } }) is .None
+    assert shortcut(Chord { key: .Tab }) is .None
+    let edits: Vec<u32> = ['a', 'c', 'v', 'x', 'z']
+    for ch in edits { assert shortcut(Chord { key: .Char { ch }, keys: ipc.Keys { command: true } }) is .None }
+}
+
+test "no chord has two meanings" {
+    let all = shortcuts()
+    for i in 0..all.len() { for j in i + 1..all.len() { assert all[i].chord != all[j].chord } }
+}
+
+test "menus write shortcuts as the Mac does" {
+    assert shortcut_text(.NewPrivateWindow) == "⇧⌘N"
+    assert shortcut_text(.NextTab) == "⌃⇥"
+    assert shortcut_text(.ZoomIn) == "⌘+"
+    assert shortcut_text(.Copy) == ""
+}

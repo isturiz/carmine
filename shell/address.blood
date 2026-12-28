@@ -1,0 +1,247 @@
+/// Addresses as the window needs them: what typed text means, and which part of an address names the site.
+/// Loading has its own parser. This one decides nothing about what a page may do.
+namespace shell
+
+/// The parts of an address that the window shows.
+@derive(Eq, Show)
+pub struct Address {
+    pub scheme: str
+    /// Lower case, in ASCII, without user name or port. Empty for addresses such as `about:blank`.
+    pub host: str
+    pub port: str
+    /// Path, query and fragment.
+    pub rest: str
+}
+
+/// What someone meant by the text in the address bar.
+@derive(Eq, Show)
+pub enum Meaning {
+    Nothing
+    Go { url: str }
+    Search { words: str }
+}
+
+/// Longest address that is taken from anyone. Browsers agree on about two million; nothing readable needs more than this.
+pub const MAX_ADDRESS: u64 = 65536
+
+/// Endings that look like a domain but are files. The ones that are domains too, such as `.md` and `.zip`, are not here.
+priv const FILE_ENDINGS: [str; 38] = [
+    "js", "mjs", "cjs", "jsx", "ts", "tsx", "css", "scss", "html", "htm", "xhtml", "txt", "json", "xml", "yaml", "yml", "toml", "lock", "log"
+    "csv", "pdf", "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "exe", "dmg", "doc", "docx", "xls", "xlsx", "cpp", "hpp", "php", "blood"
+]
+
+/// Splits an address. `None` when it has no scheme, or no host where one is needed.
+pub fn Address.parse(text: str) -> Option<Address> {
+    if text.len() > MAX_ADDRESS { return .None }
+    let .Some(colon) = scheme_end(text) else { return .None }
+    let scheme = lower(text[0..colon])
+    let after = colon + 1
+    if !needs_host(scheme) {
+        return .Some(Address { scheme, host: "", port: "", rest: text[after..text.len()].clone() })
+    }
+    // A backslash ends the host like a slash (URL Standard, 4.4), so it can't hide another one.
+    let from = std.text.skip_bytes(text, after) { b => b == '/' || b == '\\' }
+    let to = std.text.find_byte_from(text, from) { b => ends_host(b) }.unwrap_or(text.len())
+    let named = text[from..to]
+    // What stands before the last @ is a user name, never the site.
+    let at = std.text.rfind(named, "@") ?? std.u64.MAX
+    let start = if at == std.u64.MAX { 0 } else { at + 1 }
+    let site = named[start..named.len()]
+    let cut = port_start(site)
+    let host = plain_host(site[0..cut])
+    if host.is_empty() { return .None }
+    let port = if cut < site.len() { site[cut + 1..site.len()].clone() } else { "" }
+    if !all_digits(port) || port.len() > 5 { return .None }
+    .Some(Address { scheme, host, port, rest: text[to..text.len()].clone() })
+}
+
+/// Whether the host is this Mac.
+pub fn Address.is_local(a: Address) -> bool { is_this_mac(a.host) }
+
+/// The host, and the port when it isn't the usual one.
+pub fn Address.site(a: Address) -> str {
+    let usual = (a.scheme == "https" && a.port == "443") || (a.scheme == "http" && a.port == "80")
+    if a.port.is_empty() || usual { a.host.clone() } else { "${a.host}:${a.port}" }
+}
+
+/// The host of an address without the `www.` in front, or the address itself when it has none. Only for naming things, never for deciding.
+pub fn short_site(url: str) -> str {
+    let .Some(a) = Address.parse(url) else { return clean(url, 80) }
+    if a.host.is_empty() { return clean(url, 80) }
+    let site = a.site()
+    if site.starts_with("www.") { site[4..site.len()].clone() } else { site }
+}
+
+/// Whether two addresses belong to one site, so that a process may show both. Compares scheme, host and port: stricter than the Web's idea of a site, which needs the public suffix list.
+pub fn same_site(a: str, b: str) -> bool {
+    let .Some(x) = Address.parse(a) else { return false }
+    let .Some(y) = Address.parse(b) else { return false }
+    !x.host.is_empty() && x.scheme == y.scheme && x.site() == y.site()
+}
+
+/// What the text in the address bar means: an address, or words to look for.
+pub fn meaning(typed: str) -> Meaning {
+    let text = typed.trim()
+    if text.is_empty() || text.len() > MAX_ADDRESS { return .Nothing }
+    if text.starts_with("?") {
+        let words = text[1..text.len()].trim()
+        return if words.is_empty() { .Nothing } else { .Search { words } }
+    }
+    if scheme_end(text) is .Some(colon) {
+        let scheme = lower(text[0..colon])
+        if scheme == "http" || scheme == "https" {
+            return if Address.parse(text) is .Some(_) { .Go { url: escape(text) } } else { .Search { words: text } }
+        }
+        if scheme == "about" || scheme == "carmine" || scheme == "file" { return .Go { url: escape(text) } }
+        // `localhost:3000` has a colon too. Everything else, `javascript:` above all, is only words here.
+        if !starts_with_port(text[colon + 1..text.len()]) { return .Search { words: text } }
+    }
+    let end = std.text.find_byte_from(text, 0) { b => ends_host(b) }.unwrap_or(text.len())
+    let head = text[0..end]
+    if has_space(head) || head.contains("@") { return .Search { words: text } }
+    let cut = port_start(head)
+    let host = plain_host(head[0..cut])
+    let port = if cut < head.len() { head[cut + 1..head.len()] } else { "" }
+    let has_port = cut < head.len()
+    if host.is_empty() || (has_port && (port.is_empty() || port.len() > 5 || !all_digits(port))) { return .Search { words: text } }
+    if is_this_mac(host) || is_number_address(host) { return .Go { url: "http://${escape(text)}" } }
+    let slash = end < text.len() && text.byte(end) == '/'
+    if is_domain(host) && (slash || has_port || !is_file_ending(host)) { return .Go { url: "https://${escape(text)}" } }
+    // One word is a name on the local network only when it's written like an address.
+    if is_label(host) && (slash || has_port) { return .Go { url: "http://${escape(text)}" } }
+    .Search { words: text }
+}
+
+/// Text from a page or a server, made fit for the window: one line, no control characters, nothing that changes the direction of what follows.
+pub fn clean(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    let gap = false
+    for c in text.chars() {
+        if n >= most { out.push("…"); break }
+        if c <= 32 || c == 0xA0 || c == 0x2028 || c == 0x2029 || c == 0x85 { gap = !out.is_empty(); continue }
+        if is_invisible(c) { continue }
+        if gap { out.push(" "); n += 1; gap = false }
+        out.push(std.text.from_scalar(c))
+        n += 1
+    }
+    out
+}
+
+/// Escapes text for a query, as forms do.
+pub fn query_escape(text: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '*' { out.push_byte(b) }
+        else if b == ' ' { out.push("+") }
+        else { push_escaped(mut out, b) }
+    }
+    out
+}
+
+priv fn lower(text: view str) -> str {
+    let out = ""
+    for c in text.chars() { std.text.push_scalar(mut out, if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out
+}
+
+/// Where the scheme ends: the place of its colon.
+priv fn scheme_end(text: str) -> Option<u64> {
+    if text.is_empty() || !std.text.is_ascii_alpha(text.byte(0)) { return .None }
+    let at = std.text.skip_bytes(text, 1) { b => std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.' }
+    if at < text.len() && text.byte(at) == ':' { .Some(at) } else { .None }
+}
+
+priv fn needs_host(scheme: str) -> bool { scheme == "http" || scheme == "https" }
+
+priv fn ends_host(b: u8) -> bool { b == '/' || b == '?' || b == '#' || b == '\\' }
+
+/// Where the port's colon is, or the end of the text. Colons in an IPv6 address don't count.
+priv fn port_start(site: str) -> u64 {
+    let from = if site.starts_with("[") { std.text.find(site, "]") ?? site.len() } else { 0 }
+    std.text.find_byte_from(site, from) { b => b == ':' }.unwrap_or(site.len())
+}
+
+priv fn starts_with_port(rest: view str) -> bool {
+    let end = std.text.skip_bytes(rest, 0) { b => std.text.is_ascii_digit(b) }
+    end > 0 && end <= 5 && (end == rest.len() || ends_host(rest.byte(end)))
+}
+
+/// The host in lower case with everything outside ASCII escaped, so that no letter can pass for another. Empty when it can't be a host.
+priv fn plain_host(host: view str) -> str {
+    let out = ""
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b <= 32 || b == 127 || b == '<' || b == '>' || b == '"' || b == '`' || b == '{' || b == '}' || b == '|' || b == '^' { return "" }
+        if b >= 128 { push_escaped(mut out, b) } else { out.push_byte(std.text.ascii_lower(b)) }
+    }
+    out
+}
+
+priv fn push_escaped(mut out: str, b: u8) {
+    out.push("%")
+    std.text.push_hex_u64_upper(mut out, b.to_u64(), 2)
+}
+
+/// Leaves an address as it is except for spaces and control characters, which would end it somewhere else.
+priv fn escape(text: view str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c <= 32 || c == 127 { push_escaped(mut out, c.to_u8()) } else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+priv fn has_space(text: view str) -> bool { std.text.find_byte_from(text, 0) { b => b <= 32 } is .Some(_) }
+
+priv fn all_digits(text: str) -> bool { std.text.skip_bytes(text, 0) { b => std.text.is_ascii_digit(b) } == text.len() }
+
+priv fn is_this_mac(host: str) -> bool { host == "localhost" || host.ends_with(".localhost") || host == "[::1]" || host.starts_with("127.") && is_number_address(host) }
+
+/// An IPv4 address with four parts, or an IPv6 address in brackets.
+priv fn is_number_address(host: str) -> bool {
+    if host.starts_with("[") {
+        if !host.ends_with("]") || !host.contains(":") { return false }
+        for i in 1..host.len() - 1 {
+            let b = host.byte(i)
+            if !(std.text.is_ascii_hexdigit(b) || b == ':' || b == '.') { return false }
+        }
+        return true
+    }
+    let parts = host.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 3 || !all_digits(part) { return false }
+        if (std.num.parse_u64(part) ?? 256) > 255 { return false }
+    }
+    true
+}
+
+/// Two or more labels, the last of which can be a top level domain.
+priv fn is_domain(host: str) -> bool {
+    let name = if host.ends_with(".") { host[0..host.len() - 1].clone() } else { host.clone() }
+    let labels = name.split(".")
+    if labels.len() < 2 || name.len() > 253 { return false }
+    for label in labels { if !is_label(label) { return false } }
+    let last = labels[labels.len() - 1]
+    if last.starts_with("xn--") { return true }
+    last.len() >= 2 && std.text.skip_bytes(last, 0) { b => std.text.is_ascii_alpha(b) || b == '%' || b >= '0' && b <= '9' && last.contains("%") } == last.len()
+}
+
+/// Letters, digits, hyphens and underscores, and escaped letters of other scripts.
+priv fn is_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 190 || label.starts_with("-") || label.ends_with("-") { return false }
+    std.text.skip_bytes(label, 0) { b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '%' } == label.len()
+}
+
+priv fn is_file_ending(host: str) -> bool {
+    let at = std.text.rfind(host, ".") ?? 0
+    let last = host[at + 1..host.len()]
+    for e in FILE_ENDINGS { if e == last { return true } }
+    false
+}
+
+/// Characters without a shape of their own, which can hide or turn around text: controls, joiners, marks and overrides of direction.
+priv fn is_invisible(c: u32) -> bool {
+    c < 32 || (c >= 0x7F && c < 0xA0) || c == 0xAD || c == 0x61C || c == 0x180E || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF || (c >= 0xFFF0 && c <= 0xFFFB) || (c >= 0xE0000 && c <= 0xE0FFF)
+}

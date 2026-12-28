@@ -1,0 +1,239 @@
+/// The state of the browser's own interface: windows, tabs, the address bar, menus and panels.
+/// It names no position, no colour and no widget, so that any style can show it.
+namespace shell
+
+@derive(Copy, Eq, Hash, Show) pub struct TabId { pub n: u64 }
+@derive(Copy, Eq, Hash, Show) pub struct WindowId { pub n: u64 }
+
+@derive(Copy, Eq, Show) pub enum Certificate { Expired, WrongHost, SelfSigned, UnknownIssuer, Invalid }
+
+/// Why a page couldn't be shown.
+@derive(Copy, Eq, Show)
+pub enum Failure {
+    /// The name doesn't exist.
+    NoSuchHost
+    Refused
+    TimedOut
+    Offline
+    BadCertificate { why: Certificate }
+    TooManyRedirects
+    /// The answer made no sense, or was cut off.
+    BadAnswer
+    /// The kind of address or file isn't something Carmine can show.
+    Unsupported
+}
+
+/// How the page in a tab came here.
+@derive(Copy, Eq, Show) pub enum Connection { None, Plain, Secure, Local }
+
+/// What a tab shows.
+@derive(Copy, Eq, Show)
+pub enum Content {
+    NewTab
+    Settings
+    /// The picture of a page process.
+    Site
+    Failed { why: Failure }
+    /// The page process ended by itself.
+    Ended
+}
+
+@derive(Eq, Show) pub struct Stop { pub url: str, pub title: str }
+
+/// Where a load ends up in the tab's list of stops.
+@derive(Copy, Eq, Show) pub enum Place { Next, Same, At { at: u64 } }
+
+/// A load on its way. Until it arrives, the tab keeps showing what it showed.
+@derive(Eq, Show)
+pub struct Going {
+    /// The number of the load, so that a late answer to an earlier one is ignored.
+    pub load: u64
+    pub url: str
+    pub place: Place
+    /// Whether the window asked for it. The address bar may name it early then; a page's own wish waits until it has arrived.
+    pub ours: bool
+}
+
+/// How large the page is and how far it has scrolled, in CSS pixels.
+@derive(Copy, Eq, Show)
+pub struct Scroll { pub x: f32 = 0.0, pub y: f32 = 0.0, pub width: f32 = 0.0, pub height: f32 = 0.0 }
+
+@derive(Eq, Show) pub struct Find { pub text: str = "", pub at: u32 = 0, pub of: u32 = 0 }
+
+/// Something a page wants that a person has to allow.
+@derive(Eq, Show) pub enum Prompt { OpenElsewhere { site: str, url: str } }
+
+@derive(Eq, Show)
+pub struct Tab {
+    pub id: TabId
+    pub content: Content = .NewTab
+    pub url: str = ""
+    pub title: str = ""
+    /// The address of the site's icon, or nothing.
+    pub icon: str = ""
+    pub connection: Connection = .None
+    pub going: Option<Going> = .None
+    /// Whether the page is still asking for more.
+    pub busy: bool = false
+    pub stops: Vec<Stop> = []
+    pub at: u64 = 0
+    /// Text in the address bar that hasn't been sent, kept while other tabs are open.
+    pub typed: Option<str> = .None
+    pub zoom: u32 = 100
+    /// The link under the mouse.
+    pub hover: str = ""
+    pub pointer: ipc.Pointer = .Default
+    pub scroll: Scroll = Scroll {}
+    pub find: Option<Find> = .None
+    pub prompt: Option<Prompt> = .None
+    /// Whether a copy was asked for, without which a page's selection isn't let into the clipboard.
+    pub copying: bool = false
+}
+
+/// The menus and panels that open over the page. One at a time.
+@derive(Eq, Show)
+pub enum Menu {
+    None
+    Main
+    Site
+    /// Over a page, for the link under the mouse if there is one.
+    Page { link: str }
+    Tab { tab: TabId }
+}
+
+@derive(Copy, Eq, Show) pub enum Panel { None, Bookmarks, History }
+@derive(Copy, Eq, Show) pub enum Focus { Page, Address, Find }
+
+@derive(Copy, Eq, Show) pub enum Origin { Search, Address, Tab { tab: TabId }, Bookmark, History }
+
+/// A line below the address bar.
+@derive(Eq, Show) pub struct Suggestion { pub from: Origin, pub title: str, pub url: str }
+
+@derive(Eq, Show)
+pub struct Window {
+    pub id: WindowId
+    /// Leaves no trace: no history, and cookies of its own that end with it.
+    pub private: bool = false
+    pub tabs: Vec<Tab> = []
+    pub active: TabId
+    pub menu: Menu = .None
+    pub panel: Panel = .None
+    pub focus: Focus = .Page
+    /// Goes up when the focus has to be moved, also to where it was. The address bar then selects its text.
+    pub focus_turn: u64 = 0
+    pub suggestions: Vec<Suggestion> = []
+    pub picked: Option<u64> = .None
+}
+
+/// A closed tab, to open again.
+@derive(Eq, Show) pub struct Closed { pub stops: Vec<Stop>, pub at: u64, pub index: u64 }
+
+pub struct State {
+    pub windows: Vec<Window> = []
+    pub settings: Settings = Settings {}
+    pub bookmarks: Vec<Bookmark> = []
+    pub visited: Vec<Visited> = []
+    pub closed: Vec<Closed> = []
+    /// Seconds since 1970, set by whoever has a clock.
+    pub now: u64 = 0
+    priv next: u64 = 1
+}
+
+pub const NEW_TAB: str = "carmine:newtab"
+pub const SETTINGS: str = "carmine:settings"
+pub const MAX_TABS: u64 = 500
+pub const MAX_CLOSED: u64 = 25
+
+/// What has to happen outside for the state to come true.
+@derive(Eq, Show)
+pub enum Effect {
+    Load { tab: TabId, load: u64, request: Request }
+    /// The answer to a load isn't wanted any more.
+    CancelLoad { tab: TabId, load: u64 }
+    Send { tab: TabId, message: ipc.ToPage }
+    Fetch { tab: TabId, id: u64, url: str, method: str, headers: Vec<(str, str)>, body: Vec<u8>, purpose: ipc.Purpose }
+    CancelFetch { tab: TabId, id: u64 }
+    /// The tab has no use for its page process now.
+    EndPage { tab: TabId }
+    Copy { text: str }
+    /// Puts what is on the clipboard into the page of `tab`.
+    Paste { tab: TabId }
+    /// Hands an address to the app that macOS has for it.
+    OpenElsewhere { url: str }
+    Save { what: Kept }
+    /// Deletes cookies, cache and stored data, not only the list of visits.
+    ForgetSites
+    Fullscreen { window: WindowId }
+    Quit
+}
+
+@derive(Copy, Eq, Show) pub enum Kept { Settings, Bookmarks, History, Session }
+
+@derive(Eq, Show)
+pub struct Request {
+    pub url: str
+    pub method: str = "GET"
+    pub body: Vec<u8> = []
+    pub content_type: str = ""
+    /// Uses the cookies and the cache of private windows.
+    pub private: bool = false
+    /// Doesn't use the cache.
+    pub fresh: bool = false
+}
+
+/// A state with one window and one new tab.
+pub fn State.fresh() -> State {
+    let s = State {}
+    let _ = s.open_window(false)
+    s
+}
+
+fn State.number(mut s: State) -> u64 {
+    let n = s.next
+    s.next += 1
+    n
+}
+
+/// Opens a window with one new tab. Numbers are never used twice.
+pub fn State.open_window(mut s: State, private: bool) -> WindowId {
+    let id = WindowId { n: s.number() }
+    let tab = TabId { n: s.number() }
+    s.windows.push(Window { id, private, tabs: [Tab { id: tab }], active: tab, focus: .Address, focus_turn: 1 })
+    id
+}
+
+pub fn State.window_at(s: State, id: WindowId) -> Option<u64> { s.windows.find_index { w => w.id == id } }
+
+/// Where a tab is: its window and its place in it.
+pub fn State.place(s: State, id: TabId) -> Option<(u64, u64)> {
+    for w in 0..s.windows.len() {
+        if s.windows[w].tabs.find_index({ t => t.id == id }) is .Some(t) { return .Some((w, t)) }
+    }
+    .None
+}
+
+pub fn State.is_bookmarked(s: State, url: str) -> bool { s.bookmarks.any { b => b.url == url } }
+
+/// The place of the tab in front. A window always has one.
+pub fn Window.front(w: Window) -> u64 { w.tabs.find_index { t => t.id == w.active }.unwrap_or(0) }
+pub fn Window.tab(w: Window) -> view Tab { w.tabs[w.front()] }
+
+pub fn Tab.is_loading(t: Tab) -> bool { t.going is .Some(_) || t.busy }
+pub fn Tab.can_go_back(t: Tab) -> bool { t.at > 0 }
+pub fn Tab.can_go_forward(t: Tab) -> bool { t.at + 1 < t.stops.len() }
+
+/// The address that the bar shows while nobody types in it. What a page merely wants to open isn't shown before it has arrived, so that it can't pass for another site.
+pub fn Tab.address(t: Tab) -> str {
+    if t.going is .Some(g) && g.ours { return public_address(g.url) }
+    public_address(t.url)
+}
+
+/// How the address that is shown was reached. Unknown while another one is on its way.
+pub fn Tab.shown_connection(t: Tab) -> Connection {
+    if t.going is .Some(g) && g.ours { .None } else { t.connection }
+}
+
+priv fn public_address(url: str) -> str { if url == NEW_TAB { "" } else { url.clone() } }
+
+/// What fits in the address bar as text to change: nothing for a new tab.
+pub fn Tab.text(t: Tab) -> str { if t.typed is .Some(text) { text.clone() } else { t.address() } }

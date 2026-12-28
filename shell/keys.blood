@@ -1,0 +1,121 @@
+/// The key map: the shortcuts that people on a Mac know from other browsers.
+namespace shell
+
+@derive(Copy, Eq, Show)
+pub enum Key {
+    Char { ch: u32 }
+    Tab
+    Enter
+    Escape
+    Left
+    Right
+    Up
+    Down
+    PageUp
+    PageDown
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub struct Chord { pub key: Key, pub keys: ipc.Keys = ipc.Keys {} }
+
+pub struct Shortcut { pub chord: Chord, pub command: Command }
+
+priv const CMD: ipc.Keys = ipc.Keys { command: true }
+priv const CMD_SHIFT: ipc.Keys = ipc.Keys { command: true, shift: true }
+priv const CMD_OPTION: ipc.Keys = ipc.Keys { command: true, option: true }
+priv const CTRL: ipc.Keys = ipc.Keys { control: true }
+priv const CTRL_SHIFT: ipc.Keys = ipc.Keys { control: true, shift: true }
+priv const CTRL_CMD: ipc.Keys = ipc.Keys { control: true, command: true }
+
+priv fn on(ch: u32, keys: ipc.Keys, move command: Command) -> Shortcut { Shortcut { chord: Chord { key: .Char { ch }, keys }, command } }
+priv fn at(key: Key, keys: ipc.Keys, move command: Command) -> Shortcut { Shortcut { chord: Chord { key, keys }, command } }
+
+/// All shortcuts. When a command has several, the menus show the first.
+pub fn shortcuts() -> Vec<Shortcut> {
+    let list: Vec<Shortcut> = [
+        on('t', CMD, .NewTab)
+        on('n', CMD, .NewWindow)
+        on('n', CMD_SHIFT, .NewPrivateWindow)
+        on('w', CMD, .CloseThisTab)
+        on('w', CMD_SHIFT, .CloseWindow)
+        on('t', CMD_SHIFT, .ReopenTab)
+        at(.Tab, CTRL, .NextTab)
+        at(.Tab, CTRL_SHIFT, .PreviousTab)
+        on(']', CMD_SHIFT, .NextTab)
+        on('[', CMD_SHIFT, .PreviousTab)
+        at(.Right, CMD_OPTION, .NextTab)
+        at(.Left, CMD_OPTION, .PreviousTab)
+        at(.PageDown, CTRL, .NextTab)
+        at(.PageUp, CTRL, .PreviousTab)
+        at(.PageDown, CTRL_SHIFT, .ShiftTab { by: 1 })
+        at(.PageUp, CTRL_SHIFT, .ShiftTab { by: -1 })
+
+        on('[', CMD, .Back)
+        on(']', CMD, .Forward)
+        on('r', CMD, .Reload)
+        on('r', CMD_SHIFT, .ReloadFresh)
+        on('.', CMD, .Stop)
+        on('l', CMD, .FocusAddress)
+        on('d', CMD, .ToggleBookmark)
+
+        on('f', CMD, .OpenFind)
+        on('g', CMD, .FindNext)
+        on('g', CMD_SHIFT, .FindPrevious)
+
+        // The key for zooming in is "=" with Shift on some keyboards and "+" on others.
+        on('+', CMD, .ZoomIn)
+        on('=', CMD, .ZoomIn)
+        on('=', CMD_SHIFT, .ZoomIn)
+        on('+', CMD_SHIFT, .ZoomIn)
+        on('-', CMD, .ZoomOut)
+        on('-', CMD_SHIFT, .ZoomOut)
+        on('0', CMD, .ZoomReset)
+
+        on('y', CMD, .TogglePanel { panel: .History })
+        on('b', CMD_OPTION, .TogglePanel { panel: .Bookmarks })
+        on('b', CMD_SHIFT, .ToggleBookmarksBar)
+        on(',', CMD, .OpenSettings)
+        on('f', CTRL_CMD, .Fullscreen)
+        on('q', CMD, .Quit)
+    ]
+    for place in 1..=9u8 { list.push(on('0' + place.to_u32(), CMD, .PickTabAt { place })) }
+    list
+}
+
+/// What a chord does in the window, whatever is in front. `None` when it belongs to the page or the field that has the focus.
+pub fn shortcut(chord: Chord) -> Option<Command> {
+    // Without one of these it is typing, and most keys are.
+    if !chord.keys.command && !chord.keys.control { return .None }
+    for s in shortcuts() { if s.chord == chord { return .Some(s.command.clone()) } }
+    .None
+}
+
+/// The first shortcut of a command, as menus write it on a Mac.
+pub fn shortcut_text(command: Command) -> str {
+    for s in shortcuts() { if s.command == command { return s.chord.text() } }
+    ""
+}
+
+/// Modifiers in the order that Apple's guidelines give.
+pub fn Chord.text(c: Chord) -> str {
+    let out = ""
+    if c.keys.control { out.push("⌃") }
+    if c.keys.option { out.push("⌥") }
+    if c.keys.shift { out.push("⇧") }
+    if c.keys.command { out.push("⌘") }
+    match c.key {
+        .Char { ch } => out.push(std.text.from_scalar(if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch }))
+        .Tab => out.push("⇥")
+        .Enter => out.push("↩")
+        .Escape => out.push("⎋")
+        .Left => out.push("←")
+        .Right => out.push("→")
+        .Up => out.push("↑")
+        .Down => out.push("↓")
+        .PageUp => out.push("⇞")
+        .PageDown => out.push("⇟")
+        .Other => ()
+    }
+    out
+}

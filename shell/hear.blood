@@ -1,0 +1,109 @@
+/// What comes back from outside: answers to loads and messages of pages. A page may say anything at any time;
+/// what doesn't fit the state is dropped, and nothing it says moves the focus, the address or the clipboard by itself.
+namespace shell
+
+pub const MAX_TITLE: u64 = 300
+
+/// The answer to a load.
+@derive(Eq, Show)
+pub enum Arrival {
+    /// The page itself goes from the loader to the page process without passing here. `url` is the address after redirects.
+    Page { url: str, connection: Connection }
+    Failed { why: Failure }
+}
+
+/// Takes in the answer to a load. Says whether it was still wanted: only then may its page be shown.
+pub fn State.arrived(mut s: State, tab: TabId, load: u64, what: Arrival, mut out: Vec<Effect>) -> bool {
+    let .Some((w, t)) = s.place(tab) else { return false }
+    let wanted = s.windows[w].tabs[t].going is .Some(g) && g.load == load
+    if !wanted { return false }
+    let .Some(going) = std.mem.take(mut s.windows[w].tabs[t].going) else { return false }
+    match what {
+        .Page { url, connection } => {
+            s.arrive(w, t, url, going.place)
+            s.windows[w].tabs[t].content = .Site
+            s.windows[w].tabs[t].connection = connection
+            s.windows[w].tabs[t].busy = true
+            if !s.windows[w].private {
+                record_visit(mut s.visited, url, "", s.now)
+                out.push(.Save { what: .History })
+                out.push(.Save { what: .Session })
+            }
+            if s.windows[w].tabs[t].zoom != 100 { out.push(.Send { tab, message: .Zoom { factor: s.windows[w].tabs[t].zoom.to_f32() / 100.0 } }) }
+        }
+        .Failed { why } => {
+            s.arrive(w, t, going.url, going.place)
+            s.windows[w].tabs[t].content = .Failed { why }
+            s.windows[w].tabs[t].connection = .None
+            out.push(.EndPage { tab })
+        }
+    }
+    true
+}
+
+/// The page process of a tab ended without being asked to.
+pub fn State.ended(mut s: State, tab: TabId) {
+    let .Some((w, t)) = s.place(tab) else { return }
+    if !(s.windows[w].tabs[t].content is .Site) { return }
+    s.windows[w].tabs[t].content = .Ended
+    s.windows[w].tabs[t].busy = false
+    s.windows[w].tabs[t].hover = ""
+    s.windows[w].tabs[t].pointer = .Default
+    s.windows[w].tabs[t].find = .None
+    s.windows[w].tabs[t].copying = false
+}
+
+/// Takes in a message of the page in `tab`. Frames are for whoever draws, not for here.
+pub fn State.said(mut s: State, tab: TabId, move message: ipc.FromPage, mut out: Vec<Effect>) {
+    let .Some((w, t)) = s.place(tab) else { return }
+    if !(s.windows[w].tabs[t].content is .Site) { return }
+    match move message {
+        .Title { text } => {
+            let title = clean(text, MAX_TITLE)
+            let url = s.windows[w].tabs[t].url.clone()
+            let at = s.windows[w].tabs[t].at
+            if at < s.windows[w].tabs[t].stops.len() { s.windows[w].tabs[t].stops[at].title = title.clone() }
+            if !s.windows[w].private && s.visited.find_index({ v => v.url == url }) is .Some(v) { s.visited[v].title = title.clone() }
+            s.windows[w].tabs[t].title = title
+        }
+        .Icon { url } => if Address.parse(url) is .Some(a) && !a.host.is_empty() { s.windows[w].tabs[t].icon = url }
+        .Scrolled { x, y, width, height } => s.windows[w].tabs[t].scroll = Scroll { x: tame(x), y: tame(y), width: tame(width), height: tame(height) }
+        .Pointer { shape } => s.windows[w].tabs[t].pointer = shape
+        .Hover { url } => s.windows[w].tabs[t].hover = clean(url, MAX_TITLE)
+        .Settled => s.windows[w].tabs[t].busy = false
+        .Found { at, of } => if s.windows[w].tabs[t].find is .Some(f) { s.windows[w].tabs[t].find = .Some(Find { text: f.text.clone(), at: std.num.min(at, of), of }) }
+        .Selection { text } => {
+            if !s.windows[w].tabs[t].copying { return }
+            s.windows[w].tabs[t].copying = false
+            if !text.is_empty() { out.push(.Copy { text }) }
+        }
+        .Fetch { id, url, method, headers, body, purpose } => out.push(.Fetch { tab, id, url, method, headers, body, purpose })
+        .Cancel { id } => out.push(.CancelFetch { tab, id })
+        .Navigate { url, method, body, content_type, new_tab, replace, by_user } => s.follow(w, t, Request { url, method, body, content_type, private: s.windows[w].private }, new_tab, replace, by_user, mut out)
+        .Ready | .Frame { .. } | .Console { .. } | .Evaluated { .. } => ()
+    }
+}
+
+/// A page wants to go somewhere. It reaches other sites, a new tab when a person asked for it, and other apps when a person allows it; never files or the window's own pages.
+priv fn State.follow(mut s: State, w: u64, t: u64, move request: Request, new_tab: bool, replace: bool, by_user: bool, mut out: Vec<Effect>) {
+    if request.url.len() > MAX_ADDRESS { return }
+    let .Some(a) = Address.parse(request.url) else { return }
+    if a.host.is_empty() {
+        let inside = a.scheme == "about" || a.scheme == "javascript" || a.scheme == "data" || a.scheme == "blob" || a.scheme == "file" || a.scheme == "carmine" || a.scheme == "http" || a.scheme == "https"
+        // Asked once and only after a click, so that a page can't keep the window busy with questions.
+        if !inside && by_user && s.windows[w].tabs[t].prompt is .None {
+            s.windows[w].tabs[t].prompt = .Some(.OpenElsewhere { site: short_site(s.windows[w].tabs[t].url), url: request.url.clone() })
+        }
+        return
+    }
+    if !new_tab { s.start(w, t, request, if replace { .Same } else { .Next }, false, mut out); return }
+    if !by_user || s.windows[w].tabs.len() >= MAX_TABS { return }
+    let id = TabId { n: s.number() }
+    s.windows[w].tabs.insert(t + 1, Tab { id }) ?? ()
+    s.start(w, t + 1, request, .Next, true, mut out)
+    // Only a page in front may bring another one there.
+    if s.windows[w].active == s.windows[w].tabs[t].id { s.pick(id, mut out); s.focus(w, .Page) }
+}
+
+/// Numbers of a page that are safe to calculate with.
+priv fn tame(v: f32) -> f32 { if v > 0.0 { std.num.min(v, 10_000_000.0) } else { 0.0 } }

@@ -1,0 +1,125 @@
+/// Everything a person can do. Shortcuts, menus, buttons and automation all send these.
+namespace shell
+
+@derive(Eq, Show)
+pub enum Command {
+    NewTab
+    NewWindow
+    NewPrivateWindow
+    CloseThisTab
+    CloseTab { tab: TabId }
+    CloseOtherTabs { tab: TabId }
+    CloseTabsAfter { tab: TabId }
+    CloseWindow
+    ReopenTab
+    DuplicateTab { tab: TabId }
+    PickTab { tab: TabId }
+    /// From 1 to 8, as with Cmd and a digit. 9 is the last one, however many there are.
+    PickTabAt { place: u8 }
+    NextTab
+    PreviousTab
+    MoveTab { tab: TabId, to: u64 }
+    /// Moves the tab in front by so many places.
+    ShiftTab { by: i64 }
+
+    Back
+    Forward
+    Reload
+    /// Reloads without the cache.
+    ReloadFresh
+    ReloadTab { tab: TabId }
+    Stop
+    Open { url: str }
+    /// In a new tab, `behind` the one in front or before it.
+    OpenInTab { url: str, behind: bool }
+    OpenInWindow { url: str, private: bool }
+
+    FocusAddress
+    FocusPage
+    TypeAddress { text: str }
+    NextSuggestion
+    PreviousSuggestion
+    TakeSuggestion { at: u64 }
+    /// Goes to what the address bar says.
+    Enter { new_tab: bool }
+    /// Gives up what was typed, and on the second time leaves the address bar.
+    LeaveAddress
+
+    ToggleBookmark
+    RemoveBookmark { url: str }
+    RemoveVisited { url: str }
+
+    OpenFind
+    TypeFind { text: str }
+    FindNext
+    FindPrevious
+    CloseFind
+
+    ZoomIn
+    ZoomOut
+    ZoomReset
+
+    Copy
+    Cut
+    Paste
+    SelectAll
+    CopyText { text: str }
+
+    OpenMenu { menu: Menu }
+    CloseMenu
+    TogglePanel { panel: Panel }
+    ToggleBookmarksBar
+    OpenSettings
+    /// The answer to what a page asked for.
+    Answer { yes: bool }
+
+    SetStyle { name: str }
+    SetAppearance { to: Appearance }
+    SetEngine { to: Engine }
+    SetStart { to: Start }
+    /// Deletes the history and what sites have stored.
+    ForgetAll
+
+    Fullscreen
+    Quit
+}
+
+pub fn Command.count() -> u64 { 62 }
+
+/// The place of a command's kind in the list, so that a test can tell that it has seen them all.
+pub fn Command.kind(c: Command) -> u64 {
+    match c {
+        .NewTab => 0, .NewWindow => 1, .NewPrivateWindow => 2, .CloseThisTab => 3, .CloseTab { .. } => 4
+        .CloseOtherTabs { .. } => 5, .CloseTabsAfter { .. } => 6, .CloseWindow => 7, .ReopenTab => 8, .DuplicateTab { .. } => 9
+        .PickTab { .. } => 10, .PickTabAt { .. } => 11, .NextTab => 12, .PreviousTab => 13, .MoveTab { .. } => 14, .ShiftTab { .. } => 15
+        .Back => 16, .Forward => 17, .Reload => 18, .ReloadFresh => 19, .ReloadTab { .. } => 20, .Stop => 21
+        .Open { .. } => 22, .OpenInTab { .. } => 23, .OpenInWindow { .. } => 24
+        .FocusAddress => 25, .FocusPage => 26, .TypeAddress { .. } => 27, .NextSuggestion => 28, .PreviousSuggestion => 29
+        .TakeSuggestion { .. } => 30, .Enter { .. } => 31, .LeaveAddress => 32
+        .ToggleBookmark => 33, .RemoveBookmark { .. } => 34, .RemoveVisited { .. } => 35
+        .OpenFind => 36, .TypeFind { .. } => 37, .FindNext => 38, .FindPrevious => 39, .CloseFind => 40
+        .ZoomIn => 41, .ZoomOut => 42, .ZoomReset => 43
+        .Copy => 44, .Cut => 45, .Paste => 46, .SelectAll => 47, .CopyText { .. } => 48
+        .OpenMenu { .. } => 49, .CloseMenu => 50, .TogglePanel { .. } => 51, .ToggleBookmarksBar => 52, .OpenSettings => 53, .Answer { .. } => 54
+        .SetStyle { .. } => 55, .SetAppearance { .. } => 56, .SetEngine { .. } => 57, .SetStart { .. } => 58, .ForgetAll => 59
+        .Fullscreen => 60, .Quit => 61
+    }
+}
+
+/// One command of each kind, about `tab`, for tests that try them all.
+pub fn Command.every(tab: TabId) -> Vec<Command> {
+    [
+        .NewTab, .NewWindow, .NewPrivateWindow, .DuplicateTab { tab }, .PickTab { tab }, .PickTabAt { place: 1 }, .NextTab, .PreviousTab
+        .MoveTab { tab, to: 1 }, .ShiftTab { by: 1 }
+        .Open { url: "https://example.com/a" }, .OpenInTab { url: "https://example.com/b", behind: true }, .OpenInWindow { url: "https://example.com/c", private: true }
+        .Back, .Forward, .Reload, .ReloadFresh, .ReloadTab { tab }, .Stop
+        .FocusAddress, .TypeAddress { text: "wiki" }, .NextSuggestion, .PreviousSuggestion, .TakeSuggestion { at: 0 }, .Enter { new_tab: false }, .LeaveAddress, .FocusPage
+        .ToggleBookmark, .RemoveBookmark { url: "https://example.com/a" }, .RemoveVisited { url: "https://example.com/a" }
+        .OpenFind, .TypeFind { text: "a" }, .FindNext, .FindPrevious, .CloseFind
+        .ZoomIn, .ZoomOut, .ZoomReset, .Copy, .Cut, .Paste, .SelectAll, .CopyText { text: "a" }
+        .OpenMenu { menu: .Main }, .CloseMenu, .TogglePanel { panel: .History }, .ToggleBookmarksBar, .OpenSettings, .Answer { yes: true }
+        .SetStyle { name: "side" }, .SetAppearance { to: .Dark }, .SetEngine { to: .Wikipedia }, .SetStart { to: .LastTabs }, .ForgetAll
+        .Fullscreen, .Quit
+        .CloseTabsAfter { tab }, .CloseOtherTabs { tab }, .CloseTab { tab }, .ReopenTab, .CloseThisTab, .CloseWindow
+    ]
+}

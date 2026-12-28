@@ -1,0 +1,80 @@
+/// What a person can choose, and what is remembered between runs. Plain data: `app` keeps it, `look` shows it.
+namespace shell
+
+@derive(Copy, Eq, Show) pub enum Appearance { System, Light, Dark }
+
+/// What a new window opens with.
+@derive(Copy, Eq, Show) pub enum Start { NewTab, LastTabs }
+
+@derive(Copy, Eq, Show) pub enum Engine { DuckDuckGo, Startpage, Ecosia, Google, Bing, Wikipedia }
+
+pub const APPEARANCES: [Appearance; 3] = [.System, .Light, .Dark]
+pub const STARTS: [Start; 2] = [.NewTab, .LastTabs]
+pub const ENGINES: [Engine; 6] = [.DuckDuckGo, .Startpage, .Ecosia, .Google, .Bing, .Wikipedia]
+
+@derive(Eq, Show)
+pub struct Settings {
+    /// The name of an interface style. `shell` doesn't know any; an unknown one gives the default.
+    pub style: str = "classic"
+    pub appearance: Appearance = .System
+    pub engine: Engine = .DuckDuckGo
+    pub start: Start = .NewTab
+    pub bookmarks_bar: bool = false
+}
+
+@derive(Eq, Show) pub struct Bookmark { pub url: str, pub title: str }
+
+/// An address in the history. One entry for each address, however often it was opened.
+@derive(Eq, Show) pub struct Visited { pub url: str, pub title: str, pub times: u32, pub last: u64 }
+
+/// Shown on the new tab page until there are bookmarks or visits to show.
+pub const STARTERS: [(str, str); 6] = [
+    ("https://en.wikipedia.org/", "Wikipedia")
+    ("https://news.ycombinator.com/", "Hacker News")
+    ("https://developer.mozilla.org/", "MDN")
+    ("https://github.com/", "GitHub")
+    ("https://www.bbc.com/", "BBC")
+    ("https://duckduckgo.com/", "DuckDuckGo")
+]
+
+pub const MAX_VISITED: u64 = 5000
+
+pub fn Engine.name(e: Engine) -> str {
+    match e {
+        .DuckDuckGo => "DuckDuckGo"
+        .Startpage => "Startpage"
+        .Ecosia => "Ecosia"
+        .Google => "Google"
+        .Bing => "Bing"
+        .Wikipedia => "Wikipedia"
+    }
+}
+
+/// Where a search for `words` goes.
+pub fn Engine.search(e: Engine, words: str) -> str {
+    let q = query_escape(words)
+    match e {
+        .DuckDuckGo => "https://duckduckgo.com/?q=$q"
+        .Startpage => "https://www.startpage.com/sp/search?query=$q"
+        .Ecosia => "https://www.ecosia.org/search?q=$q"
+        .Google => "https://www.google.com/search?q=$q"
+        .Bing => "https://www.bing.com/search?q=$q"
+        .Wikipedia => "https://en.wikipedia.org/w/index.php?search=$q"
+    }
+}
+
+/// Counts a visit. The history is private to the window's process and never sent anywhere.
+pub fn record_visit(mut list: Vec<Visited>, url: str, title: str, now: u64) {
+    if list.find_index({ v => v.url == url }) is .Some(at) {
+        list[at].times += 1
+        list[at].last = now
+        if !title.is_empty() { list[at].title = title.clone() }
+        return
+    }
+    if list.len() >= MAX_VISITED {
+        let oldest: u64 = 0
+        for i in 1..list.len() { if list[i].last < list[oldest].last { oldest = i } }
+        let _ = list.try_remove(oldest)
+    }
+    list.push(Visited { url: url.clone(), title: title.clone(), times: 1, last: now })
+}

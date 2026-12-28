@@ -1,0 +1,281 @@
+namespace shell
+
+priv const HOME: str = "https://example.com/"
+
+/// A state with one window, its first tab at `HOME`.
+priv fn at_home() -> State {
+    let s = State.fresh()
+    let _ = load(mut s, HOME)
+    s
+}
+
+priv fn run(mut s: State, move c: Command) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    let id = s.windows[0].id
+    s.run(id, c, mut out)
+    out
+}
+
+/// Opens an address in the tab in front and lets it arrive.
+priv fn load(mut s: State, url: str) -> Vec<Effect> {
+    let _ = run(mut s, .Open { url: url.clone() })
+    arrive(mut s)
+}
+
+/// Answers the load of the tab in front with a page.
+priv fn arrive(mut s: State) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    let tab = s.windows[0].tab().to_owned()
+    if tab.going is .Some(g) { let _ = s.arrived(tab.id, g.load, .Page { url: g.url.clone(), connection: .Secure }, mut out) }
+    out
+}
+
+priv fn urls(s: State) -> Vec<str> { [t.url.clone() for t in s.windows[0].tabs] }
+priv fn front(s: State) -> Tab { s.windows[0].tab().to_owned() }
+
+test "every kind of command is in the list" {
+    let seen: Set<u64> = Set.new()
+    for c in Command.every(TabId { n: 1 }) { let _ = seen.insert(c.kind()) }
+    assert seen.len() == Command.count()
+}
+
+test "a window opens on a new tab with the cursor in the address bar" {
+    let s = State.fresh()
+    assert s.windows.len() == 1 && s.windows[0].tabs.len() == 1
+    assert front(s).content == .NewTab && s.windows[0].focus == .Address
+    assert front(s).text() == ""
+}
+
+test "an address loads, and the bar names the page once it is there" {
+    let s = State.fresh()
+    let out = run(mut s, .TypeAddress { text: "example.com" })
+    assert out.is_empty()
+    out = run(mut s, .Enter { new_tab: false })
+    assert out.len() == 1 && out[0] is .Load { request, .. } && request.url == "https://example.com"
+    assert front(s).is_loading() && s.windows[0].focus == .Page
+    let _ = arrive(mut s)
+    assert front(s).content == .Site && front(s).address() == "https://example.com" && front(s).shown_connection() == .Secure
+}
+
+test "words are looked for with the chosen engine" {
+    let s = State.fresh()
+    let _ = run(mut s, .TypeAddress { text: "red blood cells" })
+    let out = run(mut s, .Enter { new_tab: false })
+    assert out[0] is .Load { request, .. } && request.url == "https://duckduckgo.com/?q=red+blood+cells"
+    let _ = run(mut s, .SetEngine { to: .Wikipedia })
+    let _ = run(mut s, .TypeAddress { text: "red blood cells" })
+    out = run(mut s, .Enter { new_tab: false })
+    assert out.any({ e => e is .Load { request, .. } && request.url == "https://en.wikipedia.org/w/index.php?search=red+blood+cells" })
+}
+
+test "back and forward keep the list of stops, a new address cuts it" {
+    let s = at_home()
+    let _ = load(mut s, "https://a.test/")
+    let _ = load(mut s, "https://b.test/")
+    assert front(s).stops.len() == 3 && front(s).at == 2 && !front(s).can_go_forward()
+    let _ = run(mut s, .Back)
+    let _ = arrive(mut s)
+    let _ = run(mut s, .Back)
+    let _ = arrive(mut s)
+    assert front(s).url == HOME && front(s).stops.len() == 3 && !front(s).can_go_back() && front(s).can_go_forward()
+    let _ = run(mut s, .Forward)
+    let _ = arrive(mut s)
+    assert front(s).url == "https://a.test/"
+    let _ = load(mut s, "https://c.test/")
+    assert front(s).stops.len() == 3 && front(s).stops[2].url == "https://c.test/"
+}
+
+test "a late answer to an earlier load is dropped" {
+    let s = at_home()
+    let _ = run(mut s, .Open { url: "https://slow.test/" })
+    let .Some(first) = front(s).going else { assert false; return }
+    let _ = run(mut s, .Open { url: "https://fast.test/" })
+    let out: Vec<Effect> = []
+    assert !s.arrived(front(s).id, first.load, .Page { url: "https://slow.test/", connection: .Plain }, mut out)
+    assert front(s).url == HOME && out.is_empty()
+    let _ = arrive(mut s)
+    assert front(s).url == "https://fast.test/"
+}
+
+test "stopping keeps the page that was there" {
+    let s = at_home()
+    let _ = run(mut s, .Open { url: "https://slow.test/" })
+    let out = run(mut s, .Stop)
+    assert out[0] is .CancelLoad { .. } && !front(s).is_loading()
+    assert front(s).url == HOME && front(s).address() == HOME && front(s).content == .Site
+}
+
+test "a reload adds no stop, also when the first load is still on its way" {
+    let s = at_home()
+    let out = run(mut s, .ReloadFresh)
+    assert out[0] is .Load { request, .. } && request.fresh && request.url == HOME
+    let _ = arrive(mut s)
+    assert front(s).stops.len() == 1
+    let _ = run(mut s, .Open { url: "https://slow.test/" })
+    let _ = run(mut s, .Reload)
+    let _ = arrive(mut s)
+    assert front(s).stops.len() == 2 && front(s).url == "https://slow.test/"
+}
+
+test "closing tabs keeps one in front, and they come back where they were" {
+    let s = at_home()
+    let _ = run(mut s, .NewTab)
+    let _ = load(mut s, "https://a.test/")
+    let _ = run(mut s, .NewTab)
+    let _ = load(mut s, "https://b.test/")
+    let _ = run(mut s, .PickTabAt { place: 2 })
+    let out = run(mut s, .CloseThisTab)
+    assert out.any({ e => e is .EndPage { .. } })
+    assert urls(s) == [HOME, "https://b.test/"] && front(s).url == "https://b.test/"
+    let _ = run(mut s, .ReopenTab)
+    let _ = arrive(mut s)
+    assert urls(s) == [HOME, "https://a.test/", "https://b.test/"] && front(s).url == "https://a.test/"
+    let _ = run(mut s, .PickTabAt { place: 9 })
+    let _ = run(mut s, .CloseThisTab)
+    assert front(s).url == "https://a.test/"
+    let _ = run(mut s, .CloseOtherTabs { tab: s.windows[0].tabs[0].id })
+    assert urls(s) == [HOME] && front(s).url == HOME
+    let _ = run(mut s, .CloseThisTab)
+    assert s.windows.is_empty()
+}
+
+test "tabs move and step around the ends" {
+    let s = at_home()
+    let _ = run(mut s, .NewTab)
+    let _ = load(mut s, "https://a.test/")
+    let _ = run(mut s, .NewTab)
+    let _ = load(mut s, "https://b.test/")
+    let _ = run(mut s, .NextTab)
+    assert front(s).url == HOME
+    let _ = run(mut s, .PreviousTab)
+    assert front(s).url == "https://b.test/"
+    let _ = run(mut s, .MoveTab { tab: front(s).id, to: 0 })
+    assert urls(s) == ["https://b.test/", HOME, "https://a.test/"] && front(s).url == "https://b.test/"
+    let _ = run(mut s, .ShiftTab { by: 1 })
+    let _ = run(mut s, .ShiftTab { by: 99 })
+    assert urls(s) == [HOME, "https://a.test/", "https://b.test/"]
+}
+
+test "typed text stays with its tab" {
+    let s = at_home()
+    let _ = run(mut s, .FocusAddress)
+    let _ = run(mut s, .TypeAddress { text: "half an addr" })
+    let _ = run(mut s, .NewTab)
+    let _ = run(mut s, .PreviousTab)
+    assert front(s).text() == "half an addr"
+    // The first Escape gives the address back, the second leaves the bar.
+    let _ = run(mut s, .LeaveAddress)
+    assert front(s).text() == HOME && s.windows[0].focus == .Address
+    let _ = run(mut s, .LeaveAddress)
+    assert s.windows[0].focus == .Page && front(s).typed is .None
+}
+
+test "suggestions put what Enter does first and go round with the arrows" {
+    let s = at_home()
+    record_visit(mut s.visited, "https://en.wikipedia.org/wiki/Blood", "Blood - Wikipedia", 1)
+    let _ = run(mut s, .TypeAddress { text: "wiki" })
+    let lines = s.windows[0].suggestions.clone()
+    assert lines[0].from == .Search && lines.len() == 2 && lines[1].url == "https://en.wikipedia.org/wiki/Blood"
+    let _ = run(mut s, .NextSuggestion)
+    assert s.windows[0].picked == .Some(1)
+    let out = run(mut s, .Enter { new_tab: false })
+    assert out.any({ e => e is .Load { request, .. } && request.url == "https://en.wikipedia.org/wiki/Blood" })
+    assert s.windows[0].suggestions.is_empty()
+}
+
+test "private windows leave no trace" {
+    let s = at_home()
+    let before = s.visited.len()
+    let _ = run(mut s, .OpenInWindow { url: "https://secret.test/", private: true })
+    let tab = s.windows[1].tab().to_owned()
+    let .Some(g) = tab.going else { assert false; return }
+    let out: Vec<Effect> = []
+    assert s.arrived(tab.id, g.load, .Page { url: g.url.clone(), connection: .Secure }, mut out)
+    s.said(tab.id, .Title { text: "Secret" }, mut out)
+    s.run(s.windows[1].id, .CloseWindow, mut out)
+    assert s.visited.len() == before && s.closed.is_empty()
+    assert !out.any({ e => e is .Save { .. } })
+}
+
+test "zoom goes through its steps and stays inside them" {
+    let s = at_home()
+    let _ = run(mut s, .ZoomIn)
+    assert front(s).zoom == 110
+    for _ in 0..30 { let _ = run(mut s, .ZoomIn) }
+    assert front(s).zoom == 500
+    for _ in 0..30 { let _ = run(mut s, .ZoomOut) }
+    assert front(s).zoom == 25
+    let out = run(mut s, .ZoomReset)
+    assert front(s).zoom == 100 && out[0] is .Send { message, .. } && message == .Zoom { factor: 1.0 }
+}
+
+test "the settings have one tab" {
+    let s = at_home()
+    let _ = run(mut s, .OpenSettings)
+    assert s.windows[0].tabs.len() == 2 && front(s).content == .Settings
+    let _ = run(mut s, .PreviousTab)
+    let _ = run(mut s, .OpenSettings)
+    assert s.windows[0].tabs.len() == 2 && front(s).content == .Settings
+}
+
+/// What has to hold after anything at all.
+priv fn sound(s: State) -> bool {
+    let ids: Set<u64> = Set.new()
+    for w in s.windows {
+        if w.tabs.is_empty() || !w.tabs.any({ t => t.id == w.active }) || w.tabs.len() > MAX_TABS { return false }
+        if w.picked is .Some(p) && p >= w.suggestions.len() { return false }
+        for t in w.tabs {
+            if !ids.insert(t.id.n) { return false }
+            if !t.stops.is_empty() && t.at >= t.stops.len() { return false }
+            if t.content is .Site && t.url.starts_with("carmine:") { return false }
+            if !(t.scroll.x >= 0.0) || !(t.scroll.height >= 0.0) { return false }
+        }
+    }
+    s.closed.len() <= MAX_CLOSED && s.visited.len() <= MAX_VISITED
+}
+
+priv const TEXTS: [str; 8] = ["", "example.com", "https://a.test/x", "javascript:alert(1)", "mailto:a@b.test", "a b", "carmine:settings", "\u{202E}\n"]
+
+priv fn any_message(mut t: std.Tape) -> ipc.FromPage {
+    let text = TEXTS[t.pick(TEXTS.len())].clone()
+    let (yes, also) = (t.pick(2) == 0, t.pick(2) == 0)
+    let n: f32 = if yes { std.f32.NAN } else { -1.0e30 }
+    match t.pick(10) {
+        0 => .Title { text }
+        1 => .Icon { url: text }
+        2 => .Scrolled { x: n, y: 1.0e30, width: n, height: n }
+        3 => .Navigate { url: text, method: "GET", body: [], content_type: "", new_tab: yes, replace: also, by_user: t.pick(2) == 0 }
+        4 => .Hover { url: text }
+        5 => .Settled
+        6 => .Found { at: 9, of: 3 }
+        7 => .Selection { text }
+        8 => .Fetch { id: 1, url: text, method: "GET", headers: [], body: [], purpose: .Image }
+        _ => .Ready
+    }
+}
+
+test "any order of commands, answers and page messages leaves a sound state" {
+    verify.property(seed: 73, trials: 400) { mut t =>
+        let s = State.fresh()
+        let fine = true
+        for _ in 0..40 {
+            if s.windows.is_empty() { break }
+            let w = t.pick(s.windows.len())
+            let tab = s.windows[w].tabs[t.pick(s.windows[w].tabs.len())].clone()
+            let out: Vec<Effect> = []
+            match t.pick(4) {
+                0 => s.said(tab.id, any_message(mut t), mut out)
+                1 => if tab.going is .Some(g) {
+                    let what: Arrival = if t.pick(3) == 0 { .Failed { why: .TimedOut } } else { .Page { url: g.url.clone(), connection: .Plain } }
+                    let _ = s.arrived(tab.id, g.load, what, mut out)
+                } else { s.ended(tab.id) }
+                _ => {
+                    let all = Command.every(tab.id)
+                    s.run(s.windows[w].id, all[t.pick(all.len())].clone(), mut out)
+                }
+            }
+            fine = fine && sound(s)
+        }
+        fine
+    }
+}

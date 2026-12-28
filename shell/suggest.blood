@@ -1,0 +1,71 @@
+/// The lines below the address bar: open tabs, bookmarks and history that fit what is typed, best first.
+/// Nothing typed leaves this Mac before Enter.
+namespace shell
+
+pub const MAX_SUGGESTIONS: u64 = 7
+
+priv struct Ranked { score: u64, order: u64, line: Suggestion }
+
+/// How well an entry fits, 0 when it doesn't. All words have to be somewhere in it; the start of the site counts most.
+priv fn fit(words: Vec<str>, url: str, title: str) -> u64 {
+    let site = short_site(url)
+    let low_url = std.text.lower(url)
+    let low_title = std.text.lower(title)
+    let score: u64 = 0
+    for word in words {
+        if site.starts_with(word) { score += 100 }
+        else if low_title.starts_with(word) { score += 60 }
+        else if low_title.contains(" $word") { score += 40 }
+        else if low_url.contains(word) || low_title.contains(word) { score += 10 }
+        else { return 0 }
+    }
+    score
+}
+
+/// What to offer for `typed`. The first line is always what Enter does with the text as it stands.
+pub fn suggest(s: State, window: Window, typed: str) -> Vec<Suggestion> {
+    let out: Vec<Suggestion> = []
+    match meaning(typed) {
+        .Nothing => { return out }
+        .Go { url } => out.push(Suggestion { from: .Address, title: "", url: url.clone() })
+        .Search { words } => out.push(Suggestion { from: .Search, title: words.clone(), url: s.settings.engine.search(words) })
+    }
+    let words = [w.clone() for w in std.text.lower(typed.trim()).split(" ") if !w.is_empty()]
+    let found: Vec<Ranked> = []
+    for t in window.tabs {
+        if t.id != window.active && t.content is .Site {
+            let score = fit(words, t.url, t.title)
+            if score > 0 { found.push(Ranked { score: score + 30, order: found.len(), line: Suggestion { from: .Tab { tab: t.id }, title: t.title.clone(), url: t.url.clone() } }) }
+        }
+    }
+    for b in s.bookmarks {
+        let score = fit(words, b.url, b.title)
+        if score > 0 { found.push(Ranked { score: score + 20, order: found.len(), line: Suggestion { from: .Bookmark, title: b.title.clone(), url: b.url.clone() } }) }
+    }
+    for v in s.visited {
+        let score = fit(words, v.url, v.title)
+        // Often opened addresses first, but not so much that a poor match beats a good one.
+        if score > 0 { found.push(Ranked { score: score + std.num.min(v.times.to_u64(), 15), order: found.len(), line: Suggestion { from: .History, title: v.title.clone(), url: v.url.clone() } }) }
+    }
+    found.sort_by { a, b => if a.score == b.score { a.order.cmp(b.order) } else { b.score.cmp(a.score) } }
+    for r in found {
+        if out.len() >= MAX_SUGGESTIONS { break }
+        if !out.any({ o => o.url == r.line.url }) { out.push(r.line.clone()) }
+    }
+    out
+}
+
+/// The sites of the new tab page: bookmarks, then what is opened most, then a few to start with.
+pub fn favourites(s: State, most: u64) -> Vec<Bookmark> {
+    let out: Vec<Bookmark> = []
+    for b in s.bookmarks { if out.len() < most { out.push(b.clone()) } }
+    let often = s.visited.clone()
+    often.sort_by { a, b => if a.times == b.times { b.last.cmp(a.last) } else { b.times.cmp(a.times) } }
+    for v in often {
+        if out.len() >= most || v.times < 2 { break }
+        let site = short_site(v.url)
+        if !out.any({ o => short_site(o.url) == site }) { out.push(Bookmark { url: v.url.clone(), title: v.title.clone() }) }
+    }
+    if out.is_empty() { for (url, title) in STARTERS { if out.len() < most { out.push(Bookmark { url: url.clone(), title: title.clone() }) } } }
+    out
+}

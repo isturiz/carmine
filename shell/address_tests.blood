@@ -1,0 +1,118 @@
+namespace shell
+
+priv fn goes(typed: str, url: str) -> bool { meaning(typed) == .Go { url: url.clone() } }
+priv fn seeks(typed: str) -> bool { meaning(typed) == .Search { words: typed.trim() } }
+priv fn host_of(url: str) -> str { if Address.parse(url) is .Some(a) { a.host.clone() } else { "none" } }
+
+test "typed addresses go where they say" {
+    assert goes("example.com", "https://example.com")
+    assert goes("  Example.com/Path?q=a b ", "https://Example.com/Path?q=a%20b")
+    assert goes("http://example.com", "http://example.com")
+    assert goes("HTTPS://example.com", "HTTPS://example.com")
+    assert goes("en.wikipedia.org/wiki/Blood", "https://en.wikipedia.org/wiki/Blood")
+    assert goes("localhost:3000", "http://localhost:3000")
+    assert goes("localhost", "http://localhost")
+    assert goes("app.localhost/x", "http://app.localhost/x")
+    assert goes("127.0.0.1:8080/a", "http://127.0.0.1:8080/a")
+    assert goes("[::1]:80", "http://[::1]:80")
+    assert goes("printer/", "http://printer/")
+    assert goes("printer:631", "http://printer:631")
+    assert goes("example.com:8443", "https://example.com:8443")
+    assert goes("node.js/", "https://node.js/")
+    assert goes("xn--espaa-rta.es", "https://xn--espaa-rta.es")
+    assert goes("españa.es", "https://españa.es")
+    assert goes("about:blank", "about:blank")
+}
+
+test "everything else is a search" {
+    assert seeks("carmine")
+    assert seeks("what is a browser")
+    assert seeks("node.js")
+    assert seeks("readme.txt")
+    assert seeks("1.5")
+    assert seeks("256.1.1.1")
+    assert seeks("someone@example.com")
+    assert seeks("a.b c")
+    assert seeks("javascript:alert(1)")
+    assert seeks("data:text/html,x")
+    assert seeks("https://")
+    assert seeks("std.Vec: how to")
+    assert seeks("example.com:99999999")
+    assert meaning("? example.com") == .Search { words: "example.com" }
+    assert meaning("") == .Nothing
+    assert meaning("  \n ") == .Nothing
+    assert meaning("?") == .Nothing
+}
+
+test "the host shown is the host that is asked" {
+    assert host_of("https://example.com/a@evil.com") == "example.com"
+    assert host_of("https://bank.com@evil.com/") == "evil.com"
+    assert host_of("https://bank.com%2f@evil.com/") == "evil.com"
+    assert host_of("https://a@b@evil.com/") == "evil.com"
+    assert host_of("https:\\\\evil.com\\@bank.com") == "evil.com"
+    assert host_of("https://evil.com\\@bank.com/") == "evil.com"
+    assert host_of("https:evil.com") == "evil.com"
+    assert host_of("https:///evil.com") == "evil.com"
+    assert host_of("https://EXAMPLE.com") == "example.com"
+    assert host_of("https://exаmple.com") == "ex%D0%B0mple.com"
+    assert host_of("https://a b.com") == "none"
+    assert host_of("https://") == "none"
+    assert host_of("https://x:notaport/") == "none"
+    assert host_of("//example.com") == "none"
+    assert host_of("about:blank") == ""
+}
+
+test "a site is its scheme, host and port" {
+    assert same_site("https://a.com/x", "https://a.com:443/y")
+    assert !same_site("https://a.com", "http://a.com")
+    assert !same_site("https://a.com", "https://b.a.com")
+    assert !same_site("https://a.com", "https://a.com:444")
+    assert !same_site("about:blank", "about:blank")
+    assert short_site("https://www.example.com/x") == "example.com"
+    assert short_site("http://localhost:3000/x") == "localhost:3000"
+}
+
+test "text from pages can't leave its place" {
+    assert clean("  a \n\t b  ", 80) == "a b"
+    assert clean("a\u{202E}b\u{200B}c\u{2066}", 80) == "abc"
+    assert clean("abcdef", 3) == "abc…"
+    assert clean("\u{0}\u{7}", 80) == ""
+    assert query_escape("a b+ñ&") == "a+b%2B%C3%B1%26"
+}
+
+/// Pieces that addresses are made of, so that random ones get far enough to matter.
+priv const PIECES: [str; 30] = [
+    "http", "https", ":", "/", "//", "\\", "@", "?", "#", ".", "com", "evil", "bank", "[", "]", "::1", "80", "%", " ", "\n", "ñ", "\u{202E}", "a", "Z", "-", "_", "127.0.0.1", "xn--", "javascript", "localhost"
+]
+
+priv fn random_text(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..t.pick(14) { out.push(PIECES[t.pick(PIECES.len())]) }
+    out
+}
+
+test "any typed text ends in a defined meaning" {
+    verify.property(seed: 71, trials: 4000) { mut t =>
+        let typed = random_text(mut t)
+        match meaning(typed) {
+            .Nothing => typed.trim().is_empty() || typed.trim().starts_with("?")
+            .Search { words } => !words.is_empty()
+            // Whatever is loaded has no spaces, isn't a script, and names the host that will be shown.
+            .Go { url } => {
+                let lower = std.text.ascii_lower_str(url)
+                let web = lower.starts_with("http:") || lower.starts_with("https:")
+                !url.contains(" ") && !url.contains("\n") && !lower.starts_with("javascript:") && (!web || (Address.parse(url) is .Some(a) && !a.host.is_empty()))
+            }
+        }
+    }
+}
+
+test "any host shown is plain ASCII without a user name" {
+    verify.property(seed: 72, trials: 4000) { mut t =>
+        let url = "https://${random_text(mut t)}"
+        let .Some(a) = Address.parse(url) else { return true }
+        let fine = !a.host.contains("@") && !a.host.contains("/") && !a.host.contains("\\") && !a.host.contains(" ")
+        for b in std.bytes.of_str(a.host) { if b >= 127 || b <= 32 { fine = false } }
+        fine
+    }
+}

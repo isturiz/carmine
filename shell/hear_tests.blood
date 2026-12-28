@@ -1,0 +1,91 @@
+namespace shell
+
+priv fn page_at(url: str) -> (State, TabId) {
+    let s = State.fresh()
+    let out: Vec<Effect> = []
+    s.run(s.windows[0].id, .Open { url: url.clone() }, mut out)
+    let id = s.windows[0].active
+    if s.windows[0].tab().going is .Some(g) { let load = g.load; let _ = s.arrived(id, load, .Page { url: url.clone(), connection: .Secure }, mut out) }
+    (s, id)
+}
+
+priv fn hear(mut s: State, tab: TabId, move m: ipc.FromPage) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    s.said(tab, m, mut out)
+    out
+}
+
+priv fn link(url: str, new_tab: bool, by_user: bool) -> ipc.FromPage {
+    .Navigate { url: url.clone(), method: "GET", body: [], content_type: "", new_tab, replace: false, by_user }
+}
+
+test "a page's own wish to go elsewhere isn't in the address bar before it arrives" {
+    let (s, id) = page_at("https://evil.test/")
+    let out = hear(mut s, id, link("https://bank.test/", false, false))
+    assert out[0] is .Load { request, .. } && request.url == "https://bank.test/"
+    assert s.windows[0].tab().address() == "https://evil.test/" && s.windows[0].tab().shown_connection() == .Secure
+}
+
+test "an address that a person typed is there at once, without a claim about its connection" {
+    let (s, _) = page_at("https://a.test/")
+    let out: Vec<Effect> = []
+    s.run(s.windows[0].id, .Open { url: "https://b.test/" }, mut out)
+    assert s.windows[0].tab().address() == "https://b.test/" && s.windows[0].tab().shown_connection() == .None
+}
+
+test "a selection reaches the clipboard only after a copy, and once" {
+    let (s, id) = page_at("https://a.test/")
+    assert hear(mut s, id, .Selection { text: "stolen" }).is_empty()
+    let out: Vec<Effect> = []
+    s.run(s.windows[0].id, .Copy, mut out)
+    assert out.len() == 2
+    assert hear(mut s, id, .Selection { text: "wanted" }) == [.Copy { text: "wanted" }]
+    assert hear(mut s, id, .Selection { text: "stolen" }).is_empty()
+}
+
+test "new tabs need a person" {
+    let (s, id) = page_at("https://a.test/")
+    assert hear(mut s, id, link("https://ad.test/", true, false)).is_empty() && s.windows[0].tabs.len() == 1
+    let _ = hear(mut s, id, link("https://b.test/", true, true))
+    assert s.windows[0].tabs.len() == 2 && s.windows[0].tab().address() == "https://b.test/"
+}
+
+test "other apps open only when a person says so" {
+    let (s, id) = page_at("https://a.test/")
+    let _ = hear(mut s, id, link("mailto:x@y.test", false, false))
+    assert s.windows[0].tab().prompt is .None
+    let _ = hear(mut s, id, link("mailto:x@y.test", false, true))
+    assert s.windows[0].tab().prompt == .Some(.OpenElsewhere { site: "a.test", url: "mailto:x@y.test" })
+    let out: Vec<Effect> = []
+    s.run(s.windows[0].id, .Answer { yes: false }, mut out)
+    assert out.is_empty() && s.windows[0].tab().prompt is .None
+    let _ = hear(mut s, id, link("mailto:x@y.test", false, true))
+    s.run(s.windows[0].id, .Answer { yes: true }, mut out)
+    assert out == [.OpenElsewhere { url: "mailto:x@y.test" }]
+}
+
+test "pages don't reach files, scripts or the window's own pages" {
+    let (s, id) = page_at("https://a.test/")
+    for url in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,x", "carmine:settings", "about:blank", "", "::", "https://"] {
+        assert hear(mut s, id, link(url, false, true)).is_empty()
+        assert s.windows[0].tab().prompt is .None && s.windows[0].tab().going is .None
+    }
+}
+
+test "a page that ended says so and can be loaded again" {
+    let (s, id) = page_at("https://a.test/")
+    s.ended(id)
+    assert s.windows[0].tab().content == .Ended && s.windows[0].tab().url == "https://a.test/"
+    // What a dead process still had to say doesn't count.
+    let _ = hear(mut s, id, .Title { text: "ghost" })
+    assert s.windows[0].tab().title == ""
+    let out: Vec<Effect> = []
+    s.run(s.windows[0].id, .Reload, mut out)
+    assert out[0] is .Load { request, .. } && request.url == "https://a.test/"
+}
+
+test "titles are cleaned and kept with their stop" {
+    let (s, id) = page_at("https://a.test/")
+    let _ = hear(mut s, id, .Title { text: " A\n\u{202E}title " })
+    assert s.windows[0].tab().title == "A title" && s.windows[0].tab().stops[0].title == "A title" && s.visited[0].title == "A title"
+}

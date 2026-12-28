@@ -1,0 +1,413 @@
+/// Commands: each turns the state into the next one and says what has to happen outside.
+namespace shell
+
+/// The steps of zoom, in percent.
+pub const ZOOMS: [u32; 17] = [25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500]
+
+/// Carries out a command in a window. A command that doesn't fit the state does nothing.
+pub fn State.run(mut s: State, window: WindowId, move command: Command, mut out: Vec<Effect>) {
+    let .Some(w) = s.window_at(window) else { return }
+    // Menus close with whatever is picked in them, except for steps of zoom, which people repeat.
+    if !(command is .OpenMenu { .. } | .ZoomIn | .ZoomOut | .ZoomReset) { s.windows[w].menu = .None }
+    let t = s.windows[w].front()
+    match move command {
+        .NewTab => s.add_tab(w, s.windows[w].tabs.len(), true)
+        .NewWindow => { let _ = s.open_window(false) }
+        .NewPrivateWindow => { let _ = s.open_window(true) }
+        .CloseThisTab => s.close_tab(s.windows[w].active, mut out)
+        .CloseTab { tab } => s.close_tab(tab, mut out)
+        .CloseOtherTabs { tab } => s.close_where(w, mut out) { _, id => id != tab }
+        .CloseTabsAfter { tab } => {
+            let .Some((_, from)) = s.place(tab) else { return }
+            s.close_where(w, mut out) { at, _ => at > from }
+        }
+        .CloseWindow => s.close_window(w, mut out)
+        .ReopenTab => s.reopen(w, mut out)
+        .DuplicateTab { tab } => s.duplicate(tab, mut out)
+        .PickTab { tab } => s.pick(tab, mut out)
+        .PickTabAt { place } => {
+            let n = s.windows[w].tabs.len()
+            let to = if place >= 9 { n - 1 } else if place == 0 { 0 } else { place.to_u64() - 1 }
+            if to < n { s.pick(s.windows[w].tabs[to].id, mut out) }
+        }
+        .NextTab => { let to = s.windows[w].around(t + 1); s.pick(to, mut out) }
+        .PreviousTab => { let to = s.windows[w].around(t + s.windows[w].tabs.len() - 1); s.pick(to, mut out) }
+        .MoveTab { tab, to } => s.move_tab(w, tab, to)
+        .ShiftTab { by } => {
+            let to = std.num.clamp(t.to_i64() + by, 0, s.windows[w].tabs.len().to_i64() - 1)
+            s.move_tab(w, s.windows[w].active, to.to_u64())
+        }
+
+        .Back => if s.windows[w].tabs[t].can_go_back() { s.go_to_stop(w, t, s.windows[w].tabs[t].at - 1, mut out) }
+        .Forward => if s.windows[w].tabs[t].can_go_forward() { s.go_to_stop(w, t, s.windows[w].tabs[t].at + 1, mut out) }
+        .Reload => s.reload(w, t, false, mut out)
+        .ReloadFresh => s.reload(w, t, true, mut out)
+        .ReloadTab { tab } => if s.place(tab) is .Some((tw, tt)) { s.reload(tw, tt, false, mut out) }
+        .Stop => s.stop(w, t, mut out)
+        .Open { url } => { s.go(w, t, url, .Next, mut out); s.focus(w, .Page) }
+        .OpenInTab { url, behind } => {
+            if s.windows[w].tabs.len() >= MAX_TABS { return }
+            s.add_tab(w, t + 1, !behind)
+            s.go(w, t + 1, url, .Next, mut out)
+            if !behind { s.focus(w, .Page) }
+        }
+        .OpenInWindow { url, private } => {
+            let id = s.open_window(private)
+            if s.window_at(id) is .Some(nw) { s.go(nw, 0, url, .Next, mut out); s.focus(nw, .Page) }
+        }
+
+        .FocusAddress => s.edit_address(w, t)
+        .FocusPage => s.focus(w, .Page)
+        .TypeAddress { text } => {
+            s.windows[w].suggestions = suggest(s, s.windows[w], text)
+            s.windows[w].picked = .None
+            s.windows[w].tabs[t].typed = .Some(text)
+        }
+        .NextSuggestion => s.step_suggestion(w, 1)
+        .PreviousSuggestion => s.step_suggestion(w, -1)
+        .TakeSuggestion { at } => s.take_suggestion(w, t, at, mut out)
+        .Enter { new_tab } => s.enter(w, t, new_tab, mut out)
+        .LeaveAddress => {
+            let tab = s.windows[w].tabs[t].address()
+            let changed = s.windows[w].tabs[t].typed is .Some(text) && text != tab
+            s.windows[w].tabs[t].typed = .None
+            // A new tab has nothing behind its address bar to go to.
+            if changed || s.windows[w].tabs[t].content is .NewTab { s.edit_address(w, t) } else { s.focus(w, .Page) }
+        }
+
+        .ToggleBookmark => {
+            let tab = s.windows[w].tabs[t].clone()
+            if tab.url.is_empty() || tab.url.starts_with("carmine:") { return }
+            if s.bookmarks.find_index({ b => b.url == tab.url }) is .Some(at) { let _ = s.bookmarks.try_remove(at) }
+            else { s.bookmarks.push(Bookmark { title: if tab.title.is_empty() { short_site(tab.url) } else { tab.title.clone() }, url: tab.url.clone() }) }
+            out.push(.Save { what: .Bookmarks })
+        }
+        .RemoveBookmark { url } => { s.bookmarks.retain { b => b.url != url }; out.push(.Save { what: .Bookmarks }) }
+        .RemoveVisited { url } => { s.visited.retain { v => v.url != url }; out.push(.Save { what: .History }) }
+
+        .OpenFind => {
+            if !(s.windows[w].tabs[t].content is .Site) { return }
+            if s.windows[w].tabs[t].find is .None { s.windows[w].tabs[t].find = .Some(Find {}) }
+            s.focus(w, .Find)
+        }
+        .TypeFind { text } => {
+            if s.windows[w].tabs[t].find is .None { return }
+            s.windows[w].tabs[t].find = .Some(Find { text: text.clone() })
+            out.push(.Send { tab: s.windows[w].tabs[t].id, message: .Find { text, step: 0 } })
+        }
+        .FindNext => s.find_step(w, t, 1, mut out)
+        .FindPrevious => s.find_step(w, t, -1, mut out)
+        .CloseFind => {
+            if s.windows[w].tabs[t].find is .None { return }
+            s.windows[w].tabs[t].find = .None
+            out.push(.Send { tab: s.windows[w].tabs[t].id, message: .Find { text: "", step: 0 } })
+            s.focus(w, .Page)
+        }
+
+        .ZoomIn => s.zoom(w, t, next_zoom(s.windows[w].tabs[t].zoom, true), mut out)
+        .ZoomOut => s.zoom(w, t, next_zoom(s.windows[w].tabs[t].zoom, false), mut out)
+        .ZoomReset => s.zoom(w, t, 100, mut out)
+
+        .Copy => s.press(w, t, "c", true, mut out)
+        .Cut => s.press(w, t, "x", true, mut out)
+        .SelectAll => s.press(w, t, "a", false, mut out)
+        .Paste => if s.windows[w].tabs[t].content is .Site { out.push(.Paste { tab: s.windows[w].tabs[t].id }) }
+        .CopyText { text } => if !text.is_empty() { out.push(.Copy { text }) }
+
+        .OpenMenu { menu } => { s.windows[w].menu = if s.windows[w].menu == menu { .None } else { menu } }
+        .CloseMenu => ()
+        .TogglePanel { panel } => { s.windows[w].panel = if s.windows[w].panel == panel { .None } else { panel } }
+        .ToggleBookmarksBar => { s.settings.bookmarks_bar = !s.settings.bookmarks_bar; out.push(.Save { what: .Settings }) }
+        .OpenSettings => s.open_settings(w, mut out)
+        .Answer { yes } => {
+            let asked = std.mem.take(mut s.windows[w].tabs[t].prompt)
+            if yes && asked is .Some(.OpenElsewhere { url, .. }) { out.push(.OpenElsewhere { url: url.clone() }) }
+        }
+
+        .SetStyle { name } => { s.settings.style = name; out.push(.Save { what: .Settings }) }
+        .SetAppearance { to } => { s.settings.appearance = to; out.push(.Save { what: .Settings }) }
+        .SetEngine { to } => { s.settings.engine = to; out.push(.Save { what: .Settings }) }
+        .SetStart { to } => { s.settings.start = to; out.push(.Save { what: .Settings }) }
+        .ForgetAll => {
+            s.visited.clear()
+            s.closed.clear()
+            out.push(.Save { what: .History })
+            out.push(.ForgetSites)
+        }
+
+        .Fullscreen => out.push(.Fullscreen { window })
+        .Quit => out.push(.Quit)
+    }
+}
+
+/// The tab at a place, counting on from the first one after the last.
+priv fn Window.around(w: Window, at: u64) -> TabId { w.tabs[at % w.tabs.len()].id }
+
+/// Moves the focus, also when it is there already: a click may have taken it away.
+fn State.focus(mut s: State, w: u64, to: Focus) {
+    s.windows[w].focus = to
+    s.windows[w].focus_turn += 1
+    if to != .Address { s.windows[w].suggestions.clear(); s.windows[w].picked = .None }
+}
+
+/// Puts the cursor in the address bar with everything selected.
+priv fn State.edit_address(mut s: State, w: u64, t: u64) {
+    if s.windows[w].tabs[t].typed is .None { s.windows[w].tabs[t].typed = .Some(s.windows[w].tabs[t].address()) }
+    s.focus(w, .Address)
+    s.windows[w].suggestions.clear()
+    s.windows[w].picked = .None
+}
+
+priv fn State.add_tab(mut s: State, w: u64, at: u64, front: bool) {
+    if s.windows[w].tabs.len() >= MAX_TABS { return }
+    let id = TabId { n: s.number() }
+    let to = std.num.min(at, s.windows[w].tabs.len())
+    s.windows[w].tabs.insert(to, Tab { id }) ?? ()
+    if front {
+        s.windows[w].active = id
+        s.focus(w, .Address)
+    }
+}
+
+/// Shows another tab. What was typed in the address bar of the one before stays with it.
+fn State.pick(mut s: State, tab: TabId, mut out: Vec<Effect>) {
+    let .Some((w, t)) = s.place(tab) else { return }
+    let before = s.windows[w].active
+    if before == tab { return }
+    let from = s.windows[w].front()
+    // An address that was only looked at isn't typed text.
+    let untouched = s.windows[w].tabs[from].typed is .Some(text) && text == s.windows[w].tabs[from].address()
+    if untouched { s.windows[w].tabs[from].typed = .None }
+    s.windows[w].active = tab
+    s.focus(w, if s.windows[w].tabs[t].content is .NewTab { .Address } else { .Page })
+    out.push(.Send { tab: before, message: .Visible { on: false } })
+    out.push(.Send { tab, message: .Visible { on: true } })
+}
+
+priv fn State.move_tab(mut s: State, w: u64, tab: TabId, to: u64) {
+    let .Some(from) = s.windows[w].tabs.find_index({ t => t.id == tab }) else { return }
+    let end = std.num.min(to, s.windows[w].tabs.len() - 1)
+    if from == end { return }
+    if s.windows[w].tabs.try_remove(from) is .Some(moved) { s.windows[w].tabs.insert(end, moved) ?? () }
+}
+
+/// Closes a tab. The one after it comes to the front, or the one before when it was the last. A window without tabs closes.
+priv fn State.close_tab(mut s: State, tab: TabId, mut out: Vec<Effect>) {
+    let .Some((w, t)) = s.place(tab) else { return }
+    if s.windows[w].tabs.len() == 1 { s.close_window(w, mut out); return }
+    if s.windows[w].active == tab {
+        let next = if t + 1 < s.windows[w].tabs.len() { t + 1 } else { t - 1 }
+        s.pick(s.windows[w].tabs[next].id, mut out)
+    }
+    s.drop_tab(w, t, mut out)
+}
+
+/// Takes a tab out of its window and remembers it.
+priv fn State.drop_tab(mut s: State, w: u64, t: u64, mut out: Vec<Effect>) {
+    let private = s.windows[w].private
+    let .Some(gone) = s.windows[w].tabs.try_remove(t) else { return }
+    if gone.going is .Some(g) { out.push(.CancelLoad { tab: gone.id, load: g.load }) }
+    out.push(.EndPage { tab: gone.id })
+    if private || gone.stops.is_empty() { return }
+    s.closed.push(Closed { stops: gone.stops.clone(), at: gone.at, index: t })
+    if s.closed.len() > MAX_CLOSED { s.closed.drop_front(1) }
+}
+
+/// Closes the tabs for which `which` says so, given their place and number, and keeps at least one.
+priv fn State.close_where(mut s: State, w: u64, mut out: Vec<Effect>, which: |u64, TabId| -> bool) {
+    let gone: Vec<TabId> = []
+    for i in 0..s.windows[w].tabs.len() { if which(i, s.windows[w].tabs[i].id) { gone.push(s.windows[w].tabs[i].id) } }
+    if gone.len() >= s.windows[w].tabs.len() { return }
+    if gone.contains(s.windows[w].active) {
+        if s.windows[w].tabs.find_index({ t => !gone.contains(t.id) }) is .Some(stays) { s.pick(s.windows[w].tabs[stays].id, mut out) }
+    }
+    for id in gone { if s.windows[w].tabs.find_index({ t => t.id == id }) is .Some(t) { s.drop_tab(w, t, mut out) } }
+}
+
+priv fn State.close_window(mut s: State, w: u64, mut out: Vec<Effect>) {
+    if !s.windows[w].private { out.push(.Save { what: .Session }) }
+    while !s.windows[w].tabs.is_empty() { s.drop_tab(w, s.windows[w].tabs.len() - 1, mut out) }
+    let _ = s.windows.try_remove(w)
+}
+
+priv fn State.reopen(mut s: State, w: u64, mut out: Vec<Effect>) {
+    let .Some(old) = s.closed.try_pop() else { return }
+    let at = std.num.min(old.index, s.windows[w].tabs.len())
+    if s.windows[w].tabs.len() >= MAX_TABS { return }
+    s.add_tab(w, at, true)
+    s.windows[w].tabs[at].stops = old.stops.clone()
+    s.windows[w].tabs[at].at = old.at
+    s.go_to_stop(w, at, old.at, mut out)
+}
+
+priv fn State.duplicate(mut s: State, tab: TabId, mut out: Vec<Effect>) {
+    let .Some((w, t)) = s.place(tab) else { return }
+    if s.windows[w].tabs.len() >= MAX_TABS { return }
+    let (stops, at) = (s.windows[w].tabs[t].stops.clone(), s.windows[w].tabs[t].at)
+    s.add_tab(w, t + 1, true)
+    if stops.is_empty() { return }
+    s.windows[w].tabs[t + 1].stops = move stops
+    s.go_to_stop(w, t + 1, at, mut out)
+}
+
+/// Goes to one of the tab's stops, which stay as they are.
+priv fn State.go_to_stop(mut s: State, w: u64, t: u64, at: u64, mut out: Vec<Effect>) {
+    if at >= s.windows[w].tabs[t].stops.len() { return }
+    let url = s.windows[w].tabs[t].stops[at].url.clone()
+    s.go(w, t, url, .At { at }, mut out)
+    s.focus(w, .Page)
+}
+
+/// Starts to load an address in a tab. The window's own pages are there at once.
+priv fn State.go(mut s: State, w: u64, t: u64, url: str, place: Place, mut out: Vec<Effect>) {
+    s.start(w, t, Request { url: url.clone(), private: s.windows[w].private }, place, true, mut out)
+}
+
+fn State.start(mut s: State, w: u64, t: u64, move request: Request, place: Place, ours: bool, mut out: Vec<Effect>) {
+    s.cancel(w, t, mut out)
+    s.windows[w].tabs[t].typed = .None
+    s.windows[w].tabs[t].prompt = .None
+    if request.url.starts_with("carmine:") {
+        s.show_own(w, t, request.url, place, mut out)
+        return
+    }
+    let load = s.number()
+    let tab = s.windows[w].tabs[t].id
+    s.windows[w].tabs[t].going = .Some(Going { load, url: request.url.clone(), place, ours })
+    out.push(.Load { tab, load, request })
+}
+
+priv fn State.cancel(mut s: State, w: u64, t: u64, mut out: Vec<Effect>) {
+    if std.mem.take(mut s.windows[w].tabs[t].going) is .Some(g) { out.push(.CancelLoad { tab: s.windows[w].tabs[t].id, load: g.load }) }
+}
+
+/// A page that the window draws itself. An address that isn't one gives a new tab.
+priv fn State.show_own(mut s: State, w: u64, t: u64, url: str, place: Place, mut out: Vec<Effect>) {
+    let settings = url == SETTINGS
+    s.arrive(w, t, if settings { SETTINGS } else { NEW_TAB }, place)
+    s.windows[w].tabs[t].content = if settings { .Settings } else { .NewTab }
+    s.windows[w].tabs[t].connection = .None
+    out.push(.EndPage { tab: s.windows[w].tabs[t].id })
+}
+
+/// The tab is now at `url`. What belonged to the page before is over.
+fn State.arrive(mut s: State, w: u64, t: u64, url: str, place: Place) {
+    let old = s.windows[w].tabs[t].url.clone()
+    let same = same_site(old, url)
+    s.windows[w].tabs[t].url = url.clone()
+    s.windows[w].tabs[t].title = ""
+    if !same { s.windows[w].tabs[t].icon = "" }
+    s.windows[w].tabs[t].hover = ""
+    s.windows[w].tabs[t].pointer = .Default
+    s.windows[w].tabs[t].scroll = Scroll {}
+    s.windows[w].tabs[t].find = .None
+    s.windows[w].tabs[t].prompt = .None
+    s.windows[w].tabs[t].copying = false
+    s.windows[w].tabs[t].busy = false
+    let n = s.windows[w].tabs[t].stops.len()
+    match place {
+        .At { at } if at < n => {
+            s.windows[w].tabs[t].at = at
+            s.windows[w].tabs[t].stops[at].url = url.clone()
+        }
+        .Same if n > 0 => { let at = s.windows[w].tabs[t].at; s.windows[w].tabs[t].stops[at] = Stop { url: url.clone(), title: "" } }
+        _ => {
+            if n > 0 { s.windows[w].tabs[t].stops.truncate(s.windows[w].tabs[t].at + 1) }
+            s.windows[w].tabs[t].stops.push(Stop { url: url.clone(), title: "" })
+            s.windows[w].tabs[t].at = s.windows[w].tabs[t].stops.len() - 1
+        }
+    }
+}
+
+priv fn State.reload(mut s: State, w: u64, t: u64, fresh: bool, mut out: Vec<Effect>) {
+    // A load that is on its way starts again, also when the first page never came.
+    let url = if s.windows[w].tabs[t].going is .Some(g) { g.url.clone() } else { s.windows[w].tabs[t].url.clone() }
+    if url.is_empty() || url.starts_with("carmine:") { return }
+    let place: Place = if s.windows[w].tabs[t].going is .Some(g) { g.place } else { .Same }
+    s.start(w, t, Request { url, private: s.windows[w].private, fresh }, place, true, mut out)
+    s.focus(w, .Page)
+}
+
+priv fn State.stop(mut s: State, w: u64, t: u64, mut out: Vec<Effect>) {
+    s.cancel(w, t, mut out)
+    s.windows[w].tabs[t].busy = false
+}
+
+priv fn State.step_suggestion(mut s: State, w: u64, by: i64) {
+    let n = s.windows[w].suggestions.len().to_i64()
+    if n == 0 { return }
+    // From the text itself, the first step down goes past the line that repeats it.
+    let from: i64 = if s.windows[w].picked is .Some(p) { p.to_i64() } else if by > 0 { 0 } else { n }
+    let to = from + by
+    s.windows[w].picked = if to < 0 || to >= n { .None } else { .Some(to.to_u64()) }
+}
+
+priv fn State.take_suggestion(mut s: State, w: u64, t: u64, at: u64, mut out: Vec<Effect>) {
+    if at >= s.windows[w].suggestions.len() { return }
+    let line = s.windows[w].suggestions[at].clone()
+    if line.from is .Tab { tab } {
+        s.windows[w].tabs[t].typed = .None
+        s.pick(tab, mut out)
+        return
+    }
+    s.go(w, t, line.url, .Next, mut out)
+    s.focus(w, .Page)
+}
+
+priv fn State.enter(mut s: State, w: u64, t: u64, new_tab: bool, mut out: Vec<Effect>) {
+    if s.windows[w].picked is .Some(at) && !new_tab { s.take_suggestion(w, t, at, mut out); return }
+    let typed = s.windows[w].tabs[t].text()
+    let url = match meaning(typed) {
+        .Nothing => return
+        .Go { url } => url.clone()
+        .Search { words } => s.settings.engine.search(words)
+    }
+    if new_tab {
+        s.windows[w].tabs[t].typed = .None
+        if s.windows[w].tabs.len() >= MAX_TABS { return }
+        s.add_tab(w, t + 1, true)
+        s.go(w, t + 1, url, .Next, mut out)
+    } else {
+        // The same address again is a reload, not another stop.
+        let again = url == s.windows[w].tabs[t].url
+        s.go(w, t, url, if again { .Same } else { .Next }, mut out)
+    }
+    s.focus(w, .Page)
+}
+
+priv fn State.find_step(mut s: State, w: u64, t: u64, step: i32, mut out: Vec<Effect>) {
+    if s.windows[w].tabs[t].find is .Some(f) { if !f.text.is_empty() { out.push(.Send { tab: s.windows[w].tabs[t].id, message: .Find { text: f.text.clone(), step } }) } }
+}
+
+priv fn next_zoom(now: u32, larger: bool) -> u32 {
+    let best = now
+    for z in ZOOMS { if larger && z > now { return z } else if !larger && z < now { best = z } }
+    best
+}
+
+priv fn State.zoom(mut s: State, w: u64, t: u64, to: u32, mut out: Vec<Effect>) {
+    if !(s.windows[w].tabs[t].content is .Site) || s.windows[w].tabs[t].zoom == to { return }
+    s.windows[w].tabs[t].zoom = to
+    out.push(.Send { tab: s.windows[w].tabs[t].id, message: .Zoom { factor: to.to_f32() / 100.0 } })
+}
+
+/// Sends the page a key with Cmd, as if it had been typed. Pages know copying and selecting everything only that way.
+priv fn State.press(mut s: State, w: u64, t: u64, key: str, copies: bool, mut out: Vec<Effect>) {
+    if !(s.windows[w].tabs[t].content is .Site) { return }
+    let tab = s.windows[w].tabs[t].id
+    if copies { s.windows[w].tabs[t].copying = true }
+    let keys = ipc.Keys { command: true }
+    out.push(.Send { tab, message: .Input { event: .KeyDown { key: key.clone(), text: "", keys, repeat: false } } })
+    out.push(.Send { tab, message: .Input { event: .KeyUp { key: key.clone(), keys } } })
+}
+
+/// Opens the settings in a tab of their own, or goes to the one that has them.
+priv fn State.open_settings(mut s: State, w: u64, mut out: Vec<Effect>) {
+    if s.windows[w].tabs.find_index({ t => t.content is .Settings }) is .Some(t) { s.pick(s.windows[w].tabs[t].id, mut out); return }
+    let t = s.windows[w].front()
+    if s.windows[w].tabs[t].content is .NewTab && !s.windows[w].tabs[t].is_loading() { s.go(w, t, SETTINGS, .Next, mut out); s.focus(w, .Page); return }
+    if s.windows[w].tabs.len() >= MAX_TABS { return }
+    s.add_tab(w, t + 1, true)
+    s.go(w, t + 1, SETTINGS, .Next, mut out)
+    s.focus(w, .Page)
+}
