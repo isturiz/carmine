@@ -209,7 +209,7 @@ priv fn glyphs_before(r: text.Run, at: u32) -> u64 {
 priv fn holds(e: Env, b: u32, fixed: bool) -> bool {
     let x = e.box(b)
     if x.part == .Anonymous || x.kind is .Text { return false }
-    if !(e.style(b).transform.is_none()) && x.kind != .Inline { return true }
+    if e.style(b).holds_fixed() && x.kind != .Inline { return true }
     !fixed && x.place != .Static
 }
 

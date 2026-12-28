@@ -51,6 +51,12 @@ test "fixed boxes belong to the window or to a transformed box" {
     assert p.tree.fragments[0].children.contains(a.to_u32())
 }
 
+test "a box that is about to be transformed also holds fixed and absolute ones" {
+    let p = page("<div style='margin:50px;height:100px;width:200px;will-change:transform'><div id=a style='position:fixed;right:0;bottom:0;width:20px;height:10px'></div><div id=b style='position:absolute;left:0;top:0;width:20px;height:10px'></div></div>")
+    assert p.at("a") == "230 140 20 10"
+    assert p.at("b") == "50 50 20 10"
+}
+
 test "an absolute box is a child of its containing block and has its place in the document" {
     let p = page("<div id=o style='position:relative;overflow:hidden;height:10px'><div id=x style='overflow:hidden'><div id=a style='position:absolute;width:10px;height:50px'></div></div><div id=y style='position:relative'></div></div>")
     let o = p.fragment("o")

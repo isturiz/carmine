@@ -54,7 +54,7 @@ pub fn Tree.measures(t: Tree, doc: dom.Document, styles: css.Styles, ix: Index, 
         let p = ix.first[up.at()]
         let st = styles.get(up)
         let body = doc.is(up, "body")
-        if p != NO_FRAGMENT && (st.position != .Static || body || !(st.transform.is_none()) || (own.position == .Static && (doc.is(up, "td") || doc.is(up, "th") || doc.is(up, "table")))) {
+        if p != NO_FRAGMENT && (st.position != .Static || body || st.holds_fixed() || (own.position == .Static && (doc.is(up, "td") || doc.is(up, "th") || doc.is(up, "table")))) {
             let g = t.fragments[p.to_u64()]
             if !body || st.position != .Static { corner = base.Point { x: g.rect.x + g.border.left, y: g.rect.y + g.border.top } }
             break
