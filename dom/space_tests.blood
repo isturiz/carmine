@@ -1,0 +1,57 @@
+namespace dom
+
+test "names with a namespace and a prefix" {
+    let d = Document.new(base.fixed_key())
+    let a = d.create_element_ns("urn:a", "p:Name")
+    assert d.uri(a) == "urn:a" && d.prefix(a) == "p" && d.qualified_name(a) == "p:Name" && d.names.text(d.node(a).name) == "Name" && d.node(a).space == .Other
+    let b = d.create_element_ns(SVG_URI, "svg:rect")
+    assert d.node(b).space == .Svg && d.uri(b) == SVG_URI && d.qualified_name(b) == "svg:rect"
+    let c = d.create_element_ns("", "x")
+    assert d.uri(c) == "" && d.prefix(c) == "" && d.qualified_name(c) == "x"
+    let e = d.create_element("div")
+    assert d.uri(e) == HTML_URI && d.qualified_name(e) == "div"
+}
+
+test "attributes by namespace" {
+    let d = Document.new(base.fixed_key())
+    let e = d.create_element("div")
+    d.set_attr_ns(e, "urn:a", "p:x", "1")
+    d.set_attr_ns(e, "", "x", "2")
+    d.set_attr_ns(e, XLINK_URI, "xlink:href", "3")
+    d.set_attr_ns(e, "urn:a", "q:x", "4")
+    assert d.node(e).attrs.len() == 3 && d.node(e).attrs[0].value == "4" && d.names.text(d.node(e).attrs[0].name) == "p:x"
+    assert d.attr_uri(e, 0) == "urn:a" && d.attr_local(d.node(e).attrs[0]) == "x" && d.node(e).attrs[2].space == .XLink
+    assert d.find_attr_ns(e, "", "x") == .Some(1) && d.find_attr_ns(e, "urn:b", "x").is_none()
+    d.remove_attr_at(e, 0)
+    d.remove_attr_at(e, 9)
+    assert d.node(e).attrs.len() == 2 && d.find_attr_ns(e, "urn:a", "x").is_none()
+}
+
+test "attributes spelled alike in two namespaces" {
+    let d = Document.new(base.fixed_key())
+    let e = d.create_element("div")
+    d.set_attr_ns(e, "urn:a", "p:x", "1")
+    d.set_attr_ns(e, "urn:b", "p:x", "2")
+    assert d.attr_uri(e, 0) == "urn:a" && d.attr_uri(e, 1) == "urn:b" && d.find_attr_ns(e, "urn:b", "x") == .Some(1)
+    d.remove_attr_at(e, 0)
+    assert d.node(e).attrs.len() == 1 && d.attr_uri(e, 0) == "urn:b" && d.node(e).attrs[0].value == "2"
+}
+
+test "more than one document" {
+    let d = Document.new(base.fixed_key())
+    let other = d.create_document(false)
+    let e = d.create_element_ns("urn:a", "p:e")
+    d.insert(other, e)
+    d.set_quirks(other, .Yes)
+    assert d.is_connected(e) && d.outer_root(e) == other && d.tree_root(e) == other && !d.is_html(other) && d.is_html(DOCUMENT)
+    assert d.quirks_of(other) == .Yes && d.quirks == .No
+    // What still holds the other document keeps its names; without that, all of it goes.
+    assert d.reclaim([e]) == 0 && d.uri(e) == "urn:a"
+    assert d.reclaim([]) == 2 && d.others.is_empty() && d.spelled.is_empty()
+    let again = d.create_element("p")
+    assert again.ix <= e.ix && d.prefix(again) == ""
+    let moved = d.create_document(true)
+    d.insert(moved, again)
+    d.insert(DOCUMENT, again)
+    assert d.outer_root(again) == DOCUMENT
+}

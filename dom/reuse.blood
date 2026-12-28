@@ -41,6 +41,7 @@ pub fn Document.reclaim(mut d: Document, keep: [NodeId]) -> u64 {
     }
     if count == 0 { return 0 }
     d.shadows.retain({ s => alive[s.root.at()] })
+    d.forget_spaces(alive)
     d.by_hand.retain({ row => alive[row.0.at()] })
     for row in mut d.by_hand { row.1.retain({ n => alive[n.at()] }) }
     d.era += 1

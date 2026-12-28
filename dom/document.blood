@@ -6,7 +6,7 @@ pub struct NodeId { pub ix: u32 }
 
 /// No node.
 pub const NONE: NodeId = NodeId { ix: 0xffffffffu32 }
-/// The document itself is always node 0.
+/// The document itself is always node 0. There can be more (`create_document`).
 pub const DOCUMENT: NodeId = NodeId { ix: 0u32 }
 
 pub fn NodeId.is_none(id: NodeId) -> bool { id.ix == 0xffffffffu32 }
@@ -37,9 +37,9 @@ pub enum Role {
     Free
 }
 
-/// The namespace of an attribute. Only the parser of foreign content and `setAttributeNS` make others than `None`.
+/// The namespace of an attribute. Only the parser of foreign content and `setAttributeNS` make others than `None`. `Document.attr_uri` knows the address behind `Other`.
 @derive(Copy, Eq, Hash, Show)
-pub enum AttrSpace { None, XLink, Xml, XmlNs }
+pub enum AttrSpace { None, XLink, Xml, XmlNs, Other }
 
 /// `name` is the qualified name: `href` in no namespace, but `xlink:href` with its prefix.
 @derive(Eq)
@@ -67,6 +67,8 @@ pub struct Document {
     pub nodes: Vec<Node>
     pub names: base.Names
     pub quirks: Quirks = Quirks.No
+    /// It was parsed as XML, so names have a case.
+    pub is_xml: bool = false
     /// Goes up with every change to the tree, an attribute or a text.
     pub revision: u64 = 0
     /// Every shadow root, by the index of its node.
@@ -81,15 +83,19 @@ pub struct Document {
     priv ages: Vec<u32> = []
     /// Goes up when slots are given back. Whoever keeps something by the index of a node has to drop it then.
     pub era: u32 = 0
+    /// Names of elements that `Node` can't say, by the index of the node, and namespaces of attributes; see `space.blood`.
+    priv spelled: Map<u32, Spelling>
+    priv foreign: Vec<Foreign> = []
+    priv others: Vec<Other> = []
 }
 
 pub fn Document.new(key: std.crypto.SipKey) -> Document {
-    Document { nodes: [Node { kind: .Document }], names: base.Names.new(key) }
+    Document { nodes: [Node { kind: .Document }], names: base.Names.new(key), spelled: Map.new<u32, Spelling>() }
 }
 
 pub fn Document.node(d: Document, id: NodeId) -> view Node { d.nodes[id.at()] }
 
-priv fn Document.add(mut d: Document, move n: Node) -> NodeId {
+fn Document.add(mut d: Document, move n: Node) -> NodeId {
     if d.free.try_pop() is .Some(ix) {
         d.nodes[ix.to_u64()] = move n
         return NodeId { ix }

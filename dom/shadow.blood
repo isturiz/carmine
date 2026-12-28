@@ -126,12 +126,15 @@ pub fn Document.tree_root(d: Document, id: NodeId) -> NodeId {
     at
 }
 
-/// "Connected": in the document, or in a shadow tree of an element that is.
-pub fn Document.is_connected(d: Document, id: NodeId) -> bool {
+/// "Shadow-including root": the root of the tree, and of the tree around it when that is a shadow tree. It is `DOCUMENT` for what is on the page.
+pub fn Document.outer_root(d: Document, id: NodeId) -> NodeId {
     let at = d.tree_root(id)
     while d.nodes[at.at()].role == .Shadow { at = d.tree_root(d.nodes[at.at()].content) }
-    at == DOCUMENT
+    at
 }
+
+/// "Connected": in a document, or in a shadow tree of an element that is.
+pub fn Document.is_connected(d: Document, id: NodeId) -> bool { d.nodes[d.outer_root(id).at()].kind == .Document }
 
 /// "Host-including inclusive ancestor": whether `inner` is `outer` or inside it, be it through a shadow root or the contents of a template. `outer` must not go into such an `inner`.
 pub fn Document.includes(d: Document, outer: NodeId, inner: NodeId) -> bool {
