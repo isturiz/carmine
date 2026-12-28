@@ -1,0 +1,77 @@
+/// Hosts that asked for encrypted visits only: HTTP Strict Transport Security (RFC 6797). There is no list of hosts known from the start yet.
+namespace net
+
+/// More than anyone visits. Over it, the entry that ends first makes room.
+priv const MAX_HOSTS: u64 = 10000
+
+pub struct SecureHosts {
+    priv hosts: std.SecureMap<str, net.kept.SecureHost>
+    priv changes: Vec<net.kept.HostChange> = []
+}
+
+/// `key` keeps sites from choosing names that collide.
+pub fn SecureHosts.new(key: std.crypto.SipKey, move kept: Vec<net.kept.SecureHost>, now: i64) -> SecureHosts {
+    let s = SecureHosts { hosts: std.SecureMap.with_key<str, net.kept.SecureHost>(key) }
+    for h in move kept { if h.expires > now && s.hosts.len() < MAX_HOSTS { s.hosts.insert(h.host.clone(), h.clone()) } }
+    s
+}
+
+/// What has changed since the last call, for the profile to keep.
+pub fn SecureHosts.take_changes(mut s: SecureHosts) -> Vec<net.kept.HostChange> { std.mem.take(mut s.changes) }
+
+pub fn SecureHosts.clear(mut s: SecureHosts) {
+    for h in s.hosts.keys() { s.changes.push(.Removed { host: h.clone() }) }
+    s.hosts.clear()
+}
+
+/// Takes in a `Strict-Transport-Security` header. It counts only from an encrypted answer with a good certificate, and never for an IP address (section 8.1).
+pub fn SecureHosts.note(mut s: SecureHosts, host: str, value: str, now: i64) {
+    let name = without_dot(host).to_owned()
+    if is_ip(name) { return }
+    let age: Option<i64> = .None
+    let subdomains = false
+    for part in value.split(";") {
+        let (rule, amount) = directive(trim_blank(part).to_owned())
+        if rule == "max-age" {
+            // Twice, or not a number: the whole header is void (section 6.1).
+            if age is .Some || amount.starts_with("-") { return }
+            age = seconds_of(amount)
+            if age is .None { return }
+        }
+        if rule == "includesubdomains" { subdomains = true }
+    }
+    let .Some(age) = age else { return }
+    if age == 0 {
+        if s.hosts.remove(name) is .Some { s.changes.push(.Removed { host: name }) }
+        return
+    }
+    let entry = net.kept.SecureHost { host: name.clone(), subdomains, expires: now + age }
+    if s.hosts.len() >= MAX_HOSTS && !s.hosts.contains(name) { s.make_room() }
+    s.hosts.insert(name, entry.clone())
+    s.changes.push(.Set { host: entry })
+}
+
+/// Whether an `http:` address at `host` has to become `https:` (section 8.3).
+pub fn SecureHosts.covers(s: SecureHosts, host: str, now: i64) -> bool {
+    let name = without_dot(host)
+    let start: u64 = 0
+    while start < name.len() {
+        if s.hosts.get_view_str(name[start..name.len()]) is .Some(h) {
+            if h.expires > now && (start == 0 || h.subdomains) { return true }
+        }
+        start += label_end(name[start..name.len()]) + 1
+    }
+    false
+}
+
+priv fn SecureHosts.make_room(mut s: SecureHosts) {
+    let first: Option<(i64, str)> = .None
+    for h in s.hosts.values_view() {
+        let sooner = match first { .Some(f) => h.expires < f.0, .None => true }
+        if sooner { first = .Some((h.expires, h.host.clone())) }
+    }
+    if first is .Some(f) {
+        let _ = s.hosts.remove(f.1)
+        s.changes.push(.Removed { host: f.1.clone() })
+    }
+}

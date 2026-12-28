@@ -1,0 +1,158 @@
+/// Asking another origin whether a page may read its answers: Cross-Origin Resource Sharing, as in Fetch. Nothing here sends or stores anything.
+namespace net
+
+/// Whether an answer may be read by a page of `origin` (Fetch, "CORS check"). `with_cookies` is whether the request could carry any.
+pub fn cors_check(origin: Origin, with_cookies: bool, headers: Vec<(str, str)>) -> bool {
+    let .Some(allowed) = header(headers, "access-control-allow-origin") else { return false }
+    if !with_cookies && allowed == "*" { return true }
+    if allowed != origin.text() { return false }
+    !with_cookies || header(headers, "access-control-allow-credentials") == .Some("true")
+}
+
+/// Whether the other side has to be asked before a request like this is sent.
+pub fn needs_preflight(method: str, headers: Vec<(str, str)>) -> bool { !is_simple_method(method) || unsafe_names(headers).len() > 0 }
+
+priv fn is_simple_method(m: str) -> bool { m == "GET" || m == "HEAD" || m == "POST" }
+
+/// The names that a preflight has to ask for, in lower case, sorted (Fetch, "CORS-unsafe request-header names").
+pub fn unsafe_names(headers: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    let safe: Vec<str> = []
+    let total: u64 = 0
+    for h in headers {
+        let name = lower(h.0)
+        if is_simple_header(name, h.1) { total += h.1.len(); safe.push(name) } else { out.push(name) }
+    }
+    if total > 1024 { for n in safe { out.push(n.clone()) } }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Fetch, "CORS-safelisted request-header".
+priv fn is_simple_header(name: str, value: str) -> bool {
+    if value.len() > 128 { return false }
+    match name {
+        "accept" => !std.bytes.of_str(value).any { b => is_unsafe_byte(b) }
+        "accept-language" | "content-language" => std.bytes.of_str(value).all { b => (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || is_one_of(b, " *,-.;=") }
+        "content-type" => {
+            let kind = media_type([("content-type", value.clone())])
+            !std.bytes.of_str(value).any({ b => is_unsafe_byte(b) }) && (kind == "application/x-www-form-urlencoded" || kind == "multipart/form-data" || kind == "text/plain")
+        }
+        "range" => is_simple_range(value)
+        _ => false
+    }
+}
+
+/// `bytes=5-` or `bytes=5-9`.
+priv fn is_simple_range(value: str) -> bool {
+    if !value.starts_with("bytes=") { return false }
+    let rest = value[6..value.len()].clone()
+    let dash = std.bytes.find_byte(rest, 0, rest.len(), '-')
+    if dash == 0 || dash == rest.len() { return false }
+    let first = rest[0..dash].clone()
+    let last = rest[dash + 1..rest.len()].clone()
+    if !is_digits(first) || !is_digits(last) || first.len() > 18 || last.len() > 18 { return false }
+    last.is_empty() || (seconds_of(first) ?? 0) <= (seconds_of(last) ?? 0)
+}
+
+priv fn is_digits(s: str) -> bool { std.bytes.of_str(s).all { b => b >= '0' && b <= '9' } }
+
+priv fn is_one_of(b: u8, set: str) -> bool { std.bytes.find_byte(set, 0, set.len(), b) < set.len() }
+
+/// Fetch, "CORS-unsafe request-header byte".
+priv fn is_unsafe_byte(b: u8) -> bool { (b < 32 && b != 9) || b == 127 || is_one_of(b, "\"():<>?@[\\]{}") }
+
+/// The headers of the question itself (Fetch, "CORS-preflight fetch"), besides `origin`, which every CORS request has.
+pub fn preflight_headers(method: str, headers: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("accept", "*/*"), ("access-control-request-method", method.clone())]
+    let names = unsafe_names(headers)
+    if names.len() > 0 { out.push(("access-control-request-headers", std.text.join(names, ","))) }
+    out
+}
+
+/// What a preflight allowed, and for how long.
+@derive(Eq, Show)
+pub struct Permission {
+    pub methods: Vec<str>
+    pub names: Vec<str>
+    pub with_cookies: bool
+    pub until: i64
+}
+
+/// Reads the answer to a preflight, or gives `None` when it forbids the request (steps 7 and 8).
+pub fn read_preflight(origin: Origin, with_cookies: bool, status: u16, headers: Vec<(str, str)>, now: i64) -> Option<Permission> {
+    if status < 200 || status > 299 || !cors_check(origin, with_cookies, headers) { return .None }
+    let methods = list_items(header(headers, "access-control-allow-methods") ?? "")
+    let names = [lower(n) for n in list_items(header(headers, "access-control-allow-headers") ?? "")]
+    let age = seconds_of(header(headers, "access-control-max-age") ?? "5") ?? 5
+    .Some(Permission { methods, names, with_cookies, until: now + std.num.clamp(age, 0, 7200) })
+}
+
+/// Whether a permission covers a request. A `*` counts for everything but `Authorization`, and only when no cookies go along.
+pub fn Permission.covers(p: Permission, method: str, headers: Vec<(str, str)>, with_cookies: bool) -> bool {
+    if with_cookies && !p.with_cookies { return false }
+    let any_method = !with_cookies && p.methods.contains("*")
+    let any_name = !with_cookies && p.names.contains("*")
+    if !is_simple_method(method) && !any_method && !p.methods.contains(method) { return false }
+    unsafe_names(headers).all { n => p.names.contains(n) || (any_name && n != "authorization") }
+}
+
+/// How much of an answer a page may read (Fetch, "filtered response").
+@derive(Copy, Eq, Show)
+pub enum View {
+    /// Its own origin's: everything but cookies.
+    Basic
+    /// Another origin's that allows it: what that origin exposes.
+    Cors { with_cookies: bool }
+    /// Another origin's, to show or to run but not to read: only the type, which the engine needs.
+    Opaque
+}
+
+/// The headers of an answer that a page may read. `Set-Cookie` never leaves the browser process.
+pub fn readable_headers(headers: Vec<(str, str)>, seen: View) -> Vec<(str, str)> {
+    let exposed: Vec<str> = [lower(n) for n in list_items(header(headers, "access-control-expose-headers") ?? "")]
+    let all = seen is .Basic || (seen == .Cors { with_cookies: false } && exposed.contains("*"))
+    let out: Vec<(str, str)> = []
+    for h in headers {
+        let name = lower(h.0)
+        if name == "set-cookie" || name == "set-cookie2" || (seen is .Opaque && name != "content-type") { continue }
+        let always = match name { "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma" => true, _ => false }
+        if all || always || exposed.contains(name) { out.push((name, h.1.clone())) }
+    }
+    out
+}
+
+/// The headers that a page process asks for, without those that only the browser may set and those that aren't headers at all (Fetch, "forbidden request-header"). Names come out in lower case.
+pub fn page_headers(headers: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in headers {
+        let name = lower(h.0)
+        if !is_token(name) || !is_header_value(h.1) || is_forbidden_header(name, h.1) || out.len() >= 200 { continue }
+        out.push((name, h.1.clone()))
+    }
+    out
+}
+
+priv fn is_forbidden_header(name: str, value: str) -> bool {
+    if name.starts_with("proxy-") || name.starts_with("sec-") { return true }
+    match name {
+        "accept-charset" | "accept-encoding" | "access-control-request-headers" | "access-control-request-method" | "access-control-request-private-network" => true
+        "connection" | "content-length" | "cookie" | "cookie2" | "date" | "dnt" | "expect" | "host" | "keep-alive" | "origin" | "referer" | "set-cookie" => true
+        "te" | "trailer" | "transfer-encoding" | "upgrade" | "via" => true
+        "x-http-method" | "x-http-method-override" | "x-method-override" => list_items(value).any { m => page_method(m) is .None }
+        _ => false
+    }
+}
+
+/// The method that a page asks for, spelled as Fetch wants it, or `None` when pages may not use it.
+pub fn page_method(method: str) -> Option<str> {
+    if !is_token(method) || method.len() > 64 { return .None }
+    let upper = std.text.ascii_upper_str(method)
+    match upper {
+        "CONNECT" | "TRACE" | "TRACK" => .None
+        "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" => .Some(upper)
+        // Others keep their case, `patch` included.
+        _ => .Some(method.clone())
+    }
+}

@@ -1,0 +1,215 @@
+/// Where answers are kept: in memory, and in a folder when there is one. A private window has none. Both parts forget what was used longest ago when they are full.
+///
+/// Every key begins with the site of the tab, so that no site can find out by the clock what another one has loaded.
+namespace net
+
+@derive(Copy, Eq, Show)
+pub struct CacheLimits {
+    pub memory: u64 = 67108864
+    pub disk: u64 = 536870912
+    /// One answer over this isn't kept.
+    pub entry: u64 = 16777216
+}
+
+pub struct Cache {
+    priv held: std.SecureMap<str, InMemory>
+    priv bytes: u64 = 0
+    /// Counts uses, which orders them without a clock.
+    priv tick: u64 = 0
+    priv limits: CacheLimits
+    /// The folder, or an empty text for none.
+    priv folder: str
+    priv files: Map<str, OnDisk> = Map.new()
+    priv file_bytes: u64 = 0
+}
+
+priv struct InMemory { priv stored: Stored, priv size: u64, priv used: u64 }
+
+@derive(Copy)
+priv struct OnDisk { priv size: u64, priv used: u64 }
+
+/// Opens the cache. A folder that can't be read or made leaves a cache in memory only.
+pub fn Cache.open(key: std.crypto.SipKey, folder: str, limits: CacheLimits) -> Cache needs { std.sys.Fs } {
+    let c = Cache { held: std.SecureMap.with_key<str, InMemory>(key), limits, folder: folder.clone() }
+    if folder.is_empty() { return c }
+    let ready: Option<Vec<std.sys.DirEntry>> = try { std.sys.Fs.make_dir_all(folder)?; .Some(std.sys.Fs.list(folder)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(entries) = ready else { c.folder = ""; return c }
+    let found: Vec<(i64, str, u64)> = []
+    for e in entries {
+        if e.name.len() != 40 || !std.enc.is_lower_hex(e.name) {
+            // Left behind by a write that was cut off.
+            if e.name.contains(".tmp") { std.sys.Fs.remove("$folder/${e.name}") ?? () }
+            continue
+        }
+        if (try std.sys.Fs.lstat("$folder/${e.name}")) is .Ok(st) { found.push((st.modified.ns, e.name.clone(), st.len)) }
+    }
+    found.sort()
+    for f in found {
+        c.tick += 1
+        c.files.insert(f.1.clone(), OnDisk { size: f.2, used: c.tick })
+        c.file_bytes += f.2
+    }
+    c.shrink_files()
+    c
+}
+
+/// What the entry for `url` in tabs of `site` is called.
+pub fn cache_key(site: str, url: std.url.Url) -> str {
+    let end = std.bytes.find_byte(url.text, 0, url.text.len(), '#')
+    "$site ${url.text[0..end]}"
+}
+
+/// The entry, from memory or from its file.
+pub fn Cache.get(mut c: Cache, key: str) -> Option<Stored> needs { std.sys.Fs } {
+    c.tick += 1
+    let name = file_name(key)
+    let on_disk = c.files.get_cloned(name)
+    if on_disk is .Some(f) { c.files.insert(name.clone(), OnDisk { size: f.size, used: c.tick }) }
+    if c.held.index_of_str_opt(key) is .Some(at) {
+        let tick = c.tick
+        c.held.with_value_mut(at, |mut m: InMemory| { m.used = tick })
+        return .Some(c.held.values_view()[at].stored.clone())
+    }
+    if on_disk is .None { return .None }
+    let stored: Option<Stored> = try { read_entry(std.sys.Fs.read("${c.folder}/$name")?, key) } catch { std.sys.IoError { .. } => .None }
+    match stored {
+        .Some(s) => { c.hold(key, s.clone()); .Some(s) }
+        // Damaged, or another key with the same name.
+        .None => { c.forget_file(name); .None }
+    }
+}
+
+pub fn Cache.put(mut c: Cache, key: str, stored: Stored) needs { std.sys.Fs } {
+    let bytes = write_entry(key, stored)
+    if bytes.len() > c.limits.entry { c.remove(key); return }
+    c.tick += 1
+    c.hold(key, stored.clone())
+    if c.folder.is_empty() || bytes.len() > c.limits.disk { return }
+    let name = file_name(key)
+    let written = try std.sys.Fs.write_atomic("${c.folder}/$name", bytes)
+    c.file_bytes -= if c.files.get_cloned(name) is .Some(old) { old.size } else { 0 }
+    match written {
+        .Ok(_) => { c.files.insert(name, OnDisk { size: bytes.len(), used: c.tick }); c.file_bytes += bytes.len() }
+        .Err(_) => { let _ = c.files.remove(name) }
+    }
+    c.shrink_files()
+}
+
+pub fn Cache.remove(mut c: Cache, key: str) needs { std.sys.Fs } {
+    if c.held.remove(key) is .Some(old) { c.bytes -= old.size }
+    c.forget_file(file_name(key))
+}
+
+pub fn Cache.clear(mut c: Cache) needs { std.sys.Fs } {
+    c.held.clear()
+    c.bytes = 0
+    for name in c.files.keys() { c.forget_file(name) }
+}
+
+priv fn Cache.hold(mut c: Cache, key: str, move stored: Stored) {
+    let size = entry_size(key, stored)
+    if c.held.remove(key) is .Some(old) { c.bytes -= old.size }
+    if size > c.limits.memory { return }
+    c.held.insert(key.clone(), InMemory { stored, size, used: c.tick })
+    c.bytes += size
+    while c.bytes > c.limits.memory {
+        let oldest: Option<(u64, str)> = .None
+        c.held.for_each({ (k: str, m: InMemory) -> () => if oldest is .None || (oldest is .Some(o) && m.used < o.0) { oldest = .Some((m.used, k.clone())) } })
+        let .Some(o) = oldest else { break }
+        if c.held.remove(o.1) is .Some(old) { c.bytes -= old.size }
+    }
+}
+
+priv fn Cache.shrink_files(mut c: Cache) needs { std.sys.Fs } {
+    while c.file_bytes > c.limits.disk {
+        let oldest: Option<(u64, str)> = .None
+        c.files.for_each({ (k: str, f: OnDisk) -> () => if oldest is .None || (oldest is .Some(o) && f.used < o.0) { oldest = .Some((f.used, k.clone())) } })
+        let .Some(o) = oldest else { break }
+        c.forget_file(o.1)
+    }
+}
+
+priv fn Cache.forget_file(mut c: Cache, name: str) needs { std.sys.Fs } {
+    if c.files.remove(name) is .Some(f) {
+        c.file_bytes -= f.size
+        std.sys.Fs.remove("${c.folder}/$name") ?? ()
+    }
+}
+
+priv fn entry_size(key: str, s: Stored) -> u64 {
+    let n = key.len() + s.answer.body.len() + 200
+    for h in s.answer.headers { n += h.0.len() + h.1.len() + 48 }
+    n
+}
+
+priv fn file_name(key: str) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(key)
+    std.enc.hex_str(h.finish()[0..20])
+}
+
+/// Begins every file. A new layout gets a new number, and the old files are then as good as damaged.
+priv const FILE_MARK: str = "carmine cache 1\n"
+
+/// Mark, digest of the rest, and the rest: numbers in little endian, texts with their length in front.
+priv fn write_entry(key: str, s: Stored) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_text(mut w, key)
+    w.push_u16_le(s.answer.status)
+    w.push_u64_le(s.asked.to_u64())
+    w.push_u64_le(s.received.to_u64())
+    push_pairs(mut w, s.vary)
+    push_pairs(mut w, s.answer.headers)
+    w.push_u32_le(s.answer.body.len().to_u32())
+    w.push_bytes(s.answer.body)
+    let rest = w.into_vec()
+    let h = std.hash.Blake3.new()
+    h.update(rest)
+    let out: Vec<u8> = Vec.with_capacity(rest.len() + 48)
+    out.push_bytes(FILE_MARK)
+    out.push_bytes(h.finish())
+    out.push_bytes(rest)
+    out
+}
+
+priv fn push_text(mut w: std.bytes.Writer, s: str) { w.push_u32_le(s.len().to_u32()); w.push_bytes(s) }
+
+priv fn push_pairs(mut w: std.bytes.Writer, list: Vec<(str, str)>) {
+    w.push_u32_le(list.len().to_u32())
+    for p in list { push_text(mut w, p.0); push_text(mut w, p.1) }
+}
+
+/// `None` for a file that is damaged, from another version, or for another key.
+priv fn read_entry(file: [u8], key: str) -> Option<Stored> {
+    let r = std.bytes.Reader.new(file)
+    if !std.bytes.eq(r.take(FILE_MARK.len())?, FILE_MARK) { return .None }
+    let digest = r.take(32)?
+    let h = std.hash.Blake3.new()
+    h.update(file[r.pos()..file.len()])
+    if !std.bytes.eq(h.finish(), digest) || read_text(mut r)? != key { return .None }
+    let status = r.u16_le()?
+    let asked = r.u64_le()?.to_i64()
+    let received = r.u64_le()?.to_i64()
+    let vary = read_pairs(mut r)?
+    let headers = read_pairs(mut r)?
+    let length = r.u32_le()?
+    let body = r.take(length.to_u64())?.to_vec()
+    .Some(Stored { answer: Answer { status, headers, body }, vary, asked, received })
+}
+
+priv fn read_text(mut r: std.bytes.Reader) -> Option<str> {
+    let n = r.u32_le()?
+    let bytes = r.take(n.to_u64())?
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn read_pairs(mut r: std.bytes.Reader) -> Option<Vec<(str, str)>> {
+    let n = r.u32_le()?
+    let out: Vec<(str, str)> = []
+    for _ in 0..n {
+        let name = read_text(mut r)?
+        let value = read_text(mut r)?
+        out.push((name, value))
+    }
+    .Some(out)
+}

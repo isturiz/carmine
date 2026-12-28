@@ -1,0 +1,119 @@
+namespace net
+
+priv const DATE: str = "Sun, 06 Nov 1994 08:49:37 GMT"
+priv const THEN: i64 = 784111777
+
+priv fn stored(headers: Vec<(str, str)>, body: str) -> Stored {
+    Stored { answer: Answer { status: 200, headers: headers.clone(), body: std.bytes.of_str(body) }, vary: [], asked: THEN, received: THEN }
+}
+
+test "how long an answer holds" {
+    let cases: Vec<(u16, Vec<(str, str)>, i64)> = [
+        (200, [("cache-control", "public, max-age=60")], 60),
+        (200, [("cache-control", "max-age=60"), ("expires", "0")], 60),
+        (200, [("cache-control", "max-age=\"60\", no-cache")], 0),
+        (200, [("cache-control", "max-age=60, max-age=90")], 0),
+        (200, [("cache-control", "max-age=x")], 0),
+        (200, [("cache-control", "s-maxage=60")], 0),
+        (200, [("date", DATE), ("expires", "Sun, 06 Nov 1994 08:50:37 GMT")], 60),
+        (200, [("date", DATE), ("expires", "0")], 0),
+        (200, [("date", DATE), ("last-modified", "Sun, 06 Nov 1994 08:39:37 GMT")], 60),
+        (200, [("date", DATE), ("last-modified", "Sun, 06 Nov 1970 08:39:37 GMT")], 604800),
+        (302, [("date", DATE), ("last-modified", "Sun, 06 Nov 1994 08:39:37 GMT")], 0),
+        (302, [("cache-control", "max-age=5")], 5),
+        (200, [], 0),
+    ]
+    for (status, headers, want) in cases { assert (headers.clone(), lifetime(status, headers)) == (headers.clone(), want) }
+}
+
+test "what may be kept" {
+    let lasting: Vec<(str, str)> = [("cache-control", "max-age=60")]
+    assert may_store("GET", [], 200, lasting) && may_store("GET", [], 404, lasting) && may_store("GET", [], 200, [("etag", "\"a\"")])
+    assert !may_store("POST", [], 200, lasting) && !may_store("GET", [], 206, lasting) && !may_store("GET", [("range", "bytes=0-1")], 200, lasting)
+    assert !may_store("GET", [("cache-control", "no-store")], 200, lasting) && !may_store("GET", [], 200, [("cache-control", "max-age=60, No-Store")])
+    assert !may_store("GET", [], 200, [("cache-control", "max-age=60"), ("vary", "accept, *")]) && !may_store("GET", [], 200, [])
+}
+
+test "fresh, stale, or another's" {
+    let s = stored([("cache-control", "max-age=60"), ("date", DATE), ("age", "10")], "")
+    assert worth(s, [], .Default, THEN + 49) is .Fresh && worth(s, [], .Default, THEN + 50) is .Stale
+    assert worth(s, [], .Prefer, THEN + 5000) is .Fresh && worth(s, [], .Revalidate, THEN) is .Stale && worth(s, [], .Reload, THEN) is .Other
+    assert worth(s, [("cache-control", "no-cache")], .Default, THEN) is .Stale
+    // The server's clock is an hour behind, or the answer spent an hour in another cache that doesn't say so.
+    let late = Stored { asked: THEN + 3600, received: THEN + 3600, ..s.clone() }
+    assert worth(late, [], .Default, THEN + 3600) is .Stale
+    let varied = Stored { vary: vary_values([("Accept-Language", "es")], [("vary", "Accept-Language, x-a")]), ..s.clone() }
+    assert worth(varied, [("accept-language", "es")], .Default, THEN) is .Fresh
+    assert worth(varied, [("accept-language", "en")], .Default, THEN) is .Other && worth(varied, [("accept-language", "es"), ("x-a", "1")], .Prefer, THEN) is .Other
+}
+
+test "a 304 renews an answer" {
+    let s = stored([("etag", "\"a\""), ("last-modified", DATE), ("cache-control", "max-age=1"), ("content-length", "5"), ("x-a", "1"), ("x-a", "2")], "hello")
+    assert conditions(s) == [("if-none-match", "\"a\""), ("if-modified-since", DATE)]
+    freshen(mut s, [("Cache-Control", "max-age=60"), ("Content-Length", "0"), ("X-A", "3"), ("x-a", "4"), ("set-cookie", "a=1")], THEN + 100, THEN + 101)
+    assert header(s.answer.headers, "cache-control") == .Some("max-age=60") && header(s.answer.headers, "content-length") == .Some("5") && header(s.answer.headers, "x-a") == .Some("3, 4")
+    assert !has_header(s.answer.headers, "set-cookie") && worth(s, [], .Default, THEN + 150) is .Fresh
+}
+
+priv fn new_cache(folder: str, limits: CacheLimits) -> Cache needs { std.sys.Fs } { Cache.open(std.crypto.SipKey.from_bytes([1; 16]), folder, limits) }
+
+test "answers stay apart by site and survive a restart" {
+    provide { std.sys.MemFs } {
+        let url = u("https://cdn.com/lib.js?a#b")?
+        let ours = cache_key("https://a.com", url)
+        assert ours != cache_key("https://b.com", url) && ours == cache_key("https://a.com", u("https://cdn.com/lib.js?a")?)
+        let s = stored([("etag", "\"é\"")], "body")
+        let c = new_cache("/cache", CacheLimits {})
+        c.put(ours, s)
+        assert c.get(ours) == .Some(s.clone()) && c.get(cache_key("https://b.com", url)) is .None
+        let again = new_cache("/cache", CacheLimits {})
+        assert again.get(ours) == .Some(s.clone())
+        again.remove(ours)
+        assert again.get(ours) is .None && std.sys.Fs.list("/cache")?.len() == 0
+        c.put(ours, s)
+        c.clear()
+        assert std.sys.Fs.list("/cache")?.len() == 0 && c.get(ours) is .None
+    }
+}
+
+test "the cache forgets what was used longest ago" {
+    provide { std.sys.MemFs } {
+        let c = new_cache("/cache", CacheLimits { memory: 4000, disk: 4000, entry: 1500 })
+        let s = stored([], "x".repeat(1000))
+        for key in ["a", "b", "c"] { c.put(key, s) }
+        assert c.get("a") is .Some
+        c.put("d", s)
+        assert c.bytes <= 4000 && c.file_bytes <= 4000
+        assert c.get("b") is .None && c.get("a") is .Some && c.get("d") is .Some
+        c.put("a", stored([], "x".repeat(2000)))
+        assert c.get("a") is .None
+    }
+}
+
+test "a damaged or strange file is no answer" {
+    provide { std.sys.MemFs } {
+        let s = stored([("a", "b")], "body")
+        let good = write_entry("key", s)
+        assert read_entry(good, "key") == .Some(s) && read_entry(good, "other") is .None
+        for i in 0..good.len() {
+            let bad = good.clone()
+            bad[i] = bad[i] ^ 0x41
+            assert read_entry(bad, "key") is .None && read_entry(good[0..i], "key") is .None
+        }
+        std.sys.Fs.make_dir_all("/cache")?
+        std.sys.Fs.write("/cache/${file_name("key")}", std.bytes.of_str("nonsense"))?
+        std.sys.Fs.write("/cache/readme", [])?
+        let c = new_cache("/cache", CacheLimits {})
+        assert c.get("key") is .None
+        // The bad file is gone, and what isn't ours stays.
+        assert [e.name.clone() for e in std.sys.Fs.list("/cache")?] == ["readme"]
+    }
+}
+
+test "without a folder nothing is written" {
+    provide { std.sys.MemFs } {
+        let c = new_cache("", CacheLimits {})
+        c.put("a", stored([], "x"))
+        assert c.get("a") is .Some && c.files.len() == 0
+    }
+}

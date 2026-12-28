@@ -1,0 +1,71 @@
+/// Lists of header fields, in the shape that `ipc` has them. This package writes names in lower case, and reads them in any case.
+namespace net
+
+/// All values of `name`, joined with a comma, or `None` (Fetch, "get").
+pub fn header(list: Vec<(str, str)>, name: str) -> Option<str> {
+    let out = ""
+    let found = false
+    for h in list {
+        if !std.text.eq_ignore_ascii_case(h.0, name) { continue }
+        if found { out.push(", ") }
+        out.push(h.1)
+        found = true
+    }
+    if found { .Some(out) } else { .None }
+}
+
+/// The values of `name`, one for each time it occurs. Only this is right for `set-cookie`.
+pub fn header_values(list: Vec<(str, str)>, name: str) -> Vec<str> { [h.1.clone() for h in list if std.text.eq_ignore_ascii_case(h.0, name)] }
+
+pub fn has_header(list: Vec<(str, str)>, name: str) -> bool { list.any { h => std.text.eq_ignore_ascii_case(h.0, name) } }
+
+priv fn set_header(mut list: Vec<(str, str)>, name: str, value: str) {
+    list.retain({ h => !std.text.eq_ignore_ascii_case(h.0, name) })
+    list.push((name.clone(), value.clone()))
+}
+
+/// The items of a list such as `Accept-Encoding` or `Cache-Control`, without the blanks around them. Commas between quotes don't count.
+priv fn list_items(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let quoted = false
+    let bytes: [u8] = value
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if quoted {
+            if b == '"' && (i == 0 || bytes[i - 1] != '\\') { quoted = false }
+        } else if b == '"' { quoted = true }
+        else if b == ',' { push_item(mut out, value[start..i]); start = i + 1 }
+    }
+    push_item(mut out, value[start..value.len()])
+    out
+}
+
+priv fn push_item(mut out: Vec<str>, text: view str) {
+    let item = trim_blank(text)
+    if !item.is_empty() { out.push(item.to_owned()) }
+}
+
+/// `name=value` or `name="value"`, with the name in lower case. The value is empty where there is none.
+priv fn directive(item: str) -> (str, str) {
+    let equals = std.bytes.find_byte(item, 0, item.len(), '=')
+    if equals == item.len() { return (lower(item), "") }
+    let value = trim_blank(item[equals + 1..item.len()])
+    let quoted = value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"")
+    (lower(trim_blank(item[0..equals])), if quoted { value[1..value.len() - 1].clone() } else { value.to_owned() })
+}
+
+/// The type and subtype of a `Content-Type`, in lower case, or an empty text.
+pub fn media_type(headers: Vec<(str, str)>) -> str {
+    let value = header(headers, "content-type") ?? ""
+    let end = std.bytes.find_byte(value, 0, value.len(), ';')
+    lower(trim_blank(value[0..end]))
+}
+
+/// The characters that a header's name may have (RFC 9110, section 5.6.2).
+priv fn is_token(s: str) -> bool { !s.is_empty() && std.bytes.of_str(s).all { b => http.is_tchar(b) } }
+
+/// Whether a value can stand in a header without starting another one.
+priv fn is_header_value(s: str) -> bool {
+    std.bytes.of_str(s).all { b => b == 9 || (b >= 32 && b != 127) } && trim_blank(s).len() == s.len()
+}

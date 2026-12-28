@@ -1,0 +1,74 @@
+/// What is asked of the loader.
+namespace net
+
+/// What a resource is for, which decides the rules it has to pass and how it's asked for.
+@derive(Copy, Eq, Show)
+pub enum Purpose { Page, Style, Script, Image, Font, Fetch }
+
+/// How the answer of another origin may be used (Fetch, "request mode").
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// A tab goes there.
+    Navigate
+    /// Used without the page being able to read it, as `<img>` does.
+    NoCors
+    /// Read by the page, if the other side allows it.
+    Cors
+    SameOrigin
+}
+
+/// Whether cookies go along (Fetch, "request credentials mode").
+@derive(Copy, Eq, Show)
+pub enum Credentials { Omit, SameOrigin, Include }
+
+@derive(Copy, Eq, Show)
+pub enum CacheMode {
+    Default
+    /// Asks the server whether the stored answer still holds, as a reload does.
+    Revalidate
+    /// Ignores the stored answer and replaces it, as a reload with Shift does.
+    Reload
+    /// Takes a stored answer of any age, as going back does.
+    Prefer
+}
+
+/// Everything here comes from the browser process and its own records. Of what a page process says, only `url`, `method`, `headers` and `body` may get in, and a page's headers have to go through `page_headers` first.
+@derive(Eq, Show)
+pub struct Request {
+    pub url: str
+    pub purpose: Purpose
+    /// Who asks. For an address that the user typed, there is nobody: use `None`.
+    pub origin: Option<Origin> = .None
+    /// The origin of the page in the tab. Cookies, cache and connections are kept apart by its site. `None` for a new page of a tab.
+    pub top: Option<Origin> = .None
+    /// The address of the page that asks, for `Referer`.
+    pub referrer: str = ""
+    pub referrer_policy: ReferrerPolicy = .StrictOriginWhenCrossOrigin
+    pub method: str = "GET"
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    pub mode: Mode = .NoCors
+    pub credentials: Credentials = .Include
+    pub cache: CacheMode = .Default
+    /// `file:` addresses, which only the command line may open.
+    pub files: bool = false
+    /// The most bytes that the body may have, decompressed.
+    pub max_body: u64 = 268435456
+}
+
+/// Goes to `url` in a tab. `from` is the page with the link, if there is one.
+pub fn Request.page(url: str, from: Option<Origin>) -> Request {
+    Request { url: url.clone(), purpose: .Page, origin: from.clone(), mode: .Navigate }
+}
+
+/// Loads something for the page at `page`, in the mode that HTML has for that purpose. A `crossorigin` attribute or `fetch()` options change `mode` and `credentials` afterwards.
+pub fn Request.resource(url: str, purpose: Purpose, page: str) -> Request {
+    let origin = Origin.parse(page)
+    let (mode, credentials): (Mode, Credentials) = match purpose {
+        .Font => (.Cors, .SameOrigin)
+        .Fetch => (.Cors, .SameOrigin)
+        .Page => (.Navigate, .Include)
+        .Style | .Script | .Image => (.NoCors, .Include)
+    }
+    Request { url: url.clone(), purpose, origin: .Some(origin.clone()), top: .Some(origin), referrer: page.clone(), mode, credentials }
+}

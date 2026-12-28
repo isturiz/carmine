@@ -1,0 +1,132 @@
+/// Which answers may be kept, how long they hold, and how to ask whether they still do (RFC 9111). Times are seconds since 1970. This is a private cache, so `s-maxage` and `private` change nothing.
+namespace net
+
+/// An answer, complete, with its body decompressed.
+@derive(Eq, Show)
+pub struct Answer {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// An answer that was kept, and what it takes to know whether it fits.
+@derive(Eq, Show)
+pub struct Stored {
+    pub answer: Answer
+    /// The request's values for the headers in `Vary`, in lower case.
+    pub vary: Vec<(str, str)>
+    /// When its request went out and when it came in, for its age (section 4.2.3).
+    pub asked: i64
+    pub received: i64
+}
+
+/// What a stored answer is worth to a request.
+@derive(Copy, Eq, Show)
+priv enum Worth { Fresh, Stale, Other }
+
+@derive(Copy)
+priv struct CacheControl {
+    priv no_store: bool = false
+    priv no_cache: bool = false
+    priv max_age: Option<i64> = .None
+}
+
+priv fn cache_control(headers: Vec<(str, str)>) -> CacheControl {
+    let c = CacheControl {}
+    let seen_age = false
+    for item in list_items(header(headers, "cache-control") ?? "") {
+        let (name, value) = directive(item)
+        match name {
+            "no-store" => c.no_store = true
+            "no-cache" => c.no_cache = true
+            "max-age" => {
+                // Twice, or not a number: stale, to be on the safe side (section 4.2.1).
+                c.max_age = .Some(if seen_age { 0 } else { std.num.max(seconds_of(value) ?? 0, 0) })
+                seen_age = true
+            }
+            _ => ()
+        }
+    }
+    c
+}
+
+/// Whether an answer may be kept (section 3).
+priv fn may_store(method: str, request: Vec<(str, str)>, status: u16, response: Vec<(str, str)>) -> bool {
+    if method != "GET" || status < 200 || status == 206 || status == 304 || has_header(request, "range") { return false }
+    if cache_control(request).no_store || cache_control(response).no_store { return false }
+    if list_items(header(response, "vary") ?? "").contains("*") { return false }
+    // Something has to make it useful later.
+    lifetime(status, response) > 0 || has_header(response, "etag") || has_header(response, "last-modified")
+}
+
+/// How long an answer holds, in seconds (section 4.2.1).
+priv fn lifetime(status: u16, headers: Vec<(str, str)>) -> i64 {
+    let c = cache_control(headers)
+    if c.no_cache { return 0 }
+    if c.max_age is .Some(n) { return n }
+    let date = http_date(header(headers, "date"))
+    if header(headers, "expires") is .Some(text) {
+        // Any value that isn't a date, `0` most of all, means that it is over already (section 5.3).
+        let .Some(end) = http_date(.Some(text)) else { return 0 }
+        return std.num.max(end - (date ?? end), 0)
+    }
+    // Nothing said: a tenth of the time since the last change, for a week at most (section 4.2.2).
+    let lasting = match status { 200 | 203 | 204 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501 => true, _ => false }
+    if !lasting { return 0 }
+    match (date, http_date(header(headers, "last-modified"))) {
+        (.Some(d), .Some(m)) if d > m => std.num.min((d - m) / 10, 604800)
+        _ => 0
+    }
+}
+
+priv fn http_date(text: Option<str>) -> Option<i64> { if text is .Some(t) { cookie_date(t) } else { .None } }
+
+/// How old a stored answer is (section 4.2.3).
+priv fn current_age(s: Stored, now: i64) -> i64 {
+    let apparent = std.num.max(s.received - (http_date(header(s.answer.headers, "date")) ?? s.received), 0)
+    let told = std.num.max(seconds_of(header(s.answer.headers, "age") ?? "0") ?? 0, 0)
+    // On the way as long as the request took, at most.
+    let corrected = told + std.num.max(s.received - s.asked, 0)
+    std.num.max(apparent, corrected) + std.num.max(now - s.received, 0)
+}
+
+/// Whether a stored answer may be used as it is, has to be checked with the server, or belongs to a request with other headers.
+priv fn worth(s: Stored, request: Vec<(str, str)>, mode: CacheMode, now: i64) -> Worth {
+    if !(s.vary.all { v => (header(request, v.0) ?? "") == v.1 }) { return .Other }
+    match mode {
+        .Reload => return .Other
+        .Revalidate => return .Stale
+        .Prefer => return .Fresh
+        .Default => ()
+    }
+    if cache_control(request).no_cache || has_header(request, "pragma") { return .Stale }
+    if lifetime(s.answer.status, s.answer.headers) > current_age(s, now) { .Fresh } else { .Stale }
+}
+
+/// The values of the request that `Vary` makes part of the identity (section 4.1).
+priv fn vary_values(request: Vec<(str, str)>, response: Vec<(str, str)>) -> Vec<(str, str)> {
+    [(lower(n), header(request, n) ?? "") for n in list_items(header(response, "vary") ?? "")]
+}
+
+/// The headers that ask whether a stored answer still holds (section 4.3.1). Empty when it has nothing to ask by.
+priv fn conditions(s: Stored) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if header(s.answer.headers, "etag") is .Some(tag) { out.push(("if-none-match", tag)) }
+    if header(s.answer.headers, "last-modified") is .Some(date) { out.push(("if-modified-since", date)) }
+    out
+}
+
+/// Takes the news of a 304 into a stored answer (section 3.2).
+priv fn freshen(mut s: Stored, news: Vec<(str, str)>, asked: i64, received: i64) {
+    let changed: Vec<str> = []
+    for h in news {
+        let name = lower(h.0)
+        // These describe the empty message that brought them, or how it travelled.
+        let own = match name { "content-length" | "content-encoding" | "content-range" | "transfer-encoding" | "connection" | "set-cookie" => true, _ => false }
+        if own { continue }
+        if !changed.contains(name) { s.answer.headers.retain({ old => old.0 != name }); changed.push(name.clone()) }
+        s.answer.headers.push((name, h.1.clone()))
+    }
+    s.asked = asked
+    s.received = received
+}

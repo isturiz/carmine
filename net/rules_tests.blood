@@ -1,0 +1,154 @@
+namespace net
+
+priv fn verdict(url: str, purpose: Purpose, page: str) -> Verdict fails { std.Malformed } {
+    may_load(std.url.parse(url)?, purpose, if page.is_empty() { .None } else { .Some(Origin.parse(page)) })
+}
+
+test "schemes that pages may load from" {
+    let page = "https://example.com/"
+    for good in ["https://a.com/", "data:text/css,x"] { assert verdict(good, .Style, page)? == .Go }
+    for bad in ["file:///etc/passwd", "ftp://a.com/", "blob:https://example.com/1", "javascript:alert(1)", "about:config", "about:blank", "chrome://settings", "x:y"] {
+        assert (bad.clone(), verdict(bad, .Fetch, page)?) == (bad.clone(), .Stop { why: .Scheme })
+    }
+    assert verdict("about:blank", .Page, "")? == .Go
+    assert verdict("file:///etc/passwd", .Page, page)? == .Stop { why: .Scheme }
+}
+
+test "ports of other protocols" {
+    assert verdict("http://example.com:25/", .Page, "")? == .Stop { why: .Port }
+    assert verdict("https://example.com:6667/", .Image, "https://example.com")? == .Stop { why: .Port }
+    assert verdict("http://example.com:8080/", .Page, "")? == .Go
+}
+
+test "mixed content" {
+    let page = "https://example.com/"
+    assert verdict("http://a.com/x.png", .Image, page)? == .Upgrade
+    for purpose in [Purpose.Style, .Script, .Font, .Fetch] { assert verdict("http://a.com/x", purpose, page)? == .Stop { why: .MixedContent } }
+    assert verdict("http://a.com/x", .Script, "http://example.com/")? == .Go
+    assert verdict("http://localhost:3000/x", .Script, page)? == .Go
+    assert verdict("http://a.com/", .Page, page)? == .Go
+}
+
+priv fn of(kind: str, strict: bool) -> Vec<(str, str)> {
+    if strict { [("Content-Type", kind.clone()), ("X-Content-Type-Options", "NoSniff")] } else { [("Content-Type", kind.clone())] }
+}
+
+test "types that can't be what was asked for" {
+    assert !has_wrong_type(.Script, of("text/plain", false)) && has_wrong_type(.Script, of("text/plain", true))
+    assert !has_wrong_type(.Script, of("text/JavaScript; charset=utf-8", true)) && has_wrong_type(.Script, of("image/png", false))
+    assert !has_wrong_type(.Style, of("text/plain", false)) && has_wrong_type(.Style, of("text/plain", true)) && !has_wrong_type(.Style, of("text/css", true))
+    assert !has_wrong_type(.Image, of("text/plain", true))
+}
+
+test "third parties get no cookies" {
+    let top = Option.Some(Origin.parse("https://www.example.co.uk/"))
+    assert allows_cookies(u("https://cdn.example.co.uk/a")?, .Image, top)
+    assert !allows_cookies(u("https://tracker.co.uk/a")?, .Image, top)
+    assert !allows_cookies(u("http://www.example.co.uk/a")?, .Image, top)
+    assert allows_cookies(u("https://tracker.co.uk/a")?, .Page, top)
+}
+
+test "what the other side has to allow first" {
+    assert !needs_preflight("GET", []) && !needs_preflight("POST", [("Content-Type", "text/plain;charset=UTF-8")])
+    assert needs_preflight("PUT", []) && needs_preflight("POST", [("content-type", "application/json")])
+    assert needs_preflight("GET", [("accept", "a{b}")]) && needs_preflight("GET", [("accept", "x".repeat(129))])
+    assert !needs_preflight("GET", [("Range", "bytes=0-10")]) && needs_preflight("GET", [("range", "bytes=-10")]) && needs_preflight("GET", [("range", "bytes=5-1")])
+    assert unsafe_names([("X-b", "1"), ("X-A", "1"), ("accept", "*/*"), ("x-b", "2")]) == ["x-a", "x-b"]
+    let many: Vec<(str, str)> = [("accept", "a".repeat(128)) for _ in 0..9]
+    assert unsafe_names(many) == ["accept"]
+    assert preflight_headers("PUT", [("X-B", "1"), ("x-a", "2")]) == [("accept", "*/*"), ("access-control-request-method", "PUT"), ("access-control-request-headers", "x-a,x-b")]
+}
+
+priv fn answer(origin: str, credentials: str) -> Vec<(str, str)> {
+    [("Access-Control-Allow-Origin", origin.clone()), ("Access-Control-Allow-Credentials", credentials.clone())]
+}
+
+test "the CORS check" {
+    let page = Origin.parse("https://example.com")
+    assert cors_check(page, false, answer("*", "")) && cors_check(page, false, answer("https://example.com", ""))
+    assert !cors_check(page, false, []) && !cors_check(page, false, answer("https://example.com/", "")) && !cors_check(page, false, answer("https://EXAMPLE.com", ""))
+    assert !cors_check(page, true, answer("*", "true")) && !cors_check(page, true, answer("https://example.com", "TRUE"))
+    assert cors_check(page, true, answer("https://example.com", "true"))
+    // Two of them make a value that matches nothing.
+    assert !cors_check(page, false, [("access-control-allow-origin", "https://example.com"), ("access-control-allow-origin", "https://example.com")])
+    assert cors_check(.Opaque { n: 1 }, false, answer("null", ""))
+}
+
+test "what a preflight allows" {
+    let page = Origin.parse("https://example.com")
+    let base: Vec<(str, str)> = [("access-control-allow-origin", "https://example.com"), ("access-control-allow-credentials", "true"), ("access-control-allow-methods", "PUT, patch"), ("access-control-allow-headers", "X-A, *"), ("access-control-max-age", "99999")]
+    let .Some(p) = read_preflight(page, true, 204, base, 100) else { assert false; return }
+    assert p.until == 7300
+    assert p.covers("PUT", [("x-a", "1")], true) && !p.covers("DELETE", [], true) && !p.covers("PATCH", [], true)
+    // The star is a plain name once cookies are involved, and never stands for `Authorization`.
+    assert !p.covers("GET", [("x-b", "1")], true) && p.covers("GET", [("x-b", "1")], false) && !p.covers("GET", [("authorization", "1")], false)
+    assert read_preflight(page, true, 301, base, 100) is .None
+    assert read_preflight(Origin.parse("https://other.com"), true, 200, base, 100) is .None
+    let .Some(open) = read_preflight(page, false, 200, [("access-control-allow-origin", "*"), ("access-control-allow-methods", "*")], 0) else { assert false; return }
+    assert open.covers("DELETE", [], false) && !open.covers("DELETE", [], true)
+}
+
+test "headers that a page may read" {
+    let all: Vec<(str, str)> = [("Content-Type", "a/b"), ("X-Secret", "1"), ("X-Open", "2"), ("Set-Cookie", "a=1"), ("Access-Control-Expose-Headers", "x-open, set-cookie")]
+    assert [h.0.clone() for h in readable_headers(all, .Cors { with_cookies: false })] == ["content-type", "x-open"]
+    assert readable_headers(all, .Basic).len() == 4 && readable_headers(all, .Opaque).len() == 1
+    let star: Vec<(str, str)> = [("x-secret", "1"), ("set-cookie", "a=1"), ("access-control-expose-headers", "*")]
+    assert readable_headers(star, .Cors { with_cookies: false }).len() == 2 && readable_headers(star, .Cors { with_cookies: true }).len() == 0
+}
+
+test "headers and methods that a page may not send" {
+    let asked: Vec<(str, str)> = [("Cookie", "a=1"), ("HOST", "x"), ("Origin", "https://bank.com"), ("Sec-Fetch-Site", "none"), ("Proxy-A", "1"), ("X-Fine", "1"), ("bad name", "1"), ("x-split", "a\r\nHost: b"), ("X-HTTP-Method-Override", "GET, trace"), ("x-method-override", "PUT")]
+    assert page_headers(asked) == [("x-fine", "1"), ("x-method-override", "PUT")]
+    assert page_method("get") == .Some("GET") && page_method("patch") == .Some("patch") && page_method("Connect") is .None && page_method("A B") is .None && page_method("") is .None
+}
+
+priv fn ask(to: str, policy: ReferrerPolicy) -> str fails { std.Malformed } { referer("https://user:pw@example.com/a/b?c#d", u(to)?, policy) }
+
+test "referrers" {
+    assert ask("https://example.com/x", .StrictOriginWhenCrossOrigin)? == "https://example.com/a/b?c"
+    assert ask("https://other.com/", .StrictOriginWhenCrossOrigin)? == "https://example.com/"
+    assert ask("http://example.com/", .StrictOriginWhenCrossOrigin)? == ""
+    assert ask("http://example.com/", .UnsafeUrl)? == "https://example.com/a/b?c" && ask("https://example.com/", .NoReferrer)? == ""
+    assert ask("https://other.com/", .SameOrigin)? == "" && ask("http://other.com/", .Origin)? == "https://example.com/"
+    assert referer("data:text/html,x", u("https://example.com/")?, .UnsafeUrl) == ""
+    assert referer("https://example.com/${"x".repeat(5000)}", u("https://example.com/")?, .UnsafeUrl) == "https://example.com/"
+    assert ReferrerPolicy.parse("no-referrer, future-policy") == .Some(.NoReferrer) && ReferrerPolicy.parse("") is .None
+}
+
+test "strict transport security" {
+    let s = SecureHosts.new(std.crypto.SipKey.from_bytes([1; 16]), [], 0)
+    s.note("example.com", "max-age=100; includeSubDomains", 0)
+    s.note("only.org", "MAX-AGE=\"100\"", 0)
+    s.note("127.0.0.1", "max-age=100", 0)
+    for bad in ["", "max-age", "max-age=x", "max-age=1; max-age=2", "includeSubDomains", "max-age=-1"] { s.note("bad.com", bad, 0) }
+    assert s.covers("example.com", 50) && s.covers("a.b.example.com", 50) && s.covers("example.com.", 50) && !s.covers("anexample.com", 50) && !s.covers("com", 50)
+    assert s.covers("only.org", 50) && !s.covers("www.only.org", 50) && !s.covers("127.0.0.1", 50) && !s.covers("bad.com", 50)
+    assert !s.covers("example.com", 100)
+    let _ = s.take_changes()
+    s.note("only.org", "max-age=0", 50)
+    assert !s.covers("only.org", 51)
+    assert s.take_changes() == [net.kept.HostChange.Removed { host: "only.org" }]
+}
+
+test "data addresses" {
+    let cases: Vec<(str, str, str)> = [
+        ("data:,a%20b", "text/plain;charset=US-ASCII", "a b"), ("data:text/html,<p>x#y", "text/html", "<p>x"), ("data:;charset=utf-8,x", "text/plain;charset=utf-8", "x"),
+        ("data:text/plain;base64,aGk=", "text/plain", "hi"), ("data:;BASE64 ,a G k", "text/plain;charset=US-ASCII", "hi"), ("data:a/b; base64,aGk", "a/b", "hi"),
+        ("data:image/gif;base64,%61%47%6b=", "image/gif", "hi"), ("data:x,%zz%4", "text/plain;charset=US-ASCII", "%zz%4"), ("data:a/b;c=d;base64x,aGk", "a/b;c=d;base64x", "aGk"),
+    ]
+    for (url, kind, body) in cases {
+        let got = read_data_url(u(url)?)
+        assert (url.clone(), got) == (url.clone(), .Some((kind.clone(), std.bytes.of_str(body))))
+    }
+    for bad in ["data:text/plain", "data:;base64,a", "data:;base64,a=b=", "data:;base64,é"] { assert (bad.clone(), read_data_url(u(bad)?)) == (bad.clone(), .None) }
+}
+
+test "any data address gives bytes or nothing" (seed: u64, mut t: std.Tape) {
+    let text = "data:"
+    for _ in 0..t.pick(12) { text.push([",", ";", "base64", "a/b", "%", "%4", "%41", "=", " ", "#", "é", "AAAA"][t.pick(12)]) }
+    let fits = match (try std.url.parse(text)) {
+        .Ok(url) => match read_data_url(url) { .Some((kind, body)) => kind.contains("/") && body.len() <= url.text.len(), .None => true }
+        .Err(_) => true
+    }
+    assert fits
+}

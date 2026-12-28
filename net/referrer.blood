@@ -1,0 +1,49 @@
+/// `Referer`, by the policies of Referrer Policy (W3C).
+namespace net
+
+@derive(Copy, Eq, Show)
+pub enum ReferrerPolicy {
+    NoReferrer, NoReferrerWhenDowngrade, SameOrigin, Origin, StrictOrigin, OriginWhenCrossOrigin, StrictOriginWhenCrossOrigin, UnsafeUrl,
+}
+
+/// The last policy in a header `Referrer-Policy` or a `<meta>` that this loader knows (section 8.1).
+pub fn ReferrerPolicy.parse(value: str) -> Option<ReferrerPolicy> {
+    let out: Option<ReferrerPolicy> = .None
+    for item in list_items(value) {
+        let known: Option<ReferrerPolicy> = match lower(item) {
+            "no-referrer" => .Some(.NoReferrer)
+            "no-referrer-when-downgrade" => .Some(.NoReferrerWhenDowngrade)
+            "same-origin" => .Some(.SameOrigin)
+            "origin" => .Some(.Origin)
+            "strict-origin" => .Some(.StrictOrigin)
+            "origin-when-cross-origin" => .Some(.OriginWhenCrossOrigin)
+            "strict-origin-when-cross-origin" => .Some(.StrictOriginWhenCrossOrigin)
+            "unsafe-url" => .Some(.UnsafeUrl)
+            _ => .None
+        }
+        if known is .Some { out = known }
+    }
+    out
+}
+
+/// What the page at `from` tells `to` about itself, or an empty text for nothing (section 8.3).
+pub fn referer(from: str, to: std.url.Url, policy: ReferrerPolicy) -> str {
+    let .Some(page) = parse_url(from) else { return "" }
+    if page.scheme != "http" && page.scheme != "https" { return "" }
+    let source = Origin.of(page)
+    let same = source.same_as(Origin.of(to))
+    let downgrade = source.is_trustworthy() && !Origin.of(to).is_trustworthy()
+    let whole = "${source.text()}${page.path}${if page.query is .Some(q) { "?$q" } else { "" }}"
+    let short = "${source.text()}/"
+    if whole.len() > 4096 { whole = short.clone() }
+    match policy {
+        .NoReferrer => ""
+        .NoReferrerWhenDowngrade => if downgrade { "" } else { whole }
+        .SameOrigin => if same { whole } else { "" }
+        .Origin => short
+        .StrictOrigin => if downgrade { "" } else { short }
+        .OriginWhenCrossOrigin => if same { whole } else { short }
+        .StrictOriginWhenCrossOrigin => if same { whole } else if downgrade { "" } else { short }
+        .UnsafeUrl => whole
+    }
+}
