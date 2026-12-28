@@ -1,0 +1,80 @@
+/// The messages. Neither side may assume that the other is honest; the browser process least of all.
+namespace ipc
+
+@derive(Copy, Eq, Show) pub struct Keys { pub shift: bool = false, pub control: bool = false, pub option: bool = false, pub command: bool = false }
+
+@derive(Eq, Show)
+pub enum Input {
+    Move { x: f32, y: f32 }
+    Down { x: f32, y: f32, button: u8, clicks: u8, keys: Keys }
+    Up { x: f32, y: f32, button: u8, keys: Keys }
+    Leave
+    Wheel { x: f32, y: f32, dx: f32, dy: f32, keys: Keys }
+    /// `key` is the name of UI Events, such as `Enter` or `a`. `text` is what it types.
+    KeyDown { key: str, text: str, keys: Keys, repeat: bool }
+    KeyUp { key: str, keys: Keys }
+    /// Text from an input method or the clipboard.
+    Insert { text: str }
+    Focus { on: bool }
+}
+
+/// What a resource is for, which decides the rules it has to pass.
+@derive(Copy, Eq, Show) pub enum Purpose { Page, Style, Script, Image, Font, Fetch }
+
+/// From the browser process to a page.
+@derive(Eq, Show)
+pub enum ToPage {
+    /// Always first. `seed` keys the hash tables. The shared memory for frames is already open.
+    Start { seed: [u8; 16], width: u32, height: u32, scale: f32, dark: bool }
+    /// A system font file, before the first `Load`.
+    Font { bytes: Vec<u8>, face: u32 }
+    /// A page to show. `url` is the address after redirects.
+    Load { url: str, status: u16, headers: Vec<(str, str)>, body: Vec<u8> }
+    /// The answer to a `Fetch`. `None` says that it failed or wasn't allowed, not why.
+    Fetched { id: u64, reply: Option<Reply> }
+    Resize { width: u32, height: u32, scale: f32 }
+    Appearance { dark: bool }
+    Input { event: Input }
+    Zoom { factor: f32 }
+    /// Looks for text; `step` goes to the next (1) or previous (-1) place. An empty text ends it.
+    Find { text: str, step: i32 }
+    /// The window is done with a frame and its memory may be drawn on again.
+    FrameShown { slot: u32 }
+    /// Whether anyone sees the page.
+    Visible { on: bool }
+    /// Runs a script for the command line and the tests, and answers with `Evaluated`.
+    Evaluate { id: u64, source: str }
+    /// Draws the whole page into the frame memory at `slot`, for a picture.
+    Picture { slot: u32 }
+}
+
+@derive(Eq, Show)
+pub struct Reply { pub url: str, pub status: u16, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+
+@derive(Copy, Eq, Show) pub enum Pointer { Default, Pointer, Text, ResizeEw, ResizeNs }
+
+/// From a page to the browser process.
+@derive(Eq, Show)
+pub enum FromPage {
+    Ready
+    Fetch { id: u64, url: str, method: str, headers: Vec<(str, str)>, body: Vec<u8>, purpose: Purpose }
+    Cancel { id: u64 }
+    /// A picture is ready in the shared memory at `slot`, `w` by `h` device pixels.
+    Frame { slot: u32, w: u32, h: u32 }
+    Title { text: str }
+    Icon { url: str }
+    /// The size of the page and how far it has scrolled, in CSS pixels.
+    Scrolled { x: f32, y: f32, width: f32, height: f32 }
+    /// The user followed a link or sent a form, or a script asked to go somewhere.
+    Navigate { url: str, method: str, body: Vec<u8>, content_type: str, new_tab: bool, replace: bool, by_user: bool }
+    Pointer { shape: Pointer }
+    /// The link under the mouse, or nothing.
+    Hover { url: str }
+    /// The page has loaded everything it asked for so far.
+    Settled
+    Console { level: u8, text: str }
+    Found { at: u32, of: u32 }
+    /// The answer to a copy: what is selected.
+    Selection { text: str }
+    Evaluated { id: u64, value: str, failed: bool }
+}

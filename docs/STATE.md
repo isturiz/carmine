@@ -5,16 +5,25 @@ Phase: 0
 
 `Status` is `active`, `blocked` (only a person can unblock everything that is left) or `complete` (every phase has met its exit criteria). `tools/autopilot.sh` reads that line.
 
+## First version
+
+The goal ahead of all phases: a browser a person can open and use for reading. It cuts through phases 0 to 4 and doesn't replace their exit criteria.
+
+- [ ] The window opens in the `classic` style, light and dark: tabs in the title bar, back, forward, reload, bookmark, address bar, menu, new tab page. `side` works too, and changing between them loses nothing.
+- [ ] Tabs open, close, change and move. An address loads, and words search with DuckDuckGo. The usual macOS shortcuts work.
+- [ ] Pages come over HTTPS with redirects, compression and cookies. A bad certificate is refused with a page that says why.
+- [ ] Each page runs in a process that can't open files or sockets, which tests prove. Killing it leaves the window working.
+- [ ] example.com, Hacker News, a long Wikipedia article, the DuckDuckGo results, a GitHub repository page, a BBC article and MDN are readable: text, links, images and layout in the right place, by pictures someone has looked at.
+- [ ] Links, scrolling, text fields, buttons and forms work with mouse and keyboard. Text can be selected and copied.
+- [ ] Scripts run: the language, the DOM, events, timers and fetch, well enough for simple interactive pages and for sites that need a little script.
+- [ ] It is an app that opens from Finder.
+
 ## Next
 
-1. Turn the layout in `docs/ARCHITECTURE.md` into empty packages with their `caps`, and make the gate pass.
-2. `mac`: spawn a process, shared memory, `sandbox_init`, each with a test.
-3. `ipc`: framed codec with limits, and property tests for it.
-4. Page process that draws an animation; the window shows it.
-5. Tests that the page process can't read a file, open a socket or start a program.
-6. Crash and hang handling in the window.
-7. Headless command line that writes a PNG.
-8. Program that fetches the pinned suites; runners for html5lib-tests, WPT and test262 with `tests/expected/`.
+1. Engine and window packages, each in a worktree of its own: `markup`, `css`, `text`, `layout`, `paint`, `js`, `net`, `mac` with `ipc` and `page`, `shell` with `look` and `app`.
+2. Join them: a page from address to pixels, first on the command line, then in the window.
+3. `web`: DOM bindings, events, timers, fetch.
+4. The sites above, one by one.
 
 ## Done
 

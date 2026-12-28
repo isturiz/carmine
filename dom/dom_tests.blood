@@ -1,0 +1,31 @@
+namespace dom
+
+test "nodes are linked, moved and walked in order" {
+    let d = Document.new(base.fixed_key())
+    let ul = d.create_element("ul")
+    d.insert(DOCUMENT, ul)
+    let a = d.create_element("li")
+    let b = d.create_element("li")
+    d.insert(ul, b)
+    d.insert(ul, a, b)
+    let t = d.create_text("x")
+    d.insert(a, t)
+    let seen: Vec<NodeId> = []
+    let at = ul
+    while !at.is_none() { seen.push(at); at = d.following(at, ul) }
+    assert seen == [ul, a, t, b]
+    d.insert(b, t)
+    assert d.node(a).first.is_none()
+    assert d.node(t).parent == b
+    d.detach(a)
+    assert d.node(ul).first == b
+}
+
+test "attributes" {
+    let d = Document.new(base.fixed_key())
+    let a = d.create_element("a")
+    assert d.attr(a, "href").is_none()
+    d.set_attr(a, "href", "/x")
+    d.set_attr(a, "href", "/y")
+    assert d.attr(a, "href") is .Some(v) && v == "/y"
+}

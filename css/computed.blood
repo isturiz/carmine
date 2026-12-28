@@ -1,0 +1,172 @@
+/// Computed values: what the cascade hands to layout and paint. Lengths are CSS pixels, except where a percentage has to wait for layout.
+namespace css
+
+/// A length that may depend on a size that only layout knows: `px + percent / 100 * base`.
+@derive(Copy, Eq, Show)
+pub struct Length { pub px: f32 = 0.0, pub percent: f32 = 0.0 }
+
+pub fn Length.resolve(l: Length, base: f32) -> f32 { l.px + l.percent / 100.0 * base }
+
+@derive(Copy, Eq, Show)
+pub enum Extent { Auto, Set { to: Length }, MinContent, MaxContent, FitContent { limit: Option<Length> } }
+
+@derive(Copy, Eq, Show)
+pub enum Display { None, Contents, Block, Inline, InlineBlock, FlowRoot, ListItem, Flex, InlineFlex, Grid, InlineGrid, Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell, TableColumn, TableColumnGroup, TableCaption }
+
+@derive(Copy, Eq, Show) pub enum Position { Static, Relative, Absolute, Fixed, Sticky }
+@derive(Copy, Eq, Show) pub enum Float { None, Left, Right }
+@derive(Copy, Eq, Show) pub enum Clear { None, Left, Right, Both }
+@derive(Copy, Eq, Show) pub enum BoxSizing { Content, Border }
+@derive(Copy, Eq, Show) pub enum Overflow { Visible, Hidden, Clip, Scroll, Auto }
+@derive(Copy, Eq, Show) pub enum Visibility { Visible, Hidden, Collapse }
+@derive(Copy, Eq, Show) pub enum LineStyle { None, Hidden, Solid, Dashed, Dotted, Double, Groove, Ridge, Inset, Outset, Wavy }
+@derive(Copy, Eq, Show) pub enum TextAlign { Start, End, Left, Right, Center, Justify }
+@derive(Copy, Eq, Show) pub enum WhiteSpace { Normal, NoWrap, Pre, PreWrap, PreLine, BreakSpaces }
+@derive(Copy, Eq, Show) pub enum VerticalAlign { Baseline, Sub, Super, Top, TextTop, Middle, Bottom, TextBottom, Shift { by: Length } }
+@derive(Copy, Eq, Show) pub enum LineHeight { Normal, Px { to: f32 } }
+@derive(Copy, Eq, Show) pub enum Direction { Ltr, Rtl }
+@derive(Copy, Eq, Show) pub enum Cursor { Auto, Default, Pointer, Text, Move, NotAllowed, Wait, ResizeEw, ResizeNs, Grab, None }
+@derive(Copy, Eq, Show) pub enum Marker { None, Disc, Circle, Square, Decimal, LowerAlpha, UpperAlpha, LowerRoman, UpperRoman }
+
+@derive(Copy, Eq, Show) pub enum FlexDirection { Row, RowReverse, Column, ColumnReverse }
+@derive(Copy, Eq, Show) pub enum FlexWrap { NoWrap, Wrap, WrapReverse }
+/// `align-*` and `justify-*` in one type. `Auto` is only for the `*-self` properties.
+@derive(Copy, Eq, Show) pub enum Align { Auto, Normal, Stretch, Start, End, Center, Baseline, SpaceBetween, SpaceAround, SpaceEvenly }
+
+/// The size of a grid track.
+@derive(Copy, Eq, Show)
+pub enum Track { Auto, Set { to: Length }, Fr { of: f32 }, MinContent, MaxContent, Between { min: Length, max_fr: f32 }, FitContent { limit: Length } }
+/// One end of a grid item: automatic, a line number that may count from the end, or a span.
+@derive(Copy, Eq, Show) pub enum GridLine { Auto, At { line: i32 }, Span { tracks: u32 } }
+
+@derive(Copy, Eq, Show)
+pub struct Border { pub width: f32 = 0.0, pub style: LineStyle = LineStyle.None, pub color: base.Color = base.BLACK }
+
+@derive(Copy, Eq, Show)
+pub struct Shadow { pub dx: f32, pub dy: f32, pub blur: f32, pub spread: f32 = 0.0, pub color: base.Color, pub inset: bool = false }
+
+@derive(Copy, Eq, Show) pub struct Stop { pub color: base.Color, pub at: Option<Length> = .None }
+
+@derive(Eq, Show)
+pub enum Image {
+    None
+    Url { href: str }
+    Linear { degrees: f32, stops: Vec<Stop>, repeating: bool }
+    Radial { circle: bool, x: Length, y: Length, stops: Vec<Stop>, repeating: bool }
+}
+
+@derive(Copy, Eq, Show) pub enum BackgroundSize { Auto, Cover, Contain, Set { w: Extent, h: Extent } }
+
+@derive(Eq, Show)
+pub struct Background {
+    pub image: Image = Image.None
+    pub x: Length = Length {}
+    pub y: Length = Length {}
+    pub size: BackgroundSize = BackgroundSize.Auto
+    pub repeat_x: bool = true
+    pub repeat_y: bool = true
+}
+
+/// A 2D matrix, as `matrix(a, b, c, d, e, f)`, with a translation that may depend on the box.
+@derive(Copy, Eq, Show)
+pub struct Transform { pub a: f32 = 1.0, pub b: f32 = 0.0, pub c: f32 = 0.0, pub d: f32 = 1.0, pub e: Length = Length {}, pub f: Length = Length {} }
+
+/// The inherited part. Elements that change none of it share one.
+@derive(Eq, Show)
+pub struct Inherited {
+    pub color: base.Color = base.BLACK
+    pub families: Vec<str> = []
+    pub font_size: f32 = 16.0
+    pub font_weight: u16 = 400
+    pub italic: bool = false
+    pub line_height: LineHeight = LineHeight.Normal
+    pub letter_spacing: f32 = 0.0
+    pub word_spacing: f32 = 0.0
+    pub text_indent: Length = Length {}
+    pub text_align: TextAlign = TextAlign.Start
+    pub white_space: WhiteSpace = WhiteSpace.Normal
+    /// Whether a word may break anywhere when it doesn't fit (`overflow-wrap`, `word-break`).
+    pub break_words: bool = false
+    pub break_all: bool = false
+    pub direction: Direction = Direction.Ltr
+    pub visibility: Visibility = Visibility.Visible
+    pub cursor: Cursor = Cursor.Auto
+    pub marker: Marker = Marker.Disc
+    pub marker_inside: bool = false
+    pub border_spacing: base.Size = base.Size {}
+    pub border_collapse: bool = false
+    pub pointer_events: bool = true
+}
+
+pub fn no_margin() -> [Option<Length>; 4] { [.Some(Length {}), .Some(Length {}), .Some(Length {}), .Some(Length {})] }
+
+/// Everything about one element. The edge arrays go top, right, bottom, left; the corners from top left, clockwise.
+@derive(Eq, Show)
+pub struct Computed {
+    pub text: Inherited = Inherited {}
+    pub display: Display = Display.Inline
+    pub position: Position = Position.Static
+    pub float: Float = Float.None
+    pub clear: Clear = Clear.None
+    pub sizing: BoxSizing = BoxSizing.Content
+    pub width: Extent = Extent.Auto
+    pub height: Extent = Extent.Auto
+    pub min_width: Extent = Extent.Auto
+    pub min_height: Extent = Extent.Auto
+    /// `Auto` here means `none`.
+    pub max_width: Extent = Extent.Auto
+    pub max_height: Extent = Extent.Auto
+    pub aspect_ratio: Option<f32> = .None
+    /// `None` is `auto`.
+    pub margin: [Option<Length>; 4] = no_margin()
+    pub padding: [Length; 4] = [Length {}, Length {}, Length {}, Length {}]
+    pub border: [Border; 4] = [Border {}, Border {}, Border {}, Border {}]
+    pub radius: [Length; 4] = [Length {}, Length {}, Length {}, Length {}]
+    /// `None` is `auto`.
+    pub inset: [Option<Length>; 4] = [Option<Length>.None, Option<Length>.None, Option<Length>.None, Option<Length>.None]
+    pub z_index: Option<i32> = .None
+    pub overflow_x: Overflow = Overflow.Visible
+    pub overflow_y: Overflow = Overflow.Visible
+    pub vertical_align: VerticalAlign = VerticalAlign.Baseline
+    pub background_color: base.Color = base.TRANSPARENT
+    /// The first is on top.
+    pub backgrounds: Vec<Background> = []
+    pub shadows: Vec<Shadow> = []
+    pub outline: Border = Border {}
+    pub outline_offset: f32 = 0.0
+    pub opacity: f32 = 1.0
+    pub transform: Option<Transform> = .None
+    pub origin_x: Length = Length { percent: 50.0 }
+    pub origin_y: Length = Length { percent: 50.0 }
+    pub underline: bool = false
+    pub overline: bool = false
+    pub line_through: bool = false
+    pub decoration_color: Option<base.Color> = .None
+    pub decoration_style: LineStyle = LineStyle.Solid
+    pub ellipsis: bool = false
+    pub flex_direction: FlexDirection = FlexDirection.Row
+    pub flex_wrap: FlexWrap = FlexWrap.NoWrap
+    pub grow: f32 = 0.0
+    pub shrink: f32 = 1.0
+    pub basis: Extent = Extent.Auto
+    pub order: i32 = 0
+    pub row_gap: Length = Length {}
+    pub column_gap: Length = Length {}
+    pub justify_content: Align = Align.Normal
+    pub justify_items: Align = Align.Normal
+    pub justify_self: Align = Align.Auto
+    pub align_content: Align = Align.Normal
+    pub align_items: Align = Align.Normal
+    pub align_self: Align = Align.Auto
+    pub columns: Vec<Track> = []
+    pub rows: Vec<Track> = []
+    pub auto_columns: Track = Track.Auto
+    pub auto_rows: Track = Track.Auto
+    /// Row start, column start, row end, column end.
+    pub area: [GridLine; 4] = [GridLine.Auto, GridLine.Auto, GridLine.Auto, GridLine.Auto]
+    pub flow_columns: bool = false
+    pub dense: bool = false
+    pub table_fixed: bool = false
+    /// Only for `::before`, `::after` and `::marker`.
+    pub content: Option<str> = .None
+}

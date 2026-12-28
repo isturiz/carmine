@@ -1,0 +1,15 @@
+/// The way in to the HTML parser.
+namespace markup
+
+pub struct Options {
+    /// The charset of the `Content-Type` header, when there is one.
+    pub charset: Option<str> = .None
+    /// Whether scripts run, which decides how `<noscript>` parses.
+    pub scripting: bool = false
+}
+
+/// Parses a whole page. Any input gives a document, as the specification asks.
+pub fn parse(bytes: [u8], options: Options, key: std.crypto.SipKey) -> dom.Document {
+    let _ = bytes.len + (if options.scripting { 1 } else { 0 })
+    dom.Document.new(key)
+}

@@ -1,0 +1,75 @@
+/// The way in to fonts. Files come in as bytes, because this package can't read any.
+namespace text
+
+/// A face in one `Fonts`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Face { pub ix: u32 }
+
+@derive(Copy, Eq, Show) pub enum FontError { Unsupported, Malformed, TooLarge }
+
+/// What a style asks for. Families are in order of preference; generic names such as `serif` count.
+pub struct Query { pub families: Vec<str>, pub weight: u16 = 400, pub italic: bool = false }
+
+/// In CSS pixels for the asked size. `descent` is positive.
+@derive(Copy, Eq, Show)
+pub struct Metrics { pub ascent: f32, pub descent: f32, pub line_gap: f32, pub x_height: f32, pub cap_height: f32, pub underline_at: f32, pub underline_width: f32 }
+
+@derive(Copy, Eq, Show)
+pub struct Glyph {
+    pub id: u32
+    /// The byte in the shaped text that this glyph comes from.
+    pub cluster: u32
+    pub advance: f32
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+}
+
+/// Glyphs of one face, size and direction, in the order they are painted.
+@derive(Eq, Show)
+pub struct Run { pub face: Face, pub size: f32, pub rtl: bool, pub glyphs: Vec<Glyph>, pub width: f32, pub start: u32, pub end: u32 }
+
+/// All faces a page can use, with their caches.
+pub struct Fonts { priv faces: Vec<Vec<u8>> }
+
+pub fn Fonts.new() -> Fonts { Fonts { faces: [] } }
+
+/// Adds the face `at` of a font file under its own family name, or under `family` for `@font-face`.
+pub fn Fonts.add(mut f: Fonts, move file: Vec<u8>, at: u32 = 0, family: Option<str> = .None) -> Face fails { FontError } {
+    if file.len() < 12 || at > 1000 || family is .Some(n) && n.len() > 1000 { fail FontError.Malformed }
+    f.faces.push(move file)
+    Face { ix: (f.faces.len() - 1).to_u32() }
+}
+
+/// The best face for a query. There is always one once a face has been added.
+pub fn Fonts.pick(mut f: Fonts, q: Query) -> Option<Face> {
+    if f.faces.is_empty() || q.weight == 0 { .None } else { .Some(Face { ix: 0 }) }
+}
+
+pub fn Fonts.metrics(mut f: Fonts, face: Face, size: f32) -> Metrics {
+    let _ = (f.faces.len(), face)
+    Metrics { ascent: size * 0.9, descent: size * 0.2, line_gap: 0.0, x_height: size * 0.5, cap_height: size * 0.7, underline_at: size * 0.1, underline_width: 1.0 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Spacing { pub letter: f32 = 0.0, pub word: f32 = 0.0 }
+
+/// Shapes `text`, which has no line breaks in it, and falls back to other faces for characters the query's face lacks.
+pub fn Fonts.shape(mut f: Fonts, text: str, q: Query, size: f32, spacing: Spacing = Spacing {}, rtl: bool = false) -> Vec<Run> {
+    let _ = (f.faces.len(), text.len(), q.weight, size, spacing, rtl)
+    []
+}
+
+/// Where a line may or must end: before the byte `at`.
+@derive(Copy, Eq, Show) pub struct Break { pub at: u32, pub must: bool }
+
+/// Line break opportunities (UAX #14).
+pub fn breaks(text: str) -> Vec<Break> { [Break { at: text.len().to_u32(), must: true }] }
+
+/// A picture of a glyph: `w` by `h` coverage values, `left` and `top` from the pen position in device pixels, `top` upwards. A colour glyph has four bytes a pixel in `rgba` instead.
+pub struct Mask { pub left: i32, pub top: i32, pub w: u32, pub h: u32, pub coverage: Vec<u8>, pub rgba: Vec<u8> = [] }
+
+/// Draws a glyph at `size` device pixels, moved right by `quarter` quarters of a pixel. Kept in a bounded cache.
+pub fn Fonts.mask(mut f: Fonts, face: Face, glyph: u32, size: f32, quarter: u8) -> Mask {
+    let _ = (f.faces.len(), face, glyph, size, quarter)
+    Mask { left: 0, top: 0, w: 0, h: 0, coverage: [] }
+}

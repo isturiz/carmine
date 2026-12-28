@@ -23,7 +23,7 @@ browser process                         page process, one per site
 |---|---|---|
 | `base` | URL, encodings, interned strings, arenas | none |
 | `dom` | node arena, tree operations, ranges | none |
-| `html` | tokenizer, tree builder, serializer | none |
+| `markup` | HTML: encodings, tokenizer, tree builder, serializer. Not `html`, which is a package of Blood's own | none |
 | `css` | tokenizer, parser, selectors, cascade, computed values | none |
 | `text` | font files, shaping, line breaking, bidi, glyph raster | none |
 | `layout` | boxes and fragments: block, inline, flex, grid, table, positioned | none |

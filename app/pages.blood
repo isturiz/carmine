@@ -1,0 +1,25 @@
+/// Page processes as the window sees them.
+namespace app
+
+/// A page process. A new one gets a new number, also after a crash.
+@derive(Copy, Eq, Hash, Show)
+pub struct PageId { pub n: u64 }
+
+@derive(Eq, Show)
+pub enum PageEvent {
+    Said { message: ipc.FromPage }
+    /// It ended without being asked to, or broke the protocol and was ended for it.
+    Gone { why: str }
+}
+
+/// Starts, talks to and ends page processes. The window uses only this, so that it can be tested without any.
+pub service Pages {
+    /// Starts a process with room for frames of `w` by `h` device pixels, already locked in when this returns.
+    fn open(w: u32, h: u32) -> PageId fails { std.sys.IoError }
+    fn send(page: PageId, move message: ipc.ToPage)
+    /// Moves what has arrived to `into`, without waiting.
+    fn poll(mut into: Vec<(PageId, PageEvent)>)
+    /// Copies the picture in `slot` to `into`, or says `false` when there is none of that size.
+    fn frame(page: PageId, slot: u32, w: u32, h: u32, mut into: Vec<u8>) -> bool
+    fn close(page: PageId)
+}

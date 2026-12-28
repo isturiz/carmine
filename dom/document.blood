@@ -1,0 +1,132 @@
+/// A document is a `Vec` of nodes that name each other by index. A removed node keeps its slot, so an id never changes its meaning.
+namespace dom
+
+@derive(Copy, Eq, Hash, Show)
+pub struct NodeId { pub ix: u32 }
+
+/// No node.
+pub const NONE: NodeId = NodeId { ix: 0xffffffffu32 }
+/// The document itself is always node 0.
+pub const DOCUMENT: NodeId = NodeId { ix: 0u32 }
+
+pub fn NodeId.is_none(id: NodeId) -> bool { id.ix == 0xffffffffu32 }
+pub fn NodeId.at(id: NodeId) -> u64 { id.ix.to_u64() }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Space { Html, Svg, MathMl, Other }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Kind { Document, Doctype, Element, Text, Comment, Fragment }
+
+@derive(Copy, Eq, Show)
+pub enum Quirks { No, Limited, Yes }
+
+pub struct Attr { pub name: base.Atom, pub value: str }
+
+pub struct Node {
+    pub kind: Kind
+    pub space: Space = Space.Html
+    /// The tag of an element, the name of a doctype.
+    pub name: base.Atom = base.Atom { ix: 0 }
+    pub attrs: Vec<Attr> = []
+    /// The characters of a text or comment node.
+    pub text: str = ""
+    pub parent: NodeId = NONE
+    pub first: NodeId = NONE
+    pub last: NodeId = NONE
+    pub prev: NodeId = NONE
+    pub next: NodeId = NONE
+}
+
+pub struct Document {
+    pub nodes: Vec<Node>
+    pub names: base.Names
+    pub quirks: Quirks = Quirks.No
+    /// Goes up with every change to the tree, an attribute or a text.
+    pub revision: u64 = 0
+}
+
+pub fn Document.new(key: std.crypto.SipKey) -> Document {
+    Document { nodes: [Node { kind: .Document }], names: base.Names.new(key) }
+}
+
+pub fn Document.node(d: Document, id: NodeId) -> view Node { d.nodes[id.at()] }
+
+priv fn Document.add(mut d: Document, move n: Node) -> NodeId {
+    let id = NodeId { ix: d.nodes.len().to_u32() }
+    d.nodes.push(move n)
+    id
+}
+
+pub fn Document.create_element(mut d: Document, tag: str, space: Space = Space.Html) -> NodeId {
+    let name = d.names.intern(tag)
+    d.add(Node { kind: .Element, space, name })
+}
+
+pub fn Document.create_text(mut d: Document, text: str) -> NodeId { d.add(Node { kind: .Text, text: text.clone() }) }
+pub fn Document.create_comment(mut d: Document, text: str) -> NodeId { d.add(Node { kind: .Comment, text: text.clone() }) }
+
+/// Takes `child` out of its parent. Its own children stay with it.
+pub fn Document.detach(mut d: Document, child: NodeId) {
+    let c = child.at()
+    let (parent, prev, next) = (d.nodes[c].parent, d.nodes[c].prev, d.nodes[c].next)
+    if parent.is_none() { return }
+    if prev.is_none() { d.nodes[parent.at()].first = next } else { d.nodes[prev.at()].next = next }
+    if next.is_none() { d.nodes[parent.at()].last = prev } else { d.nodes[next.at()].prev = prev }
+    d.nodes[c].parent = NONE
+    d.nodes[c].prev = NONE
+    d.nodes[c].next = NONE
+    d.revision += 1
+}
+
+/// Puts `child` before `before`, or last when `before` is `NONE`. The caller has checked that `child` doesn't contain `parent`.
+pub fn Document.insert(mut d: Document, parent: NodeId, child: NodeId, before: NodeId = NONE) {
+    d.detach(child)
+    let prev = if before.is_none() { d.nodes[parent.at()].last } else { d.nodes[before.at()].prev }
+    let c = child.at()
+    d.nodes[c].parent = parent
+    d.nodes[c].prev = prev
+    d.nodes[c].next = before
+    if prev.is_none() { d.nodes[parent.at()].first = child } else { d.nodes[prev.at()].next = child }
+    if before.is_none() { d.nodes[parent.at()].last = child } else { d.nodes[before.at()].prev = child }
+    d.revision += 1
+}
+
+pub fn Document.attr(d: Document, id: NodeId, name: str) -> Option<view str> {
+    let .Some(atom) = d.names.find(name) else { return .None }
+    let .Some(at) = d.nodes[id.at()].attrs.find_index({ a => a.name == atom }) else { return .None }
+    .Some(d.nodes[id.at()].attrs[at].value)
+}
+
+pub fn Document.set_attr(mut d: Document, id: NodeId, name: str, value: str) {
+    let atom = d.names.intern(name)
+    if d.nodes[id.at()].attrs.find_index({ a => a.name == atom }) is .Some(at) {
+        d.nodes[id.at()].attrs[at].value = value.clone()
+    } else {
+        d.nodes[id.at()].attrs.push(Attr { name: atom, value: value.clone() })
+    }
+    d.revision += 1
+}
+
+pub fn Document.is(d: Document, id: NodeId, tag: str) -> bool {
+    let n = d.nodes[id.at()]
+    n.kind == .Element && n.space == .Html && d.names.text(n.name) == tag
+}
+
+/// The node after `id` in tree order, inside `root`.
+pub fn Document.following(d: Document, id: NodeId, root: NodeId) -> NodeId {
+    let first = d.nodes[id.at()].first
+    if !first.is_none() { return first }
+    d.following_outside(id, root)
+}
+
+/// The node after `id` and everything in it, inside `root`.
+pub fn Document.following_outside(d: Document, id: NodeId, root: NodeId) -> NodeId {
+    let at = id
+    while at != root && !at.is_none() {
+        let next = d.nodes[at.at()].next
+        if !next.is_none() { return next }
+        at = d.nodes[at.at()].parent
+    }
+    NONE
+}

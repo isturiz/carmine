@@ -1,0 +1,44 @@
+/// The result of layout, and the way in to it.
+namespace layout
+
+/// Which box of a node a fragment is.
+@derive(Copy, Eq, Show) pub enum Part { Itself, Before, After, Marker, Anonymous }
+
+@derive(Eq, Show)
+pub enum Content {
+    /// A box with children.
+    Box
+    /// Glyphs of a text node. The baseline is `baseline` below the fragment's top. `start` and `end` are bytes of the node's text.
+    Text { runs: Vec<text.Run>, baseline: f32, start: u32, end: u32 }
+    /// An image, form control or other content that has a size of its own.
+    Replaced { rect: base.Rect }
+}
+
+/// A piece of a box. An inline box that wraps has one for each line.
+@derive(Eq, Show)
+pub struct Fragment {
+    pub node: dom.NodeId
+    pub part: Part = Part.Itself
+    /// The place of its style in `css.Styles.list`.
+    pub style: u32
+    /// The border box, from the top left corner of the page.
+    pub rect: base.Rect
+    pub border: base.Edges = base.Edges {}
+    pub padding: base.Edges = base.Edges {}
+    pub content: Content = Content.Box
+    pub children: Vec<u32> = []
+    /// The size of what is inside, when it can scroll.
+    pub scroll: Option<base.Size> = .None
+}
+
+/// All fragments of a page. The first is the root; children come after their parents.
+pub struct Tree { pub fragments: Vec<Fragment>, pub size: base.Size }
+
+/// Sizes of images that have arrived, by node, in CSS pixels.
+pub struct Images { pub sizes: Map<u32, base.Size> }
+
+/// Lays out a document in a window of `view` CSS pixels.
+pub fn build(doc: dom.Document, styles: css.Styles, mut fonts: text.Fonts, images: Images, view: base.Size) -> Tree {
+    let _ = (doc.revision, styles.list.len(), images.sizes.len(), fonts.pick(text.Query { families: [] }))
+    Tree { fragments: [Fragment { node: dom.DOCUMENT, style: 0, rect: base.Rect { w: view.w, h: view.h } }], size: view }
+}

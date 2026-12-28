@@ -1,0 +1,29 @@
+/// Geometry and colour. Lengths are CSS pixels; layout rounds them to 1/64.
+namespace base
+
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub struct Size { pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+pub fn Rect.right(r: Rect) -> f32 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> f32 { r.y + r.h }
+pub fn Rect.is_empty(r: Rect) -> bool { !(r.w > 0.0) || !(r.h > 0.0) }
+pub fn Rect.contains(r: Rect, p: Point) -> bool { p.x >= r.x && p.x < r.right() && p.y >= r.y && p.y < r.bottom() }
+pub fn Rect.moved(r: Rect, dx: f32, dy: f32) -> Rect { Rect { x: r.x + dx, y: r.y + dy, ..r } }
+
+/// Four values around a box.
+@derive(Copy, Eq, Show)
+pub struct Edges { pub top: f32 = 0.0, pub right: f32 = 0.0, pub bottom: f32 = 0.0, pub left: f32 = 0.0 }
+
+/// Straight-alpha sRGB.
+@derive(Copy, Eq, Hash, Show)
+pub struct Color { pub r: u8 = 0, pub g: u8 = 0, pub b: u8 = 0, pub a: u8 = 0 }
+
+pub const BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 }
+pub const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 }
+pub const TRANSPARENT: Color = Color { r: 0, g: 0, b: 0, a: 0 }

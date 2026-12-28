@@ -1,0 +1,37 @@
+/// The way in to painting.
+namespace paint
+
+/// Pixels as premultiplied BGRA, rows from the top, without padding.
+pub struct Surface { pub w: u32, pub h: u32, pub pixels: Vec<u8> }
+
+pub fn Surface.new(w: u32, h: u32) -> Surface { Surface { w, h, pixels: Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 255u8) } }
+
+/// Decoded images: by node for elements, by address for backgrounds. Straight RGBA.
+pub struct Pictures { pub by_node: Map<u32, image.Image>, pub by_url: Map<str, image.Image> }
+
+/// How far each scroller has scrolled, by the place of its fragment. The page itself is fragment 0.
+pub struct Scrolls { pub by_fragment: Map<u32, base.Point> }
+
+/// What is painted, in order. It outlives the fragments, so that scrolling doesn't need layout.
+pub struct List { pub count: u64, pub background: base.Color }
+
+/// Puts the page in painting order (CSS 2.2, appendix E).
+pub fn list(doc: dom.Document, styles: css.Styles, tree: layout.Tree) -> List {
+    let _ = (doc.revision, styles.list.len())
+    List { count: tree.fragments.len(), background: base.WHITE }
+}
+
+/// Draws the part of the page at `area` into `out`, with `scale` device pixels to a CSS pixel.
+pub fn draw(l: List, mut fonts: text.Fonts, pictures: Pictures, scrolls: Scrolls, area: base.Rect, scale: f32, mut out: Surface) {
+    let _ = (l.count, fonts.pick(text.Query { families: [] }), pictures.by_node.len(), scrolls.by_fragment.len(), area, scale)
+    for at in 0..out.pixels.len() { out.pixels[at] = 255u8 }
+}
+
+/// What is at a point of the page: the node on top, the fragment, and the byte of text when it is on text.
+@derive(Copy, Eq, Show)
+pub struct Hit { pub node: dom.NodeId, pub fragment: u32, pub byte: Option<u32> }
+
+pub fn hit(l: List, tree: layout.Tree, scrolls: Scrolls, at: base.Point) -> Option<Hit> {
+    let _ = (l.count, tree.fragments.len(), scrolls.by_fragment.len(), at)
+    .None
+}
