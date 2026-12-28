@@ -27,14 +27,15 @@ priv fn floor(x: f32) -> f32 {
 
 priv fn round(x: f32) -> f32 { floor(x + 0.5) }
 
+/// Whether a length can only be told in pixels when its base is known.
+priv fn leans(l: css.Length) -> bool { l.percent != 0.0 }
+
 /// A length in pixels, with percentages of `base`.
-priv fn px(l: css.Length, base: f32) -> f32 {
-    if l.percent == 0.0 { snap(l.px) } else { snap(l.px + l.percent / 100.0 * base) }
-}
+priv fn px(l: css.Length, base: f32) -> f32 { snap(l.resolve(base)) }
 
 /// A length whose percentages need a size that may not be known.
 priv fn px_of(l: css.Length, base: Option<f32>) -> Option<f32> {
-    if l.percent == 0.0 { return .Some(snap(l.px)) }
+    if !leans(l) { return .Some(px(l, 0.0)) }
     if base is .Some(b) { .Some(px(l, b)) } else { .None }
 }
 

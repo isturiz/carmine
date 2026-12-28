@@ -30,6 +30,10 @@ impl Measure for Fixed {
         let bytes: [u8] = words
         [text.Break { at: at.to_u32(), must: false } for at in 1..bytes.len() if bytes[at - 1] == 32 && bytes[at] != 32]
     }
+    fn levels(mut m: Fixed, words: str, rtl: bool) -> Vec<Level> {
+        m.faces = std.num.max(m.faces, 1)
+        if rtl { [Level { start: 0, end: words.len().to_u32(), level: 2 }] } else { [] }
+    }
 }
 
 /// Paragraphs with links and lists, 10,000 elements and as many texts.

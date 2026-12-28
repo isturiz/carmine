@@ -17,9 +17,10 @@ priv fn table_spacing(e: Env, b: u32) -> base.Size {
 priv fn wish(e: Env, b: u32, frame: f32, mut c: Column) {
     let st = e.style(b)
     if st.width is .Set { to } {
-        if to.percent > 0.0 { c.percent = within(to.percent, 0.0, 100.0) } else if to.percent == 0.0 {
+        // A sum of pixels and a percentage counts as `auto` (CSS Tables 3, 4.1).
+        if to.percent > 0.0 && px(to, 0.0) == 0.0 { c.percent = within(to.percent, 0.0, 100.0) } else if !leans(to) {
             c.max = c.min.max(boxed(st, px(to, 0.0), frame))
-            c.fixed = to.px > 0.0
+            c.fixed = px(to, 0.0) > 0.0
         }
     }
     if fixed(st, st.min_width, .None, frame) is .Some(lo) { c.min = c.min.max(lo); c.max = c.max.max(lo) }

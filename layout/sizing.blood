@@ -98,7 +98,7 @@ priv fn scrolls_in(st: css.Computed, sideways: bool) -> bool { !((if sideways { 
 
 /// Whether a height in the style is a percentage, so that it depends on the containing block's.
 priv fn leans_on(st: css.Computed) -> bool { needs_base(st.height) || needs_base(st.min_height) || needs_base(st.max_height) }
-priv fn needs_base(x: css.Extent) -> bool { if x is .Set { to } { to.percent != 0.0 } else { false } }
+priv fn needs_base(x: css.Extent) -> bool { if x is .Set { to } { leans(to) } else { false } }
 
 /// The size of a replaced element's border box (CSS 2.2, 10.3.2, 10.4 and 10.6.2).
 priv fn replaced_size(e: Env, mut o: Out, b: u32, s: Space) -> base.Size {

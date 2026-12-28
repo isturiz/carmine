@@ -70,7 +70,7 @@ priv fn outer(e: Env, mut o: Out, b: u32) -> Range {
     let across = e.frame(b, 0.0).across()
     let replaced = e.box(b).kind == .Replaced
     let r = match st.width {
-        .Set { to } if to.percent == 0.0 => {
+        .Set { to } if !leans(to) => {
             let w = boxed(st, px(to, 0.0), across)
             // A table can't be narrower than its cells.
             if e.box(b).kind == .Table && !st.table_fixed { w = w.max(range(e, mut o, b).min) }
@@ -109,7 +109,7 @@ priv fn shaped_width(e: Env, mut o: Out, b: u32) -> Option<f32> {
 /// A limit that doesn't depend on the container.
 priv fn simple(e: Env, mut o: Out, b: u32, x: css.Extent, across: f32) -> Option<f32> {
     match x {
-        .Set { to } => if to.percent == 0.0 { .Some(boxed(e.style(b), px(to, 0.0), across)) } else { .None }
+        .Set { to } => if !leans(to) { .Some(boxed(e.style(b), px(to, 0.0), across)) } else { .None }
         .MinContent => .Some(range(e, mut o, b).min)
         .MaxContent => .Some(range(e, mut o, b).max)
         _ => .None

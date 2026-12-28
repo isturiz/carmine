@@ -47,6 +47,25 @@ impl Measure for Monospace {
         out.push(text.Break { at: at.to_u32(), must: true })
         out
     }
+    /// Hebrew letters run to the left and Latin ones to the right; everything else goes with the paragraph.
+    fn levels(mut m: Monospace, words: str, rtl: bool) -> Vec<Level> {
+        m.calls += 1
+        let out: Vec<Level> = []
+        let base: u8 = if rtl { 1 } else { 0 }
+        let odd = rtl
+        let at: u64 = 0
+        while at < words.len() {
+            let d = std.text.decode_char(words, at)
+            let hebrew = d.c >= 0x590 && d.c < 0x600
+            let latin = (d.c >= 97 && d.c <= 122) || (d.c >= 65 && d.c <= 90)
+            let level = if hebrew { 1u8 } else if latin && rtl { 2u8 } else if latin { 0u8 } else { base }
+            if hebrew { odd = true }
+            let last = out.len()
+            if last > 0 && out[last - 1].level == level { out[last - 1].end = (at + d.len).to_u32() } else { out.push(Level { start: at.to_u32(), end: (at + d.len).to_u32(), level }) }
+            at += d.len
+        }
+        if odd { out } else { [] }
+    }
 }
 
 /// A page and its layout.

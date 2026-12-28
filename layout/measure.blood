@@ -9,7 +9,13 @@ pub trait Measure {
     fn shape(mut m: Self, all: str, from: u64, to: u64, q: text.Query, size: f32, spacing: text.Spacing, rtl: bool) -> Vec<text.Run> from {}
     /// Where lines may end.
     fn breaks(mut m: Self, words: str) -> Vec<text.Break> from {}
+    /// The bidirectional levels of a paragraph (UAX #9) as spans that cover its text, or nothing when all of it runs from left to right.
+    fn levels(mut m: Self, words: str, rtl: bool) -> Vec<Level> from {}
 }
+
+/// Bytes that run in the same direction: to the right if the level is even.
+@derive(Copy, Eq, Show)
+pub struct Level { pub start: u32, pub end: u32, pub level: u8 }
 
 impl Measure for text.Fonts {
     fn pick(mut m: text.Fonts, q: text.Query) -> Option<text.Face> { text.Fonts.pick(mut m, q) }
@@ -18,6 +24,11 @@ impl Measure for text.Fonts {
     fn breaks(mut m: text.Fonts, words: str) -> Vec<text.Break> {
         let _ = m
         text.breaks(words)
+    }
+    /// `text` doesn't tell levels yet, so a paragraph runs one way.
+    fn levels(mut m: text.Fonts, words: str, rtl: bool) -> Vec<Level> {
+        let _ = m
+        if rtl { [Level { start: 0, end: words.len().to_u32(), level: 2 }] } else { [] }
     }
 }
 
@@ -81,7 +92,8 @@ priv fn measure<M: Measure>(mut g: Gen, doc: dom.Document, styles: css.Styles, m
     let paragraphs: Vec<Paragraph> = Vec.with_capacity<Paragraph>(lined.len())
     for b in lined {
         let p = g.collect(doc, styles, b)
-        // Bidirectional text: `text` will give each byte a level here, for the text of the whole paragraph. Then items split where the level changes, `rtl` below is an odd level, and `visual_order` in `bidi.blood` sorts the pieces of a line.
+        let levels = m.levels(p.text, g.style(styles, b).text.direction == .Rtl)
+        if !levels.is_empty() { p.split_levels(levels) }
         for i in 0..p.items.len() {
             let it = p.items[i]
             if it.kind != .Text { continue }
