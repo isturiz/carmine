@@ -48,7 +48,7 @@ pub fn Tree.measures(t: Tree, doc: dom.Document, styles: css.Styles, ix: Index, 
     let bounds = base.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
     // `offsetParent`: the next positioned element, else a cell or table, else the body, whose own offset doesn't count.
     let corner = base.Point {}
-    let up = doc.node(node).parent
+    let up = doc.flat_parent(node)
     let own = styles.get(node)
     while !up.is_none() && doc.node(up).kind == .Element {
         let p = ix.first[up.at()]
@@ -59,11 +59,11 @@ pub fn Tree.measures(t: Tree, doc: dom.Document, styles: css.Styles, ix: Index, 
             if !body || st.position != .Static { corner = base.Point { x: g.rect.x + g.border.left, y: g.rect.y + g.border.top } }
             break
         }
-        up = doc.node(up).parent
+        up = doc.flat_parent(up)
     }
     let inner = base.Rect { x: f.border.left, y: f.border.top, w: f.rect.w - f.border.left - f.border.right, h: f.rect.h - f.border.top - f.border.bottom }
     // A float, a positioned box or an item of a flex or grid container is a block, whatever its style says.
-    let parent = doc.node(node).parent
+    let parent = doc.flat_parent(node)
     let item = !parent.is_none() && styles.get(parent).display is .Flex | .InlineFlex | .Grid | .InlineGrid
     let inline = own.display == .Inline && !(f.content is .Replaced { .. }) && own.float == .None && !(own.position is .Absolute | .Fixed) && !item
     let scroll = f.scroll ?? t.reach(at)

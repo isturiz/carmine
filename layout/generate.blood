@@ -1,4 +1,4 @@
-/// From the document to boxes (CSS Display 3), one box for each element that has one. The walk keeps its own stack, so deep documents can't overflow the program's.
+/// From the document to boxes (CSS Display 3), one box for each element that has one. It goes through the flat tree, where a shadow tree takes the place of its host's children. The walk keeps its own stack, so deep documents can't overflow the program's.
 namespace layout
 
 /// The names of the elements that layout treats in a special way, as atoms of one document.
@@ -184,7 +184,7 @@ priv fn generate(doc: dom.Document, styles: css.Styles, images: Images) -> Gen {
     g.extra.push(css.Computed { display: css.Display.Block })
     g.anonymous.insert(top, top)
     let _ = g.push(Box { kind: Kind.Block, node: dom.DOCUMENT, style: top, shown: std.num.min(styles.of[0], g.styled - 1), alone: true })
-    let stack: Vec<Step> = [Step { next: doc.node(dom.DOCUMENT).first, into: 0, owner: dom.DOCUMENT, list: dom.DOCUMENT, depth: 0 }]
+    let stack: Vec<Step> = [Step { next: doc.flat_first(dom.DOCUMENT), into: 0, owner: dom.DOCUMENT, list: dom.DOCUMENT, depth: 0 }]
     while !stack.is_empty() {
         let top = stack.len() - 1
         let node = stack[top].next
@@ -195,7 +195,7 @@ priv fn generate(doc: dom.Document, styles: css.Styles, images: Images) -> Gen {
             continue
         }
         let n = doc.node(node)
-        stack[top].next = n.next
+        stack[top].next = doc.flat_next(node)
         if n.kind == .Text {
             if closed || n.text.is_empty() { continue }
             // Text directly in the document would have no style.
@@ -225,7 +225,7 @@ priv fn generate(doc: dom.Document, styles: css.Styles, images: Images) -> Gen {
         if control == .Field && doc.attr(node, "type") is .Some(ty) && same(ty, "hidden") { continue }
         let lists = if html && (n.name == t.ol || n.name == t.ul || n.name == t.menu) { node } else { list }
         let pull = blocks_align(doc, t, node, st.text.text_align, stack[top].pull, if owner == dom.DOCUMENT { css.TextAlign.Start } else { styles.list[styles.of[owner.at()].to_u64()].text.text_align })
-        let below = Step { next: n.first, into, owner: node, list: lists, depth, pull, closed: html && n.name == t.details && doc.attr(node, "open").is_none() }
+        let below = Step { next: doc.flat_first(node), into, owner: node, list: lists, depth, pull, closed: html && n.name == t.details && doc.attr(node, "open").is_none() }
         if owner == dom.DOCUMENT {
             // The root element is a block with a formatting context of its own.
             let b = box_for(st, node, Part.Itself, s)
@@ -254,7 +254,7 @@ priv fn generate(doc: dom.Document, styles: css.Styles, images: Images) -> Gen {
         b.pull = pull
         // Overflow of the body belongs to the window while the root has none of its own.
         if html && n.name == t.body && b.scrolls {
-            let root = doc.node(node).parent
+            let root = doc.flat_parent(node)
             let above = styles.list[styles.of[root.at()].to_u64()]
             if above.overflow_x == .Visible && above.overflow_y == .Visible {
                 b.scrolls = false

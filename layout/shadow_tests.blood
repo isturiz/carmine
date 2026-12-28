@@ -1,0 +1,62 @@
+/// Boxes from the flat tree: shadow trees with their slots (DOM, 4.2.2, and CSS Scoping 1, 3).
+namespace layout
+
+/// Adds an element below `parent`, with a style of its own, and returns it.
+fn grow(mut p: Page, parent: dom.NodeId, tag: str, style: str, slot: str = "") -> dom.NodeId {
+    let id = p.doc.create_element(tag)
+    if slot != "" { p.doc.set_attr(id, if tag == "slot" { "name" } else { "slot" }, slot) }
+    p.doc.insert(parent, id)
+    let st = css.Computed { text: css.Inherited { font_size: 20.0 } }
+    declare(mut st, style)
+    p.styles.of.push(p.styles.list.len().to_u32())
+    p.styles.list.push(move st)
+    id
+}
+
+fn lay(mut p: Page) {
+    let m = Monospace {}
+    p.tree = build_with(p.doc, p.styles, mut m, Images { sizes: Map.new<u32, base.Size>() }, base.Size { w: 800.0, h: 600.0 })
+}
+
+test "a shadow tree is laid out in place of its host's children, which go into its slots" {
+    let p = build_page("<div id=h>light <b id=b slot=s>bold</b><i id=i slot=none>lost</i></div><div id=z>after</div>")
+    let host = p.node("h")
+    let .Some(root) = p.doc.attach_shadow(host, dom.ShadowOptions {}) else { assert "no shadow root" == ""; return }
+    // Styles are found by node, and the root itself is one.
+    p.styles.of.push(0)
+    let head = grow(mut p, root, "p", "display:block;padding:5px")
+    let _ = grow(mut p, head, "slot", "display:contents", "s")
+    let _ = grow(mut p, root, "slot", "display:contents")
+    lay(mut p)
+    // The element with the name of the slot comes first now, inside the shadow tree's paragraph.
+    assert p.words("b") == "bold@5,5"
+    assert p.at("i") == ""
+    assert p.at("h") == "0 0 800 50"
+    let light = [(p.shown(f), plain(f.rect.y)) for f in p.tree.fragments if f.content is .Text { .. }]
+    assert light == [("bold", "5"), ("light", "30"), ("after", "50")]
+    // Seen from a script, the paragraph around the slot has the element in it.
+    let ix = p.tree.index(p.doc.nodes.len())
+    assert p.tree.measures(p.doc, p.styles, ix, p.node("b")) is .Some(m) && show_rect(m.offset) == "5 5 40 20"
+}
+
+test "a slot without nodes shows its own" {
+    let p = build_page("<div id=h></div>")
+    let host = p.node("h")
+    let .Some(root) = p.doc.attach_shadow(host, dom.ShadowOptions {}) else { assert "no shadow root" == ""; return }
+    p.styles.of.push(0)
+    let slot = grow(mut p, root, "slot", "display:contents", "s")
+    let _ = grow(mut p, slot, "div", "display:block;height:30px")
+    lay(mut p)
+    assert p.at("h") == "0 0 800 30"
+}
+
+test "an instruction and a comment have no box" {
+    let p = build_page("<div id=h>a</div>")
+    let host = p.node("h")
+    for note in [p.doc.create_comment("no"), p.doc.create_instruction("go", "on")] {
+        p.doc.insert(host, note)
+        p.styles.of.push(0)
+    }
+    lay(mut p)
+    assert p.words("h") == "a@0,0"
+}
