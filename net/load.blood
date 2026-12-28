@@ -15,6 +15,11 @@ priv struct Load {
     priv group: str = ""
     priv site: str = ""
     priv hops: u32 = 0
+    /// The most private address that it may go to, and the most public one that has sent it on.
+    priv reach: AddressSpace = .Public
+    priv through: AddressSpace = .Loopback
+    /// Where the answer comes from.
+    priv address: str = ""
     /// The worst relation so far between who asks and where it goes, for `Sec-Fetch-Site`.
     priv relation: Relation = .Same
     /// It has left the origin of the page, and what comes back counts as another origin's from then on.
@@ -108,7 +113,8 @@ priv fn go(mut e: Engine, id: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.s
     }
     if e.loads[l].crossed && r.mode is .SameOrigin { return fail_load(mut e, id, .Blocked { why: .NotSameOrigin }) }
     let site = match r.top { .Some(t) if !(r.purpose is .Page) => t.site(), _ => target.site() }
-    e.loads[l].group = group_key(site, url)
+    e.loads[l].reach = reach_of(e, e.loads[l])
+    e.loads[l].group = group_key(site, url, e.loads[l].reach)
     e.loads[l].site = site.clone()
     e.loads[l].with_cookies = match r.credentials { .Omit => false, .Include => true, .SameOrigin => !e.loads[l].crossed }
     e.loads[l].answered = false
@@ -129,7 +135,8 @@ priv fn go(mut e: Engine, id: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.s
     e.loads[l].sent_method = e.loads[l].method.clone()
     e.loads[l].sent_body = e.loads[l].body.clone()
     if e.loads[l].method == "GET" && !asks_itself(e.loads[l].headers) {
-        if e.cache.get(cache_key(site, url)) is .Some(stored) {
+        // What came from an address out of reach stays unknown here too, and so does what came from nobody knows where.
+        if e.cache.get(cache_key(site, url)) is .Some(stored) && (space_of_text(e.config, stored.address) ?? .Loopback) <= e.loads[l].reach {
             match worth(stored, e.loads[l].sent, r.cache, now) {
                 .Fresh => return answer_stored(mut e, id, stored)
                 .Stale => {
@@ -209,6 +216,7 @@ priv fn on_head(mut e: Engine, id: u64, head: Head, protocol: Protocol) -> bool 
     if head.status == 304 && e.loads[l].stale is .Some(s) {
         let stored = s.clone()
         freshen(mut stored, head.headers, e.loads[l].asked, now)
+        stored.address = e.loads[l].address.clone()
         e.cache.put(key, stored)
         answer_stored(mut e, id, stored)
         return false
@@ -218,7 +226,7 @@ priv fn on_head(mut e: Engine, id: u64, head: Head, protocol: Protocol) -> bool 
     e.loads[l].keep = .None
     if may_store(e.loads[l].method, e.loads[l].sent, head.status, head.headers) && !asks_itself(e.loads[l].headers) {
         let kept = [h.clone() for h in head.headers if h.0 != "set-cookie"]
-        e.loads[l].keep = .Some(Stored { answer: Answer { status: head.status, headers: kept, body: [] }, vary: vary_values(e.loads[l].sent, head.headers), asked: e.loads[l].asked, received: now })
+        e.loads[l].keep = .Some(Stored { answer: Answer { status: head.status, headers: kept, body: [] }, vary: vary_values(e.loads[l].sent, head.headers), asked: e.loads[l].asked, received: now, address: e.loads[l].address.clone() })
     }
     if is_redirect(head) {
         if e.loads[l].keep is .Some(k) { e.cache.put(key, k.clone()); e.loads[l].keep = .None }
@@ -249,6 +257,7 @@ priv fn show_head(mut e: Engine, id: u64, head: Head, protocol: Protocol, from_c
         fail_load(mut e, id, .Blocked { why: .WrongType })
         return false
     }
+    note_page(mut e, l)
     // The page gets the body as it is without these.
     let encoded = has_header(head.headers, "content-encoding")
     let headers = [h.clone() for h in readable_headers(head.headers, view) if !(h.0 == "content-encoding" || h.0 == "transfer-encoding" || (encoded && h.0 == "content-length"))]
@@ -277,6 +286,7 @@ priv fn redirect(mut e: Engine, id: u64, head: Head) needs { Tls, std.sys.Net, s
     let there = Origin.of(to)
     let moved = !Origin.of(from).same_as(there)
     if moved && e.loads[l].crossed { e.loads[l].tainted = true }
+    e.loads[l].through = std.num.min(e.loads[l].through, space_of_text(e.config, e.loads[l].address) ?? .Public)
     if moved { e.loads[l].headers.retain({ h => h.0 != "authorization" }) }
     let method = e.loads[l].method.clone()
     if ((head.status == 301 || head.status == 302) && method == "POST") || (head.status == 303 && method != "GET" && method != "HEAD") {
@@ -307,8 +317,9 @@ priv fn on_body(mut e: Engine, id: u64, bytes: [u8], taken: u64) needs { Tls, st
     }
     let origins = look_ahead(mut e, l, content)
     let site = e.loads[l].site.clone()
+    let reach = space_of_text(e.config, e.loads[l].address) ?? .Public
     hand_over(mut e, l, content)
-    for o in origins { open_early(mut e, site, o) }
+    for o in origins { open_early(mut e, site, o, reach) }
 }
 
 priv fn look_ahead(mut e: Engine, l: u64, content: [u8]) -> Vec<str> {
@@ -360,6 +371,8 @@ priv fn plain_answer(s: Stored) -> Stored {
 /// Answers from the cache, which goes through the same rules as the network.
 priv fn answer_stored(mut e: Engine, id: u64, stored: Stored) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let head = Head { status: stored.answer.status, headers: stored.answer.headers.clone() }
+    let l = load_index(e, id)
+    if l < e.loads.len() { e.loads[l].address = stored.address.clone() }
     if is_redirect(head) { return redirect(mut e, id, head) }
     if show_head(mut e, id, head, .Local, true) { complete(mut e, id, stored.answer.body.clone()) }
 }

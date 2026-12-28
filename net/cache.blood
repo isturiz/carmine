@@ -149,7 +149,7 @@ priv fn file_name(key: str) -> str {
 }
 
 /// Begins every file. A new layout gets a new number, and the old files are then as good as damaged.
-priv const FILE_MARK: str = "carmine cache 1\n"
+priv const FILE_MARK: str = "carmine cache 2\n"
 
 /// Mark, digest of the rest, and the rest: numbers in little endian, texts with their length in front.
 priv fn write_entry(key: str, s: Stored) -> Vec<u8> {
@@ -158,6 +158,7 @@ priv fn write_entry(key: str, s: Stored) -> Vec<u8> {
     w.push_u16_le(s.answer.status)
     w.push_u64_le(s.asked.to_u64())
     w.push_u64_le(s.received.to_u64())
+    push_text(mut w, s.address)
     push_pairs(mut w, s.vary)
     push_pairs(mut w, s.answer.headers)
     w.push_u32_le(s.answer.body.len().to_u32())
@@ -190,11 +191,12 @@ priv fn read_entry(file: [u8], key: str) -> Option<Stored> {
     let status = r.u16_le()?
     let asked = r.u64_le()?.to_i64()
     let received = r.u64_le()?.to_i64()
+    let address = read_text(mut r)?
     let vary = read_pairs(mut r)?
     let headers = read_pairs(mut r)?
     let length = r.u32_le()?
     let body = r.take(length.to_u64())?.to_vec()
-    .Some(Stored { answer: Answer { status, headers, body }, vary, asked, received })
+    .Some(Stored { answer: Answer { status, headers, body }, vary, asked, received, address })
 }
 
 priv fn read_text(mut r: std.bytes.Reader) -> Option<str> {

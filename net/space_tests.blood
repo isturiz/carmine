@@ -1,0 +1,172 @@
+/// The guard between pages from the internet and what is near this computer.
+namespace net
+
+priv fn space(ip: str) -> AddressSpace fails { std.Malformed } { AddressSpace.of(std.sys.IpAddr.parse(ip)?) }
+
+test "the space of an address" {
+    let loopback = ["127.0.0.1", "127.255.255.255", "0.0.0.0", "198.18.0.1", "198.19.255.255", "::1", "::", "::ffff:127.0.0.1", "::ffff:0:0", "64:ff9b::7f00:1", "2002:7f00:1::"]
+    let local = [
+        "10.0.0.1", "10.255.255.255", "172.16.0.0", "172.31.255.255", "192.168.0.1", "169.254.169.254", "100.64.0.1", "100.127.255.255", "0.0.0.1", "224.0.0.251", "255.255.255.255", "fc00::1", "fdff::1", "fe80::1",
+        "febf::1", "fec0::1", "ff02::1", "2001:db8::1", "3fff:fff::1", "::ffff:192.168.1.1", "::192.168.1.1", "64:ff9b::c0a8:101", "64:ff9b:1::808:808", "2002:c0a8:101::1",
+    ]
+    let public = [
+        "1.1.1.1", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "126.255.255.255", "128.0.0.1", "169.253.0.1", "169.255.0.1", "172.15.255.255", "172.32.0.0", "192.167.0.1", "192.169.0.1", "198.17.0.1", "198.20.0.1",
+        "223.255.255.255", "2606:4700::1111", "2001:4860:4860::8888", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::1", "3fff:1000::1",
+    ]
+    for a in loopback { assert (a.clone(), space(a)?) == (a.clone(), .Loopback) }
+    for a in local { assert (a.clone(), space(a)?) == (a.clone(), .Local) }
+    for a in public { assert (a.clone(), space(a)?) == (a.clone(), .Public) }
+}
+
+test "an IPv4 address keeps its space in every dress" (bits: u64) {
+    let n = bits.to_u32()
+    let four = std.sys.Ipv4Addr.from_bits(n)
+    let b = four.octets()
+    let want = AddressSpace.of(.V4(four))
+    let mapped: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, b[0], b[1], b[2], b[3]]
+    let translated: [u8; 16] = [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, b[0], b[1], b[2], b[3]]
+    for dress in [mapped, translated] { assert AddressSpace.of(.V6(std.sys.Ipv6Addr.from_octets(dress))) == want }
+}
+
+/// A server that stands for one on the internet, and one that is what it is: on this computer.
+priv fn near_and_far(far: TestServer, near: TestServer, near_space: AddressSpace) -> Config {
+    Config { address_spaces: [("127.0.0.1:${far.port}", .Public), ("127.0.0.1:${near.port}", near_space)], ..test_config() }
+}
+
+priv const OUT_OF_REACH: Error = .Blocked { why: .LocalNetwork }
+
+test "a page from the internet reaches nothing near this computer" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let open = "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\n"
+        let near = serve([page_line("/", "$open", "secret")])?
+        defer end_server(move near)
+        let here = "http://a.test:${near.port}/"
+        // The page names the near server in the way that has connections opened early.
+        let html = "<link rel=stylesheet href=\"https://a.test:${near.port}/\"><script src=\"https://localhost:${near.port}/\"></script><img src=\"https://127.0.0.1:${near.port}/\">"
+        let far = serve([page_line("/", "Content-Type: text/html\r\n", html), moved_line("/by-name", 302, here, "Access-Control-Allow-Origin: *\r\n"), moved_line("/by-number", 302, "http://127.0.0.1:${near.port}/", "Access-Control-Allow-Origin: *\r\n")])?
+        defer end_server(move far)
+        for near_space in [AddressSpace.Local, .Loopback] {
+            let l = Loader.start(near_and_far(far, near, near_space))?
+            defer Loader.close(move l)
+            let page = "http://a.test:${far.port}/"
+            assert load_one(l, Request.page(page, .None)).result is .Ok
+            let places = [here.clone(), "http://127.0.0.1:${near.port}/", "http://localhost:${near.port}/", "http://sub.localhost:${near.port}/", "http://2130706433:${near.port}/", "http://0x7f.1:${near.port}/", "http://a.test:${far.port}/by-name", "http://a.test:${far.port}/by-number"]
+            for purpose in [Purpose.Script, .Style, .Image, .Font, .Fetch] {
+                for o in load_all(l, [Request.resource(p, purpose, page) for p in places]) { assert (purpose, o.result.clone()) == (purpose, .Err(OUT_OF_REACH)) }
+            }
+            let post = Request { method: "POST", headers: [("x-odd", "1")], body: [1, 2], ..Request.resource(here, .Fetch, page) }
+            assert load_one(l, post).result == .Err(OUT_OF_REACH)
+            // Nor is a page of which nobody knows where it came from any better, nor one without an address.
+            assert load_one(l, Request.resource(here, .Image, "http://b.test/")).result == .Err(OUT_OF_REACH)
+            assert load_one(l, Request.resource(here, .Image, "data:text/html,x")).result == .Err(OUT_OF_REACH)
+        }
+        // It wasn't even connected to, which the time would have told the page.
+        assert server_connections(near) == (0, 0)
+    }
+}
+
+test "a tab goes to a near address only when a person or a login takes it there" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let near = serve([page_line("/", "Content-Type: text/html\r\n", "near"), page_line("/?code=1", "", "logged in")])?
+        defer end_server(move near)
+        let by_name = "http://a.test:${near.port}/"
+        let by_number = "http://127.0.0.1:${near.port}/"
+        let far = serve([page_line("/", "Content-Type: text/html\r\n", "far"), moved_line("/by-name", 302, by_name, ""), moved_line("/login", 302, "http://localhost:${near.port}/?code=1", ""), moved_line("/post", 307, by_number, "")])?
+        defer end_server(move far)
+        let l = Loader.start(near_and_far(far, near, .Loopback))?
+        defer Loader.close(move l)
+        let base = "http://a.test:${far.port}"
+        let page = Origin.parse(base)
+        assert said(load_one(l, Request.page("$base/", .None))) == "far"
+        // A link on the page, a server that sends the tab on, and a form.
+        assert load_one(l, Request.page(by_name, .Some(page.clone()))).result == .Err(OUT_OF_REACH)
+        assert load_one(l, Request.page("$base/by-name", .None)).result == .Err(OUT_OF_REACH)
+        assert load_one(l, Request { method: "POST", body: [1], ..Request.page(by_number, .Some(page.clone())) }).result == .Err(OUT_OF_REACH)
+        assert load_one(l, Request { method: "POST", body: [1], ..Request.page("$base/post", .Some(page.clone())) }).result == .Err(OUT_OF_REACH)
+        // A frame isn't a tab.
+        assert load_one(l, Request { top: .Some(page.clone()), ..Request.page(by_number, .Some(page.clone())) }).result == .Err(OUT_OF_REACH)
+        assert server_connections(near).0 == 0
+        // The way back from a login in the browser to a program on this computer.
+        assert said(load_one(l, Request.page("$base/login", .Some(page.clone())))) == "logged in"
+        // An address that a person enters.
+        assert said(load_one(l, Request.page(by_name, .None))) == "near"
+    }
+}
+
+test "a page from nearby reaches what is as near" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let far = serve([page_line("/", "", "far")])?
+        defer end_server(move far)
+        let router = serve([page_line("/", "Content-Type: text/html\r\n", "router"), moved_line("/on", 302, "/", ""), page_line("/kept", "Cache-Control: max-age=1000\r\n", "kept")])?
+        defer end_server(move router)
+        let program = serve([page_line("/", "Content-Type: text/html\r\n", "program")])?
+        defer end_server(move program)
+        let config = near_and_far(far, router, .Local)
+        config.address_spaces.push(("127.0.0.1:${program.port}", .Loopback))
+        let l = Loader.start(config)?
+        defer Loader.close(move l)
+        let (a, b, c) = ("http://a.test:${far.port}/", "http://a.test:${router.port}/", "http://a.test:${program.port}/")
+        // Whatever the page, the internet is there for all.
+        for (page, reaches) in [(a.clone(), [true, false, false]), (b.clone(), [true, true, false]), (c.clone(), [true, true, true])] {
+            assert load_one(l, Request.page(page, .None)).result is .Ok
+            let got = load_all(l, [Request.resource(to, .Image, page) for to in [a.clone(), b.clone(), c.clone()]])
+            for i in 0..3 { assert (page.clone(), i, got[i].result is .Ok) == (page.clone(), i, reaches[i]) }
+        }
+        // What the page of the router left in the cache of their common site isn't for the page from the internet.
+        assert said(load_one(l, Request.resource("${b}kept", .Image, b))) == "kept" && said(load_one(l, Request.resource("${b}kept", .Image, b))) == "kept"
+        assert server_log(router).filter({ r => r.starts_with("GET /kept") }).len() == 1
+        assert load_one(l, Request.resource("${b}kept", .Image, a)).result == .Err(OUT_OF_REACH)
+        // Neither was there a connection of theirs to share.
+        assert load_one(l, Request.resource("${b}on", .Image, b)).result is .Ok && load_one(l, Request.resource("${b}on", .Image, a)).result == .Err(OUT_OF_REACH)
+    }
+}
+
+/// Finds the addresses of a name in a file, so that a test can change its mind. Threads can't share a layer that remembers something, so the name itself says which file: `name_for` writes its path in hexadecimal.
+priv layer Turncoat: std.sys.Dns needs { std.sys.Fs } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        let digits = host.replace(".test", "").replace(".", "")
+        let path = std.text.from_utf8_lossy(std.enc.hex_decode_vec(digits) ?? [])
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? [])
+        [l.clone() for l in text.split(" ") if !l.is_empty()]
+    }
+}
+
+priv fn name_for(path: str) -> str {
+    let digits = std.enc.hex_str(std.bytes.of_str(path))
+    let out = ""
+    let at: u64 = 0
+    // A label has 63 characters at most.
+    while at < digits.len() { let end = std.num.min(at + 60, digits.len()); out.push("${digits[at..end]}."); at = end }
+    "${out}test"
+}
+
+test "a name that first points outside and then inside" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let far = serve([page_line("/", "Content-Type: text/html\r\nConnection: close\r\n", "far")])?
+        defer end_server(move far)
+        // The same port on this computer's other address, so that it's the same origin.
+        let near = relay_at(std.sys.SocketAddr.localhost_v6(far.port), far.port, 65536, 0)?
+        defer end_relay(move near)
+        let config = Config { limits: Limits { name_ms: 0, connect_ms: 2000 }, address_spaces: [("127.0.0.1", .Public), ("127.0.0.2", .Public)], hosts: [], system_roots: false }
+        let dir = std.r#test.TempDir.with_prefix("carmine-names")?
+        defer dir.close_quiet()
+        let file = dir.join("addresses")?
+        std.sys.Fs.write(file, std.bytes.of_str("127.0.0.1"))?
+        provide { Turncoat } {
+            let l = Loader.start(config)?
+            defer Loader.close(move l)
+            let page = "http://${name_for(file)}:${far.port}/"
+            assert said(load_one(l, Request.page(page, .None))) == "far"
+            // Its own origin, asked by its own page.
+            std.sys.Fs.write(file, std.bytes.of_str("::1"))?
+            assert load_one(l, Request.resource(page, .Fetch, page)).result == .Err(OUT_OF_REACH)
+            assert load_one(l, Request.page(page, .Some(Origin.parse(page)))).result == .Err(OUT_OF_REACH)
+            // Both addresses at once, and nobody answers at the one outside.
+            std.sys.Fs.write(file, std.bytes.of_str("127.0.0.1 ::1"))?
+            assert said(load_one(l, Request.resource(page, .Fetch, page))) == "far"
+            std.sys.Fs.write(file, std.bytes.of_str("127.0.0.2 ::1"))?
+            assert load_one(l, Request.resource(page, .Fetch, page)).result is .Err(e) && (e is .Connect || e is .Timeout)
+        }
+        assert std.sync.Shared.with_mutex(near.log, { g => g.connections }) == 0
+    }
+}
