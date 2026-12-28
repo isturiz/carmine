@@ -1,0 +1,76 @@
+/// The pseudo-classes that ask for a state of an element (html, 4.16.3).
+namespace css
+
+pub fn Matcher.state(m: Matcher, mut memo: Memo, s: State, node: u32) -> bool {
+    let id = dom.NodeId { ix: node }
+    let doc = m.doc
+    match s {
+        .Root | .Scope => doc.nodes[node.to_u64()].parent == dom.DOCUMENT
+        .Empty => {
+            let c = doc.nodes[node.to_u64()].first
+            while !c.is_none() { let x = doc.nodes[c.at()]; if x.kind == .Element || (x.kind == .Text && !x.text.is_empty()) { return false }; c = x.next }
+            true
+        }
+        .FirstChild => before_of(doc, node) == NOWHERE, .LastChild => after_of(doc, node) == NOWHERE, .OnlyChild => before_of(doc, node) == NOWHERE && after_of(doc, node) == NOWHERE
+        .FirstOfType => m.place(mut memo, node, false, true) == 1, .LastOfType => m.place(mut memo, node, true, true) == 1
+        .OnlyOfType => m.place(mut memo, node, false, true) == 1 && m.place(mut memo, node, true, true) == 1
+        .Link => (doc.is(id, "a") || doc.is(id, "area")) && doc.attr(id, "href").is_some()
+        .Hover => m.hover.contains(node), .Active => m.active.contains(node)
+        .Focus => m.at.focus == id, .FocusVisible => m.at.focus == id && m.at.focus_visible, .FocusWithin => m.within.contains(node)
+        .Target => m.at.target == id
+        .TargetWithin => { let t = m.at.target.ix; while t != NOWHERE { if t == node { return true }; t = parent_of(doc, t) }; false }
+        .Checked | .Default => ((is_input(doc, id, "checkbox") || is_input(doc, id, "radio")) && doc.attr(id, "checked").is_some()) || (doc.is(id, "option") && doc.attr(id, "selected").is_some())
+        .Indeterminate => doc.is(id, "progress") && doc.attr(id, "value").is_none()
+        .Disabled => can_be_disabled(doc, id) && is_disabled(doc, id), .Enabled => can_be_disabled(doc, id) && !is_disabled(doc, id)
+        .Required => is_field(doc, id) && doc.attr(id, "required").is_some(), .Optional => is_field(doc, id) && doc.attr(id, "required").is_none()
+        .ReadWrite => is_writable(doc, id), .ReadOnly => !is_writable(doc, id)
+        .PlaceholderShown => (doc.is(id, "input") || doc.is(id, "textarea")) && doc.attr(id, "placeholder").is_some() && is_blank_field(doc, id)
+        .Invalid => is_field(doc, id) && doc.attr(id, "required").is_some() && is_blank_field(doc, id), .Valid => is_field(doc, id) && !(doc.attr(id, "required").is_some() && is_blank_field(doc, id))
+        .Open => (doc.is(id, "details") || doc.is(id, "dialog")) && doc.attr(id, "open").is_some()
+        // Whether a custom element is defined is only known to scripts. `true` keeps text visible that pages hide until then.
+        .Defined => true
+        .Never => false
+    }
+}
+
+priv fn is_input(doc: dom.Document, id: dom.NodeId, kind: str) -> bool { doc.is(id, "input") && doc.attr(id, "type") is .Some(t) && t.eq_ignore_ascii_case(kind) }
+priv fn is_field(doc: dom.Document, id: dom.NodeId) -> bool { doc.is(id, "input") || doc.is(id, "select") || doc.is(id, "textarea") }
+priv fn can_be_disabled(doc: dom.Document, id: dom.NodeId) -> bool { is_field(doc, id) || doc.is(id, "button") || doc.is(id, "option") || doc.is(id, "optgroup") || doc.is(id, "fieldset") }
+
+/// A field without text, as far as the document says.
+priv fn is_blank_field(doc: dom.Document, id: dom.NodeId) -> bool {
+    if doc.is(id, "textarea") { return doc.node(id).first.is_none() }
+    if doc.is(id, "select") { return false }
+    !(doc.attr(id, "value") is .Some(v) && !v.is_empty())
+}
+
+/// Its own attribute, or a fieldset around it that is disabled, unless it's in that one's first legend (html, 4.10.18.5).
+priv fn is_disabled(doc: dom.Document, id: dom.NodeId) -> bool {
+    if doc.attr(id, "disabled").is_some() { return true }
+    let (at, from) = (parent_of(doc, id.ix), id.ix)
+    if doc.is(id, "option") { return at != NOWHERE && doc.is(dom.NodeId { ix: at }, "optgroup") && doc.attr(dom.NodeId { ix: at }, "disabled").is_some() }
+    while at != NOWHERE {
+        let a = dom.NodeId { ix: at }
+        if doc.is(a, "fieldset") && doc.attr(a, "disabled").is_some() && !(doc.is(dom.NodeId { ix: from }, "legend") && first_legend(doc, at) == from) { return true }
+        from = at
+        at = parent_of(doc, at)
+    }
+    false
+}
+
+priv fn first_legend(doc: dom.Document, fieldset: u32) -> u32 {
+    let c = doc.nodes[fieldset.to_u64()].first
+    while !c.is_none() { if doc.is(c, "legend") { return c.ix }; c = doc.nodes[c.at()].next }
+    NOWHERE
+}
+
+priv fn is_writable(doc: dom.Document, id: dom.NodeId) -> bool {
+    if doc.is(id, "textarea") { return doc.attr(id, "readonly").is_none() && !is_disabled(doc, id) }
+    if doc.is(id, "input") {
+        let kind = if doc.attr(id, "type") is .Some(t) { lower(t) } else { "text" }
+        return !(kind is "hidden" | "range" | "color" | "checkbox" | "radio" | "file" | "submit" | "image" | "reset" | "button") && doc.attr(id, "readonly").is_none() && !is_disabled(doc, id)
+    }
+    let at = id.ix
+    while at != NOWHERE { if doc.attr(dom.NodeId { ix: at }, "contenteditable") is .Some(v) { return !v.eq_ignore_ascii_case("false") }; at = parent_of(doc, at) }
+    false
+}

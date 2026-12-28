@@ -28,12 +28,12 @@ pub fn Store.leaf(mut s: Store, v: f32, unit: Unit) -> Term {
     Term { at: s.calcs.len().to_u32() - 1, measure: unit.measure(), fixed: unit.is_fixed() }
 }
 
-priv fn Store.one(mut s: Store, op: Op, a: Term, measure: Measure) -> Term {
+pub fn Store.one(mut s: Store, op: Op, a: Term, measure: Measure) -> Term {
     s.calcs.push(Calc.One { op, a: a.at })
     Term { at: s.calcs.len().to_u32() - 1, measure, fixed: a.fixed, height: a.height + 1 }
 }
 
-priv fn Store.two(mut s: Store, op: Op, a: Term, b: Term, measure: Measure) -> Term {
+pub fn Store.two(mut s: Store, op: Op, a: Term, b: Term, measure: Measure) -> Term {
     s.calcs.push(Calc.Two { op, a: a.at, b: b.at })
     Term { at: s.calcs.len().to_u32() - 1, measure, fixed: a.fixed && b.fixed, height: std.num.max(a.height, b.height) + 1 }
 }
@@ -44,7 +44,7 @@ priv fn together(a: Measure, b: Measure) -> Option<Measure> {
     if a is .Length | .Percent | .Mixed && b is .Length | .Percent | .Mixed { .Some(.Mixed) } else { .None }
 }
 
-priv fn Store.sum(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
+pub fn Store.sum(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
     let left = s.product(mut i, depth)?
     while true {
         // The signs need white space on both sides, or they'd belong to a number.
@@ -59,7 +59,7 @@ priv fn Store.sum(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
     .Some(left)
 }
 
-priv fn Store.product(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
+pub fn Store.product(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
     let left = s.factor(mut i, depth)?
     while true {
         if i.eat_delim('*') {
@@ -77,7 +77,7 @@ priv fn Store.product(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
     .Some(left)
 }
 
-priv fn Store.factor(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
+pub fn Store.factor(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
     let t = i.token()
     match t.kind {
         .Number => { i.bump(); .Some(s.leaf(t.value.to_f32(), .Number)) }
@@ -102,7 +102,7 @@ priv fn Store.factor(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
 }
 
 /// Reads the arguments of a function that is folded from the left, such as `min()`.
-priv fn Store.fold(mut s: Store, op: Op, mut i: In, depth: u32) -> Option<Term> {
+pub fn Store.fold(mut s: Store, op: Op, mut i: In, depth: u32) -> Option<Term> {
     let left = s.sum(mut i, depth)?
     if op == .Hypot { left = s.one(.Abs, left, left.measure) }
     while i.eat_kind(.Comma) {
@@ -113,7 +113,7 @@ priv fn Store.fold(mut s: Store, op: Op, mut i: In, depth: u32) -> Option<Term> 
 }
 
 /// An angle or a number of radians, in degrees.
-priv fn Store.angle(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
+pub fn Store.angle(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
     let a = s.sum(mut i, depth)?
     if a.measure == .Angle { return .Some(a) }
     if a.measure != .Number { return .None }
@@ -121,13 +121,13 @@ priv fn Store.angle(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
     .Some(s.two(.Times, a, by, .Angle))
 }
 
-priv fn Store.number(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
+pub fn Store.number(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
     let a = s.sum(mut i, depth)?
     if a.measure == .Number { .Some(a) } else { .None }
 }
 
 /// The function `name`; `i` is inside of it.
-priv fn Store.math(mut s: Store, name: str, mut i: In, depth: u32) -> Option<Term> {
+pub fn Store.math(mut s: Store, name: str, mut i: In, depth: u32) -> Option<Term> {
     match std.text.ascii_lower_str(name) {
         "calc" | "-webkit-calc" | "-moz-calc" => s.sum(mut i, depth)
         "min" => s.fold(.Min, mut i, depth)

@@ -1,0 +1,290 @@
+/// Declared values to computed values (css-values-4, 4).
+namespace css
+
+/// What a value is worked out with, once the font and the colour of the element are known.
+struct Worth {
+    pub store: view Store
+    pub m: Metrics
+    pub palette: Palette
+    pub rtl: bool
+}
+
+pub fn Worth.length(x: Worth, d: Dim) -> Length { x.store.length(d, x.m) }
+pub fn Worth.px(x: Worth, d: Dim) -> f32 { x.store.single(d, x.m) }
+pub fn Worth.positive(x: Worth, d: Dim) -> Length { not_negative(x.store.length(d, x.m)) }
+
+pub fn Worth.color(x: Worth, v: Val) -> base.Color {
+    match v { .Color { c } => c, .Tint { at } => x.store.shade(at, x.palette).color(), _ => x.palette.current }
+}
+
+pub fn Worth.shadow(x: Worth, s: ShadowSpec) -> Shadow {
+    Shadow { dx: x.px(s.dx), dy: x.px(s.dy), blur: std.f32.max(x.px(s.blur), 0.0), spread: x.px(s.spread), color: x.color(s.color), inset: s.inset }
+}
+
+priv fn word_of(v: Val) -> Word { if v is .Word { w } { w } else { .None } }
+
+pub fn Worth.extent(x: Worth, v: Val) -> Extent {
+    match v {
+        .Dim { d } => .Set { to: x.positive(d) }
+        .Rich { at } => { if x.store.rich[at.to_u64()] is .Pair { a, .. } { .FitContent { limit: .Some(x.positive(a)) } } else { .Auto } }
+        .Word { w } => match w { .MinContent => .MinContent, .MaxContent => .MaxContent, .FitContent => .FitContent { limit: .None }, .Stretch => .Set { to: Length { percent: 100.0 } }, _ => .Auto }
+        _ => .Auto
+    }
+}
+
+/// `None` is `auto`.
+pub fn Worth.or_auto(x: Worth, v: Val) -> Option<Length> { if v is .Dim { d } { .Some(x.length(d)) } else { .None } }
+
+pub fn Worth.breadth(x: Worth, b: BreadthSpec) -> Breadth { match b { .Auto => .Auto, .MinContent => .MinContent, .MaxContent => .MaxContent, .Fr { of } => .Fr { of }, .Set { d } => .Set { to: x.positive(d) } } }
+
+pub fn Worth.track(x: Worth, t: TrackSpec) -> Track {
+    match t {
+        .One { of } => match x.breadth(of) { .Auto => .Auto, .MinContent => .MinContent, .MaxContent => .MaxContent, .Fr { of: f } => .Fr { of: f }, .Set { to } => .Set { to } }
+        .Fit { limit } => .FitContent { limit: x.positive(limit) }
+        .MinMax { min, max } => match (x.breadth(min), x.breadth(max)) { (.Set { to }, .Fr { of }) => .Between { min: to, max_fr: of }, (a, b) => .MinMax { min: a, max: b } }
+    }
+}
+
+pub fn Worth.stops(x: Worth, of: Vec<StopSpec>) -> Vec<Stop> { [Stop { color: x.color(s.color), at: s.at.map { move d => x.length(d) } } for s in of] }
+
+pub fn Worth.image(x: Worth, i: ImageSpec, mut b: Background) {
+    match i {
+        .None => ()
+        .Url { href } => { b.image = Image.Url { href: href.clone() } }
+        .Linear { degrees, corner, stops, repeating } => { b.image = Image.Linear { degrees, stops: x.stops(stops), repeating }; b.to_corner = corner }
+        .Radial { circle, reach, x: cx, y: cy, stops, repeating } => {
+            b.image = Image.Radial { circle, x: x.length(cx), y: x.length(cy), stops: x.stops(stops), repeating }
+            b.reach = match reach {
+                .Set { rx, ry } => .Set { rx: x.positive(rx), ry: x.positive(ry) }
+                .Word { w } => match w { .ClosestSide => .ClosestSide, .FarthestSide => .FarthestSide, .ClosestCorner => .ClosestCorner, _ => .FarthestCorner }
+            }
+        }
+    }
+}
+
+/// The longhands of `background` that have a list; each list repeats until every image has its value (css-backgrounds-3, 2.1).
+pub fn Worth.layered(x: Worth, mut c: Computed, p: Prop, v: Val) {
+    let .Rich { at } = v else { return }
+    for n in 0..c.backgrounds.len() {
+        match x.store.rich[at.to_u64()] {
+            .Dims { of } => { let l = x.length(of[n % of.len()]); if p == .BackgroundPositionX { c.backgrounds[n].x = l } else { c.backgrounds[n].y = l } }
+            .Sizes { of } => {
+                c.backgrounds[n].size = match of[n % of.len()] {
+                    .Auto => .Auto, .Cover => .Cover, .Contain => .Contain
+                    .Set { w, h } => .Set { w: if w is .Some(d) { .Set { to: x.positive(d) } } else { .Auto }, h: if h is .Some(d) { .Set { to: x.positive(d) } } else { .Auto } }
+                }
+            }
+            .Repeats { of } => { let (a, b) = of[n % of.len()]; c.backgrounds[n].repeat_x = a; c.backgrounds[n].repeat_y = b }
+            .Flags { of } => { c.backgrounds[n].fixed = of[n % of.len()] }
+            .Areas { of } => { let a = of[n % of.len()]; if p == .BackgroundOrigin { c.backgrounds[n].origin = a } else { c.backgrounds[n].clip = a } }
+            _ => ()
+        }
+    }
+}
+
+/// Runs transform functions together, from left to right.
+pub fn Worth.moves(x: Worth, mut t: Transform, of: Vec<Move>) {
+    for m in of {
+        let n: Transform = match m {
+            .Matrix { m: v } => Transform { a: v[0], b: v[1], c: v[2], d: v[3], e: Length { px: v[4] }, f: Length { px: v[5] } }
+            .Translate { x: dx, y: dy } => Transform { e: x.length(dx), f: x.length(dy) }
+            .Scale { x: sx, y: sy } => Transform { a: sx, d: sy }
+            .Turn { degrees } => { let (sin, cos) = std.f32.sin_cos(degrees * std.f32.PI / 180.0); Transform { a: cos, b: sin, c: -sin, d: cos } }
+            .Skew { x: ax, y: ay } => { let (s1, c1) = std.f32.sin_cos(ax * std.f32.PI / 180.0); let (s2, c2) = std.f32.sin_cos(ay * std.f32.PI / 180.0); Transform { b: s2 / c2, c: s1 / c1 } }
+        }
+        t = joined(t, n, x.m.width)
+    }
+}
+
+/// `t` after `n`: first `n`, then `t`. A percentage in x stays one of the width only while nothing turns it, so `guess` stands in for the rest.
+priv fn joined(t: Transform, n: Transform, guess: f32) -> Transform {
+    let e = t.e.plus(n.e.times(t.a), guess)
+    let f = t.f.plus(n.f.times(t.d), guess)
+    if t.c != 0.0 { e = e.plus(Length { px: n.f.resolve(0.0) * t.c }, guess) }
+    if t.b != 0.0 { f = f.plus(Length { px: n.e.resolve(0.0) * t.b }, guess) }
+    Transform { a: t.a * n.a + t.c * n.b, b: t.b * n.a + t.d * n.b, c: t.a * n.c + t.c * n.d, d: t.b * n.c + t.d * n.d, e, f }
+}
+
+pub fn Worth.filters(x: Worth, v: Val) -> Vec<Filter> {
+    let .Rich { at } = v else { return [] }
+    let .Filters { of } = x.store.rich[at.to_u64()] else { return [] }
+    let out: Vec<Filter> = []
+    for f in of {
+        out.push(match f {
+            .Blur { d } => Filter.Blur { px: x.px(d) }
+            .Shadow { dx, dy, blur, color } => Filter.DropShadow { of: Shadow { dx: x.px(dx), dy: x.px(dy), blur: x.px(blur), color: x.color(color) } }
+            .By { w, v: by } => match w { .Brightness => Filter.Brightness { by }, .Contrast => Filter.Contrast { by }, .Grayscale => Filter.Grayscale { by }, .Hue => Filter.HueRotate { degrees: by }, .Invert => Filter.Invert { by }, .Opacity => Filter.Opacity { by }, .Saturate => Filter.Saturate { by }, _ => Filter.Sepia { by } }
+        })
+    }
+    out
+}
+
+/// Sets one property of an element. Fonts, colour, grid lines and content are set elsewhere, because they need more than a value.
+pub fn Worth.set(x: Worth, mut c: Computed, p: Prop, v: Val) {
+    let w = word_of(v)
+    match p {
+        .Display => { c.display = display_of(w) ?? .Inline }, .Position => { c.position = position_of(w) ?? .Static }, .Float => { c.float = float_of(w, x.rtl) ?? .None }, .Clear => { c.clear = clear_of(w, x.rtl) ?? .None }
+        .BoxSizing => { c.sizing = sizing_of(w) ?? .Content }
+        .Width => { c.width = x.extent(v) }, .Height => { c.height = x.extent(v) }, .MinWidth => { c.min_width = x.extent(v) }, .MinHeight => { c.min_height = x.extent(v) }, .MaxWidth => { c.max_width = x.extent(v) }, .MaxHeight => { c.max_height = x.extent(v) }
+        .AspectRatio => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Ratio { of, auto } { c.aspect_ratio = .Some(of); c.ratio_is_fallback = auto } }
+        .MarginTop => { c.margin[0] = x.or_auto(v) }, .MarginRight => { c.margin[1] = x.or_auto(v) }, .MarginBottom => { c.margin[2] = x.or_auto(v) }, .MarginLeft => { c.margin[3] = x.or_auto(v) }
+        .PaddingTop | .PaddingRight | .PaddingBottom | .PaddingLeft => { if v is .Dim { d } { c.padding[p.index() - Prop.PaddingTop.index()] = x.positive(d) } }
+        .BorderTopWidth | .BorderRightWidth | .BorderBottomWidth | .BorderLeftWidth => { if v is .Dim { d } { c.border[p.index() - Prop.BorderTopWidth.index()].width = std.f32.max(x.px(d), 0.0) } }
+        .BorderTopStyle | .BorderRightStyle | .BorderBottomStyle | .BorderLeftStyle => { c.border[p.index() - Prop.BorderTopStyle.index()].style = line_style_of(w) ?? .None }
+        .BorderTopColor | .BorderRightColor | .BorderBottomColor | .BorderLeftColor => { c.border[p.index() - Prop.BorderTopColor.index()].color = x.color(v) }
+        .BorderTopLeftRadius | .BorderTopRightRadius | .BorderBottomRightRadius | .BorderBottomLeftRadius => {
+            if v is .Rich { at } && x.store.rich[at.to_u64()] is .Pair { a, b } {
+                let n = p.index() - Prop.BorderTopLeftRadius.index()
+                if a != b && c.radius_y.is_none() { c.radius_y = .Some(Corners { of: c.radius }) }
+                c.radius[n] = x.positive(a)
+                if c.radius_y is .Some(y) { let of = y.of; of[n] = x.positive(b); c.radius_y = .Some(Corners { of }) }
+            }
+        }
+        .Top => { c.inset[0] = x.or_auto(v) }, .Right => { c.inset[1] = x.or_auto(v) }, .Bottom => { c.inset[2] = x.or_auto(v) }, .Left => { c.inset[3] = x.or_auto(v) }
+        .ZIndex => { c.z_index = if v is .Int { v: n } { .Some(n) } else { .None } }
+        .OverflowX => { c.overflow_x = overflow_of(w) ?? .Visible }, .OverflowY => { c.overflow_y = overflow_of(w) ?? .Visible }
+        .VerticalAlign => { c.vertical_align = if v is .Dim { d } { let l = x.length(d); .Shift { by: Length { px: l.resolve(x.m.lh) } } } else { vertical_align_of(w) ?? .Baseline } }
+        .BackgroundColor => { c.background_color = x.color(v) }
+        .BackgroundImage => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Images { of } { c.backgrounds = []; for i in of { let b = Background {}; x.image(i, mut b); c.backgrounds.push(move b) } } }
+        .BackgroundPositionX | .BackgroundPositionY | .BackgroundSize | .BackgroundRepeat | .BackgroundAttachment | .BackgroundOrigin | .BackgroundClip => x.layered(mut c, p, v)
+        .BoxShadow => { c.shadows = if v is .Rich { at } && x.store.rich[at.to_u64()] is .Shadows { of } { [x.shadow(s) for s in of] } else { [] } }
+        .OutlineWidth => { if v is .Dim { d } { c.outline.width = std.f32.max(x.px(d), 0.0) } }, .OutlineStyle => { c.outline.style = if w == .Auto { .Solid } else { line_style_of(w) ?? .None } }, .OutlineColor => { c.outline.color = x.color(v) }
+        .OutlineOffset => { if v is .Dim { d } { c.outline_offset = x.px(d) } }
+        .Opacity => { if v is .Num { v: n } { c.opacity = n } }
+        .TransformOrigin => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Pair { a, b } { c.origin_x = x.length(a); c.origin_y = x.length(b) } }
+        .TextDecorationLine => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Words { of } { c.underline = of.contains(.Underline); c.overline = of.contains(.Overline); c.line_through = of.contains(.LineThrough) } }
+        .TextDecorationStyle => { c.decoration_style = decoration_style_of(w) ?? .Solid }
+        .TextDecorationColor => { c.decoration_color = if x.store.is_current(v) { .None } else { .Some(x.color(v)) } }
+        .TextDecorationThickness => { c.decoration_thickness = if v is .Dim { d } { .Some(x.length(d).resolve(x.m.em)) } else { .None } }, .TextUnderlineOffset => { c.underline_offset = if v is .Dim { d } { .Some(x.length(d).resolve(x.m.em)) } else { .None } }
+        .TextOverflow => { c.ellipsis = w == .Ellipsis }, .LineClamp => { c.line_clamp = if v is .Int { v: n } { .Some(n.to_u32()) } else { .None } }
+        .FlexDirection => { c.flex_direction = flex_direction_of(w) ?? .Row }, .FlexWrap => { c.flex_wrap = flex_wrap_of(w) ?? .NoWrap }
+        .FlexGrow => { if v is .Num { v: n } { c.grow = n } }, .FlexShrink => { if v is .Num { v: n } { c.shrink = n } }, .FlexBasis => { c.basis = x.extent(v) }, .Order => { if v is .Int { v: n } { c.order = n } }
+        .RowGap => { c.row_gap = if v is .Dim { d } { x.positive(d) } else { Length {} } }, .ColumnGap => { c.column_gap = if v is .Dim { d } { x.positive(d) } else { Length {} } }
+        .JustifyContent => { c.justify_content = align_of(w) ?? .Normal }, .JustifyItems => { c.justify_items = align_of(w) ?? .Normal }, .JustifySelf => { c.justify_self = align_of(w) ?? .Auto }
+        .AlignContent => { c.align_content = align_of(w) ?? .Normal }, .AlignItems => { c.align_items = align_of(w) ?? .Normal }, .AlignSelf => { c.align_self = align_of(w) ?? .Auto }
+        .GridAutoColumns => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Tracks { of } && of.tracks.len() > 0 { c.auto_columns = x.track(of.tracks[0]) } }
+        .GridAutoRows => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Tracks { of } && of.tracks.len() > 0 { c.auto_rows = x.track(of.tracks[0]) } }
+        .GridAutoFlow => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Words { of } { c.flow_columns = of.contains(.Column); c.dense = of.contains(.Dense) } }
+        .TableLayout => { c.table_fixed = w == .Fixed }
+        .ColumnCount => { c.column_count = if v is .Int { v: n } { .Some(n.to_u32()) } else { .None } }, .ColumnWidth => { c.column_width = if v is .Dim { d } { .Some(std.f32.max(x.px(d), 0.0)) } else { .None } }, .ColumnSpan => { c.span_all = w == .All }
+        .ColumnRuleWidth => { if v is .Dim { d } { c.column_rule.width = std.f32.max(x.px(d), 0.0) } }, .ColumnRuleStyle => { c.column_rule.style = line_style_of(w) ?? .None }, .ColumnRuleColor => { c.column_rule.color = x.color(v) }
+        .ObjectFit => { c.object_fit = object_fit_of(w) ?? .Fill }, .ObjectPosition => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Pair { a, b } { c.object_x = x.length(a); c.object_y = x.length(b) } }
+        .Clip | .ClipPath => {
+            if v is .Rich { at } && x.store.rich[at.to_u64()] is .Clip { of } {
+                c.clip = match of {
+                    .Inset { by, radius } => .Inset { by: [x.length(by[0]), x.length(by[1]), x.length(by[2]), x.length(by[3])], radius: x.positive(radius) }
+                    .Rect { edges } => { let e: [Option<f32>; 4] = [Option<f32>.None, Option<f32>.None, Option<f32>.None, Option<f32>.None]; for n in 0..4 { if edges[n] is .Some(d) { e[n] = .Some(x.px(d)) } }; .Rect { edges: e } }
+                    .Circle { r, x: cx, y: cy } => .Circle { r: if r is .Some(d) { x.positive(d) } else { Length { percent: 50.0 } }, x: x.length(cx), y: x.length(cy) }
+                }
+            }
+        }
+        .Filter => { c.filters = x.filters(v) }, .BackdropFilter => { c.backdrop_filters = x.filters(v) }, .MixBlendMode => { c.blend = blend_of(w) ?? .Normal }
+        .Isolation => { if w == .Isolate { c.isolate = true } }
+        .WillChange => {
+            if v is .Rich { at } && x.store.rich[at.to_u64()] is .Names { of } {
+                for n in of { match std.text.ascii_lower_str(n) { "transform" | "filter" | "translate" | "rotate" | "scale" | "perspective" | "backdrop-filter" => { c.isolate = true; c.contain_fixed = true }, "opacity" | "z-index" | "position" | "isolation" | "mix-blend-mode" | "clip-path" | "mask" => { c.isolate = true }, _ => () } }
+            }
+        }
+        .Contain => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Words { of } && (of.contains(.Paint) || of.contains(.Layout) || of.contains(.Strict) || of.contains(.Content)) { c.isolate = true; c.contain_fixed = true } }
+        .ContainerType => { if w is .Size | .InlineSize { c.isolate = true } }
+        .Appearance => { c.native = w != .None }, .Resize => { c.resize = resize_of(w) ?? .None }
+        .ScrollBehavior => { c.smooth_scroll = w == .Smooth }, .ScrollbarWidth => { c.hide_scrollbar = w == .None }
+        .ScrollMarginTop | .ScrollMarginRight | .ScrollMarginBottom | .ScrollMarginLeft => { if v is .Dim { d } { c.scroll_margin[p.index() - Prop.ScrollMarginTop.index()] = x.px(d) } }
+        .ScrollPaddingTop | .ScrollPaddingRight | .ScrollPaddingBottom | .ScrollPaddingLeft => { if v is .Dim { d } { c.scroll_padding[p.index() - Prop.ScrollPaddingTop.index()] = x.positive(d) } }
+        _ => x.set_inherited(mut c.text, p, v)
+    }
+}
+
+/// The inherited properties apart from fonts and colour.
+pub fn Worth.set_inherited(x: Worth, mut t: Inherited, p: Prop, v: Val) {
+    let w = word_of(v)
+    match p {
+        .LetterSpacing => { t.letter_spacing = if v is .Dim { d } { x.length(d).resolve(x.m.em) } else { 0.0 } }, .WordSpacing => { t.word_spacing = if v is .Dim { d } { x.length(d).resolve(x.m.em) } else { 0.0 } }
+        .TextIndent => { if v is .Dim { d } { t.text_indent = x.length(d) } }
+        .TextAlignLast => { t.text_align_last = text_align_of(w) }, .TextTransform => { t.text_transform = transform_case_of(w) ?? .None }
+        .OverflowWrap => { t.break_words = w is .BreakWord | .Anywhere }
+        .WordBreak => { t.break_all = w == .BreakAll; t.keep_all = w == .KeepAll; if w == .BreakWord { t.break_words = true } }
+        .Hyphens => { t.hyphens = hyphens_of(w) ?? .Manual }
+        .TabSize => { t.tab_size = match v { .Num { v: n } => .Spaces { count: n }, .Dim { d } => .Px { to: std.f32.max(x.px(d), 0.0) }, _ => .Spaces { count: 8.0 } } }
+        .Direction => { t.direction = if w == .Rtl { .Rtl } else { .Ltr } }, .WritingMode => { t.writing_mode = writing_mode_of(w) ?? .Horizontal }
+        .Visibility => { t.visibility = visibility_of(w) ?? .Visible }, .Cursor => { t.cursor = cursor_of(w) ?? .Auto }
+        .ListStyleType => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Text { of } { t.marker_text = .Some(of.clone()) } else { t.marker_text = .None; t.marker = marker_of(w) ?? .Disc } }
+        .ListStylePosition => { t.marker_inside = w == .Inside }
+        .ListStyleImage => { t.marker_image = .None; if v is .Rich { at } && x.store.rich[at.to_u64()] is .Images { of } && of.len() > 0 && of[0] is .Url { href } { t.marker_image = .Some(href.clone()) } }
+        .BorderSpacing => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Pair { a, b } { t.border_spacing = base.Size { w: x.px(a), h: x.px(b) } } }
+        .BorderCollapse => { t.border_collapse = w == .Collapse }, .CaptionSide => { t.caption_bottom = w == .Bottom }, .EmptyCells => { t.hide_empty_cells = w == .Hide }
+        .PointerEvents => { t.pointer_events = w != .None }
+        .TextShadow => { t.text_shadows = if v is .Rich { at } && x.store.rich[at.to_u64()] is .Shadows { of } { [x.shadow(s) for s in of] } else { [] } }
+        .CaretColor => { t.caret_color = if v is .Word { .. } { .None } else { .Some(x.color(v)) } }, .AccentColor => { t.accent_color = if v is .Word { .. } { .None } else { .Some(x.color(v)) } }
+        .ImageRendering => { t.pixelated = w is .Pixelated | .CrispEdges }
+        .Fill => { t.fill = if v is .Word { .. } { .None } else { .Some(x.color(v)) } }, .Stroke => { t.stroke = if v is .Word { .. } { .None } else { .Some(x.color(v)) } }, .StrokeWidth => { if v is .Dim { d } { t.stroke_width = x.positive(d) } }
+        _ => ()
+    }
+}
+
+/// `white-space-collapse` and `text-wrap-mode` as the one value that they once were.
+priv fn white_space_of(collapse: Word, wrap: Word) -> WhiteSpace {
+    match (collapse, wrap) {
+        (.Collapse, .Nowrap) => .NoWrap, (.Preserve | .PreserveSpaces | .BreakSpaces, .Nowrap) => .Pre, (.Preserve | .PreserveSpaces, _) => .PreWrap, (.PreserveBreaks, _) => .PreLine, (.BreakSpaces, _) => .BreakSpaces
+        _ => .Normal
+    }
+}
+priv fn collapse_of(s: WhiteSpace) -> Word { match s { .Normal | .NoWrap => .Collapse, .Pre | .PreWrap => .Preserve, .PreLine => .PreserveBreaks, .BreakSpaces => .BreakSpaces } }
+priv fn wrap_of(s: WhiteSpace) -> Word { if s is .NoWrap | .Pre { .Nowrap } else { .Wrap } }
+
+/// Takes one property from another element: from the parent for `inherit`, from a blank one for `initial`.
+priv fn copy_property(mut c: Computed, from: Computed, p: Prop) {
+    match p {
+        .Display => { c.display = from.display }, .Position => { c.position = from.position }, .Float => { c.float = from.float }, .Clear => { c.clear = from.clear }, .BoxSizing => { c.sizing = from.sizing }
+        .Width => { c.width = from.width }, .Height => { c.height = from.height }, .MinWidth => { c.min_width = from.min_width }, .MinHeight => { c.min_height = from.min_height }, .MaxWidth => { c.max_width = from.max_width }, .MaxHeight => { c.max_height = from.max_height }
+        .AspectRatio => { c.aspect_ratio = from.aspect_ratio; c.ratio_is_fallback = from.ratio_is_fallback }
+        .MarginTop | .MarginRight | .MarginBottom | .MarginLeft => { let n = p.index() - Prop.MarginTop.index(); c.margin[n] = from.margin[n] }
+        .PaddingTop | .PaddingRight | .PaddingBottom | .PaddingLeft => { let n = p.index() - Prop.PaddingTop.index(); c.padding[n] = from.padding[n] }
+        .BorderTopWidth | .BorderRightWidth | .BorderBottomWidth | .BorderLeftWidth => { let n = p.index() - Prop.BorderTopWidth.index(); c.border[n].width = from.border[n].width }
+        .BorderTopStyle | .BorderRightStyle | .BorderBottomStyle | .BorderLeftStyle => { let n = p.index() - Prop.BorderTopStyle.index(); c.border[n].style = from.border[n].style }
+        .BorderTopColor | .BorderRightColor | .BorderBottomColor | .BorderLeftColor => { let n = p.index() - Prop.BorderTopColor.index(); c.border[n].color = from.border[n].color }
+        .BorderTopLeftRadius | .BorderTopRightRadius | .BorderBottomRightRadius | .BorderBottomLeftRadius => { let n = p.index() - Prop.BorderTopLeftRadius.index(); c.radius[n] = from.radius[n]; if from.radius_y.is_some() { c.radius_y = from.radius_y.clone() } }
+        .Top => { c.inset[0] = from.inset[0] }, .Right => { c.inset[1] = from.inset[1] }, .Bottom => { c.inset[2] = from.inset[2] }, .Left => { c.inset[3] = from.inset[3] }
+        .ZIndex => { c.z_index = from.z_index }, .OverflowX => { c.overflow_x = from.overflow_x }, .OverflowY => { c.overflow_y = from.overflow_y }, .VerticalAlign => { c.vertical_align = from.vertical_align }
+        .BackgroundColor => { c.background_color = from.background_color }, .BackgroundImage => { c.backgrounds = from.backgrounds.clone() }
+        .BoxShadow => { c.shadows = from.shadows.clone() }
+        .OutlineWidth => { c.outline.width = from.outline.width }, .OutlineStyle => { c.outline.style = from.outline.style }, .OutlineColor => { c.outline.color = from.outline.color }, .OutlineOffset => { c.outline_offset = from.outline_offset }
+        .Opacity => { c.opacity = from.opacity }, .Transform => { c.transform = from.transform }, .TransformOrigin => { c.origin_x = from.origin_x; c.origin_y = from.origin_y }
+        .TextDecorationLine => { c.underline = from.underline; c.overline = from.overline; c.line_through = from.line_through }, .TextDecorationStyle => { c.decoration_style = from.decoration_style }, .TextDecorationColor => { c.decoration_color = from.decoration_color }
+        .TextDecorationThickness => { c.decoration_thickness = from.decoration_thickness }, .TextUnderlineOffset => { c.underline_offset = from.underline_offset }
+        .TextOverflow => { c.ellipsis = from.ellipsis }, .LineClamp => { c.line_clamp = from.line_clamp }
+        .FlexDirection => { c.flex_direction = from.flex_direction }, .FlexWrap => { c.flex_wrap = from.flex_wrap }, .FlexGrow => { c.grow = from.grow }, .FlexShrink => { c.shrink = from.shrink }, .FlexBasis => { c.basis = from.basis }, .Order => { c.order = from.order }
+        .RowGap => { c.row_gap = from.row_gap }, .ColumnGap => { c.column_gap = from.column_gap }
+        .JustifyContent => { c.justify_content = from.justify_content }, .JustifyItems => { c.justify_items = from.justify_items }, .JustifySelf => { c.justify_self = from.justify_self }
+        .AlignContent => { c.align_content = from.align_content }, .AlignItems => { c.align_items = from.align_items }, .AlignSelf => { c.align_self = from.align_self }
+        .GridTemplateColumns => { c.columns = from.columns.clone(); c.column_repeat = from.column_repeat.clone(); c.subgrid_columns = from.subgrid_columns }, .GridTemplateRows => { c.rows = from.rows.clone(); c.row_repeat = from.row_repeat.clone(); c.subgrid_rows = from.subgrid_rows }
+        .GridAutoColumns => { c.auto_columns = from.auto_columns }, .GridAutoRows => { c.auto_rows = from.auto_rows }, .GridAutoFlow => { c.flow_columns = from.flow_columns; c.dense = from.dense }
+        .GridRowStart | .GridColumnStart | .GridRowEnd | .GridColumnEnd => { let n = p.index() - Prop.GridRowStart.index(); c.area[n] = from.area[n] }
+        .TableLayout => { c.table_fixed = from.table_fixed }, .Content => { c.content = from.content.clone(); c.content_image = from.content_image.clone() }
+        .ColumnCount => { c.column_count = from.column_count }, .ColumnWidth => { c.column_width = from.column_width }, .ColumnSpan => { c.span_all = from.span_all }
+        .ColumnRuleWidth => { c.column_rule.width = from.column_rule.width }, .ColumnRuleStyle => { c.column_rule.style = from.column_rule.style }, .ColumnRuleColor => { c.column_rule.color = from.column_rule.color }
+        .ObjectFit => { c.object_fit = from.object_fit }, .ObjectPosition => { c.object_x = from.object_x; c.object_y = from.object_y }, .Clip | .ClipPath => { c.clip = from.clip }
+        .Filter => { c.filters = from.filters.clone() }, .BackdropFilter => { c.backdrop_filters = from.backdrop_filters.clone() }, .MixBlendMode => { c.blend = from.blend }, .Isolation | .WillChange | .Contain | .ContainerType => { c.isolate = from.isolate; c.contain_fixed = from.contain_fixed }
+        .Appearance => { c.native = from.native }, .Resize => { c.resize = from.resize }, .UserSelect => { c.user_select = from.user_select }, .ScrollBehavior => { c.smooth_scroll = from.smooth_scroll }, .ScrollbarWidth => { c.hide_scrollbar = from.hide_scrollbar }
+        .ScrollMarginTop | .ScrollMarginRight | .ScrollMarginBottom | .ScrollMarginLeft => { let n = p.index() - Prop.ScrollMarginTop.index(); c.scroll_margin[n] = from.scroll_margin[n] }
+        .ScrollPaddingTop | .ScrollPaddingRight | .ScrollPaddingBottom | .ScrollPaddingLeft => { let n = p.index() - Prop.ScrollPaddingTop.index(); c.scroll_padding[n] = from.scroll_padding[n] }
+        _ => copy_inherited(mut c.text, from.text, p)
+    }
+}
+
+priv fn copy_inherited(mut t: Inherited, from: Inherited, p: Prop) {
+    match p {
+        .Color => { t.color = from.color }, .FontFamily => { t.families = from.families.clone() }, .FontSize => { t.font_size = from.font_size }, .FontWeight => { t.font_weight = from.font_weight }, .FontStyle => { t.italic = from.italic }, .FontStretch => { t.font_stretch = from.font_stretch }
+        .FontVariantCaps => { t.small_caps = from.small_caps }, .FontFeatureSettings | .FontVariantNumeric => { t.font_features = from.font_features.clone() }, .LineHeight => { t.line_height = from.line_height }
+        .LetterSpacing => { t.letter_spacing = from.letter_spacing }, .WordSpacing => { t.word_spacing = from.word_spacing }, .TextIndent => { t.text_indent = from.text_indent }, .TextAlign => { t.text_align = from.text_align }, .TextAlignLast => { t.text_align_last = from.text_align_last }
+        .TextTransform => { t.text_transform = from.text_transform }
+        .WhiteSpaceCollapse => { t.white_space = white_space_of(collapse_of(from.white_space), wrap_of(t.white_space)) }, .TextWrapMode => { t.white_space = white_space_of(collapse_of(t.white_space), wrap_of(from.white_space)) }
+        .OverflowWrap => { t.break_words = from.break_words }, .WordBreak => { t.break_all = from.break_all; t.keep_all = from.keep_all }, .Hyphens => { t.hyphens = from.hyphens }, .TabSize => { t.tab_size = from.tab_size }
+        .Direction => { t.direction = from.direction }, .WritingMode => { t.writing_mode = from.writing_mode }, .Visibility => { t.visibility = from.visibility }, .Cursor => { t.cursor = from.cursor }
+        .ListStyleType => { t.marker = from.marker; t.marker_text = from.marker_text.clone() }, .ListStylePosition => { t.marker_inside = from.marker_inside }, .ListStyleImage => { t.marker_image = from.marker_image.clone() }
+        .BorderSpacing => { t.border_spacing = from.border_spacing }, .BorderCollapse => { t.border_collapse = from.border_collapse }, .CaptionSide => { t.caption_bottom = from.caption_bottom }, .EmptyCells => { t.hide_empty_cells = from.hide_empty_cells }
+        .PointerEvents => { t.pointer_events = from.pointer_events }, .TextShadow => { t.text_shadows = from.text_shadows.clone() }, .ColorScheme => { t.dark = from.dark }
+        .CaretColor => { t.caret_color = from.caret_color }, .AccentColor => { t.accent_color = from.accent_color }, .ImageRendering => { t.pixelated = from.pixelated }, .Fill => { t.fill = from.fill }, .Stroke => { t.stroke = from.stroke }, .StrokeWidth => { t.stroke_width = from.stroke_width }
+        _ => ()
+    }
+}

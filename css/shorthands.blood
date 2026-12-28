@@ -1,0 +1,462 @@
+/// Declarations: shorthands and what they set, keywords that every property takes, and values that wait for `var()`.
+namespace css
+
+/// The longhands of a shorthand, in the order that its values fill them.
+priv fn parts_of(p: Prop) -> Vec<Prop> {
+    match p {
+        .Margin => [.MarginTop, .MarginRight, .MarginBottom, .MarginLeft], .Padding => [.PaddingTop, .PaddingRight, .PaddingBottom, .PaddingLeft], .Inset => [.Top, .Right, .Bottom, .Left]
+        .ScrollMargin => [.ScrollMarginTop, .ScrollMarginRight, .ScrollMarginBottom, .ScrollMarginLeft], .ScrollPadding => [.ScrollPaddingTop, .ScrollPaddingRight, .ScrollPaddingBottom, .ScrollPaddingLeft]
+        .BorderWidth => [.BorderTopWidth, .BorderRightWidth, .BorderBottomWidth, .BorderLeftWidth], .BorderStyle => [.BorderTopStyle, .BorderRightStyle, .BorderBottomStyle, .BorderLeftStyle], .BorderColor => [.BorderTopColor, .BorderRightColor, .BorderBottomColor, .BorderLeftColor]
+        .BorderTop => [.BorderTopWidth, .BorderTopStyle, .BorderTopColor], .BorderRight => [.BorderRightWidth, .BorderRightStyle, .BorderRightColor], .BorderBottom => [.BorderBottomWidth, .BorderBottomStyle, .BorderBottomColor], .BorderLeft => [.BorderLeftWidth, .BorderLeftStyle, .BorderLeftColor]
+        .Border => [.BorderTopWidth, .BorderTopStyle, .BorderTopColor, .BorderRightWidth, .BorderRightStyle, .BorderRightColor, .BorderBottomWidth, .BorderBottomStyle, .BorderBottomColor, .BorderLeftWidth, .BorderLeftStyle, .BorderLeftColor]
+        .BorderInlineStart => [.BorderInlineStartWidth, .BorderInlineStartStyle, .BorderInlineStartColor], .BorderInlineEnd => [.BorderInlineEndWidth, .BorderInlineEndStyle, .BorderInlineEndColor]
+        .BorderBlockStart => [.BorderBlockStartWidth, .BorderBlockStartStyle, .BorderBlockStartColor], .BorderBlockEnd => [.BorderBlockEndWidth, .BorderBlockEndStyle, .BorderBlockEndColor]
+        .BorderInline => [.BorderInlineStartWidth, .BorderInlineStartStyle, .BorderInlineStartColor, .BorderInlineEndWidth, .BorderInlineEndStyle, .BorderInlineEndColor]
+        .BorderBlock => [.BorderBlockStartWidth, .BorderBlockStartStyle, .BorderBlockStartColor, .BorderBlockEndWidth, .BorderBlockEndStyle, .BorderBlockEndColor]
+        .Outline => [.OutlineWidth, .OutlineStyle, .OutlineColor], .ColumnRule => [.ColumnRuleWidth, .ColumnRuleStyle, .ColumnRuleColor]
+        .BorderRadius => [.BorderTopLeftRadius, .BorderTopRightRadius, .BorderBottomRightRadius, .BorderBottomLeftRadius]
+        .MarginInline => [.MarginInlineStart, .MarginInlineEnd], .MarginBlock => [.MarginBlockStart, .MarginBlockEnd], .PaddingInline => [.PaddingInlineStart, .PaddingInlineEnd], .PaddingBlock => [.PaddingBlockStart, .PaddingBlockEnd]
+        .InsetInline => [.InsetInlineStart, .InsetInlineEnd], .InsetBlock => [.InsetBlockStart, .InsetBlockEnd]
+        .BorderInlineWidth => [.BorderInlineStartWidth, .BorderInlineEndWidth], .BorderInlineStyle => [.BorderInlineStartStyle, .BorderInlineEndStyle], .BorderInlineColor => [.BorderInlineStartColor, .BorderInlineEndColor]
+        .BorderBlockWidth => [.BorderBlockStartWidth, .BorderBlockEndWidth], .BorderBlockStyle => [.BorderBlockStartStyle, .BorderBlockEndStyle], .BorderBlockColor => [.BorderBlockStartColor, .BorderBlockEndColor]
+        .Overflow => [.OverflowX, .OverflowY], .Gap => [.RowGap, .ColumnGap], .PlaceContent => [.AlignContent, .JustifyContent], .PlaceItems => [.AlignItems, .JustifyItems], .PlaceSelf => [.AlignSelf, .JustifySelf]
+        .Background => [.BackgroundColor, .BackgroundImage, .BackgroundPositionX, .BackgroundPositionY, .BackgroundSize, .BackgroundRepeat, .BackgroundAttachment, .BackgroundOrigin, .BackgroundClip], .BackgroundPosition => [.BackgroundPositionX, .BackgroundPositionY]
+        .Font => [.FontStyle, .FontVariantCaps, .FontWeight, .FontStretch, .FontSize, .LineHeight, .FontFamily, .FontVariantNumeric, .FontFeatureSettings], .FontVariant => [.FontVariantCaps, .FontVariantNumeric]
+        .ListStyle => [.ListStyleType, .ListStylePosition, .ListStyleImage], .Flex => [.FlexGrow, .FlexShrink, .FlexBasis], .FlexFlow => [.FlexDirection, .FlexWrap]
+        .Grid => [.GridTemplateRows, .GridTemplateColumns, .GridTemplateAreas, .GridAutoRows, .GridAutoColumns, .GridAutoFlow], .GridTemplate => [.GridTemplateRows, .GridTemplateColumns, .GridTemplateAreas]
+        .GridArea => [.GridRowStart, .GridColumnStart, .GridRowEnd, .GridColumnEnd], .GridRow => [.GridRowStart, .GridRowEnd], .GridColumn => [.GridColumnStart, .GridColumnEnd]
+        .TextDecoration => [.TextDecorationLine, .TextDecorationStyle, .TextDecorationColor, .TextDecorationThickness], .WhiteSpace => [.WhiteSpaceCollapse, .TextWrapMode], .TextWrap => [.TextWrapMode]
+        .Columns => [.ColumnWidth, .ColumnCount], .Animation => [.AnimationName, .AnimationFillMode, .AnimationIterationCount], .Container => [.ContainerName, .ContainerType]
+        .BorderImage | .Custom => []
+        _ => [p]
+    }
+}
+
+/// Lengths without a unit and colours without `#` are allowed here in quirks mode (quirks.spec, 3.1 and 3.2).
+priv fn is_lax(p: Prop) -> bool {
+    p is .Color | .BackgroundColor | .BorderColor | .BorderTopColor | .BorderRightColor | .BorderBottomColor | .BorderLeftColor | .BackgroundPosition | .BorderSpacing | .BorderWidth | .BorderTopWidth | .BorderRightWidth | .BorderBottomWidth | .BorderLeftWidth
+        | .Top | .Right | .Bottom | .Left | .Clip | .FontSize | .Width | .Height | .MinWidth | .MinHeight | .MaxWidth | .MaxHeight | .LetterSpacing | .WordSpacing | .TextIndent | .VerticalAlign
+        | .Margin | .MarginTop | .MarginRight | .MarginBottom | .MarginLeft | .Padding | .PaddingTop | .PaddingRight | .PaddingBottom | .PaddingLeft
+}
+
+priv fn wide_of(w: Word) -> Option<Wide> { match w { .Initial => .Some(.Initial), .Inherit => .Some(.Inherit), .Unset => .Some(.Unset), .Revert => .Some(.Revert), .RevertLayer => .Some(.RevertLayer), _ => .None } }
+
+/// The keyword that is the whole value, if it's one that every property takes.
+priv fn only_wide(i: In) -> Option<Wide> {
+    let w = wide_of(i.word()?)?
+    let j = i.from(i.at)
+    j.bump()
+    if j.done() { .Some(w) } else { .None }
+}
+
+/// Whether `var()` or `env()` is anywhere in the value.
+priv fn has_var(i: In) -> bool {
+    for n in i.at..i.end { let t = i.list[n]; if t.kind == .Function && t.end - t.start == 3 { let name = i.text(t); if name.eq_ignore_ascii_case("var") || name.eq_ignore_ascii_case("env") { return true } } }
+    false
+}
+
+/// Adds what a declaration sets. False, with nothing added, when the value isn't valid for the property.
+pub fn Store.declare(mut s: Store, p: Prop, mut i: In, important: bool) -> bool {
+    let mark = s.decls.len()
+    let ok = if only_wide(i) is .Some(to) {
+        i.bump()
+        if p == .All { s.add(.All, .Wide { to }) } else { for x in parts_of(p) { s.add(x, .Wide { to }) } }
+        true
+    } else if has_var(i) {
+        s.pending.push(Pending { prop: p, value: keep(i) })
+        let at = s.pending.len().to_u32() - 1
+        i.at = i.end
+        for x in parts_of(p) { s.add(x, .Pending { at }) }
+        p != .All
+    } else {
+        s.unitless = s.quirks && is_lax(p)
+        let r = if p.is_shorthand() { s.shorthand(p, mut i).is_some() } else if s.longhand(p, mut i) is .Some(val) { s.add(p, val); true } else { false }
+        s.unitless = false
+        r
+    }
+    if !ok || !i.done() { s.decls.truncate(mark); return false }
+    if important { for n in mark..s.decls.len() { s.decls[n].important = true } }
+    true
+}
+
+pub fn Store.initial(mut s: Store, p: Prop) { s.add(p, .Wide { to: .Initial }) }
+
+/// One to four values for four longhands.
+pub fn Store.four(mut s: Store, p: Prop, mut i: In) -> Option<()> {
+    let of = parts_of(p)
+    let v: Vec<Val> = []
+    while v.len() < 4 && !i.done() { v.push(s.longhand(of[0], mut i)?) }
+    let n = v.len()
+    if n == 0 { return .None }
+    s.add(of[0], v[0])
+    let second: u64 = if n > 1 { 1 } else { 0 }
+    s.add(of[1], v[second])
+    s.add(of[2], v[if n > 2 { 2u64 } else { 0u64 }])
+    s.add(of[3], v[if n > 3 { 3u64 } else { second }])
+    .Some(())
+}
+
+/// One value for both longhands, or one for each.
+pub fn Store.two_values(mut s: Store, p: Prop, mut i: In) -> Option<()> {
+    let of = parts_of(p)
+    let a = s.longhand(of[0], mut i)?
+    let b = if i.done() { if a is .Word { w } && of[1] == .JustifyContent && w == .Baseline { Val.Word { w: .Start } } else { a } } else { s.longhand(of[1], mut i)? }
+    s.add(of[0], a)
+    s.add(of[1], b)
+    .Some(())
+}
+
+/// Values in any order, one for each of `of` at most. What isn't there becomes initial.
+pub fn Store.any_order(mut s: Store, of: Vec<Prop>, mut i: In) -> Option<Vec<Option<Val>>> {
+    let got: Vec<Option<Val>> = Vec.filled(of.len(), Option<Val>.None)
+    while !i.done() {
+        let hit = false
+        for n in 0..of.len() {
+            if got[n].is_some() { continue }
+            let j = i.until(i.end)
+            if s.longhand(of[n], mut j) is .Some(v) { got[n] = .Some(v); i.at = j.at; hit = true; break }
+        }
+        if !hit { break }
+    }
+    if got.all({ g => g.is_none() }) { .None } else { .Some(got) }
+}
+
+/// Values in any order for a shorthand that is nothing but its longhands.
+pub fn Store.loose(mut s: Store, p: Prop, mut i: In) -> Option<()> {
+    let of = parts_of(p)
+    let got = s.any_order(of, mut i)?
+    for n in 0..of.len() { if got[n] is .Some(v) { s.add(of[n], v) } else { s.initial(of[n]) } }
+    .Some(())
+}
+
+/// Width, style and colour for one or more sides.
+pub fn Store.edge(mut s: Store, p: Prop, mut i: In) -> Option<()> {
+    let of = parts_of(p)
+    let got = s.any_order([of[0], of[1], of[2]], mut i)?
+    for n in 0..of.len() { if got[n % 3] is .Some(v) { s.add(of[n], v) } else { s.initial(of[n]) } }
+    .Some(())
+}
+
+pub fn Store.shorthand(mut s: Store, p: Prop, mut i: In) -> Option<()> {
+    match p {
+        .Margin | .Padding | .Inset | .BorderWidth | .BorderStyle | .BorderColor | .ScrollMargin | .ScrollPadding => s.four(p, mut i)
+        .MarginInline | .MarginBlock | .PaddingInline | .PaddingBlock | .InsetInline | .InsetBlock | .BorderInlineWidth | .BorderInlineStyle | .BorderInlineColor | .BorderBlockWidth | .BorderBlockStyle | .BorderBlockColor
+            | .Overflow | .Gap | .PlaceContent | .PlaceItems | .PlaceSelf => s.two_values(p, mut i)
+        .Border | .BorderTop | .BorderRight | .BorderBottom | .BorderLeft | .BorderInline | .BorderBlock | .BorderInlineStart | .BorderInlineEnd | .BorderBlockStart | .BorderBlockEnd => s.edge(p, mut i)
+        .Outline | .ColumnRule | .FlexFlow | .TextDecoration => s.loose(p, mut i)
+        .BorderRadius => s.corners(mut i)
+        .BorderImage => { i.at = i.end; .Some(()) }
+        .Background => s.background(mut i)
+        .BackgroundPosition => {
+            let (xs, ys): (Vec<Dim>, Vec<Dim>) = ([], [])
+            while true { let (x, y) = s.place(mut i)?; xs.push(x); ys.push(y); if !i.eat_kind(.Comma) || xs.len() > MAX_LIST { break } }
+            let (a, b) = (s.put(.Dims { of: xs }), s.put(.Dims { of: ys }))
+            s.add(.BackgroundPositionX, a)
+            s.add(.BackgroundPositionY, b)
+            .Some(())
+        }
+        .Font => s.font(mut i)
+        .FontVariant => {
+            if i.eat(.None) { s.initial(.FontVariantCaps); s.initial(.FontVariantNumeric); return .Some(()) }
+            let (caps, nums): (Option<Val>, Option<Val>) = (.None, .None)
+            while !i.done() {
+                if caps.is_none() && s.longhand(.FontVariantCaps, mut i) is .Some(v) { caps = .Some(v) }
+                else if nums.is_none() && s.longhand(.FontVariantNumeric, mut i) is .Some(v) { nums = .Some(v) }
+                // Ligatures and the like are read and left as the font has them.
+                else if i.word() is .Some(w) && w is .CommonLigatures | .NoCommonLigatures | .DiscretionaryLigatures | .NoDiscretionaryLigatures | .HistoricalLigatures | .NoHistoricalLigatures | .Contextual | .NoContextual | .HistoricalForms { i.bump() }
+                else { return .None }
+            }
+            s.add(.FontVariantCaps, caps ?? .Wide { to: .Initial })
+            s.add(.FontVariantNumeric, nums ?? .Wide { to: .Initial })
+            .Some(())
+        }
+        .ListStyle => s.list_style(mut i)
+        .Flex => s.flex(mut i)
+        .Grid | .GridTemplate => s.grid(p, mut i)
+        .GridArea => s.lines(parts_of(p), mut i)
+        .GridRow | .GridColumn => s.lines(parts_of(p), mut i)
+        .WhiteSpace => {
+            let (c, w): (Word, Word) = match i.word() {
+                .Some(.Normal) => (.Collapse, .Wrap), .Some(.Pre) => (.Preserve, .Nowrap), .Some(.PreWrap) => (.Preserve, .Wrap), .Some(.PreLine) => (.PreserveBreaks, .Wrap)
+                _ => {
+                    let got = s.any_order([.WhiteSpaceCollapse, .TextWrapMode], mut i)?
+                    s.add(.WhiteSpaceCollapse, got[0] ?? .Word { w: .Collapse })
+                    s.add(.TextWrapMode, got[1] ?? .Word { w: .Wrap })
+                    return .Some(())
+                }
+            }
+            i.bump()
+            s.add(.WhiteSpaceCollapse, .Word { w: c })
+            s.add(.TextWrapMode, .Word { w })
+            .Some(())
+        }
+        .TextWrap => {
+            let mode: Word = .Wrap
+            if !(i.word() is .Some(.Wrap | .Nowrap | .Balance | .Pretty | .Stable | .Auto)) { return .None }
+            while i.word() is .Some(.Wrap | .Nowrap | .Balance | .Pretty | .Stable | .Auto) { if i.word() == .Some(.Nowrap) { mode = .Nowrap }; i.bump() }
+            s.add(.TextWrapMode, .Word { w: mode })
+            .Some(())
+        }
+        .Columns => {
+            let (w, n): (Val, Val) = (.Word { w: .Auto }, .Word { w: .Auto })
+            if i.done() { return .None }
+            for _ in 0..2 { if i.eat(.Auto) || i.done() { continue }; let j = i.until(i.end); if s.integer(mut j) is .Some(v) && v > 0 { i.at = j.at; n = .Int { v } } else { w = .Dim { d: s.size(mut i, .NotNegative, false)? } } }
+            s.add(.ColumnWidth, w)
+            s.add(.ColumnCount, n)
+            .Some(())
+        }
+        .Animation => s.animation(mut i)
+        .Container => {
+            let name = s.longhand(.ContainerName, mut i)?
+            s.add(.ContainerName, name)
+            if i.eat_delim('/') { let kind = s.longhand(.ContainerType, mut i)?; s.add(.ContainerType, kind) } else { s.initial(.ContainerType) }
+            .Some(())
+        }
+        _ => .None
+    }
+}
+
+pub fn Store.corners(mut s: Store, mut i: In) -> Option<()> {
+    let of = parts_of(.BorderRadius)
+    let across = s.edges(mut i, .NotNegative)?
+    let down = if i.eat_delim('/') { s.edges(mut i, .NotNegative)? } else { across }
+    for n in 0..4 { let v = s.put(.Pair { a: across[n], b: down[n] }); s.add(of[n], v) }
+    .Some(())
+}
+
+/// One or more layers; only the last has a colour (css-backgrounds-3, 3.10).
+pub fn Store.background(mut s: Store, mut i: In) -> Option<()> {
+    let (images, xs, ys, sizes): (Vec<ImageSpec>, Vec<Dim>, Vec<Dim>, Vec<SizeSpec>) = ([], [], [], [])
+    let (turns, fixed, origins, clips): (Vec<(bool, bool)>, Vec<bool>, Vec<Area>, Vec<Area>) = ([], [], [], [])
+    let color: Option<Val> = .None
+    while true {
+        let (image, turn, still): (Option<ImageSpec>, Option<(bool, bool)>, Option<bool>) = (.None, .None, .None)
+        let (at, size, areas): (Option<(Dim, Dim)>, Option<SizeSpec>, Vec<Area>) = (.None, .None, [])
+        let any = false
+        while !i.done() && i.kind() != .Comma {
+            any = true
+            if image.is_none() && i.kind() is .Url | .Function || i.word() == .Some(.None) {
+                let j = i.until(i.end)
+                if image.is_none() && s.image(mut j) is .Some(m) { image = .Some(m); i.at = j.at; continue }
+            }
+            if turn.is_none() && repeats(mut i) is .Some(r) { turn = .Some(r); continue }
+            if still.is_none() && i.word() is .Some(.Scroll | .Local | .Fixed) { still = .Some(i.word() == .Some(.Fixed)); i.bump(); continue }
+            if areas.len() < 2 && i.word() is .Some(w) && area_of(w) is .Some(a) { areas.push(a); i.bump(); continue }
+            if at.is_none() {
+                let j = i.until(i.end)
+                if s.place(mut j) is .Some(p) { at = .Some(p); i.at = j.at; if i.eat_delim('/') { size = .Some(s.background_size(mut i)?) }; continue }
+            }
+            if color.is_some() { return .None }
+            color = .Some(s.color(mut i)?)
+        }
+        if !any { return .None }
+        images.push(std.Option.unwrap_or(move image, ImageSpec.None))
+        let (x, y) = at ?? (Dim.percent(0.0), Dim.percent(0.0))
+        xs.push(x)
+        ys.push(y)
+        sizes.push(size ?? .Auto)
+        turns.push(turn ?? (true, true))
+        fixed.push(still ?? false)
+        origins.push(if areas.len() > 0 && areas[0] != .Text { areas[0] } else { .Padding })
+        clips.push(if areas.len() > 1 { areas[1] } else if areas.len() > 0 { areas[0] } else { .Border })
+        if i.done() { break }
+        if color.is_some() || images.len() > MAX_LIST { return .None }
+        i.bump()
+    }
+    s.add(.BackgroundColor, color ?? .Wide { to: .Initial })
+    let all: [(Prop, Val); 8] = [
+        (.BackgroundImage, s.put(.Images { of: images })), (.BackgroundPositionX, s.put(.Dims { of: xs })), (.BackgroundPositionY, s.put(.Dims { of: ys })), (.BackgroundSize, s.put(.Sizes { of: sizes }))
+        (.BackgroundRepeat, s.put(.Repeats { of: turns })), (.BackgroundAttachment, s.put(.Flags { of: fixed })), (.BackgroundOrigin, s.put(.Areas { of: origins })), (.BackgroundClip, s.put(.Areas { of: clips }))
+    ]
+    for a in all { s.add(a.0, a.1) }
+    .Some(())
+}
+
+pub fn Store.font(mut s: Store, mut i: In) -> Option<()> {
+    if i.word() is .Some(.Caption | .Icon | .Menu | .MessageBox | .SmallCaption | .StatusBar) {
+        i.bump()
+        for p in parts_of(.Font) { s.initial(p) }
+        s.add(.FontSize, .Dim { d: Dim.px(13.0) })
+        let v = s.put(.Names { of: ["system-ui"] })
+        s.add(.FontFamily, v)
+        return .Some(())
+    }
+    let of: Vec<Prop> = [.FontStyle, .FontVariantCaps, .FontWeight, .FontStretch]
+    let got: [Option<Val>; 4] = [Option<Val>.None, Option<Val>.None, Option<Val>.None, Option<Val>.None]
+    for _ in 0..4 {
+        if i.eat(.Normal) { continue }
+        for n in 0..4 {
+            if got[n].is_some() { continue }
+            // In the shorthand the stretch is only a word, and the caps only `small-caps`.
+            if n == 3 && i.kind() != .Ident { continue }
+            let j = i.until(i.end)
+            if s.longhand(of[n], mut j) is .Some(v) { got[n] = .Some(v); i.at = j.at; break }
+        }
+    }
+    let size = s.longhand(.FontSize, mut i)?
+    let line = if i.eat_delim('/') { s.longhand(.LineHeight, mut i)? } else { Val.Wide { to: .Initial } }
+    let family = s.longhand(.FontFamily, mut i)?
+    for n in 0..4 { s.add(of[n], got[n] ?? .Wide { to: .Initial }) }
+    s.add(.FontSize, size)
+    s.add(.LineHeight, line)
+    s.add(.FontFamily, family)
+    s.initial(.FontVariantNumeric)
+    s.initial(.FontFeatureSettings)
+    .Some(())
+}
+
+pub fn Store.list_style(mut s: Store, mut i: In) -> Option<()> {
+    let (kind, place, image): (Option<Val>, Option<Val>, Option<Val>) = (.None, .None, .None)
+    let nones: u64 = 0
+    while !i.done() {
+        if i.eat(.None) { nones += 1; continue }
+        if place.is_none() && i.word() is .Some(.Inside | .Outside) { place = s.longhand(.ListStylePosition, mut i); continue }
+        if image.is_none() && i.kind() is .Url | .Function { image = .Some(s.longhand(.ListStyleImage, mut i)?); continue }
+        if kind.is_some() { return .None }
+        kind = .Some(s.longhand(.ListStyleType, mut i)?)
+    }
+    let taken: u64 = (if kind.is_some() { 1 } else { 0 }) + (if image.is_some() { 1 } else { 0 })
+    if nones + taken > 2 || (nones + taken == 0 && place.is_none()) { return .None }
+    s.add(.ListStyleType, kind ?? (if nones > 0 { .Word { w: .None } } else { .Wide { to: .Initial } }))
+    s.add(.ListStylePosition, place ?? .Wide { to: .Initial })
+    s.add(.ListStyleImage, image ?? .Wide { to: .Initial })
+    .Some(())
+}
+
+pub fn Store.flex(mut s: Store, mut i: In) -> Option<()> {
+    let (grow, shrink, basis): (Option<f32>, f32, Option<Val>) = (.None, 1.0, .None)
+    if i.eat(.None) { grow = .Some(0.0); shrink = 0.0; basis = .Some(.Word { w: .Auto }) }
+    else {
+        while !i.done() {
+            let j = i.until(i.end)
+            if grow.is_none() && s.plain_number(mut j) is .Some(v) {
+                if v < 0.0 { return .None }
+                grow = .Some(v)
+                i.at = j.at
+                let k = i.until(i.end)
+                if s.plain_number(mut k) is .Some(w) { if w < 0.0 { return .None }; shrink = w; i.at = k.at }
+            } else if basis.is_none() { basis = .Some(s.longhand(.FlexBasis, mut i)?) } else { return .None }
+        }
+        if grow.is_none() && basis.is_none() { return .None }
+    }
+    s.add(.FlexGrow, .Num { v: grow ?? 1.0 })
+    s.add(.FlexShrink, .Num { v: shrink })
+    s.add(.FlexBasis, basis ?? .Dim { d: Dim.percent(0.0) })
+    .Some(())
+}
+
+/// Lines between slashes. A name that is missing repeats the one of its axis (css-grid-2, 8.4).
+pub fn Store.lines(mut s: Store, of: Vec<Prop>, mut i: In) -> Option<()> {
+    let got: Vec<Val> = []
+    let names: Vec<bool> = []
+    while got.len() < of.len() {
+        let l = s.grid_line(mut i)?
+        names.push(!l.name.is_empty() && !l.span && l.number == 0)
+        got.push(s.put(.Line { of: l }))
+        if !i.eat_delim('/') { break }
+    }
+    let auto = s.put(.Line { of: LineSpec {} })
+    for n in got.len()..of.len() {
+        // Column start follows row start; an end follows the start of its own axis.
+        let from: u64 = if of.len() == 2 || n == 1 { 0 } else { n - 2 }
+        let v = if names[from] { got[from] } else { auto }
+        names.push(names[from])
+        got.push(v)
+    }
+    for n in 0..of.len() { s.add(of[n], got[n]) }
+    .Some(())
+}
+
+/// `auto-flow` with or without `dense`.
+priv fn auto_flow(mut i: In) -> Option<bool> {
+    let dense = i.eat(.Dense)
+    if !i.name().eq_ignore_ascii_case("auto-flow") { return .None }
+    i.bump()
+    if !dense { dense = i.eat(.Dense) }
+    .Some(dense)
+}
+
+pub fn Store.grid(mut s: Store, p: Prop, mut i: In) -> Option<()> {
+    let none = Val.Word { w: .None }
+    let initial = Val.Wide { to: .Initial }
+    let (rows, columns, areas) = (none, none, none)
+    let (auto_rows, auto_columns, flow) = (initial, initial, initial)
+    if i.kind() is .Str | .OpenSquare && s.drawn(mut i, mut rows, mut areas).is_some() {
+        if i.eat_delim('/') { columns = s.longhand(.GridTemplateColumns, mut i)? }
+    } else if p == .Grid && auto_flow(mut i) is .Some(dense) {
+        flow = s.put(.Words { of: if dense { [Word.Row, .Dense] } else { [Word.Row] } })
+        if !i.at_delim('/') { auto_rows = s.longhand(.GridAutoRows, mut i)? }
+        if !i.eat_delim('/') { return .None }
+        columns = s.longhand(.GridTemplateColumns, mut i)?
+    } else {
+        rows = s.longhand(.GridTemplateRows, mut i)?
+        if i.eat_delim('/') {
+            if p == .Grid && auto_flow(mut i) is .Some(dense) {
+                flow = s.put(.Words { of: if dense { [Word.Column, .Dense] } else { [Word.Column] } })
+                if !i.done() { auto_columns = s.longhand(.GridAutoColumns, mut i)? }
+            } else { columns = s.longhand(.GridTemplateColumns, mut i)? }
+        } else if rows != none { return .None }
+    }
+    s.add(.GridTemplateRows, rows)
+    s.add(.GridTemplateColumns, columns)
+    s.add(.GridTemplateAreas, areas)
+    if p == .Grid { s.add(.GridAutoRows, auto_rows); s.add(.GridAutoColumns, auto_columns); s.add(.GridAutoFlow, flow) }
+    .Some(())
+}
+
+/// Rows drawn as strings, each with its height: `"a b" 40px`.
+pub fn Store.drawn(mut s: Store, mut i: In, mut rows: Val, mut areas: Val) -> Option<()> {
+    let t = TracksSpec {}
+    let of: Vec<AreaSpec> = []
+    let (n, columns): (u32, u32) = (0, 0)
+    let j = i.until(i.end)
+    while true {
+        line_names(mut j, t.tracks.len(), mut t.lines)?
+        if j.kind() != .Str { break }
+        if !area_row(j.text(j.token()), n, mut columns, mut of) || n.to_u64() > MAX_TRACKS { return .None }
+        n += 1
+        j.bump()
+        t.tracks.push(if j.done() || j.kind() is .Str | .OpenSquare || j.at_delim('/') { TrackSpec.One { of: .Auto } } else { s.track(mut j)? })
+    }
+    if n == 0 { return .None }
+    i.at = j.at
+    rows = s.put(.Tracks { of: t })
+    areas = s.put(.GridAreas { rows: n, columns, of })
+    .Some(())
+}
+
+/// Keeps the names, the fill modes and whether each ends (css-animations-1, 4.9).
+pub fn Store.animation(mut s: Store, mut i: In) -> Option<()> {
+    let (of, fills, ends): (Vec<str>, Vec<Word>, Vec<bool>) = ([], [], [])
+    while true {
+        let part = i.part()
+        if part.done() || of.len() >= MAX_LIST { return .None }
+        let (name, fill, end): (str, Word, bool) = ("none", .None, true)
+        while !part.done() {
+            let t = part.token()
+            match t.kind {
+                .Ident => {
+                    let w = part.word()
+                    match w {
+                        .Some(.Infinite) => { end = false }, .Some(.Forwards | .Backwards | .Both) => { fill = w ?? .None }
+                        .Some(.Linear | .Ease | .EaseIn | .EaseOut | .EaseInOut | .StepStart | .StepEnd | .Normal | .Reverse | .Alternate | .AlternateReverse | .Running | .Paused | .None | .Auto) => ()
+                        _ => { name = part.name().to_owned() }
+                    }
+                }
+                .Str => { name = part.text(t).to_owned() }
+                .Function | .Number | .Dimension => ()
+                _ => return .None
+            }
+            part.skip()
+        }
+        of.push(name)
+        fills.push(fill)
+        ends.push(end)
+        if i.done() { break }
+    }
+    let (a, b, c) = (s.put(.Names { of }), s.put(.Words { of: fills }), s.put(.Flags { of: ends }))
+    s.add(.AnimationName, a)
+    s.add(.AnimationFillMode, b)
+    s.add(.AnimationIterationCount, c)
+    .Some(())
+}

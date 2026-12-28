@@ -1,0 +1,94 @@
+/// Counters, quotes and generated text (css-lists-3, 4; css-content-3, 2).
+namespace css
+
+/// A counter, made by an element at this depth of the tree. It lives until something further out begins.
+struct Counter { pub name: str, pub value: i32, pub depth: u32 }
+
+struct Tally { pub all: Vec<Counter> = [], pub quotes: i32 = 0 }
+
+/// Forgets the counters of elements that are over: those deeper than `depth`.
+pub fn Tally.leave(mut t: Tally, depth: u32) { while t.all.len() > 0 && t.all[t.all.len() - 1].depth > depth { t.all.truncate(t.all.len() - 1) } }
+
+pub fn Tally.find(t: Tally, name: str) -> Option<u64> { for n in 0..t.all.len() { let i = t.all.len() - 1 - n; if t.all[i].name == name { return .Some(i) } }; .None }
+
+pub fn Tally.reset(mut t: Tally, name: str, value: i32, depth: u32) {
+    // One that a sibling before made is taken over (css-lists-3, 4.3).
+    if t.find(name) is .Some(i) && t.all[i].depth == depth { t.all[i].value = value; return }
+    t.all.push(Counter { name: owned(name), value, depth })
+}
+
+/// Adds to a counter, or sets it. One that doesn't exist is made here.
+pub fn Tally.change(mut t: Tally, name: str, value: i32, add: bool, depth: u32) {
+    if t.find(name).is_none() { t.all.push(Counter { name: owned(name), value: 0, depth }) }
+    let i = t.find(name) ?? return
+    t.all[i].value = if add { std.num.clamp(t.all[i].value.to_i64() + value.to_i64(), -2147483647, 2147483647).to_i32() } else { value }
+}
+
+priv const ROMAN: [(i32, str); 13] = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")]
+
+priv fn alphabetic(n: i32, first: u32, count: i32) -> str {
+    let digits: Vec<u32> = []
+    let v = n
+    while v > 0 { v -= 1; digits.push(first + (v % count).to_u32()); v /= count }
+    digits.reverse()
+    let out = ""
+    for d in digits { out.push_scalar(d) }
+    out
+}
+
+/// A number in a counter style (css-counter-styles-3, 6). Styles that this browser doesn't have count in decimal.
+pub fn counter_text(n: i32, style: str) -> str {
+    match style {
+        "none" => "", "disc" => "•", "circle" => "◦", "square" => "▪", "disclosure-open" => "▾", "disclosure-closed" => "▸"
+        "lower-alpha" | "lower-latin" if n > 0 => alphabetic(n, 'a', 26), "upper-alpha" | "upper-latin" if n > 0 => alphabetic(n, 'A', 26), "lower-greek" if n > 0 => alphabetic(n + (if n > 17 && n < 25 { 1 } else { 0 }), 0x3b1, 25)
+        "lower-roman" | "upper-roman" if n > 0 && n < 4000 => {
+            let (v, out) = (n, "")
+            for r in ROMAN { while v >= r.0 { out.push(r.1); v -= r.0 } }
+            if style == "upper-roman" { std.text.ascii_upper_str(out) } else { out }
+        }
+        "decimal-leading-zero" if n >= 0 && n < 10 => "0$n"
+        _ => "$n"
+    }
+}
+
+/// The text of a list item's marker, with what follows the number.
+pub fn marker_text(m: Marker, n: i32) -> str {
+    match m {
+        .None => "", .Disc => "•", .Circle => "◦", .Square => "▪", .Decimal => "$n."
+        .LowerAlpha => "${counter_text(n, "lower-alpha")}.", .UpperAlpha => "${counter_text(n, "upper-alpha")}.", .LowerRoman => "${counter_text(n, "lower-roman")}.", .UpperRoman => "${counter_text(n, "upper-roman")}."
+    }
+}
+
+/// The text that `content` makes at this place in the document, and its picture. The flag says whether it is the same everywhere.
+pub fn Tally.write(mut t: Tally, of: Vec<Piece>, quotes: Option<view Vec<str>>, doc: dom.Document, node: u32) -> (str, Option<str>, bool) {
+    let out = ""
+    let picture: Option<str> = .None
+    let steady = true
+    for p in of {
+        match p {
+            .Text { text } => out.push(text)
+            .Url { href } => { picture = .Some(owned(href)) }
+            .Attr { name, fallback } => { steady = false; if doc.attr(dom.NodeId { ix: node }, name) is .Some(v) { out.push(v) } else { out.push(fallback) } }
+            .Counter { name, style, join } => {
+                steady = false
+                if join is .Some(j) {
+                    let first = true
+                    for c in t.all { if c.name == name { if !first { out.push(j) }; first = false; out.push(counter_text(c.value, style)) } }
+                    if first { out.push(counter_text(0, style)) }
+                } else { out.push(counter_text(if t.find(name) is .Some(i) { t.all[i].value } else { 0 }, style)) }
+            }
+            .Quote { open, shown } => {
+                steady = false
+                if !open { t.quotes = std.num.max(t.quotes - 1, 0) }
+                if shown {
+                    let level = t.quotes.to_u64()
+                    if quotes is .Some(q) { if !q.is_empty() { let i = std.num.min(level * 2, q.len() - 2) + (if open { 0u64 } else { 1u64 }); out.push(q[i]) } }
+                    else { out.push(if level == 0 { if open { "“" } else { "”" } } else if open { "‘" } else { "’" }) }
+                }
+                if open { t.quotes += 1 }
+            }
+        }
+        if out.len() > 100_000 { break }
+    }
+    (out, picture, steady)
+}

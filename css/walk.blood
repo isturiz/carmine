@@ -1,0 +1,272 @@
+/// Styles a document from its root down, in the order of the tree.
+namespace css
+
+/// The style of what has no box: comments, and everything in an element with `display: none`.
+priv const HIDDEN: u32 = 1
+
+/// An element whose children are being styled.
+@derive(Copy) struct Frame { pub node: u32, pub style: u32, pub after: u32 = NOWHERE }
+
+/// Finds a style that was made from the same hits under the same parent, or makes one.
+pub fn Run.styled(mut r: Run, e: Env, node: u32, parent: u32, kind: Pseudo) -> u32 {
+    let mark: u32 = match kind { .None => if node == e.root { 1 } else { 0 }, .Before => 2, .After => 3, .Marker => 4, .Placeholder => 5, _ => 6 }
+    let hash = std.hash.mix64((parent.to_u64() << 8) | mark.to_u64())
+    for h in r.hits { hash = std.hash.mix64(hash ^ h.block.to_u64()) }
+    let slot = r.slots[hash % SLOTS]
+    if slot.hash == hash && slot.style != NOWHERE && (slot.to - slot.from).to_u64() == r.hits.len() + 2 {
+        let k = slot.from.to_u64()
+        let equal = r.keys[k] == parent && r.keys[k + 1] == mark
+        for n in 0..r.hits.len() { if !equal { break }; equal = r.keys[k + 2 + n] == r.hits[n].block }
+        if equal { return slot.style }
+    }
+    let style = r.make(e, node, parent, kind)
+    let from = r.keys.len().to_u32()
+    r.keys.push(parent)
+    r.keys.push(mark)
+    for h in r.hits { r.keys.push(h.block) }
+    r.slots[hash % SLOTS] = Slot { hash, from, to: r.keys.len().to_u32(), style }
+    style
+}
+
+/// Text takes what is inherited and nothing else.
+pub fn Run.text_style(mut r: Run, parent: u32) -> u32 {
+    let have = r.extra[parent.to_u64()].text
+    if have != NOWHERE { return have }
+    let c = Computed { text: r.out.list[parent.to_u64()].text.clone(), user_select: r.out.list[parent.to_u64()].user_select }
+    r.out.list.push(move c)
+    r.extra.push(r.extra[parent.to_u64()])
+    let at = r.out.list.len().to_u32() - 1
+    r.extra[parent.to_u64()].text = at
+    at
+}
+
+/// Styles one element and its marker, placeholder and selection. Its hits for `::before` and `::after` stay in `r.others`.
+pub fn Run.element(mut r: Run, e: Env, node: u32, parent: u32, filter: [u64]) -> u32 {
+    r.collect(e, node, filter)
+    let h = std.mem.take(mut r.hits)
+    r.sort_hits(mut h)
+    let hint = r.hint_block(e, node)
+    if hint != NOWHERE { let at: u64 = 0; while at < h.len() && h[at].key < HINT_KEY { at += 1 }; let _ = h.insert(at, Hit { key: HINT_KEY, block: hint }) ?? () }
+    let inline = r.inline_block(e, node)
+    if inline != NOWHERE { h.push(Hit { key: INLINE_KEY, block: inline }) }
+    r.hits = move h
+    r.styled(e, node, parent, .None)
+}
+
+/// The style of a box that the element makes, or `NOWHERE` when no rule speaks of it.
+pub fn Run.pseudo(mut r: Run, e: Env, node: u32, style: u32, kind: Pseudo) -> u32 {
+    let h: Vec<Hit> = std.mem.take(mut r.hits)
+    h.clear()
+    let spoken = false
+    for o in r.others {
+        if o.0 != kind { continue }
+        h.push(o.1)
+        let b = r.block(e, o.1.block)
+        // Before and after exist only with `content`; the browser's own rules alone make nothing of the others.
+        if kind is .Before | .After { if b.flags & HAS_CONTENT != 0 { spoken = true } } else if b.origin != .Browser || kind == .Placeholder { spoken = true }
+    }
+    if !spoken { h.clear(); r.hits = move h; return NOWHERE }
+    r.sort_hits(mut h)
+    r.hits = move h
+    r.styled(e, node, style, kind)
+}
+
+/// Gives a generated box its text. A text that depends on the place gets a style of its own.
+pub fn Run.fill(mut r: Run, e: Env, node: u32, style: u32, mut t: Tally) -> u32 {
+    let x = r.extra[style.to_u64()]
+    if x.content == 0 { return NOWHERE }
+    let g = r.contents[x.content.to_u64() - 1]
+    let quotes: Option<view Vec<str>> = if x.quotes == 0 { .None } else { .Some(r.quotes[x.quotes.to_u64() - 1]) }
+    let (text, picture, steady) = if r.rich(e, g) is .Some(.Content { of }) { t.write(of, quotes, e.doc, node) } else { return NOWHERE }
+    let at = style.to_u64()
+    if !steady {
+        let c = r.out.list[at].clone()
+        c.content = .Some(text)
+        c.content_image = picture
+        r.out.list.push(move c)
+        r.extra.push(x)
+        return r.out.list.len().to_u32() - 1
+    }
+    if r.out.list[at].content.is_none() { r.out.list[at].content = .Some(text); r.out.list[at].content_image = picture }
+    style
+}
+
+/// Runs the counters of a style.
+pub fn Run.count(r: Run, style: u32, mut t: Tally, depth: u32) {
+    let n = r.extra[style.to_u64()].counts
+    if n == 0 { return }
+    let c = r.counts[n.to_u64() - 1]
+    for x in c.reset { t.reset(x.0, x.1, depth) }
+    for x in c.increment { t.change(x.0, x.1, true, depth) }
+    for x in c.set { t.change(x.0, x.1, false, depth) }
+}
+
+priv fn number_attr(doc: dom.Document, id: dom.NodeId, name: str) -> Option<i32> { if doc.attr(id, name) is .Some(v) { legacy_integer(v) } else { .None } }
+
+/// The counter `list-item`, which lists reset and items raise without any rule (html, 15.3.7).
+pub fn Run.count_items(mut r: Run, e: Env, node: u32, style: u32, mut t: Tally, depth: u32) {
+    let (doc, id) = (e.doc, dom.NodeId { ix: node })
+    let ordered = doc.is(id, "ol")
+    if ordered || doc.is(id, "ul") || doc.is(id, "menu") || doc.is(id, "dir") {
+        let first = 1
+        let down = ordered && doc.attr(id, "reversed").is_some()
+        if ordered {
+            if number_attr(doc, id, "start") is .Some(v) { first = v } else if down {
+                first = 0
+                let c = doc.node(id).first
+                while !c.is_none() { if doc.is(c, "li") { first += 1 }; c = doc.node(c).next }
+            }
+        }
+        t.reset("list-item", if down { first + 1 } else { first - 1 }, depth)
+        return
+    }
+    if r.out.list[style.to_u64()].display != .ListItem { return }
+    let told = false
+    let n = r.extra[style.to_u64()].counts
+    if n != 0 { for x in r.counts[n.to_u64() - 1].increment { if x.0 == "list-item" { told = true } } }
+    let p = doc.node(id).parent
+    let down = doc.is(p, "ol") && doc.attr(p, "reversed").is_some()
+    if !told { t.change("list-item", if down { -1 } else { 1 }, true, depth) }
+    if doc.is(id, "li") && number_attr(doc, id, "value") is .Some(v) { t.change("list-item", v, false, depth) }
+    if t.find("list-item") is .Some(i) { r.out.numbers.insert(node, t.all[i].value) }
+}
+
+/// Styles everything below the last of `frames`. `filters` has the names of the ancestors, one stretch for each frame.
+pub fn Run.walk(mut r: Run, e: Env, first: dom.NodeId, mut frames: Vec<Frame>, mut filters: Vec<u64>, one: bool) {
+    let t = Tally {}
+    let base = frames.len()
+    let at = first
+    while true {
+        while at.is_none() || (one && frames.len() == base && at != first) {
+            if frames.len() <= base { return }
+            let f = frames[frames.len() - 1]
+            frames.truncate(frames.len() - 1)
+            filters.truncate(filters.len() - FILTER)
+            r.leave(e, f, mut t, frames.len().to_u32())
+            at = e.doc.nodes[f.node.to_u64()].next
+        }
+        let node = at.ix
+        let n = e.doc.nodes[at.at()]
+        let parent = frames[frames.len() - 1].style
+        let depth = frames.len().to_u32()
+        if n.kind != .Element {
+            r.out.of[at.at()] = if n.kind == .Text { r.text_style(parent) } else { HIDDEN }
+            at = n.next
+            continue
+        }
+        t.leave(depth)
+        let style = r.element(e, node, parent, filters.view_of()[filters.len() - FILTER..filters.len()])
+        r.out.of[at.at()] = style
+        if r.out.list[style.to_u64()].display == .None { r.hide_below(e, at); at = n.next; continue }
+        r.count(style, mut t, depth)
+        r.count_items(e, node, style, mut t, depth)
+        let after = NOWHERE
+        if !r.others.is_empty() {
+            let mine = r.pseudo(e, node, style, .Before)
+            // The style for after is made now, while its hits are at hand; its text waits until the children are done.
+            after = r.pseudo(e, node, style, .After)
+            if r.out.list[style.to_u64()].display == .ListItem { let m = r.pseudo(e, node, style, .Marker); if m != NOWHERE { r.out.marker.insert(node, m) } }
+            if e.doc.is(at, "input") || e.doc.is(at, "textarea") { let m = r.pseudo(e, node, style, .Placeholder); if m != NOWHERE { r.out.placeholder.insert(node, m) } }
+            let m = r.pseudo(e, node, style, .Selection)
+            if m != NOWHERE { r.out.selection.insert(node, m) }
+            if mine != NOWHERE && r.out.list[mine.to_u64()].display != .None {
+                r.count(mine, mut t, depth + 1)
+                let m = r.fill(e, node, mine, mut t)
+                if m != NOWHERE { r.out.before.insert(node, m) }
+            }
+        }
+        let f = Frame { node, style, after }
+        if n.first.is_none() { r.leave(e, f, mut t, depth); at = n.next; continue }
+        frames.push(f)
+        let from = filters.len() - FILTER
+        for w in 0..FILTER { filters.push(filters[from + w]) }
+        add_names(mut filters, e.matcher.facts, node, n.name.ix)
+        at = n.first
+    }
+}
+
+/// Marks the names of an element in the last stretch of the filters.
+priv fn add_names(mut filters: Vec<u64>, f: Facts, node: u32, tag: u32) {
+    let base = filters.len() - FILTER
+    let n = node.to_u64()
+    let put = filter_bit(tag)
+    filters[base + (put >> 6).to_u64()] |= 1u64 << (put & 63).to_u64()
+    if f.ids[n] != NOWHERE { put = filter_bit(f.ids[n]); filters[base + (put >> 6).to_u64()] |= 1u64 << (put & 63).to_u64() }
+    for i in f.class_from[n]..f.class_from[n + 1] { put = filter_bit(f.classes[i.to_u64()]); filters[base + (put >> 6).to_u64()] |= 1u64 << (put & 63).to_u64() }
+}
+
+/// The end of an element: what comes after its children.
+pub fn Run.leave(mut r: Run, e: Env, f: Frame, mut t: Tally, depth: u32) {
+    if f.after == NOWHERE || r.out.list[f.after.to_u64()].display == .None { return }
+    t.leave(depth + 1)
+    r.count(f.after, mut t, depth + 1)
+    let m = r.fill(e, f.node, f.after, mut t)
+    if m != NOWHERE { r.out.after.insert(f.node, m) }
+}
+
+/// Nothing below an element without a box is styled.
+pub fn Run.hide_below(mut r: Run, e: Env, root: dom.NodeId) {
+    let at = e.doc.nodes[root.at()].first
+    while !at.is_none() && at != root { r.out.of[at.at()] = HIDDEN; at = e.doc.following(at, root) }
+}
+
+/// Everything that lasts from one styling of a document to the next. `sheets` have to be the same ones each time; for others make a new one.
+pub struct Styler {
+    own: Sheet
+    program: Program
+    layers: Vec<Layer>
+    media: Media
+    /// The classes and ids that selectors name.
+    used: Vec<u32>
+    run: Run
+}
+
+priv fn new_run(nodes: u64, units: Vec<Loaded>, p: Program) -> Run {
+    let hidden = Computed { display: .None }
+    Run {
+        out: Styles { list: [Computed { display: .Block }, hidden], of: Vec.filled<u32>(nodes, HIDDEN), before: Map.new<u32, u32>(), after: Map.new<u32, u32>(), marker: Map.new<u32, u32>() }
+        extra: [Extra {}, Extra {}], mine: Store {}, scopes: new_scopes(units), memo: new_memo(p.sel), won: Vec.filled<Won>(PHYSICAL, Won { unit: 0, decl: 0 }), got: Vec.filled<Got>(PHYSICAL, Got { unit: 0, val: .Num { v: 0.0 } })
+        slots: Vec.filled<Slot>(SLOTS, Slot { hash: 0, from: 0, to: 0, style: NOWHERE }), solved: Vec.filled<Solved>(SLOTS, Solved { unit: 0, at: 0, scope: 0, from: 0, to: NOWHERE })
+        inline: Vec.filled<Known>(KNOWN, Known { hash: 0, node: NOWHERE, table: 0, block: 0 }), hinted: Vec.filled<Known>(KNOWN, Known { hash: 0, node: NOWHERE, table: 0, block: 0 })
+    }
+}
+
+/// Reads the browser's sheet and sorts all rules by what they need. This is the part of the work that only new sheets or another window ask for.
+pub fn Styler.new(doc: dom.Document, sheets: Vec<Sheet>, media: Media) -> Styler {
+    let own = browser_sheet(doc.names, doc.quirks == .Yes, media.scripts)
+    let layers: Vec<Layer> = [Layer { up: NOWHERE, name: "" }]
+    let units = units_of(own, sheets, media, mut layers)
+    let used: Vec<u32> = []
+    for u in units { for p in u.sheet.selectors.parts { if p is .Class { name } | .Id { name } && name != NOWHERE { used.push(name) } } }
+    let program = build(units, layers, doc.names, if doc.quirks == .Yes { folded_names(doc.names, used) } else { [] })
+    let run = new_run(doc.nodes.len(), units, program)
+    Styler { own, program, layers, media, used, run }
+}
+
+priv fn units_of(own: view Sheet, sheets: Vec<Sheet>, media: Media, mut layers: Vec<Layer>) -> Vec<Loaded> {
+    let all: Vec<view Sheet> = [own]
+    for s in sheets { let v: view Sheet = s; all.push(v) }
+    collect_units(all, media, mut layers)
+}
+
+/// Styles the whole document.
+pub fn Styler.style(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, at: Interaction) {
+    let layers: Vec<Layer> = [Layer { up: NOWHERE, name: "" }]
+    let units = units_of(s.own, sheets, s.media, mut layers)
+    let facts = gather(doc, s.used)
+    s.run = new_run(doc.nodes.len(), units, s.program)
+    let (hover, active, within) = (chain(doc, at.hover), chain(doc, at.active), chain(doc, at.focus))
+    let hinting: Vec<bool> = []
+    for h in HINTS { if doc.names.find(h) is .Some(a) { while hinting.len() <= a.ix.to_u64() { hinting.push(false) }; hinting[a.ix.to_u64()] = true } }
+    let matcher = Matcher { doc, sel: s.program.sel, facts, hover, active, within, at }
+    let root = NOWHERE
+    let c = doc.node(dom.DOCUMENT).first
+    while !c.is_none() { if doc.node(c).kind == .Element { root = c.ix; break }; c = doc.node(c).next }
+    let e = Env { doc, units, program: s.program, matcher, media: s.media, root, hinting, style: if doc.names.find("style") is .Some(a) { a.ix } else { NOWHERE } }
+    let frames: Vec<Frame> = [Frame { node: 0, style: 0 }]
+    let filters: Vec<u64> = Vec.filled<u64>(FILTER, 0)
+    s.run.out.of[0] = 0
+    s.run.walk(e, doc.node(dom.DOCUMENT).first, mut frames, mut filters, false)
+}
+
+pub fn Styler.styles(s: Styler) -> view Styles { s.run.out }

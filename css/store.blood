@@ -21,12 +21,101 @@ enum Val {
     Custom { at: u32 }
 }
 
+struct ShadowSpec { pub dx: Dim, pub dy: Dim, pub blur: Dim, pub spread: Dim, pub color: Val, pub inset: bool }
+struct StopSpec { pub color: Val, pub at: Option<Dim> }
+/// A radial gradient's size: a word such as `farthest-corner`, or lengths.
+@derive(Copy) enum ReachSpec { Word { w: Word }, Set { rx: Dim, ry: Dim } }
+
+enum ImageSpec {
+    None
+    Url { href: str }
+    Linear { degrees: f32, corner: bool, stops: Vec<StopSpec>, repeating: bool }
+    Radial { circle: bool, reach: ReachSpec, x: Dim, y: Dim, stops: Vec<StopSpec>, repeating: bool }
+}
+
+/// `width` or one side of `background-size`.
+@derive(Copy, Eq, Show) enum SizeSpec { Auto, Cover, Contain, Set { w: Option<Dim>, h: Option<Dim> } }
+
+@derive(Copy)
+enum Move { Matrix { m: [f32; 6] }, Translate { x: Dim, y: Dim }, Scale { x: f32, y: f32 }, Turn { degrees: f32 }, Skew { x: f32, y: f32 } }
+
+@derive(Copy, Eq, Show) enum BreadthSpec { Auto, MinContent, MaxContent, Fr { of: f32 }, Set { d: Dim } }
+@derive(Copy, Eq, Show) enum TrackSpec { One { of: BreadthSpec }, MinMax { min: BreadthSpec, max: BreadthSpec }, Fit { limit: Dim } }
+
+/// `grid-template-columns` or `-rows`. `lines` are the names of lines with their number from 1.
+struct TracksSpec {
+    pub tracks: Vec<TrackSpec> = []
+    pub repeat_at: Option<u32> = .None
+    pub repeat: Vec<TrackSpec> = []
+    pub fit: bool = false
+    pub lines: Vec<(str, u32)> = []
+    pub subgrid: bool = false
+}
+
+/// A named area of a grid: first and last line, from 1.
+struct AreaSpec { pub name: str, pub row: u32, pub column: u32, pub row_end: u32, pub column_end: u32 }
+
+struct LineSpec { pub span: bool = false, pub number: i32 = 0, pub name: str = "" }
+
+/// A part of `content`.
+enum Piece { Text { text: str }, Attr { name: str, fallback: str }, Url { href: str }, Counter { name: str, style: str, join: Option<str> }, Quote { open: bool, shown: bool } }
+
+@derive(Copy) enum FilterSpec { By { w: Word, v: f32 }, Blur { d: Dim }, Shadow { dx: Dim, dy: Dim, blur: Dim, color: Val } }
+@derive(Copy) enum ClipSpec { Inset { by: [Dim; 4], radius: Dim }, Rect { edges: [Option<Dim>; 4] }, Circle { r: Option<Dim>, x: Dim, y: Dim } }
+
+/// Values that don't fit in a `Val`.
+enum Rich {
+    /// Families, names of animations or containers, quotes, or what `will-change` lists.
+    Names { of: Vec<str> }
+    Text { of: str }
+    Pair { a: Dim, b: Dim }
+    Ratio { of: f32, auto: bool }
+    Shadows { of: Vec<ShadowSpec> }
+    Images { of: Vec<ImageSpec> }
+    Dims { of: Vec<Dim> }
+    Sizes { of: Vec<SizeSpec> }
+    Repeats { of: Vec<(bool, bool)> }
+    Areas { of: Vec<Area> }
+    Flags { of: Vec<bool> }
+    Moves { of: Vec<Move> }
+    Tracks { of: TracksSpec }
+    /// How many rows and columns the areas make, and the areas.
+    GridAreas { rows: u32, columns: u32, of: Vec<AreaSpec> }
+    Line { of: LineSpec }
+    Content { of: Vec<Piece> }
+    Counters { of: Vec<(str, i32)> }
+    Filters { of: Vec<FilterSpec> }
+    Clip { of: ClipSpec }
+    Features { of: Vec<FontFeature> }
+    Words { of: Vec<Word> }
+}
+
+@derive(Copy, Eq, Show)
+struct Decl { pub prop: Prop, pub val: Val, pub important: bool = false }
+
+/// A declaration with `var()` in it, for the property that it was written for.
+struct Pending { pub prop: Prop, pub value: Kept }
+
+/// What a custom property was set to. `atom` is its name, which is also the last `name_len` bytes of the value's text.
+struct CustomValue { pub atom: base.Atom, pub wide: Option<Wide> = .None, pub value: Kept, pub has_var: bool = false, pub name_len: u32 = 0 }
+
 /// Where the lists and trees of declared values are kept. A sheet has one, and so has the cascade for style attributes and for what `var()` made.
 struct Store {
+    pub decls: Vec<Decl> = []
+    pub rich: Vec<Rich> = []
     pub calcs: Vec<Calc> = []
     pub tints: Vec<Tint> = []
+    pub pending: Vec<Pending> = []
+    pub custom: Vec<CustomValue> = []
     /// While a colour is made from another: the letters of its components.
     pub letters: Vec<Letter> = []
+    pub quirks: bool = false
     /// Quirks mode allows lengths without a unit and colours without `#` in the property that is being read.
     pub unitless: bool = false
 }
+
+pub fn Store.put(mut s: Store, move r: Rich) -> Val { s.rich.push(move r); Val.Rich { at: s.rich.len().to_u32() - 1 } }
+pub fn Store.add(mut s: Store, prop: Prop, val: Val) { s.decls.push(Decl { prop, val }) }
+
+pub fn Dim.px(v: f32) -> Dim { Dim.Of { v, unit: .Px } }
+pub fn Dim.percent(v: f32) -> Dim { Dim.Of { v, unit: .Percent } }

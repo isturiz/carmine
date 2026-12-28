@@ -1,0 +1,219 @@
+/// Attributes that say how an element looks, such as `bgcolor`, as declarations (html, 15 "presentational hints").
+namespace css
+
+/// Every attribute that some element takes as a hint. An element without one of them needs no closer look.
+priv const HINTS: [str; 38] = [
+    "align", "alink", "background", "bgcolor", "border", "bordercolor", "cellpadding", "cellspacing", "clear", "color", "cols", "compact", "dir", "face", "frame", "height", "hspace", "lang", "link", "marginheight", "marginwidth", "noshade", "nowrap"
+    "rows", "rules", "size", "start", "text", "type", "valign", "value", "vlink", "vspace", "width", "bottommargin", "leftmargin", "rightmargin", "topmargin"
+]
+
+/// A legacy colour value (html, 2.3.6): it turns nearly every text into some colour.
+priv fn legacy_color(text: str) -> Option<base.Color> {
+    let t = text.trim()
+    if t.is_empty() || t.eq_ignore_ascii_case("transparent") { return .None }
+    if named_color(t) is .Some(c) { return .Some(c) }
+    if t.len() == 4 && t.byte(0) == '#' && hex_color(t[1..4]) is .Some(c) { return .Some(c) }
+    let digits: Vec<u8> = []
+    for c in t.chars() { if digits.len() >= 128 { break }; if c > 0xffff { digits.push('0') }; digits.push(if c < 128 { c.to_u8() } else { '0' }) }
+    let from: u64 = if digits[0] == '#' { 1 } else { 0 }
+    let d: Vec<u8> = [hex_digit(digits[n]) ?? 0 for n in from..digits.len()]
+    while d.is_empty() || d.len() % 3 != 0 { d.push(0) }
+    let n = d.len() / 3
+    let start: u64 = if n > 8 { n - 8 } else { 0 }
+    while n - start > 2 && d[start] == 0 && d[n + start] == 0 && d[2 * n + start] == 0 { start += 1 }
+    let of = [0u8, 0, 0]
+    for k in 0..3 { let v: u8 = 0; for i in start..std.num.min(start + 2, n) { v = v * 16 + d[k * n + i] }; of[k] = v }
+    .Some(base.Color { r: of[0], g: of[1], b: of[2], a: 255 })
+}
+
+/// A dimension (html, 2.3.4.4): digits, a part after the point, and perhaps `%`. What follows is ignored.
+priv fn legacy_length(text: str, zero: bool) -> Option<Dim> {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() && is_blank(b[i]) { i += 1 }
+    if i >= b.len() || !is_digit(b[i]) { return .None }
+    let v: f64 = 0.0
+    while i < b.len() && is_digit(b[i]) { v = v * 10.0 + (b[i] - '0').to_f64(); i += 1 }
+    if i < b.len() && b[i] == '.' { let k = 0.1; i += 1; while i < b.len() && is_digit(b[i]) { v += (b[i] - '0').to_f64() * k; k /= 10.0; i += 1 } }
+    if v == 0.0 && !zero { return .None }
+    .Some(if i < b.len() && b[i] == '%' { Dim.percent(tidy(v.to_f32())) } else { Dim.px(tidy(v.to_f32())) })
+}
+
+/// The pixels that an attribute says, or 0.
+priv fn pixels_of(v: Option<view str>) -> f32 { if v is .Some(t) && legacy_length(t, false) is .Some(.Of { v: n, unit: .Px }) { n } else { 0.0 } }
+
+/// A whole number at the start of a text.
+priv fn legacy_integer(text: str) -> Option<i32> {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() && is_blank(b[i]) { i += 1 }
+    let negative = i < b.len() && b[i] == '-'
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+    if i >= b.len() || !is_digit(b[i]) { return .None }
+    let v: i32 = 0
+    while i < b.len() && is_digit(b[i]) { if v < 100_000_000 { v = v * 10 + (b[i] - '0').to_i32() }; i += 1 }
+    .Some(if negative { -v } else { v })
+}
+
+/// What an element's hints are read from.
+@derive(Copy) struct Hinted { pub doc: view dom.Document, pub id: dom.NodeId }
+
+pub fn Hinted.get(h: Hinted, name: str) -> Option<view str> { h.doc.attr(h.id, name) }
+pub fn Hinted.is(h: Hinted, tag: str) -> bool { h.doc.is(h.id, tag) }
+
+pub fn Store.hint_length(mut s: Store, h: Hinted, name: str, p: Prop, zero: bool) { if h.get(name) is .Some(v) && legacy_length(v, zero) is .Some(d) { s.add(p, .Dim { d }) } }
+pub fn Store.hint_color(mut s: Store, h: Hinted, name: str, p: Prop) { if h.get(name) is .Some(v) && legacy_color(v) is .Some(c) { s.add(p, .Color { c }) } }
+pub fn Store.hint_words(mut s: Store, of: Vec<Prop>, w: Word) { for p in of { s.add(p, .Word { w }) } }
+priv const EDGE_STYLES: [Prop; 4] = [.BorderTopStyle, .BorderRightStyle, .BorderBottomStyle, .BorderLeftStyle]
+priv const EDGE_WIDTHS: [Prop; 4] = [.BorderTopWidth, .BorderRightWidth, .BorderBottomWidth, .BorderLeftWidth]
+
+pub fn Store.hint_border(mut s: Store, width: f32, style: Word) {
+    for p in EDGE_WIDTHS { s.add(p, .Dim { d: Dim.px(width) }) }
+    for p in EDGE_STYLES { s.add(p, .Word { w: style }) }
+}
+
+/// The table that a part of a table is in.
+priv fn table_of(doc: dom.Document, node: u32) -> u32 {
+    let at = parent_of(doc, node)
+    for _ in 0..4 { if at == NOWHERE || doc.is(dom.NodeId { ix: at }, "table") { break }; at = parent_of(doc, at) }
+    if at != NOWHERE && doc.is(dom.NodeId { ix: at }, "table") { at } else { NOWHERE }
+}
+
+/// Adds the declarations that the attributes of an element stand for.
+pub fn Store.hints(mut s: Store, doc: dom.Document, id: dom.NodeId) {
+    let h = Hinted { doc, id }
+    let n = doc.node(id)
+    if n.space != .Html { return }
+    match doc.names.text(n.name) {
+        "body" => {
+            s.hint_color(h, "bgcolor", .BackgroundColor)
+            s.hint_color(h, "text", .Color)
+            s.hint_picture(h)
+            s.hint_length(h, "marginheight", .MarginTop, true)
+            s.hint_length(h, "marginheight", .MarginBottom, true)
+            s.hint_length(h, "marginwidth", .MarginLeft, true)
+            s.hint_length(h, "marginwidth", .MarginRight, true)
+            s.hint_length(h, "topmargin", .MarginTop, true)
+            s.hint_length(h, "bottommargin", .MarginBottom, true)
+            s.hint_length(h, "leftmargin", .MarginLeft, true)
+            s.hint_length(h, "rightmargin", .MarginRight, true)
+        }
+        "table" => {
+            s.hint_color(h, "bgcolor", .BackgroundColor)
+            s.hint_picture(h)
+            s.hint_length(h, "width", .Width, false)
+            s.hint_length(h, "height", .Height, false)
+            if h.get("cellspacing") is .Some(v) && legacy_length(v, true) is .Some(d) { let p = s.put(.Pair { a: d, b: d }); s.add(.BorderSpacing, p) }
+            if h.get("border") is .Some(v) { let w = legacy_length(v, true) ?? Dim.px(1.0); if w is .Of { v: px, .. } && px > 0.0 { s.hint_border(px, .Outset) } }
+            s.hint_color(h, "bordercolor", .BorderTopColor)
+            s.hint_color(h, "bordercolor", .BorderRightColor)
+            s.hint_color(h, "bordercolor", .BorderBottomColor)
+            s.hint_color(h, "bordercolor", .BorderLeftColor)
+            if h.get("frame") is .Some(v) { s.hint_frame(v) }
+            if h.get("rules") is .Some(v) && lower(v) is "none" | "groups" | "rows" | "cols" | "all" { s.add(.BorderCollapse, .Word { w: .Collapse }) }
+            if h.get("align") is .Some(v) {
+                match lower(v) { "left" => s.add(.Float, .Word { w: .Left }), "right" => s.add(.Float, .Word { w: .Right }), "center" => s.hint_words([.MarginLeft, .MarginRight], .Auto), _ => () }
+            }
+        }
+        "td" | "th" => {
+            s.hint_color(h, "bgcolor", .BackgroundColor)
+            s.hint_picture(h)
+            s.hint_length(h, "width", .Width, false)
+            s.hint_length(h, "height", .Height, false)
+            if h.get("nowrap").is_some() { s.add(.TextWrapMode, .Word { w: .Nowrap }) }
+            s.hint_align(h)
+            let t = table_of(doc, id.ix)
+            if t != NOWHERE {
+                let of = Hinted { doc, id: dom.NodeId { ix: t } }
+                for p in [Prop.PaddingTop, .PaddingRight, .PaddingBottom, .PaddingLeft] { s.hint_length(of, "cellpadding", p, true) }
+                if of.get("border") is .Some(v) { let w = legacy_length(v, true) ?? Dim.px(1.0); if w is .Of { v: px, .. } && px > 0.0 { s.hint_border(1.0, .Inset) } }
+                if of.get("rules") is .Some(v) {
+                    match lower(v) { "all" => s.hint_border(1.0, .Solid), "cols" => s.hint_sides([.BorderLeftWidth, .BorderRightWidth], [.BorderLeftStyle, .BorderRightStyle]), "rows" => s.hint_sides([.BorderTopWidth, .BorderBottomWidth], [.BorderTopStyle, .BorderBottomStyle]), "none" => s.hint_border(0.0, .None), _ => () }
+                }
+            }
+        }
+        "tr" | "thead" | "tbody" | "tfoot" => { s.hint_color(h, "bgcolor", .BackgroundColor); s.hint_picture(h); s.hint_length(h, "height", .Height, false); s.hint_align(h) }
+        "col" | "colgroup" => { s.hint_length(h, "width", .Width, true); s.hint_align(h) }
+        "caption" => { if h.get("align") is .Some(v) && lower(v) == "bottom" { s.add(.CaptionSide, .Word { w: .Bottom }) } }
+        "font" => {
+            s.hint_color(h, "color", .Color)
+            if h.get("face") is .Some(v) { let t = tokenize(v); let i = read_all(t, v); let _ = s.declare(.FontFamily, mut i, false) }
+            if h.get("size") is .Some(v) && font_size(v) is .Some(w) { s.add(.FontSize, .Word { w }) }
+        }
+        "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => s.hint_align(h)
+        "center" => ()
+        "hr" => {
+            if h.get("align") is .Some(v) { match lower(v) { "left" => { s.add(.MarginLeft, .Dim { d: Dim.px(0.0) }); s.add(.MarginRight, .Word { w: .Auto }) }, "right" => { s.add(.MarginLeft, .Word { w: .Auto }); s.add(.MarginRight, .Dim { d: Dim.px(0.0) }) }, "center" => s.hint_words([.MarginLeft, .MarginRight], .Auto), _ => () } }
+            if h.get("color").is_some() || h.get("noshade").is_some() { s.hint_words(EDGE_STYLES.to_vec(), .Solid) }
+            s.hint_color(h, "color", .Color)
+            s.hint_length(h, "width", .Width, true)
+            if h.get("size") is .Some(v) && legacy_integer(v) is .Some(n) {
+                if h.get("color").is_some() || h.get("noshade").is_some() { for p in EDGE_WIDTHS { s.add(p, .Dim { d: Dim.px(std.num.max(n, 0).to_f32() / 2.0) }) } }
+                else if n == 1 { s.add(.BorderBottomWidth, .Dim { d: Dim.px(0.0) }) } else if n > 1 { s.add(.Height, .Dim { d: Dim.px((n - 2).to_f32()) }) }
+            }
+        }
+        "br" => { if h.get("clear") is .Some(v) { match lower(v) { "left" => s.add(.Clear, .Word { w: .Left }), "right" => s.add(.Clear, .Word { w: .Right }), "all" | "both" => s.add(.Clear, .Word { w: .Both }), _ => () } } }
+        "ol" | "ul" | "li" => {
+            if h.get("type") is .Some(v) {
+                let w: Option<Word> = match v { "1" => .Some(.Decimal), "a" => .Some(.LowerAlpha), "A" => .Some(.UpperAlpha), "i" => .Some(.LowerRoman), "I" => .Some(.UpperRoman), _ => match lower(v) { "disc" => .Some(.Disc), "circle" => .Some(.Circle), "square" => .Some(.Square), "none" => .Some(.None), _ => .None } }
+                if w is .Some(x) { s.add(.ListStyleType, .Word { w: x }) }
+            }
+        }
+        "img" | "iframe" | "embed" | "object" | "video" | "canvas" | "marquee" | "input" | "source" => {
+            if h.is("input") && !is_input(doc, id, "image") { return }
+            // The attributes also give the ratio, so that a picture keeps its place before it has loaded.
+            if !h.is("canvas") { s.hint_length(h, "width", .Width, true); s.hint_length(h, "height", .Height, true) }
+            if h.is("img") || h.is("canvas") || h.is("video") || h.is("input") {
+                let (w, t) = (pixels_of(h.get("width")), pixels_of(h.get("height")))
+                if w > 0.0 && t > 0.0 { let r = s.put(.Ratio { of: w / t, auto: true }); s.add(.AspectRatio, r) }
+            }
+            s.hint_length(h, "hspace", .MarginLeft, true)
+            s.hint_length(h, "hspace", .MarginRight, true)
+            s.hint_length(h, "vspace", .MarginTop, true)
+            s.hint_length(h, "vspace", .MarginBottom, true)
+            if h.is("img") || h.is("object") || h.is("input") { if h.get("border") is .Some(v) && legacy_length(v, false) is .Some(.Of { v: w, unit: .Px }) { s.hint_border(w, .Solid) } }
+            if h.is("iframe") && h.get("frameborder") is .Some(v) && (v == "0" || v.eq_ignore_ascii_case("no")) { s.hint_border(0.0, .None) }
+            if h.get("align") is .Some(v) {
+                match lower(v) {
+                    "left" => s.add(.Float, .Word { w: .Left }), "right" => s.add(.Float, .Word { w: .Right }), "top" => s.add(.VerticalAlign, .Word { w: .Top }), "bottom" | "baseline" => s.add(.VerticalAlign, .Word { w: .Baseline }), "texttop" => s.add(.VerticalAlign, .Word { w: .TextTop })
+                    "middle" | "absmiddle" | "abscenter" | "center" => s.add(.VerticalAlign, .Word { w: .Middle }), "absbottom" => s.add(.VerticalAlign, .Word { w: .Bottom }), _ => ()
+                }
+            }
+        }
+        "pre" => { if h.get("wrap").is_some() { s.add(.TextWrapMode, .Word { w: .Wrap }) } }
+        _ => ()
+    }
+}
+
+pub fn Store.hint_picture(mut s: Store, h: Hinted) {
+    if h.get("background") is .Some(v) && !v.trim().is_empty() { let i = s.put(.Images { of: [ImageSpec.Url { href: owned(v.trim()) }] }); s.add(.BackgroundImage, i) }
+}
+
+pub fn Store.hint_sides(mut s: Store, widths: [Prop; 2], styles: [Prop; 2]) { for p in widths { s.add(p, .Dim { d: Dim.px(1.0) }) }; for p in styles { s.add(p, .Word { w: .Solid }) } }
+
+/// `frame`: which outer edges of a table show.
+pub fn Store.hint_frame(mut s: Store, v: str) {
+    let (top, right, bottom, left) = match lower(v) {
+        "void" => (false, false, false, false), "above" => (true, false, false, false), "below" => (false, false, true, false), "hsides" => (true, false, true, false), "lhs" => (false, false, false, true), "rhs" => (false, true, false, false), "vsides" => (false, true, false, true)
+        "box" | "border" => (true, true, true, true), _ => return
+    }
+    let on = [top, right, bottom, left]
+    for n in 0..4 { s.add(EDGE_STYLES[n], .Word { w: if on[n] { .Outset } else { .Hidden } }); if on[n] { s.add(EDGE_WIDTHS[n], .Dim { d: Dim.px(1.0) }) } }
+}
+
+/// `align` and `valign`. The prefixed words also move blocks inside, which plain `text-align` doesn't.
+pub fn Store.hint_align(mut s: Store, h: Hinted) {
+    if h.get("align") is .Some(v) {
+        match lower(v) { "left" => s.add(.TextAlign, .Word { w: .WebkitLeft }), "right" => s.add(.TextAlign, .Word { w: .WebkitRight }), "center" | "middle" => s.add(.TextAlign, .Word { w: .WebkitCenter }), "justify" => s.add(.TextAlign, .Word { w: .Justify }), _ => () }
+    }
+    if h.is("div") || h.is("p") { return }
+    if h.get("valign") is .Some(v) { match lower(v) { "top" => s.add(.VerticalAlign, .Word { w: .Top }), "middle" => s.add(.VerticalAlign, .Word { w: .Middle }), "bottom" => s.add(.VerticalAlign, .Word { w: .Bottom }), "baseline" => s.add(.VerticalAlign, .Word { w: .Baseline }), _ => () } }
+}
+
+/// `size` of `<font>`: 1 to 7, or a step from 3 (html, 15.3.4).
+priv fn font_size(text: str) -> Option<Word> {
+    let t = text.trim()
+    let v = legacy_integer(t)?
+    if t.starts_with("+") || t.starts_with("-") { v += 3 }
+    .Some(match std.num.clamp(v, 1, 7) { 1 => .XSmall, 2 => .Small, 3 => .Medium, 4 => .Large, 5 => .XLarge, 6 => .XxLarge, _ => .XxxLarge })
+}

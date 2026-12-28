@@ -1,0 +1,443 @@
+/// The cascade (css-cascade-5, 6): from the rules that match an element to one value for each property.
+namespace css
+
+@derive(Copy) struct Hit { pub key: u64, pub block: u32 }
+/// A declaration that won: its place in the store of `unit`.
+@derive(Copy) struct Won { pub unit: u32, pub decl: u32 }
+/// A value that is ready to be worked out: without `var()`, and of the store of `unit`.
+@derive(Copy) struct Got { pub unit: u32, pub val: Val }
+
+/// What a style hands on to its children beyond its computed values.
+@derive(Copy)
+struct Extra {
+    pub scope: u32 = 0
+    /// `line-height` as a number, which children multiply with their own size.
+    pub line: Option<f32> = .None
+    /// The size as one of the eight words, or 0; whether it came from a length that no font decides; and whether the font is only `monospace`.
+    pub step: u8 = 4
+    pub absolute: bool = false
+    pub mono: bool = false
+    /// `align` moves blocks inside to the left (1), middle (2) or right (3).
+    pub align: u8 = 0
+    /// Colours that are `currentcolor`: one bit for each edge, 16 for the outline, 32 for the rule between columns.
+    pub current: u8 = 63
+    /// The colour schemes that the element can have: 1 for light, 2 for dark.
+    pub schemes: u8 = 0
+    /// Places in `Run.quotes`, `Run.grids`, `Run.counts` and `Run.contents`, from 1. Zero is none.
+    pub quotes: u32 = 0
+    pub grid: u32 = 0
+    pub counts: u32 = 0
+    pub content: u32 = 0
+    /// The style of text inside, once some asked for it.
+    pub text: u32 = NOWHERE
+    /// Children become blocks: the element is a flex or grid container.
+    pub blocks: bool = false
+}
+
+/// The names in a grid, for its items.
+struct GridNames { pub columns: Vec<(str, u32)>, pub rows: Vec<(str, u32)>, pub areas: Vec<AreaSpec> }
+
+struct Counts { pub reset: Vec<(str, i32)> = [], pub set: Vec<(str, i32)> = [], pub increment: Vec<(str, i32)> = [] }
+
+/// What doesn't change while a document is styled.
+struct Env {
+    pub doc: view dom.Document
+    pub units: view Vec<Loaded>
+    pub program: view Program
+    pub matcher: view Matcher
+    pub media: Media
+    pub root: u32
+    /// For each atom, whether it's an attribute that is a hint.
+    pub hinting: view Vec<bool>
+    pub style: u32
+}
+
+/// A style that was made, under what it was made from.
+@derive(Copy) struct Slot { pub hash: u64, pub from: u32, pub to: u32, pub style: u32 }
+/// What `var()` made of a declaration in a scope: a stretch of `Run.mine.decls`, or nothing valid.
+@derive(Copy) struct Solved { pub unit: u32, pub at: u32, pub scope: u32, pub from: u32, pub to: u32 }
+/// A block that an attribute gave, with the node that it was first read from.
+@derive(Copy) struct Known { pub hash: u64, pub node: u32, pub table: u32, pub block: u32 }
+
+priv const SLOTS: u64 = 4096
+priv const KNOWN: u64 = 512
+priv const FILTER: u64 = 16
+
+/// The work on one document.
+struct Run {
+    pub out: Styles
+    pub extra: Vec<Extra>
+    pub mine: Store
+    pub blocks: Vec<Block> = []
+    pub scopes: Scopes
+    pub memo: Memo
+    pub hits: Vec<Hit> = []
+    pub others: Vec<(Pseudo, Hit)> = []
+    /// Which properties have a winner, the winners, and those that won with `!important`.
+    pub has: [u64; 4] = [0u64, 0, 0, 0]
+    pub fixed: [u64; 4] = [0u64, 0, 0, 0]
+    pub won: Vec<Won>
+    pub got: Vec<Got>
+    pub own: Vec<Var> = []
+    pub reverted: Vec<(Prop, u64, bool)> = []
+    pub flow: Option<(bool, WritingMode)> = .None
+    pub slots: Vec<Slot>
+    pub keys: Vec<u32> = []
+    pub solved: Vec<Solved>
+    pub inline: Vec<Known>
+    pub hinted: Vec<Known>
+    /// Names of custom properties that only style attributes have, in order, with their atoms.
+    pub names: Vec<(str, u32)> = []
+    pub quotes: Vec<Vec<str>> = []
+    pub grids: Vec<GridNames> = []
+    pub counts: Vec<Counts> = []
+    pub contents: Vec<Got> = []
+    /// For each block, the last round that saw it.
+    pub stamps: Vec<u32> = []
+    pub round: u32 = 0
+    pub root_size: f32 = 16.0
+    pub root_line: f32 = 19.2
+}
+
+@inline
+priv fn has_bit(set: [u64; 4], p: Prop) -> bool { let i = p.index(); set[i / 64] >> (i % 64) & 1 != 0 }
+
+priv fn may_have(filter: [u64], need: u16) -> bool { need == NO_NEED || filter[(need >> 6).to_u64()] >> (need & 63).to_u64() & 1 != 0 }
+
+/// Tries the entries of a bucket on an element.
+pub fn Run.take(mut r: Run, e: Env, of: Vec<Entry>, span: Span, node: u32, filter: [u64]) {
+    for n in span.from..span.to {
+        let x = of[n.to_u64()]
+        if !may_have(filter, x.need[0]) || !may_have(filter, x.need[1]) || !may_have(filter, x.need[2]) { continue }
+        let sel = e.program.sel.all[x.sel.to_u64()]
+        if !x.simple && !e.matcher.matches(mut r.memo, sel, node) { continue }
+        if sel.pseudo == .None { r.hits.push(Hit { key: x.key, block: x.block }) } else { r.others.push((sel.pseudo, Hit { key: x.key, block: x.block })) }
+    }
+}
+
+/// Finds every rule that matches an element.
+pub fn Run.collect(mut r: Run, e: Env, node: u32, filter: [u64]) {
+    r.hits.clear()
+    r.others.clear()
+    let at = node.to_u64()
+    let f = e.matcher.facts
+    if f.ids[at] != NOWHERE { r.take(e, e.program.ids.items, e.program.ids.range(f.ids[at]), node, filter) }
+    for c in f.class_from[at]..f.class_from[at + 1] { r.take(e, e.program.classes.items, e.program.classes.range(f.classes[c.to_u64()]), node, filter) }
+    r.take(e, e.program.tags.items, e.program.tags.range(e.doc.nodes[at].name.ix), node, filter)
+    if !e.program.attrs.items.is_empty() { for a in e.doc.nodes[at].attrs { r.take(e, e.program.attrs.items, e.program.attrs.range(a.name.ix), node, filter) } }
+    r.take(e, e.program.rest, Span { from: 0, to: e.program.rest.len().to_u32() }, node, filter)
+}
+
+/// Puts hits in the order of the cascade, the strongest last, and each block once.
+pub fn Run.sort_hits(mut r: Run, mut h: Vec<Hit>) {
+    if h.len() > 24 { h.sort_unstable_by { a, b => a.key.cmp(b.key) } }
+    else {
+        for i in 1..h.len() {
+            let x = h[i]
+            let j = i
+            while j > 0 && h[j - 1].key > x.key { h[j] = h[j - 1]; j -= 1 }
+            h[j] = x
+        }
+    }
+    // A list such as `h1, .title` may match twice, and then the stronger selector counts.
+    r.round += 1
+    let again = false
+    for n in 0..h.len() {
+        let i = h.len() - 1 - n
+        let b = h[i].block.to_u64()
+        while r.stamps.len() <= b { r.stamps.push(0) }
+        if r.stamps[b] == r.round { h[i].block = NOWHERE; again = true } else { r.stamps[b] = r.round }
+    }
+    if again { h.retain { x => x.block != NOWHERE } }
+}
+
+pub fn Run.block(r: Run, e: Env, at: u32) -> Block { let n = e.program.blocks.len(); if at.to_u64() < n { e.program.blocks[at.to_u64()] } else { r.blocks[at.to_u64() - n] } }
+
+/// Marks a block as the cascade's own and gives it a number after those of the sheets.
+pub fn Run.own_block(mut r: Run, e: Env, from: u64) -> u32 {
+    let to = r.mine.decls.len()
+    r.blocks.push(Block { unit: MINE, from: from.to_u32(), to: to.to_u32(), flags: flags_of(r.mine, from, to), origin: .Page })
+    (e.program.blocks.len() + r.blocks.len()).to_u32() - 1
+}
+
+/// Reads the declarations of a style attribute.
+pub fn Store.style_text(mut s: Store, text: str) {
+    let t = tokenize(text)
+    let i = read_all(t, text)
+    while !i.done() {
+        if i.kind() != .Ident { while !i.done() && i.kind() != .Semicolon { i.skip() }; if !i.done() { i.bump() }; continue }
+        let name = i.token()
+        i.bump()
+        let ok = i.eat_kind(.Colon)
+        let from = i.at
+        while !i.done() && i.kind() != .Semicolon { i.skip() }
+        let value = In { list: i.list, src: i.src, extra: i.extra, at: from, end: i.at }
+        if ok { let _ = s.one_declaration(i.text(name), value) }
+        if !i.done() { i.bump() }
+    }
+}
+
+/// The atom of a custom property's name. The document can't take new names now, so what only style attributes know is numbered here.
+priv fn local_atom(mut own: Vec<(str, u32)>, names: base.Names, name: str) -> base.Atom {
+    if names.find(name) is .Some(a) { return a }
+    let (from, to): (u64, u64) = (0, own.len())
+    while from < to { let mid = (from + to) / 2; match name.cmp(own[mid].0) { .Less => { to = mid }, .Greater => { from = mid + 1 }, .Equal => return base.Atom { ix: own[mid].1 } } }
+    let ix = 0x8000_0000u32 + own.len().to_u32()
+    let _ = own.insert(from, (owned(name), ix)) ?? ()
+    base.Atom { ix }
+}
+
+/// The block of a node's `style` attribute. Equal texts share one.
+pub fn Run.inline_block(mut r: Run, e: Env, node: u32) -> u32 {
+    let .Some(text) = attr_value(e.doc, node, e.style) else { return NOWHERE }
+    if text.is_empty() { return NOWHERE }
+    let hash = std.hash.mix64(std.hash.fnv1a(text) ^ 0x51)
+    let slot = hash % KNOWN
+    let k = r.inline[slot]
+    if k.hash == hash && k.node != NOWHERE && attr_value(e.doc, k.node, e.style) is .Some(t) && t == text { return k.block }
+    let (from, custom, pending) = (r.mine.decls.len(), r.mine.custom.len(), r.mine.pending.len())
+    r.mine.style_text(owned(text))
+    let own = std.mem.take(mut r.names)
+    r.mine.bind(custom, pending) { n => local_atom(mut own, e.doc.names, n) }
+    r.names = move own
+    let block = r.own_block(e, from)
+    r.inline[slot] = Known { hash, node, table: 0, block }
+    block
+}
+
+priv fn attr_value(doc: dom.Document, node: u32, name: u32) -> Option<view str> {
+    for a in doc.nodes[node.to_u64()].attrs { if a.name.ix == name { return .Some(a.value) } }
+    .None
+}
+
+/// The block of the attributes that are hints, or `NOWHERE`.
+pub fn Run.hint_block(mut r: Run, e: Env, node: u32) -> u32 {
+    let n = e.doc.nodes[node.to_u64()]
+    if n.space != .Html { return NOWHERE }
+    let hash = n.name.ix.to_u64()
+    let any = false
+    for a in n.attrs { if a.name.ix.to_u64() < e.hinting.len() && e.hinting[a.name.ix.to_u64()] { any = true; hash = std.hash.fnv1a_from(std.hash.mix64(hash ^ a.name.ix.to_u64()), a.value) } }
+    // A cell has hints of its table.
+    let table = if e.doc.is(dom.NodeId { ix: node }, "td") || e.doc.is(dom.NodeId { ix: node }, "th") { table_of(e.doc, node) } else { NOWHERE }
+    if !any && table == NOWHERE { return NOWHERE }
+    hash = std.hash.mix64(hash ^ table.to_u64())
+    let slot = hash % KNOWN
+    let k = r.hinted[slot]
+    if k.hash == hash && k.node != NOWHERE && k.table == table && same_hints(e, k.node, node) { return k.block }
+    let from = r.mine.decls.len()
+    r.mine.hints(e.doc, dom.NodeId { ix: node })
+    let block = if r.mine.decls.len() == from { NOWHERE } else { r.own_block(e, from) }
+    r.hinted[slot] = Known { hash, node, table, block }
+    block
+}
+
+/// Whether two nodes have the same tag and the same hints in the same order.
+priv fn same_hints(e: Env, a: u32, b: u32) -> bool {
+    let x = e.doc.nodes[a.to_u64()]
+    let y = e.doc.nodes[b.to_u64()]
+    if x.name != y.name { return false }
+    let j: u64 = 0
+    for p in x.attrs {
+        if !(p.name.ix.to_u64() < e.hinting.len() && e.hinting[p.name.ix.to_u64()]) { continue }
+        while j < y.attrs.len() && !(y.attrs[j].name.ix.to_u64() < e.hinting.len() && e.hinting[y.attrs[j].name.ix.to_u64()]) { j += 1 }
+        if j >= y.attrs.len() || y.attrs[j].name != p.name || y.attrs[j].value != p.value { return false }
+        j += 1
+    }
+    while j < y.attrs.len() { if y.attrs[j].name.ix.to_u64() < e.hinting.len() && e.hinting[y.attrs[j].name.ix.to_u64()] { return false }; j += 1 }
+    true
+}
+
+/// The keys of what stands outside of the rules: a style attribute is over every layer, hints are under every page rule.
+priv const INLINE_KEY: u64 = 0xbfff_ffff_ffff_ffff
+priv const HINT_KEY: u64 = 0x7fff_ffff_ffff_ffff
+priv const INLINE_IMPORTANT: u64 = 0x7fff_ffff_ffff_ffff
+
+/// Gives each property its winner, going from the strongest declaration down.
+pub fn Run.cascade(mut r: Run, e: Env, parent: u32) {
+    r.has = [0u64, 0, 0, 0]
+    r.fixed = [0u64, 0, 0, 0]
+    r.scopes.turn += 1
+    r.own.clear()
+    r.reverted.clear()
+    r.flow = .None
+    let strong: Vec<Hit> = []
+    for h in r.hits { if r.block(e, h.block).flags & HAS_IMPORTANT != 0 { strong.push(Hit { key: if h.key == INLINE_KEY { INLINE_IMPORTANT } else { important_key(h.key) }, block: h.block }) } }
+    if !strong.is_empty() {
+        strong.sort_by { a, b => a.key.cmp(b.key) }
+        for n in 0..strong.len() { r.apply_block(e, strong[strong.len() - 1 - n], true, parent) }
+        r.fixed = r.has
+    }
+    for n in 0..r.hits.len() {
+        let h = r.hits[r.hits.len() - 1 - n]
+        if r.block(e, h.block).flags & HAS_NORMAL != 0 { r.apply_block(e, h, false, parent) }
+    }
+}
+
+pub fn Run.apply_block(mut r: Run, e: Env, h: Hit, important: bool, parent: u32) {
+    let b = r.block(e, h.block)
+    for n in 0..b.to - b.from {
+        let at = b.to - 1 - n
+        let d = store_of(e.units, r.mine, b.unit).decls[at.to_u64()]
+        if d.important != important { continue }
+        if d.prop == .Custom { r.own_var(e, b.unit, d.val); continue }
+        if d.prop == .All {
+            for i in 0..PHYSICAL { let .Some(p) = std.Variants.at<Prop>(i) else { break }; if p != .Direction && p != .UnicodeBidi { r.win(b, h.key, p, at, d.val, important) } }
+            continue
+        }
+        r.win(b, h.key, if d.prop.is_logical() { r.physical(e, d.prop, parent) } else { d.prop }, at, d.val, important)
+    }
+}
+
+/// Where a key says that its rule comes from: the origin, and the layer below it.
+priv fn place_of(key: u64, important: bool) -> u64 { if important { important_key(key) >> LAYER_AT } else { key >> LAYER_AT } }
+
+pub fn Run.win(mut r: Run, b: Block, key: u64, p: Prop, at: u32, v: Val, important: bool) {
+    if has_bit(r.has, p) { return }
+    let place = place_of(key, important)
+    for x in r.reverted {
+        if x.0 != p { continue }
+        // Hints count as the page's own here (css-cascade-5, 7.3.4).
+        if x.2 { if place == x.1 { return } } else if origin_level(b.origin) >= x.1 { return }
+    }
+    if v is .Wide { to } && to is .Revert | .RevertLayer { r.reverted.push((p, if to == .Revert { origin_level(b.origin) } else { place }, to == .RevertLayer)); return }
+    let i = p.index()
+    r.has[i / 64] |= 1u64 << (i % 64)
+    r.won[i] = Won { unit: b.unit, decl: at }
+}
+
+pub fn Run.own_var(mut r: Run, e: Env, unit: u32, v: Val) {
+    let .Custom { at } = v else { return }
+    let c = store_of(e.units, r.mine, unit).custom[at.to_u64()]
+    let name = c.atom.ix
+    if !r.scopes.first(name) { return }
+    // `inherit` and its like leave the parent's value; `initial` takes it away.
+    if c.wide is .Some(w) { if w == .Initial { r.own.push(Var { name, unit, at, hidden: true, state: .Bad }) }; return }
+    r.own.push(Var { name, unit, at, hidden: false, state: if c.has_var { .New } else { .Plain } })
+}
+
+/// The direction and writing mode of the element whose hits these are.
+pub fn Run.find_flow(mut r: Run, e: Env, parent: u32) -> (bool, WritingMode) {
+    if r.flow is .Some(f) { return f }
+    let t = r.out.list[parent.to_u64()].text
+    let (rtl, mode) = (t.direction == .Rtl, t.writing_mode)
+    let (a, b) = (false, false)
+    for important in [true, false] {
+        for n in 0..r.hits.len() {
+            let k = r.block(e, r.hits[r.hits.len() - 1 - n].block)
+            if k.flags & HAS_DIRECTION == 0 { continue }
+            for m in 0..k.to - k.from {
+                let d = store_of(e.units, r.mine, k.unit).decls[(k.to - 1 - m).to_u64()]
+                if d.important != important { continue }
+                if d.prop == .Direction && !a && d.val is .Word { w } { rtl = w == .Rtl; a = true }
+                if d.prop == .WritingMode && !b && d.val is .Word { w } { mode = writing_mode_of(w) ?? .Horizontal; b = true }
+            }
+        }
+    }
+    r.flow = .Some((rtl, mode))
+    (rtl, mode)
+}
+
+/// The property that a logical one stands for in this element (css-logical-1, 4).
+pub fn Run.physical(mut r: Run, e: Env, p: Prop, parent: u32) -> Prop {
+    let (rtl, mode) = r.find_flow(e, parent)
+    let across = mode == .Horizontal
+    // Edges in the order top, right, bottom, left, for block start, inline end, block end, inline start.
+    let block_start: u64 = match mode { .Horizontal => 0, .VerticalRl => 1, .VerticalLr => 3 }
+    let inline_start: u64 = if across { if rtl { 1 } else { 3 } } else if rtl { 2 } else { 0 }
+    let edges: [u64; 4] = [block_start, (inline_start + 2) % 4, (block_start + 2) % 4, inline_start]
+    let i = p.index()
+    if i >= Prop.MarginBlockStart.index() && i < Prop.BorderStartStartRadius.index() {
+        let n = i - Prop.MarginBlockStart.index()
+        let base: Prop = match n / 4 { 0 => .MarginTop, 1 => .PaddingTop, 2 => .Top, 3 => .BorderTopWidth, 4 => .BorderTopStyle, _ => .BorderTopColor }
+        return std.Variants.at<Prop>(base.index() + edges[n % 4]) ?? p
+    }
+    match p {
+        .InlineSize => if across { .Width } else { .Height }, .BlockSize => if across { .Height } else { .Width }
+        .MinInlineSize => if across { .MinWidth } else { .MinHeight }, .MinBlockSize => if across { .MinHeight } else { .MinWidth }
+        .MaxInlineSize => if across { .MaxWidth } else { .MaxHeight }, .MaxBlockSize => if across { .MaxHeight } else { .MaxWidth }
+        .OverflowInline => if across { .OverflowX } else { .OverflowY }, .OverflowBlock => if across { .OverflowY } else { .OverflowX }
+        _ => {
+            // A corner is where a block edge meets an inline edge.
+            let (b, n) = match p { .BorderStartStartRadius => (edges[0], edges[3]), .BorderStartEndRadius => (edges[0], edges[1]), .BorderEndEndRadius => (edges[2], edges[1]), _ => (edges[2], edges[3]) }
+            let (top, left) = (b == 0 || n == 0, b == 3 || n == 3)
+            if top { if left { .BorderTopLeftRadius } else { .BorderTopRightRadius } } else if left { .BorderBottomLeftRadius } else { .BorderBottomRightRadius }
+        }
+    }
+}
+
+/// Puts values in for `var()` in a declaration and reads it again, once for each scope that asks.
+pub fn Run.solve(mut r: Run, e: Env, unit: u32, at: u32, scope: u32) -> Solved {
+    let slot = std.hash.mix64((unit.to_u64() << 40) ^ (at.to_u64() << 20) ^ scope.to_u64()) % SLOTS
+    let k = r.solved[slot]
+    if k.unit == unit && k.at == at && k.scope == scope && k.to != NOWHERE { return k }
+    let p = store_of(e.units, r.mine, unit).pending[at.to_u64()]
+    let prop = p.prop
+    let out = Kept { list: [], text: "" }
+    let good = r.scopes.expand(e.units, r.mine, p.value.read(), scope, mut out)
+    let from = r.mine.decls.len()
+    if good {
+        out.close()
+        let i = out.read()
+        let _ = r.mine.declare(prop, mut i, false)
+    }
+    let s = Solved { unit, at, scope, from: from.to_u32(), to: r.mine.decls.len().to_u32() }
+    r.solved[slot] = s
+    s
+}
+
+/// Turns winners into values that are ready to be worked out.
+pub fn Run.settle(mut r: Run, e: Env, scope: u32) {
+    for w in 0u64..4 {
+        let bits = r.has[w]
+        while bits != 0 {
+            let i = w * 64 + bits.trailing_zeros()
+            bits &= bits - 1
+            let x = r.won[i]
+            let d = store_of(e.units, r.mine, x.unit).decls[x.decl.to_u64()]
+            let g = Got { unit: x.unit, val: d.val }
+            if d.val is .Pending { at } {
+                let s = r.solve(e, x.unit, at, scope)
+                // Not valid after all: as if it were `unset` (css-variables-1, 3.1).
+                g = Got { unit: MINE, val: .Wide { to: .Unset } }
+                for n in s.from..s.to { if r.mine.decls[n.to_u64()].prop == d.prop { g.val = r.mine.decls[n.to_u64()].val } }
+                if g.val is .Wide { to: .Revert | .RevertLayer } { g.val = .Wide { to: .Unset } }
+            }
+            r.got[i] = g
+        }
+    }
+}
+
+/// Animations that end and keep their last step: the page looks as it does afterwards, since nothing moves here yet.
+pub fn Run.finish_animations(mut r: Run, e: Env, parent: u32) {
+    if !has_bit(r.has, .AnimationName) || !has_bit(r.has, .AnimationFillMode) { return }
+    let (a, f) = (r.won[Prop.AnimationName.index()], r.won[Prop.AnimationFillMode.index()])
+    let .Rich { at: names } = store_of(e.units, r.mine, a.unit).decls[a.decl.to_u64()].val else { return }
+    let .Rich { at: fills } = store_of(e.units, r.mine, f.unit).decls[f.decl.to_u64()].val else { return }
+    let ends: Vec<bool> = [true]
+    if has_bit(r.has, .AnimationIterationCount) {
+        let c = r.won[Prop.AnimationIterationCount.index()]
+        if store_of(e.units, r.mine, c.unit).decls[c.decl.to_u64()].val is .Rich { at } && store_of(e.units, r.mine, c.unit).rich[at.to_u64()] is .Flags { of } { ends = of.clone() }
+    }
+    let todo: Vec<(u32, u32, u32)> = []
+    if store_of(e.units, r.mine, a.unit).rich[names.to_u64()] is .Names { of: list } && store_of(e.units, r.mine, f.unit).rich[fills.to_u64()] is .Words { of: modes } {
+        for n in 0..list.len() {
+            if !(modes[n % modes.len()] is .Forwards | .Both) || !ends[n % ends.len()] { continue }
+            // Of two with the same name the last counts.
+            for u in 0..e.units.len() {
+                let s = e.units[u].sheet
+                for k in s.frames { if k.name == list[n] && e.units[u].on[k.cond.to_u64()] && k.frames.len() > 0 && k.frames[k.frames.len() - 1].at == 1.0 { let q = k.frames[k.frames.len() - 1]; todo.push((u.to_u32(), q.from, q.to)) } }
+            }
+        }
+    }
+    for t in todo {
+        for at in t.1..t.2 {
+            let d = e.units[t.0.to_u64()].sheet.store.decls[at.to_u64()]
+            if d.prop.is_shorthand() || d.prop == .Custom || d.val is .Wide { to: .Revert | .RevertLayer } { continue }
+            let p = if d.prop.is_logical() { r.physical(e, d.prop, parent) } else { d.prop }
+            if has_bit(r.fixed, p) { continue }
+            let i = p.index()
+            r.has[i / 64] |= 1u64 << (i % 64)
+            r.won[i] = Won { unit: t.0, decl: at }
+        }
+    }
+}

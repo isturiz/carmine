@@ -1,0 +1,369 @@
+/// Selectors (selectors-4): their flat form and the parser. All parts of all selectors of a sheet lie in a few lists.
+namespace css
+
+/// How a compound stands to the one on its left.
+@derive(Copy, Eq, Show) enum Join { None, Descendant, Child, Next, Later }
+
+@derive(Copy, Eq, Show) enum Pseudo {
+    None, Before, After, Marker, Placeholder, Selection
+    /// One that is known but not drawn, such as `::backdrop`. It matches nothing.
+    Other
+}
+
+/// Pseudo-classes without arguments. `Never` is every state that no element here is ever in, such as `:fullscreen`.
+@derive(Copy, Eq, Show)
+enum State {
+    Root, Empty, FirstChild, LastChild, OnlyChild, FirstOfType, LastOfType, OnlyOfType, Link, Hover, Active, Focus, FocusVisible, FocusWithin, Target, TargetWithin, Checked, Indeterminate, Disabled, Enabled, Required, Optional
+    ReadOnly, ReadWrite, PlaceholderShown, Default, Valid, Invalid, Open, Defined, Scope, Never
+}
+
+@derive(Copy, Eq, Show) enum AttrOp { Exists, Is, Word, Dash, Starts, Ends, Has }
+
+/// One simple selector. Names are atoms once the sheet is bound; before, they are places in `Selectors.names`.
+@derive(Copy, Eq, Show)
+enum Part {
+    /// `low` is the name in lower case, for elements of HTML.
+    Tag { name: u32, low: u32 }
+    Class { name: u32 }
+    Id { name: u32 }
+    Attr { at: u32 }
+    /// `:is()`, `:where()` and `&`.
+    Is { list: u32 }
+    Not { list: u32 }
+    Has { list: u32 }
+    Nth { at: u32 }
+    Lang { at: u32 }
+    Dir { rtl: bool }
+    State { s: State }
+    /// The namespace of a prefix.
+    Space { space: dom.Space }
+}
+
+/// `join` ties it to the compound after it in the list, which stands on its left.
+@derive(Copy, Eq, Show) struct Compound { pub from: u32, pub to: u32, pub join: Join = .None }
+/// Compounds from right to left. For `:has()`, the last one's `join` is the combinator before it.
+@derive(Copy, Eq, Show) struct Selector { pub from: u32, pub to: u32, pub weight: u32 = 0, pub pseudo: Pseudo = .None }
+@derive(Copy, Eq, Show) struct Span { pub from: u32, pub to: u32 }
+
+struct AttrTest { pub name: u32, pub low: u32, pub op: AttrOp, pub value: str = "", pub fold: Option<bool> = .None }
+/// `an + b`, counted from the end or only among the same type, or among what `of` matches.
+@derive(Copy, Eq, Show) struct Nth { pub a: i32, pub b: i32, pub last: bool, pub typed: bool, pub of: Option<u32> = .None }
+
+/// A name in the text that still needs its atom.
+@derive(Copy) struct NameAt { pub start: u32, pub end: u32, pub low: bool = false }
+
+struct Selectors {
+    pub parts: Vec<Part> = []
+    pub compounds: Vec<Compound> = []
+    pub all: Vec<Selector> = []
+    pub lists: Vec<Span> = []
+    pub attrs: Vec<AttrTest> = []
+    pub nths: Vec<Nth> = []
+    pub langs: Vec<Vec<str>> = []
+    pub names: Vec<NameAt> = []
+}
+
+/// How deep `:is()`, `:not()` and the like may be nested.
+priv const MAX_SELECTOR_DEPTH: u32 = 12
+/// The most compounds in one selector.
+priv const MAX_COMPOUNDS: u64 = 64
+
+/// Specificity in one number (selectors-4, 17). Each part stops at 255, which a real selector doesn't reach.
+priv const ID: u32 = 0x10000
+priv const CLASS: u32 = 0x100
+priv const TAG: u32 = 1
+
+priv fn heavier(a: u32, b: u32) -> u32 {
+    let part = std.num.min((a >> 16) + (b >> 16), 255) << 16
+    part | (std.num.min(((a >> 8) & 255) + ((b >> 8) & 255), 255) << 8) | std.num.min((a & 255) + (b & 255), 255)
+}
+
+/// Where a selector stands.
+@derive(Copy)
+struct Around {
+    /// The list that `&` means, if the rule is nested.
+    pub parent: Option<u32> = .None
+    pub depth: u32 = 0
+    /// Inside `:has()`: a combinator may come first, and `:has()` may not come again.
+    pub relative: bool = false
+    pub in_has: bool = false
+}
+
+pub fn Selectors.name(mut s: Selectors, t: Token, low: bool) -> u32 {
+    s.names.push(NameAt { start: t.start, end: t.end, low })
+    s.names.len().to_u32() - 1
+}
+
+/// Reads selectors between commas up to the end of `i`. Where `forgiving`, wrong ones are left out; elsewhere one of them spoils the list.
+pub fn Selectors.list(mut s: Selectors, mut i: In, around: Around, forgiving: bool) -> Option<u32> {
+    let found: Vec<Selector> = []
+    if !(forgiving && i.done()) {
+        while true {
+            let one = i.part()
+            // What is left over from a wrong one stays in the lists and is never reached.
+            if s.complex(mut one, around) is .Some(sel) { found.push(sel) } else if !forgiving { return .None }
+            if i.done() { if i.at > 0 && i.list[i.at - 1].kind == .Comma && !forgiving { return .None }; break }
+        }
+    }
+    let from = s.all.len().to_u32()
+    for f in found { s.all.push(f) }
+    s.lists.push(Span { from, to: s.all.len().to_u32() })
+    .Some(s.lists.len().to_u32() - 1)
+}
+
+/// The largest specificity in a list.
+pub fn Selectors.most(s: Selectors, list: u32) -> u32 {
+    let l = s.lists[list.to_u64()]
+    let most: u32 = 0
+    for n in l.from..l.to { most = std.num.max(most, s.all[n.to_u64()].weight) }
+    most
+}
+
+priv fn combinator(mut i: In) -> Option<Join> {
+    if i.eat_delim('>') { .Some(.Child) } else if i.eat_delim('+') { .Some(.Next) } else if i.eat_delim('~') { .Some(.Later) } else { .None }
+}
+
+/// Reads one complex selector to the end of `i`.
+pub fn Selectors.complex(mut s: Selectors, mut i: In, around: Around) -> Option<Selector> {
+    let made: Vec<Compound> = []
+    let (weight, pseudo): (u32, Pseudo) = (0, .None)
+    let first: Join = if around.relative { combinator(mut i) ?? .Descendant } else { .None }
+    // A nested rule may start with a combinator; `&` is then meant before it (css-nesting-1, 3.1).
+    let nested = around.parent.is_some() && around.depth == 0
+    if nested && combinator(mut i) is .Some(j) { made.push(s.parent_compound(around.parent ?? 0, mut weight)); first = j }
+    let has_parent = !made.is_empty() || (nested && names_parent(i))
+    if i.done() { return .None }
+    while true {
+        let c = s.compound(mut i, around, mut weight, mut pseudo)?
+        // White space before the compound was skipped, so the join comes from what stood between.
+        made.push(Compound { join: first, ..c })
+        if i.done() { break }
+        if pseudo != .None || made.len() >= MAX_COMPOUNDS { return .None }
+        first = combinator(mut i) ?? (if i.spaced() { .Descendant } else { return .None })
+        if i.done() { return .None }
+    }
+    if nested && !has_parent {
+        let p = s.parent_compound(around.parent ?? 0, mut weight)
+        made[0].join = .Descendant
+        made.push(p)
+        let last = made.len() - 1
+        for n in 0..last { made.swap(last - n, last - n - 1) }
+    }
+    let from = s.compounds.len().to_u32()
+    // From right to left. `join` of each was the one before it, which is what the list wants.
+    for n in 0..made.len() { s.compounds.push(made[made.len() - 1 - n]) }
+    .Some(Selector { from, to: s.compounds.len().to_u32(), weight, pseudo })
+}
+
+/// Whether `&` appears anywhere.
+priv fn names_parent(i: In) -> bool {
+    for n in i.at..i.end { if i.list[n].kind == .Delim && i.list[n].mark == '&' { return true } }
+    false
+}
+
+/// `&` as a compound of its own.
+pub fn Selectors.parent_compound(mut s: Selectors, list: u32, mut weight: u32) -> Compound {
+    let from = s.parts.len().to_u32()
+    s.parts.push(.Is { list })
+    weight = heavier(weight, s.most(list))
+    Compound { from, to: from + 1 }
+}
+
+/// Simple selectors without white space between them.
+pub fn Selectors.compound(mut s: Selectors, mut i: In, around: Around, mut weight: u32, mut pseudo: Pseudo) -> Option<Compound> {
+    // Parts of nested lists are pushed while this one is read, so its own wait here.
+    let mine: Vec<Part> = []
+    let start = i.at
+    while !i.done() && (i.at == start || !i.spaced()) {
+        let t = i.token()
+        match t.kind {
+            .Ident | .Delim if i.at == start && (t.kind == .Ident || t.mark is '*' | '|') => { s.type_part(mut i, mut mine, mut weight)?; continue }
+            .Hash => { if t.mark != 1 { return .None }; mine.push(.Id { name: s.name(t, false) }); weight = heavier(weight, ID); i.bump() }
+            .Delim if t.mark == '.' => {
+                if i.at + 1 >= i.end || i.list[i.at + 1].kind != .Ident { return .None }
+                i.at += 1
+                mine.push(.Class { name: s.name(i.token(), false) })
+                weight = heavier(weight, CLASS)
+                i.bump()
+            }
+            .Delim if t.mark == '&' => {
+                if around.parent is .Some(list) { mine.push(.Is { list }); weight = heavier(weight, s.most(list)) } else { mine.push(.State { s: .Scope }); weight = heavier(weight, CLASS) }
+                i.bump()
+            }
+            .OpenSquare => { let sub = i.inside(); mine.push(s.attr_part(mut sub)?); weight = heavier(weight, CLASS); i.skip() }
+            .Colon => {
+                i.at += 1
+                if i.kind() == .Colon { i.at += 1; pseudo = pseudo_element(i)?; i.skip(); break }
+                if i.name().eq_ignore_ascii_case("before") || i.name().eq_ignore_ascii_case("after") || i.name().eq_ignore_ascii_case("first-line") || i.name().eq_ignore_ascii_case("first-letter") { pseudo = pseudo_element(i)?; i.skip(); break }
+                mine.push(s.pseudo_class(i, around, mut weight)?)
+                i.skip()
+            }
+            _ => break
+        }
+    }
+    // States of a pseudo-element, such as `::before:hover`, are read and never hold.
+    while pseudo != .None && !i.done() && !i.spaced() && i.kind() == .Colon { i.at += 1; if !(i.kind() is .Ident | .Function) { return .None }; i.skip(); pseudo = .Other }
+    if i.at == start || (pseudo != .None && (around.depth > 0 || (!i.done()))) { return .None }
+    let from = s.parts.len().to_u32()
+    for m in mine { s.parts.push(m) }
+    .Some(Compound { from, to: s.parts.len().to_u32() })
+}
+
+/// `tag`, `*`, `ns|tag`, `*|tag` or `|tag`.
+pub fn Selectors.type_part(mut s: Selectors, mut i: In, mut mine: Vec<Part>, mut weight: u32) -> Option<()> {
+    // Prefixes: `*|` is every namespace, and one with a name is taken for SVG when it says so.
+    let bar = if i.at_delim('|') { i.at } else { i.at + 1 }
+    if bar < i.end && i.list[bar].kind == .Delim && i.list[bar].mark == '|' {
+        if i.name().eq_ignore_ascii_case("svg") { mine.push(.Space { space: .Svg }) } else if i.kind() == .Ident && !i.name().eq_ignore_ascii_case("html") { return .None }
+        i.at = bar + 1
+        if i.done() || i.kind() == .Space { return .None }
+    }
+    if i.at_delim('*') { i.bump(); return .Some(()) }
+    if i.kind() != .Ident { return .None }
+    let t = i.token()
+    mine.push(.Tag { name: s.name(t, false), low: s.name(t, true) })
+    weight = heavier(weight, TAG)
+    i.bump()
+    .Some(())
+}
+
+pub fn Selectors.attr_part(mut s: Selectors, mut i: In) -> Option<Part> {
+    if i.eat_delim('*') { if !i.eat_delim('|') { return .None } } else { let _ = i.eat_delim('|') }
+    if i.kind() != .Ident { return .None }
+    let t = i.token()
+    let (name, low) = (s.name(t, false), s.name(t, true))
+    i.bump()
+    let want = AttrTest { name, low, op: .Exists }
+    if !i.done() {
+        want.op = if i.eat_delim('=') { .Is } else {
+            let op: AttrOp = match i.token().mark { '~' => .Word, '|' => .Dash, '^' => .Starts, '$' => .Ends, '*' => .Has, _ => return .None }
+            if i.kind() != .Delim { return .None }
+            i.at += 1
+            if !i.eat_delim('=') { return .None }
+            op
+        }
+        if !(i.kind() is .Ident | .Str) { return .None }
+        want.value = i.text(i.token()).to_owned()
+        i.bump()
+        if i.name().eq_ignore_ascii_case("i") { want.fold = .Some(true); i.bump() } else if i.name().eq_ignore_ascii_case("s") { want.fold = .Some(false); i.bump() }
+        if !i.done() { return .None }
+    }
+    s.attrs.push(move want)
+    .Some(.Attr { at: s.attrs.len().to_u32() - 1 })
+}
+
+priv fn pseudo_element(i: In) -> Option<Pseudo> {
+    if !(i.kind() is .Ident | .Function) { return .None }
+    match i.low() {
+        "before" => .Some(.Before), "after" => .Some(.After), "marker" => .Some(.Marker), "placeholder" | "-webkit-input-placeholder" => .Some(.Placeholder), "selection" => .Some(.Selection)
+        "first-line" | "first-letter" | "backdrop" | "file-selector-button" | "cue" | "slotted" | "part" | "highlight" | "target-text" | "spelling-error" | "grammar-error" | "details-content" | "view-transition" | "view-transition-group"
+            | "view-transition-image-pair" | "view-transition-old" | "view-transition-new" | "scroll-marker" | "scroll-marker-group" | "scroll-button" | "column" | "checkmark" | "picker" | "picker-icon" => .Some(.Other)
+        // Browsers take every name with this prefix (selectors-4, 3.6.4).
+        name => if name.starts_with("-webkit-") { .Some(.Other) } else { .None }
+    }
+}
+
+/// The pseudo-class here, after its colon.
+pub fn Selectors.pseudo_class(mut s: Selectors, i: In, around: Around, mut weight: u32) -> Option<Part> {
+    let name = i.low()
+    if i.kind() == .Ident {
+        let state: State = match name {
+            "root" => .Root, "empty" => .Empty, "first-child" => .FirstChild, "last-child" => .LastChild, "only-child" => .OnlyChild, "first-of-type" => .FirstOfType, "last-of-type" => .LastOfType, "only-of-type" => .OnlyOfType
+            "link" | "any-link" | "-webkit-any-link" | "-moz-any-link" => .Link, "hover" => .Hover, "active" => .Active, "focus" => .Focus, "focus-visible" | "-moz-focusring" => .FocusVisible, "focus-within" => .FocusWithin
+            "target" => .Target, "target-within" => .TargetWithin, "checked" => .Checked, "indeterminate" => .Indeterminate, "disabled" => .Disabled, "enabled" => .Enabled, "required" => .Required, "optional" => .Optional, "read-only" | "-moz-read-only" => .ReadOnly
+            "read-write" | "-moz-read-write" => .ReadWrite, "placeholder-shown" | "-moz-placeholder-shown" => .PlaceholderShown, "default" => .Default, "valid" => .Valid, "invalid" => .Invalid, "open" => .Open, "defined" => .Defined, "scope" => .Scope
+            "visited" | "local-link" | "fullscreen" | "-webkit-full-screen" | "modal" | "popover-open" | "picture-in-picture" | "autofill" | "-webkit-autofill" | "user-valid" | "user-invalid" | "in-range" | "out-of-range" | "playing" | "paused" | "seeking" | "buffering"
+                | "stalled" | "muted" | "volume-locked" | "current" | "past" | "future" | "blank" | "host" | "active-view-transition" | "has-slotted" | "target-current" => .Never
+            _ => return .None
+        }
+        weight = heavier(weight, CLASS)
+        return .Some(.State { s: state })
+    }
+    if i.kind() != .Function || around.depth >= MAX_SELECTOR_DEPTH { return .None }
+    let sub = i.inside()
+    let deeper = Around { depth: around.depth + 1, relative: false, ..around }
+    match name {
+        "is" | "where" | "-webkit-any" | "-moz-any" | "matches" => {
+            let list = s.list(mut sub, deeper, true)?
+            if name != "where" { weight = heavier(weight, s.most(list)) }
+            .Some(.Is { list })
+        }
+        "not" => { let list = s.list(mut sub, deeper, false)?; weight = heavier(weight, s.most(list)); .Some(.Not { list }) }
+        "has" => {
+            if around.in_has { return .None }
+            let list = s.list(mut sub, Around { relative: true, in_has: true, ..deeper }, false)?
+            weight = heavier(weight, s.most(list))
+            .Some(.Has { list })
+        }
+        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+            let (a, b) = nth(mut sub)?
+            let typed = name.ends_with("of-type")
+            let n = Nth { a, b, last: name.starts_with("nth-last"), typed }
+            weight = heavier(weight, CLASS)
+            if !sub.done() {
+                if typed || !sub.name().eq_ignore_ascii_case("of") { return .None }
+                sub.bump()
+                let list = s.list(mut sub, deeper, false)?
+                weight = heavier(weight, s.most(list))
+                n.of = .Some(list)
+            }
+            s.nths.push(n)
+            .Some(.Nth { at: s.nths.len().to_u32() - 1 })
+        }
+        "lang" => {
+            let of: Vec<str> = []
+            while sub.kind() is .Ident | .Str { of.push(lower(sub.text(sub.token()))); sub.bump(); if !sub.eat_kind(.Comma) { break } }
+            if of.is_empty() || !sub.done() { return .None }
+            weight = heavier(weight, CLASS)
+            s.langs.push(of)
+            .Some(.Lang { at: s.langs.len().to_u32() - 1 })
+        }
+        "dir" => {
+            let w = sub.word()
+            if !(w is .Some(.Ltr | .Rtl)) { return .None }
+            weight = heavier(weight, CLASS)
+            .Some(.Dir { rtl: w == .Some(.Rtl) })
+        }
+        "host" | "host-context" | "state" | "active-view-transition-type" => { weight = heavier(weight, CLASS); .Some(.State { s: .Never }) }
+        _ => .None
+    }
+}
+
+/// `an + b` (css-syntax-3, 6). The tokenizer splits it in odd places, so it's put together again as text first.
+priv fn nth(mut i: In) -> Option<(i32, i32)> {
+    if i.name().eq_ignore_ascii_case("odd") { i.bump(); return .Some((2, 1)) }
+    if i.name().eq_ignore_ascii_case("even") { i.bump(); return .Some((2, 0)) }
+    let t = i.token()
+    if t.kind == .Number { if t.mark & INTEGER == 0 { return .None }; i.bump(); return .Some((0, whole(t.value))) }
+    // `+n` is a sign and a name with nothing between.
+    if i.at_delim('+') { i.at += 1; if i.kind() != .Ident || i.name().starts_with("-") { return .None } }
+    let a: i32 = 1
+    let rest = ""
+    let u = i.token()
+    if u.kind == .Dimension { if u.mark & INTEGER == 0 { return .None }; a = whole(u.value); rest = lower(i.text(u)) }
+    else if u.kind == .Ident { rest = i.low(); if rest.starts_with("-") { a = -1; rest = lower(rest[1..rest.len()]) } }
+    else { return .None }
+    if !rest.starts_with("n") { return .None }
+    i.bump()
+    if rest.len() > 1 {
+        // `n-3`, or `n-` with the number after it.
+        if rest.byte(1) != '-' { return .None }
+        if rest.len() == 2 { let v = unsigned(i)?; i.bump(); return .Some((a, -v)) }
+        let v: i32 = 0
+        for n in 2..rest.len() { let c = rest.byte(n); if !is_digit(c) { return .None }; if v < 100_000_000 { v = v * 10 + (c - '0').to_i32() } }
+        return .Some((a, -v))
+    }
+    if i.at_delim('+') || i.at_delim('-') {
+        let minus = i.at_delim('-')
+        i.bump()
+        let v = unsigned(i)?
+        i.bump()
+        return .Some((a, if minus { -v } else { v }))
+    }
+    let b = i.token()
+    if b.kind == .Number && b.mark == INTEGER | SIGNED { i.bump(); return .Some((a, whole(b.value))) }
+    .Some((a, 0))
+}
+
+priv fn whole(v: f64) -> i32 { std.f64.clamp(v, -1.0e9, 1.0e9).to_i32() }
+priv fn unsigned(i: In) -> Option<i32> { let t = i.token(); if t.kind == .Number && t.mark == INTEGER { .Some(whole(t.value)) } else { .None } }

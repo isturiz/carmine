@@ -1,0 +1,138 @@
+/// Grid templates, areas and lines as written (css-grid-2).
+namespace css
+
+/// The most tracks that one template gives, `repeat()` included.
+priv const MAX_TRACKS: u64 = 1000
+
+pub fn Store.breadth(mut s: Store, mut i: In) -> Option<BreadthSpec> {
+    let w: BreadthSpec = match i.word() { .Some(.Auto) => .Auto, .Some(.MinContent) => .MinContent, .Some(.MaxContent) => .MaxContent, _ => {
+        if i.kind() == .Dimension {
+            let q = quantity(i.token().value, i.text(i.token()))?
+            if q.unit == .Fr { if q.v < 0.0 { return .None }; i.bump(); return .Some(.Fr { of: q.v }) }
+        }
+        return .Some(.Set { d: s.size(mut i, .NotNegative, true)? })
+    } }
+    i.bump()
+    .Some(w)
+}
+
+pub fn Store.track(mut s: Store, mut i: In) -> Option<TrackSpec> {
+    if !i.calls("minmax") && !i.calls("fit-content") { return .Some(.One { of: s.breadth(mut i)? }) }
+    let sub = i.inside()
+    let t: TrackSpec = if i.calls("minmax") {
+        let min = s.breadth(mut sub)?
+        if min is .Fr || !sub.eat_kind(.Comma) { return .None }
+        .MinMax { min, max: s.breadth(mut sub)? }
+    } else { .Fit { limit: s.size(mut sub, .NotNegative, true)? } }
+    if !sub.done() { return .None }
+    i.skip()
+    .Some(t)
+}
+
+/// `[a b]`: names for the line after `before` tracks.
+priv fn line_names(mut i: In, before: u64, mut out: Vec<(str, u32)>) -> Option<()> {
+    while i.kind() == .OpenSquare {
+        let sub = i.inside()
+        while sub.kind() == .Ident { if out.len() < MAX_TRACKS { out.push((sub.text(sub.token()).to_owned(), before.to_u32() + 1)) }; sub.bump() }
+        if !sub.done() { return .None }
+        i.skip()
+    }
+    .Some(())
+}
+
+pub fn Store.tracks(mut s: Store, p: Prop, mut i: In) -> Option<Val> {
+    let template = p is .GridTemplateColumns | .GridTemplateRows
+    if template {
+        if i.eat(.None) || i.eat(.Masonry) { return .Some(.Word { w: .None }) }
+        if i.eat(.Subgrid) { while !i.done() && i.kind() is .OpenSquare | .Function { i.skip() }; return .Some(s.put(.Tracks { of: TracksSpec { subgrid: true } })) }
+    }
+    let t = TracksSpec {}
+    line_names(mut i, 0, mut t.lines)?
+    while !i.done() && !i.at_delim('/') && i.kind() != .Str {
+        if template && i.calls("repeat") { s.repeated(i.inside(), mut t)?; i.skip() } else { t.tracks.push(s.track(mut i)?) }
+        if t.tracks.len() > MAX_TRACKS { return .None }
+        if template { line_names(mut i, t.tracks.len(), mut t.lines)? }
+    }
+    if t.tracks.is_empty() && t.repeat.is_empty() { return .None }
+    .Some(s.put(.Tracks { of: t }))
+}
+
+pub fn Store.repeated(mut s: Store, sub: In, mut t: TracksSpec) -> Option<()> {
+    let i = sub.until(sub.end)
+    let times: Option<i32> = if i.word() is .Some(w) && w is .AutoFill | .AutoFit {
+        if t.repeat_at.is_some() { return .None }
+        t.fit = w == .AutoFit
+        i.bump()
+        .None
+    } else { .Some(s.integer(mut i)?) }
+    if !i.eat_kind(.Comma) { return .None }
+    let of: Vec<TrackSpec> = []
+    let lines: Vec<(str, u32)> = []
+    line_names(mut i, 0, mut lines)?
+    while !i.done() { of.push(s.track(mut i)?); if of.len() > MAX_TRACKS { return .None }; line_names(mut i, of.len(), mut lines)? }
+    if of.is_empty() { return .None }
+    let .Some(n) = times else { t.repeat_at = .Some(t.tracks.len().to_u32()); t.repeat = of; return .Some(()) }
+    if n < 1 { return .None }
+    for _ in 0..n {
+        if t.tracks.len() + of.len() > MAX_TRACKS { break }
+        let base = t.tracks.len().to_u32()
+        for l in lines { if t.lines.len() < MAX_TRACKS { t.lines.push((l.0.clone(), l.1 + base)) } }
+        for o in of { t.tracks.push(o) }
+    }
+    .Some(())
+}
+
+/// The strings of `grid-template-areas` (css-grid-2, 7.3). Every area has to be a rectangle.
+priv fn grid_areas(mut i: In) -> Option<Rich> {
+    let of: Vec<AreaSpec> = []
+    let (rows, columns): (u32, u32) = (0, 0)
+    while i.kind() == .Str {
+        if !area_row(i.text(i.token()), rows, mut columns, mut of) { return .None }
+        rows += 1
+        if rows.to_u64() > MAX_TRACKS { return .None }
+        i.bump()
+    }
+    if rows == 0 { return .None }
+    .Some(Rich.GridAreas { rows, columns, of })
+}
+
+/// Adds the cells of one row. False when it doesn't fit the rows above.
+priv fn area_row(text: str, row: u32, mut columns: u32, mut of: Vec<AreaSpec>) -> bool {
+    let cells: Vec<str> = [""]
+    for c in text.chars() {
+        let last = cells.len() - 1
+        if c < 0x80 && is_blank(c.to_u8()) { if !cells[last].is_empty() { cells.push("") } } else { cells[last].push_scalar(c) }
+    }
+    if cells[cells.len() - 1].is_empty() { cells.truncate(cells.len() - 1) }
+    let n = cells.len().to_u32()
+    if n == 0 || cells.len() > MAX_TRACKS || (row > 0 && n != columns) { return false }
+    columns = n
+    let c: u32 = 0
+    while c < n {
+        let name = cells[c.to_u64()]
+        let from = c
+        while c < n && cells[c.to_u64()] == name { c += 1 }
+        if name.starts_with(".") { continue }
+        if of.find_index({ a => a.name == name }) is .Some(at) {
+            let a = of[at]
+            if a.row_end != row + 1 || a.column != from + 1 || a.column_end != c + 1 { return false }
+            of[at].row_end = row + 2
+        } else { of.push(AreaSpec { name: name.clone(), row: row + 1, column: from + 1, row_end: row + 2, column_end: c + 1 }) }
+    }
+    true
+}
+
+/// One end of a grid item (css-grid-2, 8.3).
+pub fn Store.grid_line(mut s: Store, mut i: In) -> Option<LineSpec> {
+    if i.eat(.Auto) { return .Some(LineSpec {}) }
+    let l = LineSpec {}
+    let any = false
+    for _ in 0..3 {
+        if i.word() == .Some(.Span) && !l.span { l.span = true; i.bump() }
+        else if i.kind() is .Number | .Function && l.number == 0 { l.number = s.integer(mut i)?; if l.number == 0 { return .None }; any = true }
+        else if i.kind() == .Ident && l.name.is_empty() { l.name = i.name().to_owned(); i.bump(); any = true }
+        else { break }
+    }
+    if !any || (l.span && l.number < 0) { return .None }
+    .Some(l)
+}

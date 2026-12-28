@@ -1,0 +1,272 @@
+/// Whether an element matches a selector (selectors-4, 18).
+namespace css
+
+/// What selectors are matched against.
+struct Matcher {
+    pub doc: view dom.Document
+    pub sel: view Selectors
+    pub facts: view Facts
+    /// The elements that `:hover`, `:active` and `:focus-within` hold for.
+    pub hover: view Vec<u32>
+    pub active: view Vec<u32>
+    pub within: view Vec<u32>
+    pub at: Interaction
+}
+
+/// Answers that are worked out for the whole document at once, the first time that a selector asks.
+struct Memo {
+    /// For each list of a `:has()`, one bit for each node that has it.
+    pub has: Vec<Vec<u64>>
+    /// The place of each element among its siblings: from the front, from the back, and both among those of its type.
+    pub places: [Vec<u32>; 4]
+    /// The same for each `Nth` with an `of`.
+    pub among: Vec<Vec<u32>>
+    /// Compounds that may still be compared. When it runs out nothing matches any more, so that no sheet can hold a page up.
+    pub left: u64
+}
+
+priv const MATCH_STEPS: u64 = 60_000_000
+
+priv fn new_memo(s: Selectors) -> Memo {
+    Memo { has: Vec.filled<Vec<u64>>(s.lists.len(), []), places: [Vec.new<u32>(), Vec.new<u32>(), Vec.new<u32>(), Vec.new<u32>()], among: Vec.filled<Vec<u32>>(s.nths.len(), []), left: MATCH_STEPS }
+}
+
+/// How far a failure reaches: a selector that found no fitting ancestor finds none from higher up either.
+@derive(Copy, Eq) enum Outcome { Yes, Here, Siblings, Everywhere }
+
+pub fn Matcher.matches(m: Matcher, mut memo: Memo, s: Selector, node: u32) -> bool { m.run(mut memo, s.from, s.to, node) == .Yes }
+
+/// Compares the compounds `k..end`, from right to left, starting at `node`.
+pub fn Matcher.run(m: Matcher, mut memo: Memo, k: u32, end: u32, node: u32) -> Outcome {
+    if !m.compound(mut memo, k, node) { return .Here }
+    if k + 1 >= end { return .Yes }
+    match m.sel.compounds[k.to_u64()].join {
+        .Descendant => {
+            let p = parent_of(m.doc, node)
+            while p != NOWHERE {
+                let r = m.run(mut memo, k + 1, end, p)
+                if r is .Yes | .Everywhere { return r }
+                p = parent_of(m.doc, p)
+            }
+            .Everywhere
+        }
+        .Child => {
+            let p = parent_of(m.doc, node)
+            if p == NOWHERE { return .Everywhere }
+            let r = m.run(mut memo, k + 1, end, p)
+            if r is .Yes | .Everywhere { r } else { .Siblings }
+        }
+        .Next => { let p = before_of(m.doc, node); if p == NOWHERE { .Siblings } else { m.run(mut memo, k + 1, end, p) } }
+        .Later => {
+            let p = before_of(m.doc, node)
+            while p != NOWHERE {
+                let r = m.run(mut memo, k + 1, end, p)
+                if r != .Here { return r }
+                p = before_of(m.doc, p)
+            }
+            .Siblings
+        }
+        .None => .Yes
+    }
+}
+
+pub fn Matcher.compound(m: Matcher, mut memo: Memo, k: u32, node: u32) -> bool {
+    if memo.left == 0 { return false }
+    memo.left -= 1
+    let c = m.sel.compounds[k.to_u64()]
+    for n in c.from..c.to { if !m.part(mut memo, m.sel.parts[n.to_u64()], node) { return false } }
+    true
+}
+
+pub fn Matcher.part(m: Matcher, mut memo: Memo, p: Part, node: u32) -> bool {
+    let at = node.to_u64()
+    match p {
+        .Class { name } => m.facts.has_class(node, name)
+        .Tag { name, low } => m.doc.nodes[at].name.ix == (if m.doc.nodes[at].space == .Html { low } else { name })
+        .Id { name } => m.facts.ids[at] == name && name != NOWHERE
+        .Attr { at: a } => m.attribute(a, node)
+        .State { s } => m.state(mut memo, s, node)
+        .Is { list } => m.any(mut memo, list, node)
+        .Not { list } => !m.any(mut memo, list, node) && memo.left > 0
+        .Has { list } => { if memo.has[list.to_u64()].is_empty() { m.find_anchors(mut memo, list) }; memo.has[list.to_u64()][at / 64] >> (at % 64) & 1 != 0 }
+        .Nth { at: n } => m.nth(mut memo, n, node)
+        .Lang { at: l } => { let have = language(m.doc, node); m.sel.langs[l.to_u64()].any { x => speaks(have, x) } }
+        .Dir { rtl } => is_rtl(m.doc, node) == rtl
+        .Space { space } => m.doc.nodes[at].space == space
+    }
+}
+
+/// Whether the element matches one selector of a list.
+pub fn Matcher.any(m: Matcher, mut memo: Memo, list: u32, node: u32) -> bool {
+    let l = m.sel.lists[list.to_u64()]
+    for n in l.from..l.to { if m.matches(mut memo, m.sel.all[n.to_u64()], node) { return true } }
+    false
+}
+
+/// Finds every element that has what a `:has()` asks for. It goes from what the selector ends with back to where it starts, and at each step
+/// a set of elements becomes the set of those that stand in the right place to it, so the work grows with the document and never with its square.
+pub fn Matcher.find_anchors(m: Matcher, mut memo: Memo, list: u32) {
+    let n = m.doc.nodes.len()
+    let found: Vec<u64> = Vec.filled<u64>(n / 64 + 1, 0)
+    // While it's being worked out it must not look empty: `:has()` never holds itself, but `:is()` in it may be asked again.
+    memo.has[list.to_u64()] = found.clone()
+    let l = m.sel.lists[list.to_u64()]
+    for s in l.from..l.to {
+        let sel = m.sel.all[s.to_u64()]
+        let now: Vec<u64> = Vec.filled<u64>(n / 64 + 1, 0)
+        for x in 1..n { if m.doc.nodes[x].kind == .Element && m.compound(mut memo, sel.from, x.to_u32()) { now[x / 64] |= 1u64 << (x % 64) } }
+        for k in sel.from..sel.to {
+            now = placed(m.doc, now, m.sel.compounds[k.to_u64()].join)
+            if k + 1 < sel.to { for x in 1..n { if now[x / 64] >> (x % 64) & 1 != 0 && !m.compound(mut memo, k + 1, x.to_u32()) { now[x / 64] ^= 1u64 << (x % 64) } } }
+        }
+        for w in 0..now.len() { found[w] |= now[w] }
+    }
+    memo.has[list.to_u64()] = found
+}
+
+/// The elements that have one of `of` as a descendant, child, next sibling or later sibling.
+priv fn placed(doc: dom.Document, of: Vec<u64>, join: Join) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(of.len(), 0)
+    for w in 0..of.len() {
+        let bits = of[w]
+        while bits != 0 {
+            let x = (w * 64 + bits.trailing_zeros()).to_u32()
+            bits &= bits - 1
+            let p = if join is .Next | .Later { before_of(doc, x) } else { parent_of(doc, x) }
+            // Past an element that is marked everything is marked already.
+            while p != NOWHERE && out[p.to_u64() / 64] >> (p.to_u64() % 64) & 1 == 0 {
+                out[p.to_u64() / 64] |= 1u64 << (p.to_u64() % 64)
+                if join is .Next | .Child { break }
+                p = if join == .Later { before_of(doc, p) } else { parent_of(doc, p) }
+            }
+        }
+    }
+    out
+}
+
+/// The place of each element among its siblings, from 1.
+priv fn count_places(doc: dom.Document, back: bool, typed: bool) -> Vec<u32> {
+    let n = doc.nodes.len()
+    let out: Vec<u32> = Vec.filled<u32>(n, 0)
+    // One counter for each type, reset after each parent.
+    let seen: Vec<u32> = []
+    for p in 0..n {
+        let count: u32 = 0
+        let at = if back { doc.nodes[p].last } else { doc.nodes[p].first }
+        let start = at
+        while !at.is_none() {
+            let x = doc.nodes[at.at()]
+            if x.kind == .Element {
+                if typed {
+                    let t = x.name.ix.to_u64()
+                    while seen.len() <= t { seen.push(0) }
+                    seen[t] += 1
+                    out[at.at()] = seen[t]
+                } else { count += 1; out[at.at()] = count }
+            }
+            at = if back { doc.nodes[at.at()].prev } else { doc.nodes[at.at()].next }
+        }
+        if typed { at = start; while !at.is_none() { let x = doc.nodes[at.at()]; if x.kind == .Element { seen[x.name.ix.to_u64()] = 0 }; at = if back { doc.nodes[at.at()].prev } else { doc.nodes[at.at()].next } } }
+    }
+    out
+}
+
+pub fn Matcher.place(m: Matcher, mut memo: Memo, node: u32, back: bool, typed: bool) -> u32 {
+    let which: u64 = (if back { 1 } else { 0 }) + (if typed { 2 } else { 0 })
+    if memo.places[which].is_empty() { memo.places[which] = count_places(m.doc, back, typed) }
+    memo.places[which][node.to_u64()]
+}
+
+pub fn Matcher.nth(m: Matcher, mut memo: Memo, at: u32, node: u32) -> bool {
+    let n = m.sel.nths[at.to_u64()]
+    let place = if n.of is .Some(list) {
+        if memo.among[at.to_u64()].is_empty() { m.count_among(mut memo, at, list, n.last) }
+        memo.among[at.to_u64()][node.to_u64()]
+    } else { m.place(mut memo, node, n.last, n.typed) }
+    if place == 0 { return false }
+    let d = place.to_i64() - n.b.to_i64()
+    if n.a == 0 { d == 0 } else { d % n.a.to_i64() == 0 && d / n.a.to_i64() >= 0 }
+}
+
+/// Places among the siblings that match a list; the others have 0.
+pub fn Matcher.count_among(m: Matcher, mut memo: Memo, at: u32, list: u32, back: bool) {
+    let n = m.doc.nodes.len()
+    let out: Vec<u32> = Vec.filled<u32>(n, 0)
+    for p in 0..n {
+        let count: u32 = 0
+        let x = if back { m.doc.nodes[p].last } else { m.doc.nodes[p].first }
+        while !x.is_none() {
+            if m.doc.nodes[x.at()].kind == .Element && m.any(mut memo, list, x.ix) { count += 1; out[x.at()] = count }
+            x = if back { m.doc.nodes[x.at()].prev } else { m.doc.nodes[x.at()].next }
+        }
+    }
+    memo.among[at.to_u64()] = out
+}
+
+pub fn Matcher.attribute(m: Matcher, at: u32, node: u32) -> bool {
+    let want = m.sel.attrs[at.to_u64()]
+    let x = m.doc.nodes[node.to_u64()]
+    let name = if x.space == .Html { want.low } else { want.name }
+    for a in x.attrs {
+        if a.name.ix != name { continue }
+        if want.op == .Exists { return true }
+        return value_fits(a.value, want.value, want.op, want.fold ?? false)
+    }
+    false
+}
+
+priv fn same(a: str, b: str, fold: bool) -> bool { if fold { a.eq_ignore_ascii_case(b) } else { a == b } }
+
+priv fn value_fits(have: str, want: str, op: AttrOp, fold: bool) -> bool {
+    let (n, w) = (have.len(), want.len())
+    if op == .Is { return same(have, want, fold) }
+    let h: [u8] = have
+    let v: [u8] = want
+    if op == .Dash { return same(have, want, fold) || (n > w && h[w] == '-' && same_bytes(h[0..w], v, fold)) }
+    if w == 0 || n < w { return false }
+    match op {
+        .Starts => same_bytes(h[0..w], v, fold), .Ends => same_bytes(h[n - w..n], v, fold)
+        .Has => { for i in 0..n - w + 1 { if same_bytes(h[i..i + w], v, fold) { return true } }; false }
+        .Word => {
+            for i in 0..n - w + 1 { if (i == 0 || is_blank(h[i - 1])) && (i + w == n || is_blank(h[i + w])) && same_bytes(h[i..i + w], v, fold) { return !has_blank(v) } }
+            false
+        }
+        _ => true
+    }
+}
+
+priv fn has_blank(b: [u8]) -> bool { for c in b { if is_blank(c) { return true } }; false }
+
+priv fn same_bytes(a: [u8], b: [u8], fold: bool) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] && !(fold && std.text.ascii_lower(a[i]) == std.text.ascii_lower(b[i])) { return false } }
+    true
+}
+
+/// The language of an element: the nearest `lang` attribute.
+priv fn language(doc: dom.Document, node: u32) -> view str {
+    let at = node
+    while at != NOWHERE {
+        if doc.attr(dom.NodeId { ix: at }, "lang") is .Some(v) { return v }
+        if doc.attr(dom.NodeId { ix: at }, "xml:lang") is .Some(v) { return v }
+        at = parent_of(doc, at)
+    }
+    ""
+}
+
+/// Whether a language is in a range: `de` holds `de-AT`, and `*` holds any (selectors-4, 7.2).
+priv fn speaks(have: str, want: str) -> bool {
+    if want == "*" { return !have.is_empty() }
+    let w = if want.starts_with("*-") { want[2..want.len()] } else { want }
+    if want.starts_with("*-") { let i = have.find("-") ?? return false; return speaks(have[i + 1..have.len()], w) }
+    have.eq_ignore_ascii_case(w) || (have.len() > w.len() && have.byte(w.len()) == '-' && have.is_char_boundary(w.len()) && have[0..w.len()].eq_ignore_ascii_case(w))
+}
+
+priv fn is_rtl(doc: dom.Document, node: u32) -> bool {
+    let at = node
+    while at != NOWHERE {
+        if doc.attr(dom.NodeId { ix: at }, "dir") is .Some(v) { if v.eq_ignore_ascii_case("rtl") { return true }; if v.eq_ignore_ascii_case("ltr") || v.eq_ignore_ascii_case("auto") { return false } }
+        at = parent_of(doc, at)
+    }
+    false
+}

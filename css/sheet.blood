@@ -1,0 +1,435 @@
+/// Style sheets: rules, nested rules and at-rules (css-syntax-3, 5; css-nesting-1; css-cascade-5, 6).
+namespace css
+
+/// A rule: its selectors and a stretch of `Store.decls`.
+@derive(Copy)
+struct Rule { pub list: u32, pub from: u32, pub to: u32, pub cond: u32 = 0, pub layer: u32 = 0, pub flags: u8 = 0 }
+
+/// What a stretch of declarations holds, so that the cascade can skip looking.
+priv const HAS_NORMAL: u8 = 1
+priv const HAS_IMPORTANT: u8 = 2
+priv const HAS_LOGICAL: u8 = 4
+priv const HAS_DIRECTION: u8 = 8
+priv const HAS_CUSTOM: u8 = 16
+priv const HAS_CONTENT: u8 = 32
+
+/// A condition around rules; `up` is the one around it. Place 0 is no condition.
+@derive(Copy) struct Cond { pub up: u32, pub query: u32 }
+/// A layer as this sheet names it; `up` is the one that it is in. Place 0 is no layer. An empty name is a layer of its own each time.
+struct LayerName { pub up: u32, pub name: str }
+
+/// An `@import`: where its rules come from and what holds them back.
+struct Import { pub href: str, pub cond: u32, pub layer: u32 }
+
+@derive(Copy, Eq, Show) pub enum FontDisplay { Auto, Block, Swap, Fallback, Optional }
+@derive(Eq, Show) pub enum FontSource { Url { href: str, format: str }, Local { name: str } }
+
+@derive(Copy, Eq, Show) pub struct CharRange { pub first: u32, pub last: u32 }
+
+/// An `@font-face`: a font that a loader can fetch and register under `family`.
+@derive(Eq, Show)
+pub struct FontFace {
+    pub family: str
+    /// In order of preference: the first that can be had and read is the one.
+    pub sources: Vec<FontSource>
+    pub weight: [f32; 2] = [400.0, 400.0]
+    pub stretch: [f32; 2] = [100.0, 100.0]
+    pub italic: bool = false
+    /// The characters that the font is for. Empty is all of them.
+    pub ranges: Vec<CharRange> = []
+    pub display: FontDisplay = FontDisplay.Auto
+}
+
+/// The declarations of one step of `@keyframes`, at 0 to 1.
+@derive(Copy) struct Keyframe { pub at: f32, pub from: u32, pub to: u32 }
+struct Keyframes { pub name: str, pub frames: Vec<Keyframe>, pub cond: u32 = 0 }
+
+/// An `@property`.
+struct Registered { pub name: u32, pub atom: base.Atom, pub inherits: bool, pub initial: Option<Kept> }
+
+/// Rules inside rules inside rules: this deep and no deeper.
+priv const MAX_NESTING: u32 = 24
+priv const MAX_LAYERS: u64 = 4000
+
+/// Where the parser stands.
+@derive(Copy)
+struct Place { pub parent: Option<u32> = .None, pub cond: u32 = 0, pub layer: u32 = 0, pub depth: u32 = 0 }
+
+priv fn empty_sheet(origin: Origin, quirks: bool) -> Sheet {
+    Sheet { origin, store: Store { quirks }, conds: [Cond { up: 0, query: 0 }], layers: [LayerName { up: 0, name: "" }] }
+}
+
+/// Reads the text of a sheet. Its names still have to be bound.
+priv fn read_sheet(text: str, origin: Origin, quirks: bool) -> (Sheet, Tokens) {
+    let t = tokenize(text)
+    let s = empty_sheet(origin, quirks)
+    let i = read_all(t, text)
+    s.rules_in(mut i, Place {}, true)
+    (s, t)
+}
+
+/// Reads rules up to the end of `i`. Only at the top may `@import` come, and only before other rules.
+pub fn Sheet.rules_in(mut s: Sheet, mut i: In, at: Place, top: bool) {
+    let early = top
+    while !i.done() {
+        match i.kind() {
+            .At => {
+                let name = lower(i.text(i.token()))
+                if early && name == "import" { s.import(mut i, at) }
+                else {
+                    if name != "charset" && name != "layer" { early = false }
+                    let blocks = s.rules.len()
+                    s.at_rule(name, mut i, at)
+                    if s.rules.len() > blocks { early = false }
+                }
+            }
+            .Cdo | .Cdc if top => i.bump()
+            _ => { early = false; s.style_rule(mut i, at, false) }
+        }
+    }
+}
+
+/// Goes to the block of a rule and gives back what stood before it. `None` when the rule has no block.
+priv fn prelude(mut i: In, nested: bool) -> Option<In> {
+    let from = i.at
+    while !i.done() && i.kind() != .OpenCurly { if nested && i.kind() == .Semicolon { return .None }; i.skip() }
+    if i.done() { return .None }
+    .Some(In { list: i.list, src: i.src, extra: i.extra, at: from, end: i.at })
+}
+
+pub fn Sheet.style_rule(mut s: Sheet, mut i: In, at: Place, nested: bool) {
+    let from = i.at
+    if prelude(mut i, nested).is_none() { if i.kind() == .Semicolon { i.bump() }; return }
+    let head = In { list: i.list, src: i.src, extra: i.extra, at: from, end: i.at }
+    head.skip_space()
+    if s.selectors.list(mut head, Around { parent: at.parent }, false) is .Some(list) && at.depth < MAX_NESTING {
+        let body = i.inside()
+        s.block(mut body, Place { parent: .Some(list), depth: at.depth + 1, ..at })
+    }
+    i.skip()
+}
+
+/// Reads declarations, nested rules and nested at-rules (css-syntax-3, 5.5.5).
+pub fn Sheet.block(mut s: Sheet, mut i: In, at: Place) {
+    let from = s.store.decls.len()
+    while !i.done() {
+        match i.kind() {
+            .Semicolon => i.bump()
+            .At => {
+                s.close_rule(from, at)
+                let name = lower(i.text(i.token()))
+                s.at_rule(name, mut i, at)
+                from = s.store.decls.len()
+            }
+            _ => {
+                if s.declaration(mut i) { continue }
+                s.close_rule(from, at)
+                s.style_rule(mut i, at, true)
+                from = s.store.decls.len()
+            }
+        }
+    }
+    s.close_rule(from, at)
+}
+
+/// Makes a rule of the declarations since `from`.
+pub fn Sheet.close_rule(mut s: Sheet, from: u64, at: Place) {
+    let to = s.store.decls.len()
+    let .Some(list) = at.parent else { return }
+    if to == from { return }
+    s.rules.push(Rule { list, from: from.to_u32(), to: to.to_u32(), cond: at.cond, layer: at.layer, flags: flags_of(s.store, from, to) })
+}
+
+priv fn flags_of(s: Store, from: u64, to: u64) -> u8 {
+    let f: u8 = 0
+    for n in from..to {
+        let d = s.decls[n]
+        f |= if d.important { HAS_IMPORTANT } else { HAS_NORMAL }
+        if d.prop.is_logical() || d.prop is .Float | .Clear { f |= HAS_LOGICAL }
+        if d.prop is .Direction | .WritingMode { f |= HAS_DIRECTION }
+        if d.prop == .Custom { f |= HAS_CUSTOM }
+        if d.prop is .Content | .All { f |= HAS_CONTENT }
+    }
+    f
+}
+
+/// Reads one declaration up to its semicolon. False, without a step, when a nested rule must stand here instead.
+pub fn Sheet.declaration(mut s: Sheet, mut i: In) -> bool {
+    if i.kind() != .Ident { return false }
+    let j = i.from(i.at)
+    let name = j.token()
+    j.bump()
+    if j.kind() != .Colon { return false }
+    j.bump()
+    let from = j.at
+    let custom = i.text(name).starts_with("--")
+    let curly = false
+    while !j.done() && j.kind() != .Semicolon { if j.kind() == .OpenCurly { curly = true; if !custom { return false } }; j.skip() }
+    let end = j.at
+    let next = if j.done() { end } else { end + 1 }
+    s.store.one_declaration(i.text(name), In { list: i.list, src: i.src, extra: i.extra, at: from, end })
+    i.at = next
+    i.skip_space()
+    true
+}
+
+/// Adds a declaration by the text of its name. Returns whether it was valid.
+pub fn Store.one_declaration(mut s: Store, name: str, value: In) -> bool {
+    let v = value.from(value.at)
+    // Without the white space and `!important` at its end.
+    let end = v.end
+    while end > v.at && v.list[end - 1].kind == .Space { end -= 1 }
+    let important = false
+    if end > v.at && v.list[end - 1].kind == .Ident && v.text(v.list[end - 1]).eq_ignore_ascii_case("important") {
+        let e = end - 1
+        while e > v.at && v.list[e - 1].kind == .Space { e -= 1 }
+        if e > v.at && v.list[e - 1].kind == .Delim && v.list[e - 1].mark == '!' {
+            important = true
+            end = e - 1
+            while end > v.at && v.list[end - 1].kind == .Space { end -= 1 }
+        }
+    }
+    v = v.until(end)
+    if name.starts_with("--") { return s.custom_declaration(name, v, important) }
+    let p = find_prop(name) ?? return false
+    if v.done() || p == .Custom { return false }
+    s.declare(p, mut v, important)
+}
+
+/// The most tokens that a custom property keeps.
+priv const MAX_CUSTOM: u64 = 20_000
+
+pub fn Store.custom_declaration(mut s: Store, name: str, v: In, important: bool) -> bool {
+    if name.len() < 3 || v.end - v.at > MAX_CUSTOM { return false }
+    for n in v.at..v.end { if v.list[n].kind is .BadStr | .BadUrl || (v.list[n].kind == .Delim && v.list[n].mark == '!') { return false } }
+    let wide = only_wide(v)
+    let value = keep(v)
+    // The name goes first in the text, where binding looks for it.
+    value.text.push(name)
+    s.custom.push(CustomValue { atom: base.Atom { ix: 0 }, wide, has_var: has_var(v), name_len: name.len().to_u32(), value: move value })
+    s.decls.push(Decl { prop: .Custom, val: .Custom { at: s.custom.len().to_u32() - 1 }, important })
+    true
+}
+
+/// Adds a layer of this sheet, or finds it, by a name with dots.
+pub fn Sheet.layer_named(mut s: Sheet, name: str, up: u32) -> u32 {
+    let at = up
+    for part in name.split(".") {
+        let found: u32 = 0
+        // A sheet has few layers; `MAX_LAYERS` keeps the search short for one that doesn't.
+        for n in 1..s.layers.len() { if s.layers[n].up == at && s.layers[n].name == part { found = n.to_u32(); break } }
+        if found == 0 { found = s.add_layer(at, part) }
+        at = found
+    }
+    at
+}
+
+pub fn Sheet.add_layer(mut s: Sheet, up: u32, name: str) -> u32 {
+    if s.layers.len() >= MAX_LAYERS { return up }
+    s.layers.push(LayerName { up, name: owned(name) })
+    s.layers.len().to_u32() - 1
+}
+
+/// `a.b.c`, read from names and dots without white space.
+priv fn layer_name(mut i: In) -> Option<str> {
+    if i.kind() != .Ident { return .None }
+    let out = owned(i.name())
+    i.bump()
+    while i.at_delim('.') && !i.spaced() {
+        i.at += 1
+        if i.kind() != .Ident { return .None }
+        out.push(".")
+        out.push(i.name())
+        i.bump()
+    }
+    .Some(out)
+}
+
+pub fn Sheet.add_cond(mut s: Sheet, up: u32, query: u32) -> u32 { s.conds.push(Cond { up, query }); s.conds.len().to_u32() - 1 }
+
+/// `@import <url> [layer | layer(..)]? [supports(..)]? <media>;` (css-cascade-5, 2).
+pub fn Sheet.import(mut s: Sheet, mut i: In, at: Place) {
+    i.bump()
+    let from = i.at
+    while !i.done() && i.kind() != .Semicolon && i.kind() != .OpenCurly { i.skip() }
+    let (end, good) = (i.at, i.kind() != .OpenCurly)
+    i.skip()
+    if !good { return }
+    let rest = In { list: i.list, src: i.src, extra: i.extra, at: from, end }
+    let href = if rest.kind() == .Str { let h = owned(rest.text(rest.token())); rest.bump(); h } else { address(mut rest) ?? return }
+    let layer = at.layer
+    if rest.kind() == .Ident && rest.name().eq_ignore_ascii_case("layer") { layer = s.add_layer(at.layer, ""); rest.bump() }
+    else if rest.calls("layer") { let sub = rest.inside(); if layer_name(mut sub) is .Some(name) { layer = s.layer_named(name, at.layer) }; rest.skip() }
+    let cond = at.cond
+    if rest.calls("supports") {
+        let sub = rest.inside()
+        let yes = if sub.kind() is .OpenRound | .Function || sub.name().eq_ignore_ascii_case("not") { supports(mut sub, 0) } else { supports_declaration(mut sub) }
+        if !yes { let q = add_query(mut s.queries, .Known { yes: false }); cond = s.add_cond(cond, q) }
+        rest.skip()
+    }
+    if !rest.done() { let q = media_list(mut rest, mut s.queries); cond = s.add_cond(cond, q) }
+    s.imports.push(owned(href))
+    s.import_rules.push(Import { href, cond, layer })
+}
+
+/// Reads an at-rule. One that isn't known is skipped with its block.
+pub fn Sheet.at_rule(mut s: Sheet, name: str, mut i: In, at: Place) {
+    i.bump()
+    let from = i.at
+    while !i.done() && i.kind() != .Semicolon && i.kind() != .OpenCurly { i.skip() }
+    let head = In { list: i.list, src: i.src, extra: i.extra, at: from, end: i.at }
+    let has_block = i.kind() == .OpenCurly
+    let body = i.inside()
+    if has_block && at.depth < MAX_NESTING {
+        let inner = Place { depth: at.depth + 1, ..at }
+        match name {
+            "media" => { let q = media_list(mut head, mut s.queries); inner.cond = s.add_cond(at.cond, q); s.group(mut body, inner) }
+            "supports" => { if supports(mut head, 0) { s.group(mut body, inner) } }
+            "layer" => {
+                let layer = if layer_name(mut head) is .Some(n) { s.layer_named(n, at.layer) } else { s.add_layer(at.layer, "") }
+                inner.layer = layer
+                if head.done() { s.group(mut body, inner) }
+            }
+            "font-face" => { if s.font_face(mut body) is .Some(f) { s.fonts.push(move f) } }
+            "keyframes" | "-webkit-keyframes" => { let name = if head.kind() is .Ident | .Str { owned(head.text(head.token())) } else { "" }; s.keyframes(name, mut body, at.cond) }
+            "property" => s.property(head, mut body)
+            // `@container` never holds: sizes of containers are only known in layout. The rest have nothing to say to this engine yet.
+            _ => ()
+        }
+    } else if !has_block && name == "layer" {
+        while layer_name(mut head) is .Some(n) { let _ = s.layer_named(n, at.layer); if !head.eat_kind(.Comma) { break } }
+    }
+    i.skip_rule()
+}
+
+/// Goes past the block or semicolon at the end of an at-rule.
+pub fn In.skip_rule(mut i: In) { if i.kind() is .OpenCurly | .Semicolon { i.skip() } }
+
+/// The inside of a conditional rule: rules, or inside a style rule also declarations.
+pub fn Sheet.group(mut s: Sheet, mut i: In, at: Place) { if at.parent.is_some() { s.block(mut i, at) } else { s.rules_in(mut i, at, false) } }
+
+pub fn Sheet.keyframes(mut s: Sheet, name: str, mut i: In, cond: u32) {
+    if name.is_empty() { return }
+    let k = Keyframes { name: owned(name), frames: [], cond }
+    while !i.done() {
+        let steps: Vec<f32> = []
+        let ok = true
+        while !i.done() && i.kind() != .OpenCurly {
+            if i.kind() == .Percent && i.token().value >= 0.0 && i.token().value <= 100.0 { steps.push((i.token().value / 100.0).to_f32()) }
+            else if i.name().eq_ignore_ascii_case("from") { steps.push(0.0) } else if i.name().eq_ignore_ascii_case("to") { steps.push(1.0) } else if i.kind() != .Comma { ok = false }
+            i.skip()
+        }
+        if i.done() { break }
+        let from = s.store.decls.len()
+        let sub = i.inside()
+        while !sub.done() { if !s.declaration(mut sub) { sub.skip() } }
+        let to = s.store.decls.len()
+        // `!important` doesn't count here (css-animations-1, 3).
+        for n in from..to { s.store.decls[n].important = false }
+        if ok { for p in steps { k.frames.push(Keyframe { at: p, from: from.to_u32(), to: to.to_u32() }) } }
+        i.skip()
+    }
+    k.frames.sort_by { a, b => a.at.cmp(b.at) }
+    s.frames.push(move k)
+}
+
+/// Goes through descriptors, which look like declarations.
+priv fn descriptor(mut i: In) -> Option<(str, In)> {
+    while !i.done() {
+        if i.kind() != .Ident { i.skip(); continue }
+        let name = i.low()
+        i.bump()
+        if !i.eat_kind(.Colon) { continue }
+        let from = i.at
+        while !i.done() && i.kind() != .Semicolon { i.skip() }
+        let end = i.at
+        if !i.done() { i.bump() }
+        return .Some((name, In { list: i.list, src: i.src, extra: i.extra, at: from, end }))
+    }
+    .None
+}
+
+pub fn Sheet.property(mut s: Sheet, head: In, mut i: In) {
+    if head.kind() != .Ident || !head.name().starts_with("--") { return }
+    let name = s.selectors.name(head.token(), false)
+    let (inherits, initial): (Option<bool>, Option<Kept>) = (.None, .None)
+    while descriptor(mut i) is .Some(d) {
+        match d.0 { "inherits" => { inherits = .Some(d.1.name().eq_ignore_ascii_case("true")) }, "initial-value" => { initial = .Some(keep(d.1)) }, _ => () }
+    }
+    if inherits is .Some(v) { s.registered.push(Registered { name, atom: base.Atom { ix: 0 }, inherits: v, initial }) }
+}
+
+pub fn Sheet.font_face(mut s: Sheet, mut i: In) -> Option<FontFace> {
+    let f = FontFace { family: "", sources: [] }
+    while descriptor(mut i) is .Some(d) {
+        let v = d.1
+        match d.0 {
+            "font-family" => { if families(mut v) is .Some(of) && of.len() > 0 { f.family = of[0].clone() } }
+            "src" => { let of = font_sources(mut v); if !of.is_empty() { f.sources = of } }
+            "font-weight" => { if s.store.weight_range(mut v) is .Some(r) { f.weight = r } }
+            "font-stretch" | "font-width" => { let a = if s.store.longhand(.FontStretch, mut v) is .Some(.Num { v: n }) { n } else { continue }; let b = if s.store.longhand(.FontStretch, mut v) is .Some(.Num { v: n }) { n } else { a }; f.stretch = [a, b] }
+            "font-style" => { f.italic = v.word() is .Some(.Italic | .Oblique) }
+            "unicode-range" => { f.ranges = unicode_ranges(v) }
+            "font-display" => { f.display = match v.low() { "block" => .Block, "swap" => .Swap, "fallback" => .Fallback, "optional" => .Optional, _ => .Auto } }
+            _ => ()
+        }
+    }
+    if f.family.is_empty() || f.sources.is_empty() { .None } else { .Some(f) }
+}
+
+pub fn Store.weight_range(mut s: Store, mut i: In) -> Option<[f32; 2]> {
+    let .Num { v: a } = s.longhand(.FontWeight, mut i)? else { return .None }
+    let b = if s.longhand(.FontWeight, mut i) is .Some(.Num { v }) { v } else { a }
+    .Some([std.f32.min(a, b), std.f32.max(a, b)])
+}
+
+/// `url(..) format(..)` and `local(..)`, between commas. What can't be read is left out.
+priv fn font_sources(mut i: In) -> Vec<FontSource> {
+    let of: Vec<FontSource> = []
+    while !i.done() && of.len() < MAX_LIST {
+        let one = i.part()
+        if one.calls("local") {
+            let sub = one.inside()
+            if families(mut sub) is .Some(n) && n.len() > 0 { of.push(FontSource.Local { name: n[0].clone() }) }
+        } else if address(mut one) is .Some(href) {
+            let format = ""
+            if one.calls("format") { let sub = one.inside(); format = lower(sub.text(sub.token())) }
+            of.push(FontSource.Url { href, format })
+        }
+    }
+    of
+}
+
+/// `U+26`, `U+0-7F`, `U+4??` (css-syntax-3, 7). The tokenizer cuts these up in many ways, so they're read from their text again.
+priv fn unicode_ranges(v: In) -> Vec<CharRange> {
+    let text = ""
+    for n in v.at..v.end {
+        let t = v.list[n]
+        match t.kind {
+            .Ident => text.push(v.text(t)), .Comma => text.push(","), .Delim => text.push(std.text.from_scalar(t.mark.to_u32()))
+            .Number | .Dimension => {
+                // `+0025` lost its zeros and its sign, which don't change what it means; `5e3` is digits, not a power.
+                if t.mark & SIGNED != 0 && t.value >= 0.0 { text.push("+") }
+                text.push("${t.value.to_i64()}")
+                if t.kind == .Dimension { text.push(v.text(t)) }
+            }
+            _ => ()
+        }
+    }
+    let out: Vec<CharRange> = []
+    for part in text.split(",") {
+        if part.len() < 3 || !(part.starts_with("U+") || part.starts_with("u+")) { continue }
+        let b: [u8] = part
+        let (low, high, second): (u32, u32, u32) = (0, 0, 0)
+        let (dash, ok) = (false, true)
+        for n in 2..b.len() {
+            if b[n] == '-' { dash = true; continue }
+            if b[n] == '?' { low = low.wrapping_mul(16); high = high.wrapping_mul(16).wrapping_add(15); continue }
+            let .Some(d) = hex_digit(b[n]) else { ok = false; break }
+            if dash { second = second.wrapping_mul(16).wrapping_add(d.to_u32()) } else { low = low.wrapping_mul(16).wrapping_add(d.to_u32()); high = low }
+        }
+        if dash { high = second }
+        if ok && low <= high && high <= 0x10ffff { out.push(CharRange { first: low, last: high }) }
+    }
+    out
+}

@@ -1,0 +1,94 @@
+/// What matching asks about elements again and again, gathered once for a document.
+namespace css
+
+struct Facts {
+    /// The classes of node `n` are `classes[class_from[n]..class_from[n + 1]]`, those that some selector names.
+    pub class_from: Vec<u32>
+    pub classes: Vec<u32>
+    /// For each node its id, or `NOWHERE`.
+    pub ids: Vec<u32>
+    /// In quirks mode, the names of classes and ids in lower case, in order, each with one atom for all its spellings (selectors-4, 6.6 and 6.7).
+    pub folded: Vec<(str, u32)>
+    pub quirks: bool
+}
+
+/// The atom that stands for a class or an id, in the document and in selectors alike.
+pub fn Facts.name(f: Facts, names: base.Names, text: str) -> u32 {
+    if !f.quirks { return if names.find(text) is .Some(a) { a.ix } else { NOWHERE } }
+    let low = std.text.ascii_lower_str(text)
+    let (from, to): (u64, u64) = (0, f.folded.len())
+    while from < to {
+        let mid = (from + to) / 2
+        match low.cmp(f.folded[mid].0) { .Less => { to = mid }, .Greater => { from = mid + 1 }, .Equal => return f.folded[mid].1 }
+    }
+    NOWHERE
+}
+
+/// Names in lower case and in order, each with the atom of its first spelling.
+priv fn folded_names(names: base.Names, used: Vec<u32>) -> Vec<(str, u32)> {
+    let all = [(lower(names.text(base.Atom { ix: u })), u) for u in used if u != NOWHERE]
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<(str, u32)> = []
+    for a in all { if out.is_empty() || out[out.len() - 1].0 != a.0 { out.push((a.0.clone(), a.1)) } }
+    out
+}
+
+/// `used` are the atoms of the classes and ids that selectors name.
+priv fn gather(doc: dom.Document, used: Vec<u32>) -> Facts {
+    let quirks = doc.quirks == .Yes
+    let n = doc.nodes.len()
+    let f = Facts { class_from: Vec.with_capacity<u32>(n + 1), classes: Vec.with_capacity<u32>(n), ids: Vec.filled<u32>(n, NOWHERE), folded: if quirks { folded_names(doc.names, used) } else { [] }, quirks }
+    let class = if doc.names.find("class") is .Some(a) { a.ix } else { NOWHERE }
+    let id = if doc.names.find("id") is .Some(a) { a.ix } else { NOWHERE }
+    for at in 0..n {
+        f.class_from.push(f.classes.len().to_u32())
+        if doc.nodes[at].kind != .Element { continue }
+        for a in doc.nodes[at].attrs {
+            if a.name.ix == id && !a.value.is_empty() { f.ids[at] = f.name(doc.names, a.value) }
+            else if a.name.ix == class {
+                let b: [u8] = a.value
+                let i: u64 = 0
+                while i < b.len() {
+                    while i < b.len() && is_blank(b[i]) { i += 1 }
+                    let from = i
+                    while i < b.len() && !is_blank(b[i]) { i += 1 }
+                    if i > from { let c = f.name(doc.names, a.value[from..i]); if c != NOWHERE { f.classes.push(c) } }
+                }
+            }
+        }
+    }
+    f.class_from.push(f.classes.len().to_u32())
+    f
+}
+
+@inline
+pub fn Facts.has_class(f: Facts, node: u32, class: u32) -> bool {
+    let n = node.to_u64()
+    for i in f.class_from[n]..f.class_from[n + 1] { if f.classes[i.to_u64()] == class { return true } }
+    false
+}
+
+priv fn is_element(doc: dom.Document, n: dom.NodeId) -> bool { !n.is_none() && doc.nodes[n.at()].kind == .Element }
+
+/// The parent, if it's an element.
+@inline
+priv fn parent_of(doc: dom.Document, node: u32) -> u32 { let p = doc.nodes[node.to_u64()].parent; if is_element(doc, p) { p.ix } else { NOWHERE } }
+
+priv fn before_of(doc: dom.Document, node: u32) -> u32 {
+    let p = doc.nodes[node.to_u64()].prev
+    while !p.is_none() && doc.nodes[p.at()].kind != .Element { p = doc.nodes[p.at()].prev }
+    p.ix
+}
+priv fn after_of(doc: dom.Document, node: u32) -> u32 {
+    let p = doc.nodes[node.to_u64()].next
+    while !p.is_none() && doc.nodes[p.at()].kind != .Element { p = doc.nodes[p.at()].next }
+    p.ix
+}
+
+/// A node and all elements around it.
+priv fn chain(doc: dom.Document, n: dom.NodeId) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = n
+    while !at.is_none() && at.at() < doc.nodes.len() { if doc.nodes[at.at()].kind == .Element { out.push(at.ix) }; at = doc.nodes[at.at()].parent }
+    out
+}

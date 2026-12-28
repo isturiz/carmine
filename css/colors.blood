@@ -56,7 +56,7 @@ pub fn Store.color(mut s: Store, mut i: In) -> Option<Val> {
     }
 }
 
-priv fn Store.tint(mut s: Store, mut i: In, depth: u32) -> Option<Tint> {
+pub fn Store.tint(mut s: Store, mut i: In, depth: u32) -> Option<Tint> {
     let t = i.token()
     match t.kind {
         .Hash => { let c = hex_color(i.text(t))?; i.bump(); .Some(.Of { shade: Shade.of(c) }) }
@@ -89,7 +89,7 @@ priv fn Store.tint(mut s: Store, mut i: In, depth: u32) -> Option<Tint> {
 }
 
 /// One component: a number, a percentage of `whole`, `none`, or a letter of the colour it is made from.
-priv fn Store.component(mut s: Store, mut i: In, whole: f32, mut none: u8, bit: u8) -> Option<f32> {
+pub fn Store.component(mut s: Store, mut i: In, whole: f32, mut none: u8, bit: u8) -> Option<f32> {
     if i.eat(.None) { none |= bit; return .Some(0.0) }
     let n = if s.letter(i) is .Some(v) { i.bump(); return .Some(v) } else { s.numeric(mut i)? }
     match (n.dim, n.measure) { (.Of { v, .. }, .Number) => .Some(v), (.Of { v, .. }, .Percent) => .Some(v * whole / 100.0), _ => .None }
@@ -105,7 +105,7 @@ pub fn Store.letter(s: Store, i: In) -> Option<f32> {
 
 @derive(Copy) struct Letter { pub w: Word, pub v: f32 }
 
-priv fn Store.hue(mut s: Store, mut i: In, mut none: u8, bit: u8) -> Option<f32> {
+pub fn Store.hue(mut s: Store, mut i: In, mut none: u8, bit: u8) -> Option<f32> {
     if i.eat(.None) { none |= bit; return .Some(0.0) }
     if s.letter(i) is .Some(v) { i.bump(); return .Some(v) }
     let n = s.numeric(mut i)?
@@ -134,7 +134,7 @@ priv fn letters_of(space: Space) -> [(Word, f32); 3] {
 }
 
 /// `from <colour>`: gives its components their letters. Only a colour that is known now can be taken apart.
-priv fn Store.take_apart(mut s: Store, mut i: In, space: Space, bytes: bool, depth: u32) -> Option<()> {
+pub fn Store.take_apart(mut s: Store, mut i: In, space: Space, bytes: bool, depth: u32) -> Option<()> {
     let Tint.Of { shade } = s.tint(mut i, depth)? else { return .None }
     let c = shade.to(space)
     let names = letters_of(space)
@@ -144,14 +144,14 @@ priv fn Store.take_apart(mut s: Store, mut i: In, space: Space, bytes: bool, dep
 }
 
 /// `/ alpha`, or `, alpha` in the old syntax.
-priv fn Store.alpha(mut s: Store, mut i: In, commas: bool, fallback: f32, mut none: u8) -> Option<f32> {
+pub fn Store.alpha(mut s: Store, mut i: In, commas: bool, fallback: f32, mut none: u8) -> Option<f32> {
     if i.done() { return .Some(fallback) }
     if !(if commas { i.eat_kind(.Comma) } else { i.eat_delim('/') }) { return .None }
     let v = s.component(mut i, 1.0, mut none, 8)?
     .Some(std.f32.clamp(tidy(v), 0.0, 1.0))
 }
 
-priv fn Store.color_function(mut s: Store, name: str, mut i: In, depth: u32) -> Option<Tint> {
+pub fn Store.color_function(mut s: Store, name: str, mut i: In, depth: u32) -> Option<Tint> {
     let low = std.text.ascii_lower_str(name)
     match low {
         "color-mix" => return s.color_mix(mut i, depth)
@@ -227,7 +227,7 @@ pub fn mix_space(mut i: In) -> Option<(Space, HueWay)> {
     .Some((space, way))
 }
 
-priv fn Store.share(mut s: Store, mut i: In) -> Option<Option<f32>> {
+pub fn Store.share(mut s: Store, mut i: In) -> Option<Option<f32>> {
     if i.kind() != .Percent && i.kind() != .Function { return .Some(.None) }
     let j = i.until(i.end)
     let .Some(n) = s.numeric(mut j) else { return .Some(.None) }
@@ -237,7 +237,7 @@ priv fn Store.share(mut s: Store, mut i: In) -> Option<Option<f32>> {
     .Some(.Some(v / 100.0))
 }
 
-priv fn Store.color_mix(mut s: Store, mut i: In, depth: u32) -> Option<Tint> {
+pub fn Store.color_mix(mut s: Store, mut i: In, depth: u32) -> Option<Tint> {
     let (space, way): (Space, HueWay) = (.Oklab, .Shorter)
     if i.eat(.In) {
         let m = mix_space(mut i)?

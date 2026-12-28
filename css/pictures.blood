@@ -1,0 +1,377 @@
+/// Backgrounds, gradients, shadows, transforms, filters and clips as written.
+namespace css
+
+/// The most layers, stops, shadows or functions that one value keeps.
+priv const MAX_LIST: u64 = 256
+
+pub fn Store.images(mut s: Store, mut i: In, most: u64) -> Option<Val> {
+    let of: Vec<ImageSpec> = []
+    while true {
+        of.push(s.image(mut i)?)
+        if of.len() >= most || !i.eat_kind(.Comma) { break }
+        if of.len() >= MAX_LIST { return .None }
+    }
+    .Some(s.put(.Images { of }))
+}
+
+pub fn Store.image(mut s: Store, mut i: In) -> Option<ImageSpec> {
+    if i.eat(.None) { return .Some(ImageSpec.None) }
+    if address(mut i) is .Some(href) { return .Some(ImageSpec.Url { href }) }
+    if i.kind() != .Function { return .None }
+    let name = i.low()
+    let sub = i.inside()
+    let repeating = name.contains("repeating-")
+    let image = match name {
+        "linear-gradient" | "repeating-linear-gradient" => s.linear(mut sub, repeating, false)?
+        "-webkit-linear-gradient" | "-webkit-repeating-linear-gradient" | "-moz-linear-gradient" => s.linear(mut sub, repeating, true)?
+        "radial-gradient" | "repeating-radial-gradient" => s.radial(mut sub, repeating)?
+        "image-set" | "-webkit-image-set" => s.image_set(mut sub)?
+        _ => return .None
+    }
+    if !sub.done() { return .None }
+    i.skip()
+    .Some(move image)
+}
+
+/// The candidate whose resolution is nearest to 1 from above, or else the largest.
+pub fn Store.image_set(mut s: Store, mut i: In) -> Option<ImageSpec> {
+    let best: Option<(str, f32)> = .None
+    while !i.done() {
+        let part = i.part()
+        let href = if part.kind() == .Str { let t = part.text(part.token()).to_owned(); part.bump(); t } else { address(mut part) ?? continue }
+        let at: f32 = 1.0
+        while !part.done() { if part.kind() == .Dimension { if s.numeric(mut part) is .Some(n) { at = s.single(n.dim, Metrics {}) } else { part.bump() } } else { part.skip() } }
+        let better = if best is .Some(b) { (at >= 1.0 && (at < b.1 || b.1 < 1.0)) || (b.1 < 1.0 && at > b.1) } else { true }
+        if better { best = .Some((href, at)) }
+    }
+    match move best { .Some((href, _)) => .Some(ImageSpec.Url { href }), .None => .None }
+}
+
+/// A direction such as `to top right`, or `top right` in the old prefixed functions, which name where the gradient starts.
+priv fn side(mut i: In, old: bool) -> Option<(f32, bool)> {
+    let (across, down): (i32, i32) = (0, 0)
+    for _ in 0..2 {
+        match i.word() {
+            .Some(.Left) if across == 0 => { across = -1 }, .Some(.Right) if across == 0 => { across = 1 }
+            .Some(.Top) if down == 0 => { down = -1 }, .Some(.Bottom) if down == 0 => { down = 1 }
+            _ => break
+        }
+        i.bump()
+    }
+    if old { across = -across; down = -down }
+    match (across, down) {
+        (0, -1) => .Some((0.0, false)), (1, -1) => .Some((45.0, true)), (1, 0) => .Some((90.0, false)), (1, 1) => .Some((135.0, true)), (0, 1) => .Some((180.0, false)), (-1, 1) => .Some((225.0, true)), (-1, 0) => .Some((270.0, false)), (-1, -1) => .Some((315.0, true))
+        _ => .None
+    }
+}
+
+pub fn Store.linear(mut s: Store, mut i: In, repeating: bool, old: bool) -> Option<ImageSpec> {
+    let (degrees, corner): (f32, bool) = (180.0, false)
+    let told = false
+    if i.eat(.In) { let _ = mix_space(mut i)?; told = true }
+    if (if old { i.word() is .Some(.Left | .Right | .Top | .Bottom) } else { i.eat(.To) }) {
+        let r = side(mut i, old)?
+        degrees = r.0
+        corner = r.1
+        told = true
+    } else if s.degrees(mut i) is .Some(v) {
+        degrees = if old { 90.0 - v } else { v }
+        told = true
+    }
+    // The space to mix in is read, but painting always mixes in sRGB.
+    if i.eat(.In) { let _ = mix_space(mut i)?; told = true }
+    if told && !i.eat_kind(.Comma) { return .None }
+    let stops = s.stops(mut i)?
+    .Some(ImageSpec.Linear { degrees: std.f32.rem_euclid(degrees, 360.0), corner, stops, repeating })
+}
+
+pub fn Store.radial(mut s: Store, mut i: In, repeating: bool) -> Option<ImageSpec> {
+    let circle: Option<bool> = .None
+    let reach: Option<ReachSpec> = .None
+    let (x, y) = (Dim.percent(50.0), Dim.percent(50.0))
+    let told = false
+    while true {
+        match i.word() {
+            .Some(.Circle) if circle.is_none() => { circle = .Some(true); i.bump() }
+            .Some(.Ellipse) if circle.is_none() => { circle = .Some(false); i.bump() }
+            .Some(w) if reach.is_none() && w is .ClosestSide | .FarthestSide | .ClosestCorner | .FarthestCorner => { reach = .Some(.Word { w }); i.bump() }
+            .Some(.At) => { i.bump(); let p = s.place(mut i)?; x = p.0; y = p.1 }
+            .Some(.In) => { i.bump(); let _ = mix_space(mut i)? }
+            _ => {
+                if reach.is_some() { break }
+                let .Some(rx) = s.size(mut i, .NotNegative, true) else { break }
+                let ry = s.size(mut i, .NotNegative, true)
+                if ry.is_none() { if circle == .Some(false) { return .None }; circle = .Some(true) }
+                reach = .Some(.Set { rx, ry: ry ?? rx })
+            }
+        }
+        told = true
+    }
+    if told && !i.eat_kind(.Comma) { return .None }
+    let stops = s.stops(mut i)?
+    .Some(ImageSpec.Radial { circle: circle ?? false, reach: reach ?? .Word { w: .FarthestCorner }, x, y, stops, repeating })
+}
+
+/// The stops of a gradient. A hint between two colours becomes a stop of their middle colour.
+pub fn Store.stops(mut s: Store, mut i: In) -> Option<Vec<StopSpec>> {
+    let of: Vec<StopSpec> = []
+    let hint: Option<Dim> = .None
+    while true {
+        if of.len() > 0 && hint.is_none() && s.size(mut i, .Any, true) is .Some(d) {
+            hint = .Some(d)
+        } else {
+            let color = s.color(mut i)?
+            if hint is .Some(at) {
+                if of[of.len() - 1].color is .Color { c: a } && color is .Color { c: b } { of.push(StopSpec { color: .Color { c: mix(Shade.of(a), Shade.of(b), 0.5, .Srgb, .Shorter).color() }, at: .Some(at) }) }
+                hint = .None
+            }
+            let at = s.size(mut i, .Any, true)
+            of.push(StopSpec { color, at })
+            if at.is_some() && s.size(mut i, .Any, true) is .Some(d) { of.push(StopSpec { color, at: .Some(d) }) }
+        }
+        if !i.eat_kind(.Comma) { break }
+        if of.len() > MAX_LIST { return .None }
+    }
+    if of.is_empty() || hint.is_some() { .None } else { .Some(of) }
+}
+
+/// `100% - d`.
+pub fn Store.from_end(mut s: Store, d: Dim) -> Dim {
+    if d is .Of { v, unit } && unit == .Percent { return Dim.percent(100.0 - v) }
+    let whole = s.leaf(100.0, .Percent)
+    let part = match d { .Of { v, unit } => s.leaf(v, unit), .Calc { at } => Term { at, measure: .Mixed, fixed: false } }
+    let less = s.one(.Neg, part, .Mixed)
+    Dim.Calc { at: s.two(.Add, whole, less, .Mixed).at }
+}
+
+/// A position (css-values-4, 8.4): one to four words and lengths.
+pub fn Store.place(mut s: Store, mut i: In) -> Option<(Dim, Dim)> {
+    let (x, y): (Option<Dim>, Option<Dim>) = (.None, .None)
+    // Lengths and `center` take the axis that is left; a side takes its own, with the length after it.
+    let loose: Vec<Dim> = []
+    let bare = false
+    let parts: u64 = 0
+    while parts < 4 {
+        if i.word() is .Some(w) && w is .Left | .Right | .Top | .Bottom | .Center | .XStart | .XEnd | .YStart | .YEnd {
+            i.bump()
+            parts += 1
+            if w == .Center { loose.push(Dim.percent(50.0)); continue }
+            let d = if parts < 4 && !bare { s.size(mut i, .Any, true) } else { Option<Dim>.None }
+            // `left 10px` is both axes when nothing follows: then the length is for the other one.
+            let more = i.word() is .Some(.Left | .Right | .Top | .Bottom | .Center)
+            let own = if d is .Some(v) && more { parts += 1; if w is .Right | .Bottom | .XEnd | .YEnd { s.from_end(v) } else { v } }
+                else { if w is .Right | .Bottom | .XEnd | .YEnd { Dim.percent(100.0) } else { Dim.percent(0.0) } }
+            if w is .Left | .Right | .XStart | .XEnd { if x.is_some() { return .None }; x = .Some(own) } else { if y.is_some() { return .None }; y = .Some(own) }
+            if d is .Some(v) && !more {
+                parts += 1
+                if parts == 2 { loose.push(v) } else {
+                    // The second side of a pair keeps its own length.
+                    let kept = if w is .Right | .Bottom | .XEnd | .YEnd { s.from_end(v) } else { v }
+                    if w is .Left | .Right | .XStart | .XEnd { x = .Some(kept) } else { y = .Some(kept) }
+                }
+                break
+            }
+        } else if s.size(mut i, .Any, true) is .Some(d) { loose.push(d); bare = true; parts += 1; if parts >= 2 { break } }
+        else { break }
+    }
+    if parts == 0 { return .None }
+    for d in loose { if x.is_none() { x = .Some(d) } else if y.is_none() { y = .Some(d) } else { return .None } }
+    .Some((x ?? Dim.percent(50.0), y ?? Dim.percent(50.0)))
+}
+
+/// One axis of `background-position`.
+pub fn Store.axis(mut s: Store, mut i: In, low: Word, high: Word) -> Option<Dim> {
+    if i.eat(.Center) { return .Some(Dim.percent(50.0)) }
+    if i.eat(low) || i.eat(if low == .Left { .XStart } else { .YStart }) { return .Some(s.size(mut i, .Any, true) ?? Dim.percent(0.0)) }
+    if i.eat(high) || i.eat(if low == .Left { .XEnd } else { .YEnd }) { return .Some(if s.size(mut i, .Any, true) is .Some(d) { s.from_end(d) } else { Dim.percent(100.0) }) }
+    s.size(mut i, .Any, true)
+}
+
+pub fn Store.background_size(mut s: Store, mut i: In) -> Option<SizeSpec> {
+    if i.eat(.Cover) { return .Some(.Cover) }
+    if i.eat(.Contain) { return .Some(.Contain) }
+    let w = if i.eat(.Auto) { Option<Dim>.None } else { Option.Some(s.size(mut i, .NotNegative, true)?) }
+    let h = if i.eat(.Auto) { Option<Dim>.None } else { s.size(mut i, .NotNegative, true) }
+    .Some(if w.is_none() && h.is_none() { .Auto } else { .Set { w, h } })
+}
+
+/// Whether the picture repeats across and down. `space` and `round` repeat too.
+priv fn repeats(mut i: In) -> Option<(bool, bool)> {
+    if i.eat(.RepeatX) { return .Some((true, false)) }
+    if i.eat(.RepeatY) { return .Some((false, true)) }
+    let w = i.word()?
+    if !(w is .Repeat | .NoRepeat | .Space | .Round) { return .None }
+    i.bump()
+    let a = w != .NoRepeat
+    if i.word() is .Some(v) && v is .Repeat | .NoRepeat | .Space | .Round { i.bump(); return .Some((a, v != .NoRepeat)) }
+    .Some((a, a))
+}
+
+/// The longhands of `background` that have a value for each layer.
+pub fn Store.layered(mut s: Store, p: Prop, mut i: In) -> Option<Val> {
+    let (dims, sizes, turns, flags, areas): (Vec<Dim>, Vec<SizeSpec>, Vec<(bool, bool)>, Vec<bool>, Vec<Area>) = ([], [], [], [], [])
+    for _ in 0..MAX_LIST {
+        match p {
+            .BackgroundPositionX => dims.push(s.axis(mut i, .Left, .Right)?), .BackgroundPositionY => dims.push(s.axis(mut i, .Top, .Bottom)?)
+            .BackgroundSize => sizes.push(s.background_size(mut i)?), .BackgroundRepeat => turns.push(repeats(mut i)?)
+            .BackgroundAttachment => { let w = i.word()?; if !(w is .Scroll | .Local | .Fixed) { return .None }; i.bump(); flags.push(w == .Fixed) }
+            _ => { let a = area_of(i.word()?)?; if a == .Text && p == .BackgroundOrigin { return .None }; i.bump(); areas.push(a) }
+        }
+        if !i.eat_kind(.Comma) { break }
+    }
+    .Some(s.put(match p {
+        .BackgroundPositionX | .BackgroundPositionY => Rich.Dims { of: dims }, .BackgroundSize => Rich.Sizes { of: sizes }, .BackgroundRepeat => Rich.Repeats { of: turns }, .BackgroundAttachment => Rich.Flags { of: flags }, _ => Rich.Areas { of: areas }
+    }))
+}
+
+pub fn Store.shadow(mut s: Store, mut i: In, boxy: bool) -> Option<ShadowSpec> {
+    let color: Option<Val> = .None
+    let inset = false
+    let d: Vec<Dim> = []
+    while !i.done() && i.kind() != .Comma {
+        if boxy && !inset && i.eat(.Inset) { inset = true }
+        else if d.is_empty() && s.size(mut i, .Any, false) is .Some(first) {
+            d.push(first)
+            d.push(s.size(mut i, .Any, false)?)
+            if s.size(mut i, .NotNegative, false) is .Some(blur) { d.push(blur); if boxy && s.size(mut i, .Any, false) is .Some(spread) { d.push(spread) } }
+        } else if color.is_none() { color = .Some(s.color(mut i)?) } else { return .None }
+    }
+    if d.is_empty() { return .None }
+    let c = if color is .Some(c) { c } else { s.tints.push(.Current); Val.Tint { at: s.tints.len().to_u32() - 1 } }
+    let none = Dim.px(0.0)
+    .Some(ShadowSpec { dx: d[0], dy: d[1], blur: if d.len() > 2 { d[2] } else { none }, spread: if d.len() > 3 { d[3] } else { none }, color: c, inset })
+}
+
+pub fn Store.shadows(mut s: Store, mut i: In, boxy: bool) -> Option<Val> {
+    if i.eat(.None) { return .Some(.Word { w: .None }) }
+    let of: Vec<ShadowSpec> = []
+    while of.len() < MAX_LIST { of.push(s.shadow(mut i, boxy)?); if !i.eat_kind(.Comma) { break } }
+    .Some(s.put(.Shadows { of }))
+}
+
+/// Up to `most` arguments between commas or spaces, all read by `f`.
+pub fn Store.numbers(mut s: Store, mut i: In, most: u64) -> Option<Vec<f32>> {
+    let out: Vec<f32> = []
+    while !i.done() { if out.len() >= most { return .None }; out.push(s.number_or_share(mut i)?); if !i.eat_kind(.Comma) { break } }
+    if !i.done() || out.is_empty() { .None } else { .Some(out) }
+}
+
+/// What a turn away from the viewer leaves of a width.
+priv fn narrower(degrees: f32) -> f32 { std.f32.cos(degrees * std.f32.PI / 180.0) }
+
+/// Transform functions. Those in space keep what a flat page shows of them: `rotateY()` makes narrower, `translateZ()` nothing.
+pub fn Store.transform(mut s: Store, mut i: In) -> Option<Val> {
+    if i.eat(.None) { return .Some(.Word { w: .None }) }
+    let of: Vec<Move> = []
+    while i.kind() == .Function && of.len() < MAX_LIST {
+        let sub = i.inside()
+        of.push(s.move_of(i.name(), mut sub)?)
+        i.skip()
+    }
+    if of.is_empty() { .None } else { .Some(s.put(.Moves { of })) }
+}
+
+/// One transform function, from inside of it.
+pub fn Store.move_of(mut s: Store, name: str, mut i: In) -> Option<Move> {
+    let zero = Dim.px(0.0)
+    let m: Move = match std.text.ascii_lower_str(name) {
+        "matrix" => { let v = s.numbers(mut i, 6)?; if v.len() != 6 { return .None }; .Matrix { m: [v[0], v[1], v[2], v[3], v[4], v[5]] } }
+        "matrix3d" => { let v = s.numbers(mut i, 16)?; if v.len() != 16 { return .None }; .Matrix { m: [v[0], v[1], v[4], v[5], v[12], v[13]] } }
+        "translate" | "translate3d" => { let x = s.size(mut i, .Any, true)?; let y = if i.eat_kind(.Comma) { s.size(mut i, .Any, true)? } else { zero }; if name.eq_ignore_ascii_case("translate3d") { if !i.eat_kind(.Comma) { return .None }; let _ = s.size(mut i, .Any, false)? }; .Translate { x, y } }
+        "translatex" => .Translate { x: s.size(mut i, .Any, true)?, y: zero }, "translatey" => .Translate { x: zero, y: s.size(mut i, .Any, true)? }
+        "translatez" => { let _ = s.size(mut i, .Any, false)?; .Scale { x: 1.0, y: 1.0 } }
+        "perspective" => { if !i.eat(.None) { let _ = s.size(mut i, .Any, false)? }; .Scale { x: 1.0, y: 1.0 } }
+        "scale" => { let v = s.numbers(mut i, 2)?; .Scale { x: v[0], y: if v.len() > 1 { v[1] } else { v[0] } } }
+        "scale3d" => { let v = s.numbers(mut i, 3)?; if v.len() != 3 { return .None }; .Scale { x: v[0], y: v[1] } }
+        "scalex" => .Scale { x: s.number_or_share(mut i)?, y: 1.0 }, "scaley" => .Scale { x: 1.0, y: s.number_or_share(mut i)? }, "scalez" => { let _ = s.number_or_share(mut i)?; .Scale { x: 1.0, y: 1.0 } }
+        "rotate" | "rotatez" => .Turn { degrees: s.degrees(mut i)? }
+        "rotatex" => .Scale { x: 1.0, y: narrower(s.degrees(mut i)?) }, "rotatey" => .Scale { x: narrower(s.degrees(mut i)?), y: 1.0 }
+        "rotate3d" => {
+            let v: Vec<f32> = []
+            for _ in 0..3 { v.push(s.plain_number(mut i)?); if !i.eat_kind(.Comma) { return .None } }
+            let d = s.degrees(mut i)?
+            if v[0] == 0.0 && v[1] == 0.0 { .Turn { degrees: if v[2] < 0.0 { -d } else { d } } } else if v[1] == 0.0 && v[2] == 0.0 { .Scale { x: 1.0, y: narrower(d) } } else if v[0] == 0.0 && v[2] == 0.0 { .Scale { x: narrower(d), y: 1.0 } } else { .Scale { x: 1.0, y: 1.0 } }
+        }
+        "skew" => { let x = s.degrees(mut i)?; .Skew { x, y: if i.eat_kind(.Comma) { s.degrees(mut i)? } else { 0.0 } } }
+        "skewx" => .Skew { x: s.degrees(mut i)?, y: 0.0 }, "skewy" => .Skew { x: 0.0, y: s.degrees(mut i)? }
+        _ => return .None
+    }
+    if i.done() { .Some(m) } else { .None }
+}
+
+pub fn Store.filters(mut s: Store, mut i: In) -> Option<Val> {
+    if i.eat(.None) { return .Some(.Word { w: .None }) }
+    let of: Vec<FilterSpec> = []
+    while !i.done() && of.len() < MAX_LIST {
+        // A filter from an SVG element is skipped.
+        if address(mut i).is_some() { continue }
+        if i.kind() != .Function { return .None }
+        let sub = i.inside()
+        of.push(s.filter(i.name(), mut sub)?)
+        i.skip()
+    }
+    .Some(s.put(.Filters { of }))
+}
+
+/// One filter function, from inside of it.
+pub fn Store.filter(mut s: Store, name: str, mut i: In) -> Option<FilterSpec> {
+    let f: FilterSpec = match std.text.ascii_lower_str(name) {
+        "blur" => .Blur { d: if i.done() { Dim.px(0.0) } else { s.size(mut i, .NotNegative, false)? } }
+        "drop-shadow" => { let h = s.shadow(mut i, false)?; .Shadow { dx: h.dx, dy: h.dy, blur: h.blur, color: h.color } }
+        "hue-rotate" => .By { w: .Hue, v: if i.done() { 0.0 } else { s.degrees(mut i)? } }
+        low => {
+            let w: Word = match low { "brightness" => .Brightness, "contrast" => .Contrast, "grayscale" => .Grayscale, "invert" => .Invert, "opacity" => .Opacity, "saturate" => .Saturate, "sepia" => .Sepia, _ => return .None }
+            let v = if i.done() { 1.0 } else { s.number_or_share(mut i)? }
+            if v < 0.0 { return .None }
+            .By { w, v: if w is .Grayscale | .Invert | .Opacity | .Sepia && v > 1.0 { 1.0 } else { v } }
+        }
+    }
+    if i.done() { .Some(f) } else { .None }
+}
+
+/// `clip` and `clip-path`. Shapes that can't be cut yet are read and leave everything visible.
+pub fn Store.clip(mut s: Store, p: Prop, mut i: In) -> Option<Val> {
+    if i.eat(if p == .Clip { .Auto } else { .None }) { return .Some(.Word { w: .None }) }
+    if p == .Clip {
+        if !i.calls("rect") { return .None }
+        let sub = i.inside()
+        let edges: [Option<Dim>; 4] = [Option<Dim>.None, Option<Dim>.None, Option<Dim>.None, Option<Dim>.None]
+        for n in 0..4 { if !sub.eat(.Auto) { edges[n] = .Some(s.size(mut sub, .Any, false)?) }; let _ = sub.eat_kind(.Comma) }
+        if !sub.done() { return .None }
+        i.skip()
+        return .Some(s.put(.Clip { of: .Rect { edges } }))
+    }
+    if address(mut i).is_some() { return .Some(.Word { w: .None }) }
+    if i.word() is .Some(w) && w is .BorderBox | .PaddingBox | .ContentBox | .MarginBox | .FillBox | .StrokeBox | .ViewBox { i.bump(); return .Some(.Word { w: .None }) }
+    if i.kind() != .Function { return .None }
+    let sub = i.inside()
+    let v: Val = match i.low() {
+        "inset" => {
+            let by = s.edges(mut sub, .Any)?
+            let radius = Dim.px(0.0)
+            if sub.eat(.Round) { radius = s.size(mut sub, .NotNegative, true)?; while !sub.done() { sub.skip() } }
+            if !sub.done() { return .None }
+            s.put(.Clip { of: .Inset { by, radius } })
+        }
+        "circle" => {
+            let r = if sub.word() is .Some(.ClosestSide | .FarthestSide) { sub.bump(); Option<Dim>.None } else { s.size(mut sub, .NotNegative, true) }
+            let (x, y) = if sub.eat(.At) { s.place(mut sub)? } else { (Dim.percent(50.0), Dim.percent(50.0)) }
+            if !sub.done() { return .None }
+            s.put(.Clip { of: .Circle { r, x, y } })
+        }
+        "polygon" | "ellipse" | "path" | "rect" | "xywh" | "shape" => .Word { w: .None }
+        _ => return .None
+    }
+    i.skip()
+    if i.word() is .Some(w) && w is .BorderBox | .PaddingBox | .ContentBox | .MarginBox | .FillBox | .StrokeBox | .ViewBox { i.bump() }
+    .Some(v)
+}
+
+/// One to four lengths for top, right, bottom and left.
+pub fn Store.edges(mut s: Store, mut i: In, range: Range) -> Option<[Dim; 4]> {
+    let a = s.size(mut i, range, true)?
+    let b = s.size(mut i, range, true) ?? return .Some([a, a, a, a])
+    let c = s.size(mut i, range, true) ?? return .Some([a, b, a, b])
+    let d = s.size(mut i, range, true) ?? b
+    .Some([a, b, c, d])
+}

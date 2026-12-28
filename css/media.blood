@@ -1,0 +1,256 @@
+/// Media queries (mediaqueries-5) and the conditions of `@supports`.
+namespace css
+
+@derive(Copy, Eq, Show) enum Feature { Width, Height, Ratio, Resolution }
+
+/// A question about the window, as a tree in a flat list.
+@derive(Copy, Eq, Show)
+enum Query {
+    Known { yes: bool }
+    /// Something that this browser doesn't know. Neither it nor its opposite holds.
+    Unknown
+    Not { a: u32 }
+    And { a: u32, b: u32 }
+    Or { a: u32, b: u32 }
+    /// The feature lies in this range; a side may be left out.
+    Range { of: Feature, low: f32, low_in: bool, high: f32, high_in: bool }
+    Portrait { yes: bool }
+    Dark { yes: bool }
+    ReducedMotion { yes: bool }
+    Scripts { yes: bool }
+}
+
+/// Which types of media a page is shown on.
+priv fn media_type(name: str) -> bool { name.eq_ignore_ascii_case("all") || name.eq_ignore_ascii_case("screen") }
+
+priv const MAX_QUERY_DEPTH: u32 = 24
+/// The most parts that commas, `and` or `or` join in one place.
+priv const MAX_QUERY_PARTS: u32 = 200
+
+priv fn add_query(mut out: Vec<Query>, q: Query) -> u32 { out.push(q); out.len().to_u32() - 1 }
+
+/// Reads a list of media queries to the end of `i`. A wrong one is `not all`, and the others still count (mediaqueries-5, 3.2).
+priv fn media_list(mut i: In, mut out: Vec<Query>) -> u32 {
+    if i.done() { return add_query(mut out, .Known { yes: true }) }
+    let all: Option<u32> = .None
+    for _ in 0..MAX_QUERY_PARTS {
+        let one = i.part()
+        let mark = out.len()
+        let q = media_query(mut one, mut out) ?? { out.truncate(mark); add_query(mut out, .Known { yes: false }) }
+        if !one.done() { out.truncate(mark); q = add_query(mut out, .Known { yes: false }) }
+        all = .Some(if all is .Some(a) { add_query(mut out, .Or { a, b: q }) } else { q })
+        if i.done() { break }
+    }
+    all ?? 0
+}
+
+priv fn media_query(mut i: In, mut out: Vec<Query>) -> Option<u32> {
+    if i.kind() == .Ident && !(i.name().eq_ignore_ascii_case("not") && !(second_ident(i))) {
+        let not = i.name().eq_ignore_ascii_case("not")
+        if not || i.name().eq_ignore_ascii_case("only") { i.bump() }
+        let name = i.name()
+        if i.kind() != .Ident || name.eq_ignore_ascii_case("and") || name.eq_ignore_ascii_case("or") || name.eq_ignore_ascii_case("not") || name.eq_ignore_ascii_case("layer") { return .None }
+        let q = add_query(mut out, .Known { yes: media_type(name) })
+        i.bump()
+        if i.name().eq_ignore_ascii_case("and") {
+            i.bump()
+            // After a type, `or` would be ambiguous and isn't allowed.
+            let r = condition(mut i, mut out, 0, false)?
+            q = add_query(mut out, .And { a: q, b: r })
+        }
+        return .Some(if not { add_query(mut out, .Not { a: q }) } else { q })
+    }
+    condition(mut i, mut out, 0, true)
+}
+
+/// Whether a name follows the word that is here: `not screen`, but not `not (..)`.
+priv fn second_ident(i: In) -> bool { let j = i.from(i.at); j.bump(); j.kind() == .Ident }
+
+/// `not X`, or parts all joined by `and`, or all by `or`.
+priv fn condition(mut i: In, mut out: Vec<Query>, depth: u32, or: bool) -> Option<u32> {
+    if depth > MAX_QUERY_DEPTH { return .None }
+    if i.name().eq_ignore_ascii_case("not") { i.bump(); let a = in_parens(mut i, mut out, depth)?; return .Some(add_query(mut out, .Not { a })) }
+    let q = in_parens(mut i, mut out, depth)?
+    let word = i.low()
+    if !(word == "and" || (word == "or" && or)) { return .Some(q) }
+    let parts: u32 = 0
+    while i.name().eq_ignore_ascii_case(word) {
+        parts += 1
+        if parts > MAX_QUERY_PARTS { return .None }
+        i.bump()
+        let b = in_parens(mut i, mut out, depth)?
+        q = add_query(mut out, if word == "and" { .And { a: q, b } } else { .Or { a: q, b } })
+    }
+    .Some(q)
+}
+
+priv fn in_parens(mut i: In, mut out: Vec<Query>, depth: u32) -> Option<u32> {
+    if i.kind() == .Function { i.skip(); return .Some(add_query(mut out, .Unknown)) }
+    if i.kind() != .OpenRound { return .None }
+    let sub = i.inside()
+    let mark = out.len()
+    let q: u32 = 0
+    if sub.kind() == .OpenRound || (sub.name().eq_ignore_ascii_case("not") && !sub.done()) {
+        let r = condition(mut sub, mut out, depth + 1, true)
+        q = if r is .Some(v) && sub.done() { v } else { out.truncate(mark); add_query(mut out, .Unknown) }
+    } else {
+        let f = feature(mut sub)
+        q = add_query(mut out, if f is .Some(v) && sub.done() { v } else { .Unknown })
+    }
+    i.skip()
+    .Some(q)
+}
+
+/// A value that a feature is compared with. Units of the font are those of the initial font, and percentages don't exist here.
+priv fn feature_value(mut i: In, of: Feature) -> Option<f32> {
+    let s = Store {}
+    let n = s.numeric(mut i)?
+    let v = s.single(n.dim, Metrics {})
+    match (of, n.measure) {
+        (.Width | .Height, .Length) | (.Resolution, .Resolution) => .Some(v)
+        (.Width | .Height, .Number) if v == 0.0 => .Some(v)
+        (.Ratio, .Number) => { if i.eat_delim('/') { let m = s.numeric(mut i)?; if m.measure != .Number { return .None }; .Some(v / s.single(m.dim, Metrics {})) } else { .Some(v) } }
+        _ => .None
+    }
+}
+
+priv fn feature_named(name: str) -> Option<Feature> {
+    match name { "width" | "device-width" => .Some(.Width), "height" | "device-height" => .Some(.Height), "aspect-ratio" | "device-aspect-ratio" => .Some(.Ratio), "resolution" | "device-pixel-ratio" => .Some(.Resolution), _ => .None }
+}
+
+@derive(Copy, Eq) enum Compare { Less, LessEq, More, MoreEq, Same }
+
+priv fn compare(mut i: In) -> Option<Compare> {
+    let c: Compare = if i.at_delim('<') { .Less } else if i.at_delim('>') { .More } else if i.eat_delim('=') { return .Some(.Same) } else { return .None }
+    i.at += 1
+    if i.at_delim('=') { i.bump(); return .Some(if c == .Less { .LessEq } else { .MoreEq }) }
+    i.skip_space()
+    .Some(c)
+}
+
+priv fn turned(c: Compare) -> Compare { match c { .Less => .More, .LessEq => .MoreEq, .More => .Less, .MoreEq => .LessEq, .Same => .Same } }
+
+/// The range that `feature c v` allows, inside of `r`.
+priv fn narrow(r: Query, c: Compare, v: f32) -> Query {
+    let .Range { of, low, low_in, high, high_in } = r else { return r }
+    match c {
+        .Less => .Range { of, low, low_in, high: v, high_in: false }, .LessEq => .Range { of, low, low_in, high: v, high_in: true }
+        .More => .Range { of, low: v, low_in: false, high, high_in }, .MoreEq => .Range { of, low: v, low_in: true, high, high_in }
+        .Same => .Range { of, low: v, low_in: true, high: v, high_in: true }
+    }
+}
+
+/// `name`, `name: value`, `name < value`, `value < name` or `value < name < value`.
+priv fn feature(mut i: In) -> Option<Query> {
+    if i.kind() != .Ident {
+        // The feature stands after the value, so its name is looked up first to know what the value is.
+        let j = i.from(i.at)
+        while !j.done() && j.kind() != .Ident { j.skip() }
+        let f = feature_named(j.low())?
+        let any = Query.Range { of: f, low: std.f32.NEG_INFINITY, low_in: true, high: std.f32.INFINITY, high_in: true }
+        let v = feature_value(mut i, f)?
+        let c = compare(mut i)?
+        i.bump()
+        let r = narrow(any, turned(c), v)
+        if i.done() { return .Some(r) }
+        let d = compare(mut i)?
+        if c == .Same || d == .Same || (c is .Less | .LessEq) != (d is .Less | .LessEq) { return .None }
+        let w = feature_value(mut i, f)?
+        return .Some(narrow(r, d, w))
+    }
+    let name = i.low()
+    i.bump()
+    if name.starts_with("-webkit-") { name = if name.starts_with("-webkit-m") { "${name[8..12]}${name[12..name.len()]}" } else { lower(name[8..name.len()]) } }
+    let (stem, c): (str, Compare) = if name.starts_with("min-") { (lower(name[4..name.len()]), .MoreEq) } else if name.starts_with("max-") { (lower(name[4..name.len()]), .LessEq) } else { (name.clone(), .Same) }
+    if feature_named(stem) is .Some(f) {
+        let any = Query.Range { of: f, low: std.f32.NEG_INFINITY, low_in: true, high: std.f32.INFINITY, high_in: true }
+        if i.done() { return if c == .Same { .Some(narrow(any, .More, 0.0)) } else { .None } }
+        if c == .Same && i.kind() == .Delim { let d = compare(mut i)?; let v = feature_value(mut i, f)?; return .Some(narrow(any, d, v)) }
+        if !i.eat_kind(.Colon) { return .None }
+        // `-webkit-device-pixel-ratio` counts without a unit.
+        let of: Feature = if stem == "device-pixel-ratio" { .Ratio } else { f }
+        let v = feature_value(mut i, of)?
+        return .Some(narrow(any, c, v))
+    }
+    let v = if i.eat_kind(.Colon) { let w = if i.kind() == .Ident { i.low() } else if i.kind() == .Number { "${i.token().value.to_i64()}" } else { return .None }; i.bump(); w } else { "" }
+    match (name, v) {
+        ("orientation", "portrait") => .Some(.Portrait { yes: true }), ("orientation", "landscape") => .Some(.Portrait { yes: false }), ("orientation", "") => .Some(.Known { yes: true })
+        ("prefers-color-scheme", "dark") => .Some(.Dark { yes: true }), ("prefers-color-scheme", "light") => .Some(.Dark { yes: false }), ("prefers-color-scheme", "") => .Some(.Known { yes: true })
+        ("prefers-reduced-motion", "reduce" | "") => .Some(.ReducedMotion { yes: true }), ("prefers-reduced-motion", "no-preference") => .Some(.ReducedMotion { yes: false })
+        ("hover" | "any-hover", "hover" | "") | ("pointer" | "any-pointer", "fine" | "") => .Some(.Known { yes: true }), ("hover" | "any-hover", "none") | ("pointer" | "any-pointer", "none" | "coarse") => .Some(.Known { yes: false })
+        ("scripting", "enabled" | "") => .Some(.Scripts { yes: true }), ("scripting", "none") => .Some(.Scripts { yes: false })
+        ("color", "" | "8") | ("color-gamut", "srgb" | "") | ("update", "fast" | "") | ("overflow-block" | "overflow-inline", "scroll" | "") | ("display-mode", "browser" | "") => .Some(.Known { yes: true })
+        ("monochrome" | "grid" | "color-index", "" | "0") => .Some(.Known { yes: v == "0" }), ("inverted-colors", "none") => .Some(.Known { yes: true }), ("inverted-colors", "" | "inverted") => .Some(.Known { yes: false })
+        ("prefers-contrast" | "prefers-reduced-transparency" | "prefers-reduced-data" | "forced-colors", "no-preference" | "none") => .Some(.Known { yes: true })
+        ("prefers-contrast" | "prefers-reduced-transparency" | "prefers-reduced-data" | "forced-colors" | "color-gamut" | "scripting" | "update" | "display-mode" | "dynamic-range" | "video-dynamic-range", _) => .Some(.Known { yes: v == "standard" })
+        ("min-color" | "max-color" | "min-monochrome" | "max-monochrome", _) => .Some(.Known { yes: name is "min-color" | "max-monochrome" })
+        _ => .None
+    }
+}
+
+/// Whether a query holds. `None` is neither yes nor no, and counts as no at the end (mediaqueries-5, 3.1).
+priv fn holds(all: Vec<Query>, at: u32, m: Media) -> Option<bool> {
+    match all[at.to_u64()] {
+        .Known { yes } => .Some(yes)
+        .Unknown => .None
+        .Not { a } => holds(all, a, m).map { move v => !v }
+        .And { a, b } => match (holds(all, a, m), holds(all, b, m)) { (.Some(false), _) | (_, .Some(false)) => .Some(false), (.Some(true), .Some(true)) => .Some(true), _ => .None }
+        .Or { a, b } => match (holds(all, a, m), holds(all, b, m)) { (.Some(true), _) | (_, .Some(true)) => .Some(true), (.Some(false), .Some(false)) => .Some(false), _ => .None }
+        .Range { of, low, low_in, high, high_in } => {
+            let v = match of { .Width => m.width, .Height => m.height, .Ratio => if m.height > 0.0 { m.width / m.height } else { 0.0 }, .Resolution => m.scale }
+            .Some((v > low || (low_in && v == low)) && (v < high || (high_in && v == high)))
+        }
+        .Portrait { yes } => .Some((m.height >= m.width) == yes)
+        .Dark { yes } => .Some(m.dark == yes)
+        .ReducedMotion { yes } => .Some(m.reduced_motion == yes)
+        .Scripts { yes } => .Some(m.scripts == yes)
+    }
+}
+
+/// Whether a list of media queries holds, such as the attribute `media` or the argument of `matchMedia()`.
+pub fn media_matches(text: str, m: Media) -> bool {
+    let t = tokenize(text)
+    let i = read_all(t, text)
+    let out: Vec<Query> = []
+    let q = media_list(mut i, mut out)
+    holds(out, q, m) ?? false
+}
+
+/// The condition of `@supports`: whether this browser knows a declaration or a selector.
+priv fn supports(mut i: In, depth: u32) -> bool {
+    if depth > MAX_QUERY_DEPTH { return false }
+    if i.name().eq_ignore_ascii_case("not") { i.bump(); let r = supports_one(mut i, depth); return i.done() && r == .Some(false) }
+    let yes = supports_one(mut i, depth) ?? return false
+    let word = i.low()
+    while !i.done() {
+        if !(word is "and" | "or") || !i.name().eq_ignore_ascii_case(word) { return false }
+        i.bump()
+        let b = supports_one(mut i, depth) ?? return false
+        yes = if word == "and" { yes && b } else { yes || b }
+    }
+    yes
+}
+
+priv fn supports_one(mut i: In, depth: u32) -> Option<bool> {
+    let sub = i.inside()
+    if i.kind() == .Function {
+        let yes = match i.low() { "selector" => { let s = Selectors {}; s.complex(mut sub, Around {}).is_some() && sub.done() }, "font-tech" | "font-format" => sub.word() is .Some(.Optional) || sub.name() is "woff" | "woff2" | "truetype" | "opentype", _ => false }
+        i.skip()
+        return .Some(yes)
+    }
+    if i.kind() != .OpenRound { return .None }
+    let yes = if sub.kind() is .OpenRound | .Function || sub.name().eq_ignore_ascii_case("not") { supports(mut sub, depth + 1) } else { supports_declaration(mut sub) }
+    i.skip()
+    .Some(yes)
+}
+
+priv fn supports_declaration(mut i: In) -> bool {
+    if i.kind() != .Ident { return false }
+    let name = i.name().to_owned()
+    i.bump()
+    if !i.eat_kind(.Colon) { return false }
+    if name.starts_with("--") { return true }
+    let p = find_prop(name) ?? return false
+    let s = Store {}
+    s.declare(p, mut i, false)
+}
