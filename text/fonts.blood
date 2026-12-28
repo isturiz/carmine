@@ -104,6 +104,9 @@ pub fn Fonts.add_all(mut f: Fonts, move file: Vec<u8>) -> Vec<Face> fails { Font
 priv fn unpacked_font(move file: Vec<u8>) -> Vec<u8> fails { FontError } {
     if file.len() > MAX_FILE { fail FontError.TooLarge }
     if file.len() < 12 { fail FontError.Malformed }
+    let kind = u32_at(file, 0)
+    if kind == tag("wOFF").to_u64() { return unpack_woff(file)? }
+    if kind == tag("wOF2").to_u64() { return unpack_woff2(file)? }
     file
 }
 
