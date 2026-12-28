@@ -1,26 +1,53 @@
-/// Runs a script from a file or from `-e`, for trying things out: `test262.shell`.
+/// Runs scripts from files or from `-e`, for trying things out. `-d` prints their code first.
 namespace test262.shell
 
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
-        let vm = js.Vm.new(js.VmOptions { key: std.crypto.SipKey.from_bytes([7u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]) })
-        vm.host_data = std.hot.box_new<test262.TestHost>(test262.TestHost { printed: [] })
-        test262.add_host_functions(mut vm)
-        let source: str = ""
+        let vm = test262.new_vm()
+        let dump = false
+        let start = std.perf.now_ns()
+        let code: u8 = 0
         let i: u64 = 0
         while i < args.len() {
-            if args[i] == "-e" {
-                source.push(args[i + 1])
+            if args[i] == "-d" {
+                dump = true
                 i += 1
-            } else if args[i] == "-d" { vm.dump = true } else { source.push(std.text.from_utf8_lossy(std.sys.Fs.read(args[i])?)) }
-            i += 1
+                continue
+            }
+            let source = if args[i] == "-e" { args[i + 1].clone() } else { test262.read_source(args[i]) }
+            i += if args[i] == "-e" { 2 } else { 1 }
+            let s = vm.heap.str_from(source)
+            provide { js.Host.Test } {
+                match try vm.compile(s, "script.js", 1, 0) {
+                    .Ok(c) => {
+                        if dump { for k in 0..vm.codes.len() { std.sys.Stdio.eprintln(vm.dump_code(k.to_u32())) } }
+                        match try vm.run_code(c) {
+                            .Ok(v) => if !v.is_undefined() { test262.print(vm, vm.show_value(v)) },
+                            .Err(_) => {
+                                code = 1
+                                test262.print(vm, uncaught(mut vm))
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        code = 1
+                        test262.print(vm, uncaught(mut vm))
+                    }
+                }
+                if test262.drain_jobs(mut vm) is .Some(why) { test262.print(vm, "Uncaught in a job: $why") }
+            }
         }
-        let start = std.perf.now_ns()
-        let code = provide { js.Host.Plain } { test262.run_source(mut vm, source) }
+        let time = std.perf.now_ns() - start
         let lines = std.hot.with_box<test262.TestHost, Vec<str>>(vm.host_data) { h => h.printed.clone() }
         for line in lines { std.sys.Stdio.write_out("$line\n")? }
-        if std.sys.Env.var("TIME") is .Some(_) { std.sys.Stdio.eprintln("${(std.perf.now_ns() - start) / 1000} us") }
+        if std.sys.Env.var("TIME") is .Some(_) { std.sys.Stdio.eprintln("${time / 1000} us") }
         code
     }
+}
+
+fn uncaught(mut vm: js.Vm) -> str {
+    let e = vm.thrown
+    let plain = vm.show_value(e)
+    "Uncaught ${if e.is_object() { vm.plain_text(e, js.A_STACK, plain) } else { plain }}"
 }
