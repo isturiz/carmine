@@ -31,7 +31,10 @@ priv fn show(mut p: Page) -> u64 needs { Wire, Engine, Scripts, Desk } {
     }
 }
 
-priv fn fetches(sent: Vec<ipc.FromPage>) -> Vec<(u64, str, ipc.Purpose)> {
+/// What the page asks for, but for the icon that every site may have.
+priv fn fetches(sent: Vec<ipc.FromPage>) -> Vec<(u64, str, ipc.Purpose)> { [f.clone() for f in all_fetches(sent) if f.1 != "https://a.test/favicon.ico"] }
+
+priv fn all_fetches(sent: Vec<ipc.FromPage>) -> Vec<(u64, str, ipc.Purpose)> {
     let out: Vec<(u64, str, ipc.Purpose)> = []
     for m in sent { if m is .Fetch { id, url, purpose, .. } { out.push((id, url.clone(), purpose)) } }
     out
@@ -85,11 +88,39 @@ test "a page says its title and its icon, and asks for what it needs with whole 
         let sent = Desk.sent()
         assert sent[0] == .Ready
         assert sent.contains(.Title { text: "One two" })
-        assert sent.contains(.Icon { url: "https://a.test/b/i.png" })
         let asked = fetches(sent)
-        assert [a.1.clone() for a in asked] == ["https://a.test/b/s.css", "https://a.test/x.png"]
-        assert [a.2 for a in asked] == [ipc.Purpose.Style, .Image]
+        assert [a.1.clone() for a in asked] == ["https://a.test/b/i.png", "https://a.test/b/s.css", "https://a.test/x.png"]
+        assert [a.2 for a in asked] == [ipc.Purpose.Image, .Style, .Image]
         assert !p.doc.nodes.is_empty()
+    }
+}
+
+test "the icon comes as pixels, or the usual one, and nothing waits for it" {
+    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+        let p = opened("<link rel=\"icon\" href=\"i.svg\"><p>x</p>")
+        let sent = Desk.sent()
+        assert sent.contains(.Settled)
+        let own = all_fetches(sent)
+        assert own.len() == 1 && own[0].1 == "https://a.test/dir/i.svg" && own[0].2 == .Image
+        p.take(answer(own[0].0, "<svg/>"))
+        let usual = all_fetches(Desk.sent())
+        assert usual.len() == 1 && usual[0].1 == "https://a.test/favicon.ico"
+        let png = image.png_encode(image.Image { w: 16, h: 16, pixels: Vec.filled<u8>(1024, 200) })?
+        p.take(.Fetched { id: usual[0].0, reply: .Some(ipc.Reply { url: "", status: 200, headers: [], body: png }) })
+        assert Desk.sent().any({ m => m is .IconPixels { pixels } && pixels.len() == ipc.ICON_BYTES })
+        // Nothing more is tried after the usual one.
+        let q = opened("<p>x</p>")
+        q.take(.Fetched { id: all_fetches(Desk.sent())[0].0, reply: .None })
+        assert Desk.sent().is_empty()
+    }
+}
+
+test "the test pattern is settled although it never stops" {
+    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+        let p = opened_at(PATTERN_URL, "")
+        assert Desk.sent().contains(.Settled)
+        p.turn()
+        assert !Desk.sent().contains(.Settled)
     }
 }
 
@@ -131,8 +162,9 @@ test "the first picture comes at once when nothing is missing, and Settled after
 test "imports come before their sheet, start from where it was found, and don't go round in circles" {
     provide { Wire.Taped, Engine.Toy, Scripts.None } {
         let p = opened("<link rel=\"stylesheet\" href=\"s.css\" media=\"(min-width: 1px)\"><p>x</p>")
-        assert fetches(Desk.sent()).len() == 1
-        p.take(.Fetched { id: 2, reply: .Some(ipc.Reply { url: "https://cdn.test/deep/s.css", status: 200, headers: [], body: std.bytes.of_str("@import \"more.css\"; p { background: url( 'a b.png' ) }") }) })
+        let first = fetches(Desk.sent())
+        assert first.len() == 1
+        p.take(.Fetched { id: first[0].0, reply: .Some(ipc.Reply { url: "https://cdn.test/deep/s.css", status: 200, headers: [], body: std.bytes.of_str("@import \"more.css\"; p { background: url( 'a b.png' ) }") }) })
         let asked = fetches(Desk.sent())
         assert asked.len() == 1 && asked[0].1 == "https://cdn.test/deep/more.css"
         assert p.loading.is_hidden()

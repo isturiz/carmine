@@ -20,6 +20,8 @@ enum Use {
     Background { url: str }
     /// The script with this place in `Loading.scripts`.
     Script { at: u64 }
+    /// The site's own picture. When it can't be used and isn't the usual one, that comes next.
+    Icon { is_usual: bool }
 }
 
 /// A style sheet, at the same place in `sheets` as in `Loading.parsed`.
@@ -76,14 +78,17 @@ fn Loading.new(key: std.crypto.SipKey) -> Loading {
 /// A page that hasn't been shown and still lacks a style sheet.
 fn Loading.is_hidden(l: Loading) -> bool { l.is_new && l.sheets.any({ s => s.is_waiting }) }
 
+/// Whether something is missing that belongs to the page. Its icon doesn't.
+fn Loading.is_waiting(l: Loading) -> bool { l.waiting.values_view().any({ u => !(u is .Icon { .. }) }) }
+
 /// Asks for a file, or gives its number up when the page has asked for too many.
 priv fn Page.ask(mut p: Page, url: str, purpose: ipc.Purpose, move for_what: Use) -> bool needs { Wire } {
     if p.loading.asked >= MAX_FILES || !can_be_asked(url) { return false }
     let id = p.loading.next
     p.loading.next += 1
     p.loading.asked += 1
+    if !(for_what is .Icon { .. }) { p.loading.is_settled = false }
     p.loading.waiting.insert(id, move for_what)
-    p.loading.is_settled = false
     Wire.send(.Fetch { id, url: without_fragment(url), method: "GET", headers: [], body: [], purpose })
     true
 }
@@ -173,8 +178,20 @@ priv fn Page.introduce(mut p: Page) needs { Wire } {
         at = p.doc.following(at, dom.DOCUMENT)
     }
     Wire.send(.Title { text: clipped(title, 4_096) })
-    if icon.is_none() && (p.url.starts_with("https:") || p.url.starts_with("http:")) { icon = join(p.url, "/favicon.ico") }
-    if icon is .Some(url) { Wire.send(.Icon { url: url.clone() }) }
+    if icon is .Some(url) { p.want_icon(url, false) } else { p.want_usual_icon() }
+}
+
+priv fn Page.want_usual_icon(mut p: Page) needs { Wire } {
+    if (p.url.starts_with("https:") || p.url.starts_with("http:")) && join(p.url, "/favicon.ico") is .Some(url) { p.want_icon(url, true) }
+}
+
+priv fn Page.want_icon(mut p: Page, url: str, is_usual: bool) needs { Wire } {
+    if data_of(url) is .Some(data) { p.icon_came(data.1, is_usual) } else { let _ = p.ask(url, .Image, .Icon { is_usual }) }
+}
+
+/// Sends the icon as pixels, because the browser process doesn't decode what comes from a page.
+priv fn Page.icon_came(mut p: Page, bytes: Vec<u8>, is_usual: bool) needs { Wire } {
+    if small_icon(bytes) is .Some(pixels) { Wire.send(.IconPixels { pixels: pixels.clone() }) } else if !is_usual { p.want_usual_icon() }
 }
 
 /// `5; url=/next` (HTML, "shared declarative refresh steps").
@@ -377,6 +394,7 @@ fn Page.fetched(mut p: Page, id: u64, move reply: Option<ipc.Reply>) needs { Wir
                 p.screen.spoil()
             }
         }
+        .Icon { is_usual } => p.icon_came(if good && move reply is .Some(r) { r.body.clone() } else { [] }, is_usual)
         .Script { at } => if at < p.loading.scripts.len() {
             if good && move reply is .Some(r) { p.loading.scripts[at].source = .Some(std.text.from_utf8_lossy(r.body)) } else { p.loading.scripts[at].is_failed = true }
         }
@@ -419,9 +437,9 @@ fn Page.run_scripts(mut p: Page, now: u64) needs { Scripts } {
 
 /// Says once that everything has come and is shown.
 fn Page.settle(mut p: Page) needs { Wire, Scripts } {
-    if !p.has_started || p.loading.is_settled || !p.loading.waiting.is_empty() || p.stale != .Nothing { return }
-    if p.pattern.is_none() && p.url.is_empty() { return }
-    if p.can_draw() && p.needs_drawing() { return }
+    if !p.has_started || p.loading.is_settled || p.loading.is_waiting() { return }
+    // The pattern is never laid out and always has something new to show. Every other page is settled when all that has come is on the screen.
+    if p.pattern.is_none() && (p.url.is_empty() || p.stale != .Nothing || p.can_draw() && p.needs_drawing()) { return }
     p.loading.is_settled = true
     let _ = Scripts.event(mut p.doc, dom.DOCUMENT, "load")
     Wire.send(.Settled)
