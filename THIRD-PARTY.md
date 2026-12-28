@@ -9,6 +9,7 @@ What this repository contains that others made, and under which terms.
 | The browser's own style sheet, which follows the rules of the standard closely, with the look of controls added | `BROWSER_SHEET` in `css/browser.blood` | https://html.spec.whatwg.org/, `multipage/rendering.html`, section 15, commit dfb63a41 | BSD 3-Clause, WHATWG |
 | Names of elements by their category in the parser | `markup/tags.blood` | The same page, section 13.2.4.2 | BSD 3-Clause, WHATWG |
 | Names of test cases, which quote their input | `tests/expected/tokenizer.txt`, `encoding.txt` | https://github.com/html5lib/html5lib-tests, commit c5495c53 | MIT, html5lib-tests |
+| Cases of layout that its tests found, reduced and written anew, each with the name of its test | `layout/wpt_tests.blood` | https://github.com/web-platform-tests/wpt, commit 66e15b9a, `css/css-flexbox`, `css-grid`, `css-sizing`, `css-overflow`, `css-text` | BSD 3-Clause, web-platform-tests |
 | Names of test cases, which quote their input | `tests/expected/tree.txt`, `tree-scripted.txt`, `encoding.txt`, `url.txt` | https://github.com/web-platform-tests/wpt, commit 66e15b9a | BSD 3-Clause, web-platform-tests |
 | Paths of tests | `tests/expected/wpt/` | https://github.com/web-platform-tests/wpt, commit 66e15b9a | BSD 3-Clause, web-platform-tests |
 | Domain names in those of `url.txt` that begin with `IdnaTestV2` | `tests/expected/url.txt` | Unicode's `IdnaTestV2.txt`, by way of web-platform-tests | Unicode License V3, https://www.unicode.org/license.txt, copyright Unicode, Inc. |
