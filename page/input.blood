@@ -32,6 +32,7 @@ fn Page.input(mut p: Page, event: ipc.Input) needs { Wire, Engine, Scripts } {
         .KeyDown { key, text: typed, keys, repeat: _ } => p.key(key, typed, keys)
         .KeyUp { key: _, keys: _ } => { let _ = Scripts.event(mut p.doc, p.key_target(), "keyup") }
         .Insert { text: typed } => p.type_text(typed)
+        .Marked { text: marked, caret: _ } => p.mark_text(marked)
         .Focus { on } => {
             p.window.focused = on
             if p.field is .Some(f) { p.field = .Some(Field { is_lit: on, turns: Wire.now_ms() + BLINK_MS, ..f }); p.screen.spoil() }

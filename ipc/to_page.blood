@@ -197,6 +197,11 @@ priv fn put_input(mut out: std.bytes.Bytes, e: Input) fails { Bad } {
             out.push_byte(9)
             put_bool(mut out, on)
         }
+        .Marked { text, caret } => {
+            out.push_byte(10)
+            put_text(mut out, text, MAX_NAME)?
+            out.push_u32_le(caret)
+        }
     }
 }
 
@@ -211,6 +216,7 @@ priv fn get_input(mut r: std.bytes.Reader) -> Input fails { Bad } {
         7 => Input.KeyUp { key: get_text(mut r, MAX_NAME)?, keys: get_keys(mut r)? },
         8 => Input.Insert { text: get_text(mut r, MAX_TEXT)? },
         9 => Input.Focus { on: get_bool(mut r)? },
+        10 => Input.Marked { text: get_text(mut r, MAX_NAME)?, caret: get_u32(mut r)? },
         _ => fail Bad.Unknown,
     }
 }

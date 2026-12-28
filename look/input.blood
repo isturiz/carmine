@@ -29,6 +29,7 @@ fn page_input(window: shell.WindowId, link: str, move e: ui.InputEvent) -> ui.Re
         .KeyUp { key } => .KeyUp { key: key_name(key, keys.shift), keys }
         // One character is a key that types it. More at once come from an input method.
         .Text { text } => if one_character(text) { .KeyDown { key: text.clone(), text: text.clone(), keys, repeat: false } } else { .Insert { text: text.clone() } }
+        .Composing { text, caret } => .Marked { text: text.clone(), caret: std.num.min(caret, text.len()).to_u32() }
         .Focus => .Focus { on: true }
         .Blur => .Focus { on: false }
         _ => return .Pass

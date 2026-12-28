@@ -164,6 +164,42 @@ test "a link to a place in the page gives it another address, and going back und
     }
 }
 
+/// The value of the field with the focus, and what is selected in it.
+priv fn in_field(p: Page) -> (str, str) {
+    let .Some(f) = p.field else { return ("no field", "") }
+    let value = value_of(p.doc, f.node)
+    (value.clone(), value[std.num.min(f.at, f.anchor)..std.num.max(f.at, f.anchor)].clone())
+}
+
+test "an accent waits for its letter in the field" {
+    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+        let p = opened("<input id=\"a\" value=\"yz\" maxlength=\"4\"><p>x</p>")
+        press_on(mut p, "a")
+        hit_key(mut p, "Home")
+        p.take(.Input { event: .Marked { text: "\u{b4}", caret: 2 } })
+        assert in_field(p) == ("\u{b4}yz", "\u{b4}")
+        // The input method ends its text and then gives the letter.
+        p.take(.Input { event: .Marked { text: "", caret: 0 } })
+        assert in_field(p) == ("yz", "")
+        p.take(.Input { event: .KeyDown { key: "\u{e1}", text: "\u{e1}", keys: ipc.Keys {}, repeat: false } })
+        assert in_field(p) == ("\u{e1}yz", "")
+        // It can also give the letter at once, and more than one letter.
+        p.take(.Input { event: .Marked { text: "n", caret: 1 } })
+        p.take(.Input { event: .Marked { text: "ni", caret: 2 } })
+        // Only four fit.
+        assert in_field(p) == ("\u{e1}nyz", "n")
+        p.take(.Input { event: .Insert { text: "\u{4f60}" } })
+        assert in_field(p) == ("\u{e1}\u{4f60}yz", "")
+        // The end of a text that was never there takes nothing away, and neither does one outside a field.
+        hit_key(mut p, "a", ipc.Keys { command: true })
+        p.take(.Input { event: .Marked { text: "", caret: 0 } })
+        assert in_field(p).0 == "\u{e1}\u{4f60}yz"
+        hit_key(mut p, "Escape")
+        p.take(.Input { event: .Marked { text: "x", caret: 9 } })
+        assert p.field.is_none()
+    }
+}
+
 test "a page waits a moment for its style sheets, and then shows itself anyway" {
     provide { Wire.Taped, Engine.Toy, Scripts.None } {
         let p = opened("<link rel=\"stylesheet\" href=\"s.css\"><p>Hello</p>")
@@ -745,7 +781,7 @@ priv fn some_input(mut rng: std.rand.Rng) -> ipc.Input {
         5 => if rng.below(3) == 0 { .Leave } else { .Focus { on: rng.below(2) == 0 } }
         _ => {
             let key = one_of(mut rng, ["Tab", "Tab", "Enter", " ", "a", "c", "x", "Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageDown", "PageUp", "Escape", "\u{e9}", ""])
-            .KeyDown { text: if key.len() < 3 { key.clone() } else { "" }, key, keys, repeat: false }
+            if rng.below(6) == 0 { .Marked { text: one_of(mut rng, ["", "x", "\u{b4}", "\u{1f600}\n"]), caret: 3 } } else { .KeyDown { text: if key.len() < 3 { key.clone() } else { "" }, key, keys, repeat: false } }
         }
     }
 }

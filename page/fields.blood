@@ -15,6 +15,8 @@ struct Field {
     turns: u64 = 0
     /// Something was typed since it got the focus.
     is_changed: bool = false
+    /// The selection is text that an input method is still working on.
+    is_marked: bool = false
 }
 
 priv const BLINK_MS: u64 = 530
@@ -118,7 +120,7 @@ priv fn Page.put_caret(mut p: Page, to: u64, extends: bool) needs { Wire } {
     let .Some(f) = p.field else { return }
     let value = value_of(p.doc, f.node)
     let at = value.floor_char_boundary(std.num.min(to, value.len()))
-    p.field = .Some(Field { at, anchor: if extends { value.floor_char_boundary(std.num.min(f.anchor, value.len())) } else { at }, is_lit: true, turns: Wire.now_ms() + BLINK_MS, ..f })
+    p.field = .Some(Field { at, anchor: if extends { value.floor_char_boundary(std.num.min(f.anchor, value.len())) } else { at }, is_lit: true, turns: Wire.now_ms() + BLINK_MS, is_marked: false, ..f })
     p.damage_field(f.node)
     p.follows_caret = true
 }
@@ -149,6 +151,18 @@ fn Page.type_text(mut p: Page, typed: str) needs { Wire, Scripts } {
     p.field = .Some(Field { is_changed: true, ..f })
     p.put_caret(from + plain.len(), false)
     let _ = Scripts.event(mut p.doc, f.node, "input")
+}
+
+/// Shows text that an input method is still working on. It's selected, so that the text it becomes takes its place.
+fn Page.mark_text(mut p: Page, marked: str) needs { Wire, Scripts } {
+    let .Some(before) = p.field else { return }
+    if marked.is_empty() && !before.is_marked { return }
+    p.type_text(marked)
+    let .Some(f) = p.field else { return }
+    // A field that takes no more has nothing to select.
+    let start = std.num.min(before.at, before.anchor)
+    if f.at <= start || marked.is_empty() { return }
+    p.field = .Some(Field { anchor: start, is_marked: true, ..f })
 }
 
 priv fn units(text: view str) -> u64 {
