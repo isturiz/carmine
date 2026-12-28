@@ -37,7 +37,8 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 | Suite | Revision | Passed / run | Date |
 |---|---|---|---|
 | html5lib tokenizer | c5495c5 | 7,043 / 7,050 | 2026-12-27 |
-| WPT tree construction, scripts on and off | 66e15b9a | 3,890 / 3,904 | 2026-12-27 |
+| WPT tree construction, scripts on and off | 66e15b9a | 3,890 / 3,898 | 2026-12-27 |
+| WPT tree construction, `scripted_*` | 66e15b9a | 0 / 6 | 2026-12-27 |
 | WPT URL data | 66e15b9a | 3,851 / 4,051 | 2026-12-27 |
 | WPT and html5lib encodings | 66e15b9a, c5495c5 | 493 / 499 | 2026-12-27 |
 
