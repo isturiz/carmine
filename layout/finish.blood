@@ -6,51 +6,10 @@ pub fn build_with<M: Measure>(doc: dom.Document, styles: css.Styles, mut m: M, i
 
 /// The same, with the number of times that a box was laid out.
 priv fn build_counted<M: Measure>(doc: dom.Document, styles: css.Styles, mut m: M, images: Images, view: base.Size) -> (Tree, u64) {
-    let window = base.Size { w: at_least(snap(view.w), 0.0), h: at_least(snap(view.h), 0.0) }
-    if styles.list.is_empty() || styles.of.len() < doc.nodes.len() { return (Tree { fragments: [Fragment { node: dom.DOCUMENT, style: 0, rect: base.Rect { w: window.w, h: window.h } }], size: window }, 0) }
-    let g = generate(doc, styles, images)
-    let lined = g.arrange(doc, styles)
-    let Texts { paragraphs, fonts, dots } = measure(mut g, doc, styles, mut m, lined)
-    let tables: Vec<TableGrid> = []
-    let edges: Vec<base.Edges> = []
-    for b in 0..g.boxes.len() {
-        if g.boxes[b].kind != .Table { continue }
-        let t = g.table_grid(doc, styles, b.to_u32())
-        g.boxes[b].paragraph = tables.len().to_u32()
-        if t.collapsed() {
-            g.boxes[b].collapsed = edges.len().to_u32()
-            edges.push(t.outer_border())
-            for c in t.cells {
-                g.boxes[c.box.to_u64()].collapsed = edges.len().to_u32()
-                edges.push(t.cell_border(c))
-            }
-        }
-        tables.push(move t)
-    }
-    g.tangle(styles)
-    let Gen { boxes, extra, strings, .. } = move g
-    let e = Env { doc, styles, images, window, boxes: move boxes, extra: move extra, strings: move strings, paragraphs: move paragraphs, fonts: move fonts, dots: move dots, tables: move tables, edges: move edges }
-    let o = Out.new(e.boxes.len())
-    let root = layout(e, mut o, 0, Space { base_w: window.w, base_h: .Some(window.h), room: window.w, set_w: .Some(window.w), set_h: .Some(window.h) })
-    let t = Finish { place: Vec.filled<Span>(e.boxes.len(), Span {}) }
-    t.emit(e, o, Pending { frag: root, x: 0.0, y: 0.0, parent: NIL, root_x: 0.0, root_y: 0.0, cb_w: window.w, cb_h: .Some(window.h) })
-    let next: u64 = 0
-    while next < t.absent.len() {
-        let a = t.absent[next]
-        next += 1
-        t.position(e, mut o, a)
-    }
-    t.measure_overflow(e, o)
-    let size = base.Size { w: window.w.max(t.reach_right), h: window.h.max(t.reach_bottom) }
-    let sticky = t.stick(e)
-    let rules: Vec<Rule> = []
-    for r in o.rules {
-        let .Some(at) = t.tables.get_cloned(r.frag) else { continue }
-        let corner = t.fragments[at.to_u64()].rect
-        rules.push(Rule { table: at, rect: r.rect.moved(corner.x, corner.y), vertical: r.vertical, border: r.border })
-    }
-    let Finish { fragments, .. } = move t
-    (Tree { fragments: move fragments, size, rules: move rules, sticky: move sticky }, o.work)
+    let l = Layout.new()
+    l.update_with(doc, styles, mut m, images, view)
+    let Layout { tree, work, .. } = move l
+    (move tree, work)
 }
 
 /// The first and last fragment of a box.
@@ -93,6 +52,38 @@ struct Finish {
     stack: Vec<Pending> = []
     reach_right: f32 = 0.0
     reach_bottom: f32 = 0.0
+    /// The fragments of the tree before, the place there of the fragment of each piece, and the places that these ones had.
+    old: Vec<Fragment> = []
+    old_at: Vec<u32> = []
+    was: Vec<u32> = []
+}
+
+fn Finish.new(e: Env, o: Out, move old: Vec<Fragment>, pieces: Vec<u32>) -> Finish {
+    let old_at = Vec.filled<u32>(o.frags.len(), NIL)
+    if old.len() == pieces.len() { for i in 0..pieces.len() { if pieces[i].to_u64() < old_at.len() { old_at[pieces[i].to_u64()] = i.to_u32() } } }
+    Finish { place: Vec.filled<Span>(e.boxes.len(), Span {}), old: move old, old_at: move old_at }
+}
+
+/// Where the fragment of a piece was in the tree before. It's asked once, because its text moves to the new one.
+fn Finish.find_old(mut t: Finish, piece: u32) -> u32 {
+    if piece.to_u64() >= t.old_at.len() { return NIL }
+    std.mem.replace(mut t.old_at[piece.to_u64()], NIL)
+}
+
+/// The tree, once all fragments are there.
+fn Finish.tree(mut t: Finish, e: Env, o: Out) -> Tree {
+    t.measure_overflow(e, o)
+    let size = base.Size { w: e.window.w.max(t.reach_right), h: e.window.h.max(t.reach_bottom) }
+    let sticky = t.stick(e)
+    let rules: Vec<Rule> = []
+    for r in o.rules {
+        let .Some(at) = t.tables.get_cloned(r.frag) else { continue }
+        let corner = t.fragments[at.to_u64()].rect
+        rules.push(Rule { table: at, rect: r.rect.moved(corner.x, corner.y), vertical: r.vertical, border: r.border })
+    }
+    // In the order of the tables, whichever was laid out first.
+    rules.sort_by({ a, b => a.table.cmp(b.table) })
+    Tree { fragments: std.mem.take(mut t.fragments), size, rules: move rules, sticky: move sticky }
 }
 
 /// How far `position: relative` moves a box (CSS 2.2, 9.4.3).
@@ -130,7 +121,10 @@ fn Finish.emit(mut t: Finish, e: Env, o: Out, start: Pending) {
         }
         let id = t.fragments.len().to_u32()
         let part = if g.piece is .Dots { .. } || g.piece is .Wrapper { Part.Anonymous } else { x.part }
-        t.fragments.push(Fragment { node: x.node, part, style: x.shown, rect: base.Rect { x: at.x, y: at.y, w: g.w, h: g.h }, border: g.border, padding: g.padding, content: content_of(e, g, at.x, at.y), order: x.order })
+        let old = t.find_old(p.frag)
+        let content = if old != NIL && g.piece is .Text { .. } | .Hyphen { .. } | .Dots { .. } { std.mem.replace(mut t.old[old.to_u64()].content, Content.Box) } else { content_of(e, g, at.x, at.y) }
+        t.was.push(old)
+        t.fragments.push(Fragment { node: x.node, part, style: x.shown, rect: base.Rect { x: at.x, y: at.y, w: g.w, h: g.h }, border: g.border, padding: g.padding, content: move content, order: x.order })
         t.pieces.push(p.frag)
         t.parents.push(p.parent)
         t.boxes.push(g.box)
@@ -362,29 +356,28 @@ fn Finish.position(mut t: Finish, e: Env, mut o: Out, a: Absent) {
     t.emit(e, o, Pending { frag, x: left, y: top, parent, root_x: left, root_y: top, cb_w: cb.w, cb_h: base_h })
 }
 
-/// Collects what moves sticky boxes.
+/// Collects what moves sticky boxes, in the order of their fragments.
 fn Finish.stick(t: Finish, e: Env) -> Vec<Sticky> {
     let out: Vec<Sticky> = []
-    for b in 0..e.boxes.len() {
-        if e.boxes[b].place != .Sticky || t.place[b].first == NIL { continue }
-        let st = e.style(b.to_u32())
-        for at in t.place[b].first..=t.place[b].last {
-            let f = t.fragments[at.to_u64()]
-            if f.order != e.boxes[b].order { continue }
-            // Its containing block: the next block around it, or the table of a cell or row.
-            let in_table = is_table_part(e.boxes[b].kind)
-            let up = t.parents[at.to_u64()]
-            while up != 0 && up != NIL && !holds_flow(t.fragments[up.to_u64()], e, t.boxes[up.to_u64()], in_table) { up = t.parents[up.to_u64()] }
-            let scroller = up
-            while scroller != 0 && scroller != NIL && t.fragments[scroller.to_u64()].scroll.is_none() { scroller = t.parents[scroller.to_u64()] }
-            if up == NIL || scroller == NIL { continue }
-            let c = t.fragments[up.to_u64()]
-            let m = margins_of(st, c.rect.w)
-            let limit = base.Rect { x: c.rect.x + c.border.left + c.padding.left + m.left, y: c.rect.y + c.border.top + c.padding.top + m.top, w: at_least(c.rect.w - across(c.border) - across(c.padding) - across(m), 0.0), h: at_least(c.rect.h - along(c.border) - along(c.padding) - along(m), 0.0) }
-            if c.scroll is .Some(s) { limit.w = limit.w.max(s.w - across(c.padding) - across(m)); limit.h = limit.h.max(s.h - along(c.padding) - along(m)) }
-            let port = t.fragments[scroller.to_u64()].rect
-            out.push(Sticky { fragment: at, scroller, inset: [side(st.inset[0], port.h), side(st.inset[1], port.w), side(st.inset[2], port.h), side(st.inset[3], port.w)], rect: f.rect, limit })
-        }
+    for i in 0..t.fragments.len() {
+        let (at, b) = (i.to_u32(), t.boxes[i])
+        let x = e.box(b)
+        if x.place != .Sticky || at < t.place[b.to_u64()].first || at > t.place[b.to_u64()].last { continue }
+        let st = e.style(b)
+        let f = t.fragments[i]
+        // Its containing block: the next block around it, or the table of a cell or row.
+        let in_table = is_table_part(x.kind)
+        let up = t.parents[i]
+        while up != 0 && up != NIL && !holds_flow(t.fragments[up.to_u64()], e, t.boxes[up.to_u64()], in_table) { up = t.parents[up.to_u64()] }
+        let scroller = up
+        while scroller != 0 && scroller != NIL && t.fragments[scroller.to_u64()].scroll.is_none() { scroller = t.parents[scroller.to_u64()] }
+        if up == NIL || scroller == NIL { continue }
+        let c = t.fragments[up.to_u64()]
+        let m = margins_of(st, c.rect.w)
+        let limit = base.Rect { x: c.rect.x + c.border.left + c.padding.left + m.left, y: c.rect.y + c.border.top + c.padding.top + m.top, w: at_least(c.rect.w - across(c.border) - across(c.padding) - across(m), 0.0), h: at_least(c.rect.h - along(c.border) - along(c.padding) - along(m), 0.0) }
+        if c.scroll is .Some(s) { limit.w = limit.w.max(s.w - across(c.padding) - across(m)); limit.h = limit.h.max(s.h - along(c.padding) - along(m)) }
+        let port = t.fragments[scroller.to_u64()].rect
+        out.push(Sticky { fragment: at, scroller, inset: [side(st.inset[0], port.h), side(st.inset[1], port.w), side(st.inset[2], port.h), side(st.inset[3], port.w)], rect: f.rect, limit })
     }
     out
 }

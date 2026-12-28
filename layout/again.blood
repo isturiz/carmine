@@ -1,0 +1,314 @@
+/// Laying out again after a change. Making the boxes is quick, so they are all made each time. What takes long is kept with every box that is the same as before, with everything in it: measured text, and the pieces that came out for each space.
+namespace layout
+
+/// A page that is laid out over and over. It compares by itself, so nobody has to say what has changed.
+pub struct Layout {
+    /// What the last layout made.
+    pub tree: Tree = Tree { fragments: [], size: base.Size {} }
+    /// For each fragment, its place in the tree before if it looks the same, or `NONE`. It may have moved.
+    pub was: Vec<u32> = []
+    /// How often a box was laid out the last time.
+    work: u64 = 0
+    /// Styles that boxes had, and for the numbers that the cascade gave last time, their places here. Those of anonymous boxes follow.
+    styles: Vec<css.Computed> = []
+    numbers: Vec<u32> = []
+    fonts: Vec<Font> = []
+    dots: Map<u32, Dots> = Map.new<u32, Dots>()
+    quirks: dom.Quirks = dom.Quirks.No
+    /// The boxes. One that is still there keeps its place.
+    boxes: Vec<Box> = []
+    /// By box, the text of a text box.
+    words: Vec<str> = []
+    facts: Map<u32, Facts> = Map.new<u32, Facts>()
+    paragraphs: Vec<Paragraph> = []
+    tables: Vec<TableGrid> = []
+    out: Out = Out.new(0)
+    /// How many pieces there were after the last layout from the beginning.
+    first: u64 = 0
+    /// By fragment, its piece.
+    pieces: Vec<u32> = []
+}
+
+/// In `Layout.was`: a fragment that is new or looks different.
+pub const NONE: u32 = NIL
+
+pub fn Layout.new() -> Layout { Layout {} }
+
+/// Starts from the beginning the next time. That's needed when fonts have arrived, because measured text is kept.
+pub fn Layout.forget(mut l: Layout) { l = Layout.new() }
+
+/// Lays out a document in a window of `view` CSS pixels.
+pub fn Layout.update(mut l: Layout, doc: dom.Document, styles: css.Styles, mut fonts: text.Fonts, images: Images, view: base.Size) { l.update_with(doc, styles, mut fonts, images, view) }
+
+/// The same with text measured by `m`.
+pub fn Layout.update_with<M: Measure>(mut l: Layout, doc: dom.Document, styles: css.Styles, mut m: M, images: Images, view: base.Size) {
+    let window = base.Size { w: at_least(snap(view.w), 0.0), h: at_least(snap(view.h), 0.0) }
+    // Long use leaves behind styles that nobody has any more.
+    if l.quirks != doc.quirks || l.styles.len() > styles.list.len() * 4 + 2000 { l.forget() }
+    l.quirks = doc.quirks
+    if styles.list.is_empty() || styles.of.len() < doc.nodes.len() {
+        l.forget()
+        l.tree = Tree { fragments: [Fragment { node: dom.DOCUMENT, style: 0, rect: base.Rect { w: window.w, h: window.h } }], size: window }
+        l.was = [NONE]
+        return
+    }
+    let g = generate(doc, styles, images)
+    let lined = g.arrange(doc, styles)
+    g.tangle(styles)
+    let (ids, fresh) = l.pair(mut g, doc, styles)
+    for i in 0..lined.len() { lined[i] = ids[lined[i].to_u64()] }
+    // From here on boxes and styles have the numbers that they keep.
+    let own = css.Styles { list: std.mem.take(mut l.styles), of: [], before: Map.new<u32, u32>(), after: Map.new<u32, u32>(), marker: Map.new<u32, u32>() }
+    l.measure(mut g, doc, own, mut m, lined, fresh)
+    let edges = l.read_tables(mut g, doc, own, mut fresh)
+    let Gen { boxes, strings, .. } = move g
+    let e = Env { doc, styles: own, images, window, boxes: move boxes, extra: [], strings: move strings, paragraphs: std.mem.take(mut l.paragraphs), fonts: std.mem.take(mut l.fonts), dots: std.mem.take(mut l.dots), tables: std.mem.take(mut l.tables), edges: move edges }
+    l.look_at_controls(e, mut fresh)
+    // Too many pieces that nobody needs any more: then all of them are made again.
+    let anew = l.first == 0 || l.out.frags.len() > l.first * 4 + 20000
+    if anew { l.out = Out.new(0); l.pieces = [] }
+    l.out.renew(fresh)
+    let o = std.mem.replace(mut l.out, Out.new(0))
+    let root = layout(e, mut o, 0, Space { base_w: window.w, base_h: .Some(window.h), room: window.w, set_w: .Some(window.w), set_h: .Some(window.h) })
+    if anew { l.first = o.frags.len() + 1 }
+    let old = std.mem.take(mut l.tree.fragments)
+    let t = Finish.new(e, o, move old, l.pieces)
+    t.emit(e, o, Pending { frag: root, x: 0.0, y: 0.0, parent: NIL, root_x: 0.0, root_y: 0.0, cb_w: window.w, cb_h: .Some(window.h) })
+    let next: u64 = 0
+    while next < t.absent.len() {
+        let a = t.absent[next]
+        next += 1
+        t.position(e, mut o, a)
+    }
+    l.tree = t.tree(e, o)
+    let Finish { was, pieces, .. } = move t
+    l.was = move was
+    l.pieces = move pieces
+    l.work = o.work
+    // Results that were taken only to save time don't last.
+    if o.work > o.limit { l.first = 0 } else { l.out = move o }
+    let Env { boxes, strings, paragraphs, fonts, dots, tables, .. } = move e
+    l.boxes = move boxes
+    l.words = move strings
+    l.paragraphs = move paragraphs
+    l.fonts = move fonts
+    l.dots = move dots
+    l.tables = move tables
+    l.styles = move own.list
+}
+
+/// Whether two boxes may be the same one before and after a change, although their styles or children may differ.
+priv fn is_alike(a: Box, b: Box) -> bool { a.node == b.node && a.part == b.part && a.kind == b.kind }
+
+/// Whether they are the same but for their style, their text and what is in them.
+priv fn is_equal(a: Box, b: Box) -> bool {
+    a.control == b.control && a.place == b.place && a.float == b.float && a.inline_level == b.inline_level && a.alone == b.alone && a.scrolls == b.scrolls && a.tangled == b.tangled && (a.marker == NIL) == (b.marker == NIL) && (a.string == NIL) == (b.string == NIL)
+}
+
+/// Finds the boxes that were there before, gives all boxes and styles the numbers that they keep, and puts them in those places in `g`. Returns the new number of each box, and by new number, whether anything in the box is different.
+fn Layout.pair(mut l: Layout, mut g: Gen, doc: dom.Document, styles: css.Styles) -> (Vec<u32>, Vec<bool>) {
+    let count = g.boxes.len()
+    let own = Vec.filled<u32>(count, NIL)
+    let known = Known { of: Vec.filled<u32>(styles.list.len() + g.extra.len(), NIL) }
+    let ids = Vec.filled<u32>(count, NIL)
+    let clean = Vec.filled<bool>(count, false)
+    let order: Vec<u32> = []
+    let stack: Vec<u32> = []
+    if !l.boxes.is_empty() { ids[0] = 0; stack.push(0) }
+    while stack.try_pop() is .Some(n) {
+        order.push(n)
+        let x = g.boxes[n.to_u64()]
+        let was = l.boxes[ids[n.to_u64()].to_u64()]
+        own[n.to_u64()] = l.number_style(g, styles, n, was.style, mut known)
+        let ok = own[n.to_u64()] == was.style && is_equal(x, was)
+        if ok && x.kind == .Text {
+            let words: view str = if x.string != NIL { g.strings[x.string.to_u64()] } else { doc.node(x.node).text }
+            ok = words == l.words[ids[n.to_u64()].to_u64()]
+        }
+        let (a, b) = (x.first, was.first)
+        while a != NIL && b != NIL && is_alike(g.boxes[a.to_u64()], l.boxes[b.to_u64()]) {
+            ids[a.to_u64()] = b
+            stack.push(a)
+            a = g.boxes[a.to_u64()].next
+            b = l.boxes[b.to_u64()].next
+        }
+        if a != NIL || b != NIL {
+            ok = false
+            l.pair_rest(g, a, b, mut ids, mut stack)
+        }
+        if x.marker != NIL && was.marker != NIL && is_alike(g.boxes[x.marker.to_u64()], l.boxes[was.marker.to_u64()]) {
+            ids[x.marker.to_u64()] = was.marker
+            stack.push(x.marker)
+        } else if x.marker != NIL { ok = false }
+        clean[n.to_u64()] = ok
+    }
+    // A box around something different is different too.
+    let i = order.len()
+    while i > 0 {
+        i -= 1
+        let n = order[i].to_u64()
+        let up = g.boxes[n].parent
+        if !clean[n] && up != NIL { clean[up.to_u64()] = false }
+    }
+    // The others take the places that nobody has any more, or new ones.
+    let taken = Vec.filled<bool>(l.boxes.len(), false)
+    for id in ids { if id != NIL { taken[id.to_u64()] = true } }
+    let free: Vec<u32> = [k.to_u32() for k in 0..taken.len() if !taken[k]]
+    let total = l.boxes.len().to_u32()
+    for k in 0..count {
+        if own[k] == NIL { own[k] = l.number_style(g, styles, k.to_u32(), NIL, mut known) }
+        if ids[k] != NIL { continue }
+        if free.try_pop() is .Some(id) { ids[k] = id } else { ids[k] = total; total += 1 }
+    }
+    let boxes = Vec.filled<Box>(total.to_u64(), Box { kind: Kind.WordBreak, node: dom.NONE, style: 0, shown: 0 })
+    let fresh = Vec.filled<bool>(total.to_u64(), true)
+    while l.words.len() < total.to_u64() { l.words.push("") }
+    for k in 0..count {
+        let x = g.boxes[k]
+        let id = ids[k].to_u64()
+        let kept = id < taken.len() && taken[id]
+        x.style = own[k]
+        x.parent = moved_to(ids, x.parent)
+        x.first = moved_to(ids, x.first)
+        x.last = moved_to(ids, x.last)
+        x.next = moved_to(ids, x.next)
+        x.marker = moved_to(ids, x.marker)
+        if kept && (clean[k] || x.kind == .Table) { x.paragraph = l.boxes[id].paragraph }
+        if x.kind == .Text && !clean[k] { l.words[id] = if x.string != NIL { g.strings[x.string.to_u64()].clone() } else { doc.node(x.node).text.clone() } }
+        if x.string != NIL { x.string = id.to_u32() }
+        fresh[id] = !clean[k]
+        boxes[id] = x
+    }
+    g.boxes = move boxes
+    g.strings = std.mem.take(mut l.words)
+    g.extra = []
+    g.styled = l.styles.len().to_u32()
+    l.numbers = move known.of
+    (move ids, move fresh)
+}
+
+priv fn moved_to(ids: Vec<u32>, b: u32) -> u32 { if b == NIL { NIL } else { ids[b.to_u64()] } }
+
+/// Pairs the children from `a` and `b` on, where something was added, taken out or moved: those at the end first, then the others by their nodes.
+fn Layout.pair_rest(l: Layout, g: Gen, a: u32, b: u32, mut ids: Vec<u32>, mut stack: Vec<u32>) {
+    let (now, then): (Vec<u32>, Vec<u32>) = ([], [])
+    let (x, y) = (a, b)
+    while x != NIL { now.push(x); x = g.boxes[x.to_u64()].next }
+    while y != NIL { then.push(y); y = l.boxes[y.to_u64()].next }
+    while !now.is_empty() && !then.is_empty() && is_alike(g.boxes[now[now.len() - 1].to_u64()], l.boxes[then[then.len() - 1].to_u64()]) {
+        let n = now.try_pop() ?? 0
+        ids[n.to_u64()] = then.try_pop() ?? 0
+        stack.push(n)
+    }
+    if now.is_empty() || then.is_empty() { return }
+    let by_node = Map.new<u32, u32>()
+    for t in then { let _ = by_node.insert(l.boxes[t.to_u64()].node.ix, t) }
+    for n in now {
+        let node = g.boxes[n.to_u64()].node.ix
+        let .Some(t) = by_node.get_cloned(node) else { continue }
+        if !is_alike(g.boxes[n.to_u64()], l.boxes[t.to_u64()]) { continue }
+        let _ = by_node.remove(node)
+        ids[n.to_u64()] = t
+        stack.push(n)
+    }
+}
+
+/// By the numbers that the cascade gave, those that stay.
+struct Known { of: Vec<u32> }
+
+/// The number that stays for the style of a box, which had the style `old` before. The cascade may number everything anew each time, so what counts is what a style says.
+fn Layout.number_style(mut l: Layout, g: Gen, styles: css.Styles, b: u32, old: u32, mut known: Known) -> u32 {
+    let s = g.boxes[b.to_u64()].style.to_u64()
+    let now = known.of[s]
+    if now != NIL && (old == NIL || now == old) { return now }
+    let st = g.style(styles, b)
+    for guess in [old, if s < l.numbers.len() { l.numbers[s] } else { NIL }] {
+        if guess == NIL || l.styles[guess.to_u64()] != st { continue }
+        if now == NIL { known.of[s] = guess }
+        return guess
+    }
+    if now != NIL { return now }
+    let id = l.styles.len().to_u32()
+    l.styles.push(st.to_owned())
+    l.fonts.push(Font {})
+    known.of[s] = id
+    id
+}
+
+/// What layout reads of a control or a picture beside its style and text.
+@derive(Copy, Eq, Show)
+struct Facts { natural: Natural, a: f32 = 0.0, b: f32 = 0.0 }
+
+priv fn facts_of(e: Env, b: u32) -> Facts {
+    let x = e.box(b)
+    let f = Facts { natural: natural_size(e, b) }
+    if x.control == .Field { f.a = attr_px(e.doc, x.node, "size") ?? -1.0 }
+    if x.control == .Area { f.a = attr_px(e.doc, x.node, "cols") ?? -1.0; f.b = attr_px(e.doc, x.node, "rows") ?? -1.0 }
+    if x.control == .Select { f.a = longest_option(e, x.node, e.font(b)) }
+    f
+}
+
+/// Finds the controls and pictures that have another size now.
+fn Layout.look_at_controls(mut l: Layout, e: Env, mut fresh: Vec<bool>) {
+    let facts = Map.new<u32, Facts>()
+    for i in 0..e.boxes.len() {
+        if e.boxes[i].control == .None { continue }
+        let b = i.to_u32()
+        let f = facts_of(e, b)
+        if l.facts.get_cloned(b) != .Some(f) { spoil(e.boxes, mut fresh, b) }
+        facts.insert(b, f)
+    }
+    l.facts = move facts
+}
+
+/// Marks a box and those around it as different.
+priv fn spoil(boxes: Vec<Box>, mut fresh: Vec<bool>, b: u32) {
+    let at = b
+    while at != NIL && !fresh[at.to_u64()] {
+        fresh[at.to_u64()] = true
+        at = boxes[at.to_u64()].parent
+    }
+}
+
+/// Reads the structure of all tables. One with another structure, or other collapsed borders, is different with all its cells. Returns the widths of collapsed borders.
+fn Layout.read_tables(mut l: Layout, mut g: Gen, doc: dom.Document, styles: css.Styles, mut fresh: Vec<bool>) -> Vec<base.Edges> {
+    let tables: Vec<TableGrid> = []
+    let edges: Vec<base.Edges> = []
+    for b in 0..g.boxes.len() {
+        if g.boxes[b].kind != .Table { continue }
+        let t = g.table_grid(doc, styles, b.to_u32())
+        let old = g.boxes[b].paragraph
+        if old == NIL || l.tables[old.to_u64()] != t {
+            spoil(g.boxes, mut fresh, b.to_u32())
+            for c in t.cells { spoil(g.boxes, mut fresh, c.box) }
+        }
+        g.boxes[b].paragraph = tables.len().to_u32()
+        if t.collapsed() {
+            g.boxes[b].collapsed = edges.len().to_u32()
+            edges.push(t.outer_border())
+            for c in t.cells {
+                g.boxes[c.box.to_u64()].collapsed = edges.len().to_u32()
+                edges.push(t.cell_border(c))
+            }
+        }
+        tables.push(move t)
+    }
+    l.tables = move tables
+    edges
+}
+
+/// Forgets the results of the boxes that are different, and makes room for more boxes.
+fn Out.renew(mut o: Out, fresh: Vec<bool>) {
+    while o.last.len() < fresh.len() { o.last.push(NIL); o.flows.push(NIL); o.ranges.push(.None) }
+    for b in 0..fresh.len() {
+        if !fresh[b] { continue }
+        o.last[b] = NIL
+        o.flows[b] = NIL
+        o.ranges[b] = .None
+        let _ = o.plans.remove(b.to_u32())
+        let _ = o.columns.remove(b.to_u32())
+    }
+    o.work = 0
+    o.limit = fresh.len() * 40 + 10000
+    o.leaned = false
+}

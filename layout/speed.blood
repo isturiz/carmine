@@ -82,3 +82,23 @@ pub fn bench_layout_10000_boxes(mut b: std.perf.Bencher) -> u64 {
     while b.step() { count = build_with(doc, styles, mut m, images, base.Size { w: 1000.0, h: 800.0 }).fragments.len() }
     count
 }
+
+/// The same page after a script has changed the text of one element.
+pub fn bench_layout_10000_again(mut b: std.perf.Bencher) -> u64 {
+    let (doc, styles) = sample()
+    let images = Images { sizes: Map.new<u32, base.Size>() }
+    let m = Fixed {}
+    let l = Layout.new()
+    l.update_with(doc, styles, mut m, images, base.Size { w: 1000.0, h: 800.0 })
+    let words = 0
+    for i in 0..doc.nodes.len() { if i > doc.nodes.len() / 2 && doc.nodes[i].kind == .Text { words = i; break } }
+    let turn = false
+    let count: u64 = 0
+    while b.step() {
+        turn = !turn
+        doc.nodes[words].text = if turn { "Something else, and longer, which moves whatever comes after it down by a line, if the window isn't too wide for that" } else { "Lorem ipsum dolor sit amet, " }
+        l.update_with(doc, styles, mut m, images, base.Size { w: 1000.0, h: 800.0 })
+        count = count.wrapping_add(l.tree.fragments.len())
+    }
+    count
+}
