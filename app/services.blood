@@ -1,0 +1,75 @@
+/// What the window needs from the rest of the browser process, small enough to be faked. The real ones are layers over `net`, `profile` and `mac`.
+/// The window calls all of them from its own thread, so none may wait for a server, a disk or a page.
+namespace app
+
+/// Something to load, and for whom.
+@derive(Eq, Show)
+pub struct Wanted {
+    pub url: str
+    pub purpose: ipc.Purpose
+    pub method: str = "GET"
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    pub content_type: str = ""
+    /// The page that asks, from the window's own records and never from the page. Empty when a person asked in the window.
+    pub page: str = ""
+    /// Uses the cookies and the cache of private windows, which are apart from all others.
+    pub private: bool = false
+    /// Doesn't use the cache.
+    pub fresh: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Loaded {
+    /// All of it, with the address after redirects.
+    Arrived { reply: ipc.Reply, connection: shell.Connection }
+    Failed { why: shell.Failure }
+}
+
+pub service Loader {
+    /// Begins to load. The answer comes through `poll` with the same number, which the window never uses twice.
+    fn start(id: u64, move wanted: Wanted)
+    /// The answer isn't wanted any more. It may still come.
+    fn cancel(id: u64)
+    /// Moves what has arrived to `into`, without waiting.
+    fn poll(mut into: Vec<(u64, Loaded)>)
+    /// Deletes what private windows have left behind. Called when the last of them has closed.
+    fn forget_private()
+    /// Deletes cookies, cache and what sites have stored.
+    fn forget_all()
+}
+
+/// What is kept between runs.
+pub struct Kept {
+    pub settings: shell.Settings = shell.Settings {}
+    pub bookmarks: Vec<shell.Bookmark> = []
+    pub visited: Vec<shell.Visited> = []
+    pub session: Vec<shell.SavedWindow> = []
+}
+
+pub service Store {
+    /// What was kept, or the usual settings when there is nothing or it can't be read.
+    fn load() -> Kept
+    fn save_settings(settings: shell.Settings)
+    fn save_bookmarks(list: Vec<shell.Bookmark>)
+    fn save_history(list: Vec<shell.Visited>)
+    fn save_session(windows: Vec<shell.SavedWindow>)
+}
+
+/// What the window asks the Mac for.
+pub service Desk {
+    /// Seconds since 1970, in local time.
+    fn now() -> u64
+    /// Milliseconds that only go up.
+    fn ticks() -> u64
+    /// Whether the system looks dark, as far as it's known. It may be asked again behind the scenes, never here.
+    fn is_dark() -> bool
+    /// The language that the person has chosen for the system, such as `es-CO`.
+    fn language() -> str
+    /// Hands an address to the app that is there for it.
+    fn open(url: str)
+    /// The key for the hash tables of a new page process.
+    fn seed() -> [u8; 16]
+    /// The system's fonts for a new page process: a file and the number of the face in it.
+    fn fonts(mut into: Vec<(Vec<u8>, u32)>)
+}

@@ -1,0 +1,56 @@
+namespace app
+
+/// These draw with the GPU, off the screen. Where there is none they fail, and say so.
+priv fn act_on(mut b: Browser, mut r: ui.app.Runner<shell.WindowId, look.Msg>, move c: shell.Command) needs { ui.WindowHost } {
+    let id = b.state.windows[0].id
+    let _ = r.send(mut b, id, .Do { window: id, command: c }, { mut s, move msg, mut cmds => s.on(move msg, mut cmds) })
+}
+
+priv fn turns(mut b: Browser, mut r: ui.app.Runner<shell.WindowId, look.Msg>, mut pixels: Vec<u8>, n: u64) needs { ui.WindowHost, Pages, Loader, Store, Desk } {
+    for _ in 0..n { let _ = turn(mut b, mut r, mut pixels) }
+}
+
+/// Everything that the window shows, in BGRA.
+priv fn seen(mut r: ui.app.Runner<shell.WindowId, look.Msg>, id: shell.WindowId) -> (Vec<u8>, u64) needs { ui.WindowHost } {
+    let raw: Vec<u8> = []
+    let wide: u64 = 0
+    let _ = r.with_window(id, |mut sh| {
+        let size = sh.pixel_size()
+        wide = size.w.to_u64()
+        raw = Vec.zeroed_u8(size.byte_len())
+        let into: [u8] = raw.view_of_mut()
+        let _ = sh.read_pixels(mut into)
+    })
+    (raw, wide)
+}
+
+@tag("gpu")
+test "a page's pixels are on the screen as the page made them" {
+    provide { ui.WindowHost, Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        for name in ["classic", "side"] {
+            let b = Browser.start()
+            b.state.settings.style = name.clone()
+            let r = ui.app.Runner.open_headless<shell.WindowId, look.Msg>()
+            defer r.close()
+            let pixels: Vec<u8> = []
+            turns(mut b, mut r, mut pixels, 2)
+            assert r.is_open(b.state.windows[0].id)
+            act_on(mut b, mut r, .Open { url: "https://a.test/" })
+            turns(mut b, mut r, mut pixels, 12)
+            let id = b.state.windows[0].id
+            let (raw, wide) = seen(mut r, id)
+            let page = b.look(b.state.windows[0]).places(b.state, b.state.windows[0], ui.Size { w: WINDOW_W, h: WINDOW_H }).page
+            let (pw, ph, scale) = b.page_size(0)
+            let made = draw_test_page("https://a.test/", pw, ph, scale, 0.0, false)
+            let (x0, y0) = ((page.x * scale).to_u64(), (page.y * scale).to_u64())
+            let wrong: u64 = 0
+            // Rounded corners of a sheet cover a few pixels, so the edges are left out.
+            for y in 24u64..ph.to_u64() - 24 { for x in 24u64..pw.to_u64() - 24 {
+                let (s, m) = (((y0 + y) * wide + x0 + x) * 4, (y * pw.to_u64() + x) * 4)
+                if raw[s] != made[m] || raw[s + 1] != made[m + 1] || raw[s + 2] != made[m + 2] { wrong += 1 }
+            } }
+            assert wrong == 0
+            b.finish()
+        }
+    }
+}

@@ -1,0 +1,477 @@
+/// The browser process without its screen: it carries commands from the window to the state, effects to the services,
+/// and what pages and servers answer back. `run` puts windows around it, and tests drive it without any.
+namespace app
+
+/// The most device pixels a page may be wide or high. More is a lie, or a screen that doesn't exist yet.
+pub const MAX_SIDE: u32 = 16384
+/// Frame memory for a page when the display isn't known yet.
+priv const ROOM: Extent = Extent { w: 3840, h: 2400 }
+/// History and session change with every page, and are kept this often at most, in milliseconds.
+priv const SAVE_MS: u64 = 2000
+/// How long after the last sign of life the window keeps asking its pages often, in milliseconds.
+priv const LIVELY_MS: u64 = 600
+
+/// Why something is being loaded.
+@derive(Eq, Show)
+priv enum Reason { Page { tab: shell.TabId, load: u64 }, Part { page: PageId, id: u64 }, Icon { url: str } }
+
+priv struct Job { id: u64, reason: Reason }
+
+/// A picture that a page has finished and the window may show.
+@derive(Copy, Eq, Show) pub struct Picture { pub page: PageId, pub slot: u32, pub w: u32, pub h: u32, pub turn: u64 }
+
+/// The page processes of a tab: the one whose picture is shown, and one that takes its place with its first picture.
+priv struct Held {
+    tab: shell.TabId
+    page: Option<PageId> = .None
+    /// Site and kind of window of `page`. Another site gets another process.
+    site: str = ""
+    private: bool = false
+    coming: Option<PageId> = .None
+    picture: Option<Picture> = .None
+    /// What the newest process was told last.
+    w: u32 = 0
+    h: u32 = 0
+    scale: f32 = 0.0
+    dark: bool = false
+}
+
+/// What only the screen can do, for `run` to carry out.
+@derive(Eq, Show)
+pub enum Need {
+    /// Show this picture as the page of the window. Its pixels are fetched only then.
+    Show { window: shell.WindowId, picture: Picture }
+    /// The window has no page to show now.
+    Clear { window: shell.WindowId }
+    Icon { window: shell.WindowId, url: str }
+    Scenery { window: shell.WindowId, w: u32, h: u32 }
+    Cursor { window: shell.WindowId, shape: ipc.Pointer }
+    Copy { text: str }
+    Paste { tab: shell.TabId }
+    /// Fields and focus have to follow a change that no one made in the window.
+    Follow { window: shell.WindowId }
+}
+
+/// Device pixels.
+@derive(Copy, Eq, Show) pub struct Extent { pub w: u32, pub h: u32 }
+
+/// A window as it is on the screen.
+pub struct View {
+    pub id: shell.WindowId
+    pub shown: look.Shown
+    pub info: ui.WindowInfo
+    /// The screen it is on, if known.
+    pub screen: Option<Extent> = .None
+    picture: Option<Picture> = .None
+    scenery: Option<(u32, u32, look.Ink)> = .None
+    cursor: ipc.Pointer = .Default
+    over_page: bool = false
+    /// Where the mouse last went down on the page, in points of the window. Text is most likely typed there.
+    pressed: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+}
+
+pub struct Browser {
+    pub state: shell.State
+    pub views: Vec<View> = []
+    pub lang: look.Lang = .En
+    pub dark: bool = false
+    pub quitting: bool = false
+    effects: Vec<shell.Effect> = []
+    held: Vec<Held> = []
+    jobs: Vec<Job> = []
+    next: u64 = 1
+    /// Decoded icons of sites, 32 by 32. Empty for one that is loading or can't be shown.
+    icons: Map<str, Vec<u8>>
+    ticks: u64 = 0
+    lively_until: u64 = 0
+    unsaved_history: bool = false
+    unsaved_session: bool = false
+    saved_at: u64 = 0
+    /// The tabs before the first window closed in this turn. Cmd+Q closes all windows one by one, and all of them are the session to keep.
+    closing: Option<Vec<shell.SavedWindow>> = .None
+    had_private: bool = false
+    /// Something visible changed since `take_changed`.
+    changed: bool = true
+}
+
+/// Starts with what was kept from the last run.
+pub fn Browser.start() -> Browser needs { Store, Desk } {
+    let kept = Store.load()
+    let state = shell.State.fresh()
+    state.now = Desk.now()
+    state.settings = kept.settings.clone()
+    state.bookmarks = kept.bookmarks.clone()
+    state.visited = kept.visited.clone()
+    let b = Browser { state, icons: Map.new(), lang: look.Lang.of(Desk.language()), dark: Desk.is_dark(), ticks: Desk.ticks() }
+    if b.state.settings.start is .LastTabs { b.state.restore(kept.session, mut b.effects) }
+    b.match_views()
+    b
+}
+
+pub fn Browser.view(b: Browser, id: shell.WindowId) -> Option<u64> { b.views.find_index { v => v.id == id } }
+fn Browser.held_by(b: Browser, tab: shell.TabId) -> Option<u64> { b.held.find_index { h => h.tab == tab } }
+
+/// The style, colours and language of a window.
+pub fn Browser.look(b: Browser, w: shell.Window) -> look.Look {
+    let dark = match b.state.settings.appearance { .System => b.dark, .Light => false, .Dark => true }
+    look.Look.of(look.style(b.state.settings.style), w, dark, b.lang)
+}
+
+/// Keeps one view for each window of the state.
+fn Browser.match_views(mut b: Browser) {
+    b.views.retain { v => b.state.window_at(v.id) is .Some(_) }
+    for w in b.state.windows {
+        if b.views.any({ v => v.id == w.id }) { continue }
+        b.views.push(View { id: w.id, shown: look.Shown.new(), info: ui.WindowInfo { w: WINDOW_W, h: WINDOW_H, scale: 2.0, focused: true } })
+        if w.private { b.had_private = true }
+    }
+}
+
+/// The size of a new window in points.
+pub const WINDOW_W: f32 = 1280.0
+pub const WINDOW_H: f32 = 832.0
+
+/// Draws the window `id`.
+pub fn Browser.draw(b: Browser, id: shell.WindowId, mut v: ui.View<look.Msg>) {
+    let .Some(at) = b.view(id) else { return }
+    let .Some(w) = b.state.window_at(id) else { return }
+    let window = b.state.windows[w]
+    look.draw(mut v, b.look(window), b.state, window, b.views[at].shown)
+}
+
+/// Takes in what someone did in a window.
+pub fn Browser.on(mut b: Browser, move msg: look.Msg, mut cmds: ui.Cmds<look.Msg>) {
+    let id = msg.window()
+    let .Some(at) = b.view(id) else { return }
+    let .Some(w) = b.state.window_at(id) else { return }
+    b.changed = true
+    if msg is .Changed { info, .. } { b.views[at].info = info }
+    if msg is .Page { event, .. } { b.to_page(at, w, event) }
+    let l = b.look(b.state.windows[w])
+    if b.views[at].shown.hear(l, b.state, b.state.windows[w], msg) is .Some(command) {
+        if command is .CloseWindow | .CloseThisTab | .CloseTab { .. } && b.closing is .None { b.closing = .Some(b.state.session()) }
+        b.state.run(id, command, mut b.effects)
+        b.match_views()
+    }
+    for e in b.effects {
+        if e is .Quit { b.quitting = true }
+        if e is .Fullscreen { .. } { cmds.fullscreen() }
+    }
+    if b.quitting { cmds.quit(); return }
+    if b.follow(id) is .Some(to) { cmds.focus(to) }
+}
+
+/// Lets fields and focus of a window follow the state.
+priv fn Browser.follow(mut b: Browser, id: shell.WindowId) -> Option<ui.Id> {
+    let .Some(at) = b.view(id) else { return .None }
+    let .Some(w) = b.state.window_at(id) else { return .None }
+    let l = b.look(b.state.windows[w])
+    b.views[at].shown.follow(l, b.state.windows[w])
+}
+
+priv fn Browser.to_page(mut b: Browser, at: u64, w: u64, event: ipc.Input) {
+    match event {
+        .Move { .. } | .Down { .. } | .Wheel { .. } => { b.views[at].over_page = true }
+        .Leave => { b.views[at].over_page = false }
+        _ => ()
+    }
+    if event is .Down { x, y, .. } {
+        let info = b.views[at].info
+        let page = b.look(b.state.windows[w]).places(b.state, b.state.windows[w], ui.Size { w: info.w, h: info.h }).page
+        b.views[at].pressed = ui.Size { w: page.x + x, h: page.y + y }
+    }
+    b.lively_until = b.ticks + LIVELY_MS
+    let t = b.state.windows[w].tab()
+    if t.content is .Site { b.effects.push(.Send { tab: t.id, message: .Input { event: event.clone() } }) }
+}
+
+/// One round of work between two frames: hears what has arrived, carries out what the state asks for, and says what the screen has to do. It never waits.
+pub fn Browser.work(mut b: Browser) -> Vec<Need> needs { Pages, Loader, Store, Desk } {
+    let needs_list: Vec<Need> = []
+    b.ticks = Desk.ticks()
+    let now = Desk.now()
+    if now / 60 != b.state.now / 60 { b.changed = true }
+    b.state.now = now
+    let dark = Desk.is_dark()
+    if dark != b.dark { b.dark = dark; b.changed = true }
+
+    let said: Vec<(PageId, PageEvent)> = []
+    Pages.poll(mut said)
+    for (page, event) in move said { b.hear(page, move event) }
+    let loaded: Vec<(u64, Loaded)> = []
+    Loader.poll(mut loaded)
+    for (id, what) in move loaded { b.take(id, move what) }
+    b.carry_out(mut needs_list)
+    b.match_views()
+    b.tell_sizes()
+    b.show(mut needs_list)
+    b.save()
+    if !b.state.windows.is_empty() { b.closing = .None }
+    needs_list
+}
+
+/// How long the window may sleep before it asks again, in milliseconds.
+pub fn Browser.patience(b: Browser) -> u64 {
+    if b.changed { return 0 }
+    if b.ticks < b.lively_until || !b.jobs.is_empty() || b.held.any({ h => h.coming is .Some(_) }) { return 4 }
+    if b.held.is_empty() { 1000 } else { 50 }
+}
+
+fn Browser.mark_changed(mut b: Browser) { b.changed = true }
+fn Browser.icon(b: Browser, url: str) -> Option<Vec<u8>> { b.icons.get_cloned(url) }
+
+/// Whether windows have to be drawn again.
+pub fn Browser.take_changed(mut b: Browser) -> bool { std.mem.replace(mut b.changed, false) }
+
+/// A page has said something, or ended.
+fn Browser.hear(mut b: Browser, page: PageId, move event: PageEvent) needs { Pages } {
+    let .Some(at) = b.held.find_index({ h => h.page == .Some(page) || h.coming == .Some(page) }) else { return }
+    b.lively_until = b.ticks + LIVELY_MS
+    let tab = b.held[at].tab
+    let newest = b.held[at].coming ?? page
+    match move event {
+        .Gone { .. } => {
+            b.changed = true
+            b.drop_jobs_of(page)
+            if b.held[at].picture is .Some(p) && p.page == page { b.held[at].picture = .None }
+            if b.held[at].page == .Some(page) { b.held[at].page = .None }
+            if b.held[at].coming == .Some(page) { b.held[at].coming = .None }
+            // The end of a page that was about to be replaced is nobody's loss.
+            if page == newest { b.close_pages(tab); b.state.ended(tab) }
+        }
+        .Said { message: .Frame { slot, w, h } } => b.take_frame(at, page, slot, w, h)
+        // After an address has arrived, only the process that got it speaks for the tab.
+        .Said { message } => if page == newest { b.changed = true; b.state.said(tab, message, mut b.effects) }
+    }
+}
+
+/// Keeps a new picture, and gives the one before back to the page. With two or more places for frames there is always one that may be shown again, for instance when the tab comes back to the front.
+priv fn Browser.take_frame(mut b: Browser, at: u64, page: PageId, slot: u32, w: u32, h: u32) needs { Pages } {
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE { Pages.send(page, .FrameShown { slot }); return }
+    if b.held[at].coming == .Some(page) {
+        if b.held[at].page is .Some(old) { Pages.close(old); b.drop_jobs_of(old) }
+        b.held[at].page = .Some(page)
+        b.held[at].coming = .None
+        b.held[at].picture = .None
+    }
+    if b.held[at].picture is .Some(old) && old.slot != slot { Pages.send(page, .FrameShown { slot: old.slot }) }
+    b.held[at].picture = .Some(Picture { page, slot, w, h, turn: b.number() })
+    b.changed = true
+}
+
+priv fn Browser.number(mut b: Browser) -> u64 { b.next += 1; b.next }
+
+/// An answer of the loader.
+priv fn Browser.take(mut b: Browser, id: u64, move what: Loaded) needs { Pages, Desk } {
+    let .Some(at) = b.jobs.find_index({ j => j.id == id }) else { return }
+    let .Some(job) = b.jobs.try_remove(at) else { return }
+    b.changed = true
+    match job.reason {
+        .Page { tab, load } => match move what {
+            .Failed { why } => { let _ = b.state.arrived(tab, load, .Failed { why }, mut b.effects) }
+            .Arrived { reply, connection } => {
+                if !can_show(reply.headers) { let _ = b.state.arrived(tab, load, .Failed { why: .Unsupported }, mut b.effects); return }
+                if b.state.arrived(tab, load, .Page { url: reply.url.clone(), connection }, mut b.effects) { b.open_page(tab, move reply) }
+            }
+        }
+        .Part { page, id: part } => {
+            let reply: Option<ipc.Reply> = match move what { .Arrived { reply, .. } => .Some(reply), .Failed { .. } => .None }
+            Pages.send(page, .Fetched { id: part, reply })
+        }
+        .Icon { url } => if move what is .Arrived { reply, .. } && small_icon(reply.body) is .Some(pixels) { b.icons.insert(url.clone(), pixels) }
+    }
+}
+
+/// Whether an answer is something a page process can make a page of.
+priv fn can_show(headers: Vec<(str, str)>) -> bool {
+    for (name, value) in headers {
+        let low = std.text.lower(value).trim()
+        if std.text.eq_ignore_ascii_case(name, "content-disposition") && low.starts_with("attachment") { return false }
+        if std.text.eq_ignore_ascii_case(name, "content-type") {
+            let fine = low.is_empty() || low.starts_with("text/") || low.starts_with("image/") || low.contains("html") || low.contains("xml") || low.contains("json")
+            if !fine { return false }
+        }
+    }
+    true
+}
+
+/// Gives a page to the tab's process, or to a new one when the site is another. The picture that is there stays until the new page has one.
+priv fn Browser.open_page(mut b: Browser, tab: shell.TabId, move reply: ipc.Reply) needs { Pages, Desk } {
+    let .Some((w, t)) = b.state.place(tab) else { return }
+    let private = b.state.windows[w].private
+    let url = reply.url.clone()
+    if b.held_by(tab) is .None { b.held.push(Held { tab }) }
+    let .Some(at) = b.held_by(tab) else { return }
+    if b.held[at].coming is .Some(never) { Pages.close(never); b.drop_jobs_of(never); b.held[at].coming = .None }
+    let load: ipc.ToPage = .Load { url: url.clone(), status: reply.status, headers: reply.headers.clone(), body: reply.body }
+    if b.held[at].page is .Some(page) && shell.same_site(b.held[at].site, url) && b.held[at].private == private {
+        b.drop_jobs_of(page)
+        Pages.send(page, load)
+        return
+    }
+    let (pw, ph, scale) = b.page_size(w)
+    let screen = b.screen_of(w)
+    let page = Pages.open(std.num.max(screen.w, pw), std.num.max(screen.h, ph)) catch { std.sys.IoError { .. } => { b.close_pages(tab); b.state.ended(tab); return } }
+    let dark = b.look(b.state.windows[w]).dark
+    Pages.send(page, .Start { seed: Desk.seed(), width: pw, height: ph, scale, dark })
+    let fonts: Vec<(Vec<u8>, u32)> = []
+    Desk.fonts(mut fonts)
+    for (bytes, face) in move fonts { Pages.send(page, .Font { bytes, face }) }
+    Pages.send(page, load)
+    if b.state.windows[w].front() != t { Pages.send(page, .Visible { on: false }) }
+    b.held[at] = Held { coming: .Some(page), site: url, private, w: pw, h: ph, scale, dark, tab, page: b.held[at].page, picture: b.held[at].picture }
+}
+
+/// The size of a page in a window, in device pixels, and how many of them a point has.
+fn Browser.page_size(b: Browser, w: u64) -> (u32, u32, f32) {
+    let window = b.state.windows[w]
+    let .Some(at) = b.view(window.id) else { return (1, 1, 1.0) }
+    let info = b.views[at].info
+    let page = b.look(window).places(b.state, window, ui.Size { w: info.w, h: info.h }).page
+    (pixels(page.w, info.scale), pixels(page.h, info.scale), info.scale)
+}
+
+priv fn pixels(points: f32, scale: f32) -> u32 { std.num.clamp((points * scale + 0.01).to_u32(), 1, MAX_SIDE) }
+
+priv fn Browser.screen_of(b: Browser, w: u64) -> Extent {
+    if b.view(b.state.windows[w].id) is .Some(at) { b.views[at].screen ?? ROOM } else { ROOM }
+}
+
+/// Tells the page in front of each window when its size or the light has changed. The others hear it when they come to the front.
+priv fn Browser.tell_sizes(mut b: Browser) needs { Pages } {
+    for w in 0..b.state.windows.len() {
+        let .Some(at) = b.held_by(b.state.windows[w].active) else { continue }
+        let .Some(page) = b.newest(at) else { continue }
+        let (pw, ph, scale) = b.page_size(w)
+        if b.held[at].w != pw || b.held[at].h != ph || b.held[at].scale != scale {
+            b.held[at].w = pw
+            b.held[at].h = ph
+            b.held[at].scale = scale
+            Pages.send(page, .Resize { width: pw, height: ph, scale })
+        }
+        let dark = b.look(b.state.windows[w]).dark
+        if b.held[at].dark != dark { b.held[at].dark = dark; Pages.send(page, .Appearance { dark }) }
+    }
+}
+
+fn Browser.newest(b: Browser, at: u64) -> Option<PageId> { if b.held[at].coming is .Some(p) { .Some(p) } else { b.held[at].page } }
+
+/// Carries out what the state has asked for.
+priv fn Browser.carry_out(mut b: Browser, mut out: Vec<Need>) needs { Pages, Loader, Store, Desk } {
+    for e in std.mem.take(mut b.effects) {
+        match e {
+            .Load { tab, load, request } => {
+                let page = if b.state.place(tab) is .Some((w, t)) && b.state.windows[w].tabs[t].going is .Some(g) && !g.ours { b.state.windows[w].tabs[t].url.clone() } else { "" }
+                let id = b.begin(.Page { tab, load })
+                Loader.start(id, Wanted { url: request.url.clone(), purpose: .Page, method: request.method.clone(), body: request.body.clone(), content_type: request.content_type.clone(), page, private: request.private, fresh: request.fresh })
+            }
+            .CancelLoad { tab, load } => b.end_jobs() { r => r == .Page { tab, load } }
+            .Send { tab, message } => if b.held_by(tab) is .Some(at) && b.newest(at) is .Some(page) { Pages.send(page, message.clone()) }
+            .Fetch { tab, id, url, method, headers, body, purpose } => {
+                let .Some((w, t)) = b.state.place(tab) else { continue }
+                let .Some(at) = b.held_by(tab) else { continue }
+                let .Some(page) = b.newest(at) else { continue }
+                let job = b.begin(.Part { page, id })
+                Loader.start(job, Wanted { url: url.clone(), purpose, method: method.clone(), headers: headers.clone(), body: body.clone(), page: b.state.windows[w].tabs[t].url.clone(), private: b.state.windows[w].private })
+            }
+            .CancelFetch { tab, id } => if b.held_by(tab) is .Some(at) && b.newest(at) is .Some(page) { b.end_jobs() { r => r == .Part { page, id } } }
+            .EndPage { tab } => b.close_pages(tab)
+            .Copy { text } => out.push(.Copy { text: text.clone() })
+            .Paste { tab } => out.push(.Paste { tab })
+            .OpenElsewhere { url } => Desk.open(url)
+            .Save { what } => match what {
+                .Settings => Store.save_settings(b.state.settings)
+                .Bookmarks => Store.save_bookmarks(b.state.bookmarks)
+                .History => b.unsaved_history = true
+                .Session => b.unsaved_session = true
+            }
+            .ForgetSites => { Loader.forget_all(); b.icons.clear() }
+            .Fullscreen { .. } | .Quit => ()
+        }
+    }
+    if b.had_private && !b.state.windows.any({ w => w.private }) { b.had_private = false; Loader.forget_private() }
+}
+
+priv fn Browser.begin(mut b: Browser, move reason: Reason) -> u64 {
+    let id = b.number()
+    b.jobs.push(Job { id, reason })
+    id
+}
+
+/// Ends the loads for which `which` says so.
+priv fn Browser.end_jobs(mut b: Browser, which: |Reason| -> bool) needs { Loader } {
+    for j in b.jobs { if which(j.reason) { Loader.cancel(j.id) } }
+    b.jobs.retain { j => !which(j.reason) }
+}
+
+/// A process is gone or has another page now, and nothing waits for what it asked for.
+priv fn Browser.drop_jobs_of(mut b: Browser, page: PageId) { b.jobs.retain { j => !(j.reason is .Part { page: p, .. } && p == page) } }
+
+priv fn Browser.close_pages(mut b: Browser, tab: shell.TabId) needs { Pages } {
+    let .Some(at) = b.held_by(tab) else { return }
+    let .Some(gone) = b.held.try_remove(at) else { return }
+    for p in [gone.page, gone.coming] { if p is .Some(page) { Pages.close(page); b.drop_jobs_of(page) } }
+}
+
+/// Finds out what each window has to show that it doesn't show yet.
+priv fn Browser.show(mut b: Browser, mut out: Vec<Need>) needs { Loader } {
+    for at in 0..b.views.len() {
+        let id = b.views[at].id
+        let .Some(w) = b.state.window_at(id) else { continue }
+        let tab = b.state.windows[w].tab().to_owned()
+        let picture: Option<Picture> = if tab.content is .Site && b.held_by(tab.id) is .Some(h) { b.held[h].picture } else { .None }
+        if picture != b.views[at].picture {
+            b.views[at].picture = picture
+            if picture is .Some(p) { out.push(.Show { window: id, picture: p }) } else { out.push(.Clear { window: id }) }
+        }
+        let l = b.look(b.state.windows[w])
+        if tab.content is .NewTab {
+            let info = b.views[at].info
+            let page = l.places(b.state, b.state.windows[w], ui.Size { w: info.w, h: info.h }).page
+            let want = (pixels(page.w, 1.0), pixels(page.h, 1.0), l.ink.scene[0])
+            if b.views[at].scenery != .Some(want) { b.views[at].scenery = .Some(want); out.push(.Scenery { window: id, w: want.0, h: want.1 }) }
+        }
+        for t in b.state.windows[w].tabs {
+            if t.icon.is_empty() || b.views[at].shown.pictures.icons.contains(t.icon) { continue }
+            if b.icons.get_view(t.icon) is .Some(have) { if !have.is_empty() { out.push(.Icon { window: id, url: t.icon.clone() }) }; continue }
+            // An empty entry says that it was asked for, so that a broken icon isn't loaded again and again.
+            if b.icons.len() >= MAX_ICONS { b.icons.clear() }
+            b.icons.insert(t.icon.clone(), [])
+            let job = b.begin(.Icon { url: t.icon.clone() })
+            Loader.start(job, Wanted { url: t.icon.clone(), purpose: .Image, page: t.url.clone(), private: b.state.windows[w].private })
+        }
+        let over = b.views[at].over_page && tab.content is .Site && b.state.windows[w].menu is .None
+        let cursor: ipc.Pointer = if over { tab.pointer } else { .Default }
+        if cursor != b.views[at].cursor { b.views[at].cursor = cursor; out.push(.Cursor { window: id, shape: cursor }) }
+        if b.views[at].shown.focus_turn != b.state.windows[w].focus_turn { out.push(.Follow { window: id }) }
+    }
+}
+
+priv const MAX_ICONS: u64 = 300
+
+/// Puts what someone pasted into a page.
+pub fn Browser.paste(mut b: Browser, tab: shell.TabId, text: str) { b.effects.push(.Send { tab, message: .Input { event: .Insert { text: text.clone() } } }) }
+
+/// Keeps history and session, not more often than is worth it.
+priv fn Browser.save(mut b: Browser) needs { Store } {
+    if !b.unsaved_history && !b.unsaved_session || b.ticks < b.saved_at + SAVE_MS { return }
+    b.save_now()
+}
+
+priv fn Browser.save_now(mut b: Browser) needs { Store } {
+    b.saved_at = b.ticks
+    if std.mem.replace(mut b.unsaved_history, false) { Store.save_history(b.state.visited) }
+    if std.mem.replace(mut b.unsaved_session, false) {
+        if !b.state.windows.is_empty() { Store.save_session(b.state.session()) }
+        else if b.closing is .Some(tabs) && !tabs.is_empty() { Store.save_session(tabs) }
+    }
+}
+
+/// The last work before the program ends.
+pub fn Browser.finish(mut b: Browser) needs { Pages, Loader, Store } {
+    b.unsaved_session = true
+    b.save_now()
+    if b.had_private { Loader.forget_private() }
+    for h in b.held { for p in [h.page, h.coming] { if p is .Some(page) { Pages.close(page) } } }
+    b.held.clear()
+}

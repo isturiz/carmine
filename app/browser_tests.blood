@@ -1,0 +1,240 @@
+namespace app
+
+/// Does what someone does in a window. Commands go in as the window's messages do.
+priv fn act(mut b: Browser, move c: shell.Command) { act_in(mut b, 0, c) }
+priv fn act_in(mut b: Browser, w: u64, move c: shell.Command) {
+    let cmds: ui.Cmds<look.Msg> = ui.Cmds.new()
+    b.on(.Do { window: b.state.windows[w].id, command: c }, mut cmds)
+}
+
+/// Works until nothing new happens.
+priv fn settle(mut b: Browser) -> Vec<Need> needs { Pages, Loader, Store, Desk } {
+    let out: Vec<Need> = []
+    for _ in 0..6 { for n in b.work() { out.push(n.clone()) } }
+    out
+}
+
+priv fn front(b: Browser) -> shell.Tab { b.state.windows[0].tab().to_owned() }
+priv fn page(b: Browser) -> PageId { if b.held_by(front(b).id) is .Some(at) && b.held[at].page is .Some(p) { p } else { PageId { n: 0 } } }
+
+test "an address goes from the bar to a picture of the page" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        act(mut b, .TypeAddress { text: "example.com" })
+        act(mut b, .Enter { new_tab: false })
+        let needs_list = settle(mut b)
+        assert front(b).content is .Site && front(b).title == "Página de prueba · example.com" && !front(b).is_loading()
+        let size = b.page_size(0)
+        // 1280 by 832 points, less strip, toolbar and the line below it, with two pixels to a point.
+        assert size == (2560, 1490, 2.0)
+        assert needs_list.any({ n => n is .Show { picture, .. } && picture.w == 2560 && picture.h == 1490 })
+        let sent = [m.1.clone() for m in Pages.Log.sent()]
+        assert sent[0] is .Start { width: 2560, height: 1490, .. } && sent[1] is .Load { .. }
+    }
+}
+
+test "another site gets another process, and the picture stays until it has one" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        act(mut b, .Open { url: "https://a.test/1" })
+        let _ = settle(mut b)
+        let first = page(b)
+        act(mut b, .Open { url: "https://a.test/2" })
+        let _ = settle(mut b)
+        assert page(b) == first
+        act(mut b, .Open { url: "https://b.test/" })
+        // The answer is there and the process started, but nothing is drawn yet.
+        let _ = b.work()
+        let _ = b.work()
+        let shown = b.views[0].picture
+        assert shown is .Some(p) && (p.page == first || p.page == page(b))
+        let _ = settle(mut b)
+        assert page(b) != first && Pages.Log.open_pages() == 1
+    }
+}
+
+test "the window outlives a page that ends, and loads it again" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        act(mut b, .Open { url: "https://a.test/" })
+        act(mut b, .NewTab)
+        act(mut b, .Open { url: "https://b.test/" })
+        let _ = settle(mut b)
+        let dead = page(b)
+        Pages.Log.crash(dead)
+        let needs_list = settle(mut b)
+        assert front(b).content is .Ended && needs_list.any({ n => n is .Clear { .. } })
+        assert b.state.windows[0].tabs[0].content is .Site
+        // What the dead one still says goes nowhere.
+        b.hear(dead, .Said { message: .Title { text: "ghost" } })
+        assert front(b).title != "ghost"
+        act(mut b, .Reload)
+        let _ = settle(mut b)
+        assert front(b).content is .Site && page(b) != dead && page(b).n != 0
+    }
+}
+
+test "a page that crashes at once doesn't take anything with it" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        for _ in 0..5 { act(mut b, .Open { url: "https://crash.test/" }); let _ = settle(mut b); assert front(b).content is .Ended }
+        assert Pages.Log.open_pages() == 0 && b.held.is_empty() && b.jobs.is_empty()
+    }
+}
+
+test "a page that hangs holds up nothing in the window" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        act(mut b, .Open { url: "https://hang.test/" })
+        let _ = settle(mut b)
+        let cmds: ui.Cmds<look.Msg> = ui.Cmds.new()
+        let id = b.state.windows[0].id
+        for _ in 0..200 { b.on(.Page { window: id, event: .Wheel { x: 5.0, y: 5.0, dx: 0.0, dy: 9.0, keys: ipc.Keys {} } }, mut cmds); let _ = b.work() }
+        act(mut b, .FocusAddress)
+        act(mut b, .TypeAddress { text: "still here" })
+        act(mut b, .NewTab)
+        act(mut b, .Open { url: "https://a.test/" })
+        let _ = settle(mut b)
+        assert front(b).content is .Site && front(b).url == "https://a.test/"
+        act(mut b, .CloseTab { tab: b.state.windows[0].tabs[0].id })
+        let _ = settle(mut b)
+        assert Pages.Log.open_pages() == 1
+    }
+}
+
+test "failures say why, and files aren't handed to a page" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        act(mut b, .Open { url: "https://gone.test/" })
+        let _ = settle(mut b)
+        assert front(b).content == .Failed { why: .NoSuchHost }
+        act(mut b, .Open { url: "https://expired.test/" })
+        let _ = settle(mut b)
+        assert front(b).content == .Failed { why: .BadCertificate { why: .Expired } } && front(b).shown_connection() is .None
+        act(mut b, .Open { url: "https://file.test/" })
+        let _ = settle(mut b)
+        assert front(b).content == .Failed { why: .Unsupported } && Pages.Log.open_pages() == 0
+    }
+}
+
+test "what a page asks for is loaded in its own name, not in the one it gives" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        act(mut b, .Open { url: "https://a.test/x" })
+        let _ = settle(mut b)
+        Pages.Log.say(page(b), .Fetch { id: 9, url: "https://cdn.test/s.css", method: "GET", headers: [("Origin", "https://bank.test")], body: [], purpose: .Style })
+        let _ = settle(mut b)
+        let last = Loader.Log.started()
+        assert last[last.len() - 1].page == "https://a.test/x" && last[last.len() - 1].purpose is .Style
+        assert Pages.Log.sent().any({ m => m.1 is .Fetched { id: 9, .. } })
+        // A page that has been replaced gets no more answers.
+        Pages.Log.say(page(b), .Fetch { id: 10, url: "https://slow.test/", method: "GET", headers: [], body: [], purpose: .Image })
+        let _ = settle(mut b)
+        act(mut b, .Open { url: "https://b.test/" })
+        let _ = settle(mut b)
+        assert b.jobs.is_empty()
+    }
+}
+
+test "a stopped load is cancelled and its answer ignored" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        act(mut b, .Open { url: "https://a.test/" })
+        let _ = settle(mut b)
+        act(mut b, .Open { url: "https://slow.test/" })
+        let _ = settle(mut b)
+        assert front(b).is_loading()
+        act(mut b, .Stop)
+        Loader.Log.answer("https://slow.test/", .Arrived { reply: ipc.Reply { url: "https://slow.test/", status: 200, headers: [], body: [] }, connection: .Secure })
+        let _ = settle(mut b)
+        assert front(b).url == "https://a.test/" && !front(b).is_loading() && b.jobs.is_empty()
+    }
+}
+
+test "private windows use a jar of their own and forget it with the last one" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        act(mut b, .OpenInWindow { url: "https://a.test/", private: true })
+        let _ = settle(mut b)
+        let asked = Loader.Log.started()
+        assert asked.len() == 1 && asked[0].private && Loader.Log.forgotten() == 0
+        act_in(mut b, 1, .CloseWindow)
+        let _ = settle(mut b)
+        assert Loader.Log.forgotten() == 1 && b.views.len() == 1 && Store.load().visited.is_empty()
+    }
+}
+
+test "pages hear about their size once, also when they were behind" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        act(mut b, .Open { url: "https://a.test/" })
+        act(mut b, .NewTab)
+        act(mut b, .Open { url: "https://b.test/" })
+        let _ = settle(mut b)
+        let cmds: ui.Cmds<look.Msg> = ui.Cmds.new()
+        b.on(.Changed { window: b.state.windows[0].id, info: ui.WindowInfo { w: 900.0, h: 700.0, scale: 2.0, focused: true } }, mut cmds)
+        let _ = settle(mut b)
+        assert Pages.Log.sent().count({ m => m.1 is .Resize { .. } }) == 1
+        act(mut b, .PickTabAt { place: 1 })
+        let needs_list = settle(mut b)
+        assert Pages.Log.sent().count({ m => m.1 is .Resize { width: 1800, .. } }) == 2
+        assert needs_list.any({ n => n is .Show { picture, .. } && picture.w == 1800 })
+    }
+}
+
+test "pictures with impossible sizes are given back" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        act(mut b, .Open { url: "https://a.test/" })
+        let _ = settle(mut b)
+        let before = b.held[0].picture
+        for (w, h) in [(0u32, 10u32), (10, 0), (std.u32.MAX, std.u32.MAX), (MAX_SIDE + 1, 4)] { Pages.Log.say(page(b), .Frame { slot: 7, w, h }) }
+        let _ = settle(mut b)
+        assert b.held[0].picture == before
+        assert Pages.Log.sent().count({ m => m.1 is .FrameShown { slot: 7 } }) == 4
+    }
+}
+
+test "settings, bookmarks, history and tabs are kept" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        act(mut b, .Open { url: "https://a.test/" })
+        let _ = settle(mut b)
+        act(mut b, .ToggleBookmark)
+        act(mut b, .SetStyle { name: "side" })
+        act(mut b, .SetStart { to: .LastTabs })
+        let _ = settle(mut b)
+        act(mut b, .CloseWindow)
+        let _ = b.work()
+        b.finish()
+        let again = Browser.start()
+        assert again.state.settings.style == "side" && again.state.bookmarks.len() == 1 && again.state.visited.len() == 1
+        assert again.state.windows[0].tabs.len() == 1 && again.state.windows[0].tabs[0].url == "https://a.test/"
+    }
+}
+
+test "any order of things leaves no page and no load without a tab" {
+    verify.property(seed: 74, trials: 150) { mut t =>
+        provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+            let b = Browser.start()
+            let fine = true
+            for _ in 0..30 {
+                if b.state.windows.is_empty() { break }
+                let w = t.pick(b.state.windows.len())
+                let tab = b.state.windows[w].tabs[t.pick(b.state.windows[w].tabs.len())].id
+                match t.pick(5) {
+                    0 => act_in(mut b, w, .Open { url: ["https://a.test/", "https://b.test/", "https://crash.test/", "https://slow.test/", "https://gone.test/"][t.pick(5)].clone() })
+                    1 => if b.held_by(tab) is .Some(at) && b.newest(at) is .Some(p) { Pages.Log.crash(p) }
+                    2 => { let _ = b.work() }
+                    _ => { let all = shell.Command.every(tab); act_in(mut b, w, all[t.pick(all.len())].clone()) }
+                }
+                fine = fine && b.held.len() <= 200
+            }
+            let _ = settle(mut b)
+            for h in b.held { fine = fine && b.state.place(h.tab) is .Some(_) }
+            for j in b.jobs { if j.reason is .Page { tab, .. } { fine = fine && b.state.place(tab) is .Some(_) } }
+            b.finish()
+            fine && Pages.Log.open_pages() == 0
+        }
+    }
+}

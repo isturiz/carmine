@@ -1,5 +1,10 @@
+/// The browser process. Its services are fakes until the engine, the network and the storage are joined to it: put their layers in place of the three marked ones.
 namespace app
 
 pub fn main() -> u8 {
-    0
+    provide {
+        std.sys.Host, ui.WindowHost, Desk.Mac
+        // To be replaced: pages without an engine, a loader without a network, a store without a disk.
+        Pages.Drawn, Loader.Drawn, Store.Memory(Kept {})
+    } { run() }
 }

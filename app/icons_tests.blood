@@ -1,0 +1,52 @@
+namespace app
+
+priv fn put_u16(mut b: Vec<u8>, v: u32) { b.push((v & 255).to_u8()); b.push((v >> 8 & 255).to_u8()) }
+priv fn put_u32(mut b: Vec<u8>, v: u32) { put_u16(mut b, v & 65535); put_u16(mut b, v >> 16) }
+
+/// An ICO file with one bitmap of 4 by 4 and 32 bits, red with a clear corner.
+priv fn small_ico(alpha: bool) -> Vec<u8> {
+    let dib: Vec<u8> = []
+    put_u32(mut dib, 40); put_u32(mut dib, 4); put_u32(mut dib, 8); put_u16(mut dib, 1); put_u16(mut dib, 32)
+    for _ in 0..6 { put_u32(mut dib, 0) }
+    for i in 0..16u64 { dib.push(0); dib.push(0); dib.push(255); dib.push(if alpha && i != 0 { 255 } else { 0 }) }
+    for y in 0..4u64 { put_u32(mut dib, if y == 0 { 0x80 } else { 0 }) }
+    let out: Vec<u8> = []
+    put_u16(mut out, 0); put_u16(mut out, 1); put_u16(mut out, 1)
+    out.push(4); out.push(4); out.push(0); out.push(0); put_u16(mut out, 1); put_u16(mut out, 32)
+    put_u32(mut out, dib.len().to_u32()); put_u32(mut out, 22)
+    for x in dib { out.push(x) }
+    out
+}
+
+test "icons in ICO files are read, with alpha or with a mask" {
+    for alpha in [true, false] {
+        let .Some(px) = small_icon(small_ico(alpha)) else { assert false; return }
+        assert px.len() == 32 * 32 * 4
+        // The bitmap's first row is the picture's last. The middle is red and solid.
+        let middle = (16 * 32 + 16) * 4
+        assert px[middle] > 250 && px[middle + 1] < 5 && px[middle + 3] > 240
+        assert px[(31 * 32) * 4 + 3] < 20
+    }
+}
+
+test "a PNG becomes a small icon" {
+    let png = image.png_encode(image.Image { w: 64, h: 64, pixels: Vec.filled<u8>(64 * 64 * 4, 200) })?
+    assert small_icon(png) is .Some(px) && px.len() == 4096
+}
+
+test "anything that isn't an icon is nothing, and hostile files end there" {
+    assert small_icon([]) is .None && small_icon(std.bytes.of_str("<html>not found</html>")) is .None
+    assert small_icon(Vec.filled<u8>(MAX_ICON_BYTES + 1, 0)) is .None
+    let good = small_ico(true)
+    verify.property(seed: 75, trials: 3000) { mut t =>
+        let bad = good.clone()
+        for _ in 0..1 + t.pick(6) { bad[t.pick(bad.len())] = t.pick(256).to_u8() }
+        if t.pick(3) == 0 { bad.truncate(t.pick(bad.len())) }
+        match small_icon(bad) { .Some(px) => px.len() == 4096, .None => true }
+    }
+}
+
+test "the first language of the system's list" {
+    assert first_language("(\n    \"es-CO\",\n    \"en-CO\"\n)\n") == "es-CO"
+    assert first_language("") == ""
+}

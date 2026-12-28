@@ -58,8 +58,10 @@ priv fn tab(mut v: ui.View<Msg>, l: Look, w: shell.Window, i: u64, shown: Shown,
     v.row_at("tab", id.n, ui.Box { w: across, h: .Fixed(z.tab), gap: z.gap, align: .Center, justify: if bare { .Center } else { .Start }, style: v.style(st) }) { mut v =>
         if t.is_loading() { spinner(mut v, l, "busy", z.site_icon, l.ink.accent) }
         else { tab_icon(mut v, l, t, shown.pictures, ink) }
-        if !bare {
-            line_of(mut v, "title", name, l.letters.body, ui.FACE_REGULAR, ink, .Fill)
+        let tight = width < z.tab_tight
+        if !bare && !(tight && front) { line_of(mut v, "title", name, l.letters.body, ui.FACE_REGULAR, ink, .Fill) }
+        if !bare && tight && front { v.space() }
+        if !bare && (!tight || front) {
             v.row("end", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { opacity: if front { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true }) }) { mut v =>
                 small_button(mut v, l, "close", .Close, l.say(.CloseTab), ink, if front { l.ink.tab } else { l.ink.tab_hover }, l.run(.CloseTab { tab: id }))
             }
@@ -100,7 +102,7 @@ priv fn tab_icon(mut v: ui.View<Msg>, l: Look, t: shell.Tab, pictures: Pictures,
         .NewTab => icon(mut v, "icon", .Plus, z.site_icon, z.stroke, ink)
         .Settings => icon(mut v, "icon", .Gear, z.site_icon, z.stroke, ink)
         .Ended | .Failed { .. } => icon(mut v, "icon", .Broken, z.site_icon, z.stroke, ink)
-        .Site => site_mark(mut v, l, "icon", t.url, t.icon, pictures, z.site_icon, l.radius.mark, l.letters.mark)
+        .Site | .Asleep => site_mark(mut v, l, "icon", t.url, t.icon, pictures, z.site_icon, l.radius.mark, l.letters.mark)
     }
 }
 

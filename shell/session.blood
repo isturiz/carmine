@@ -1,0 +1,51 @@
+/// Tabs that outlive the program.
+namespace shell
+
+/// The windows and tabs to open again next time. Private windows and the window's own pages aren't among them.
+pub fn State.session(s: State) -> Vec<SavedWindow> {
+    let out: Vec<SavedWindow> = []
+    for w in s.windows {
+        if w.private { continue }
+        let tabs: Vec<Closed> = []
+        let front: u64 = 0
+        for i in 0..w.tabs.len() {
+            let t = w.tabs[i]
+            let stops = [stop.clone() for stop in t.stops if !stop.url.starts_with("carmine:")]
+            if t.stops.is_empty() || stops.is_empty() || t.stops[t.at].url.starts_with("carmine:") { continue }
+            let at = stops.find_index({ x => x.url == t.stops[t.at].url }).unwrap_or(stops.len() - 1)
+            if t.id == w.active { front = tabs.len() }
+            tabs.push(Closed { stops, at, index: i })
+        }
+        if !tabs.is_empty() { out.push(SavedWindow { tabs, front }) }
+    }
+    out
+}
+
+/// Opens the windows of an earlier session in place of the ones that are there. Only the tab in front of each loads at once.
+pub fn State.restore(mut s: State, saved: Vec<SavedWindow>, mut out: Vec<Effect>) {
+    let fit = [w.clone() for w in saved if w.tabs.any({ t => is_sound(t) })]
+    if fit.is_empty() { return }
+    s.windows.clear()
+    for old in fit {
+        let id = s.open_window(false)
+        let .Some(w) = s.window_at(id) else { return }
+        s.windows[w].tabs.clear()
+        for t in old.tabs {
+            if !is_sound(t) || s.windows[w].tabs.len() >= MAX_TABS { continue }
+            let n = s.number()
+            let stop = t.stops[t.at].clone()
+            s.windows[w].tabs.push(Tab { id: TabId { n }, content: .Asleep, url: stop.url, title: stop.title, stops: t.stops.clone(), at: t.at })
+        }
+        let front = std.num.min(old.front, s.windows[w].tabs.len() - 1)
+        s.windows[w].active = s.windows[w].tabs[front].id
+        s.wake(w, front, mut out)
+    }
+}
+
+/// What was stored may have been changed by anyone since.
+priv fn is_sound(t: Closed) -> bool { t.at < t.stops.len() && !t.stops.any({ x => x.url.is_empty() || x.url.len() > MAX_ADDRESS || x.url.starts_with("carmine:") }) }
+
+/// Loads a tab that came from an earlier session.
+fn State.wake(mut s: State, w: u64, t: u64, mut out: Vec<Effect>) {
+    if s.windows[w].tabs[t].content is .Asleep && s.windows[w].tabs[t].going is .None { let at = s.windows[w].tabs[t].at; s.go_to_stop(w, t, at, mut out) }
+}

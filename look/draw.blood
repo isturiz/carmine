@@ -28,3 +28,9 @@ priv fn rest(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, show
     if l.plan.page is .Flush { v.rect("under", ui.Box { h: .Fixed(l.size.edge), style: v.style(ui.Style { bg: .Some(l.ink.line.color()) }) }) }
     body(mut v, l, s, w, shown)
 }
+
+/// The name of a window for the system: Mission Control, the Window menu, screen readers.
+pub fn window_title(l: Look, w: shell.Window) -> str {
+    let name = tab_name(l, w.tab())
+    if w.private { "$name — Carmine (${l.say(.Private)})" } else { "$name — Carmine" }
+}

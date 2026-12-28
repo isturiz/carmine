@@ -30,6 +30,8 @@ pub enum Failure {
 @derive(Copy, Eq, Show)
 pub enum Content {
     NewTab
+    /// From an earlier session, and loaded when someone looks at it.
+    Asleep
     Settings
     /// The picture of a page process.
     Site
@@ -145,6 +147,9 @@ pub const NEW_TAB: str = "carmine:newtab"
 pub const SETTINGS: str = "carmine:settings"
 pub const MAX_TABS: u64 = 500
 pub const MAX_CLOSED: u64 = 25
+
+/// The tabs of a window as they are kept between runs.
+@derive(Eq, Show) pub struct SavedWindow { pub tabs: Vec<Closed>, pub front: u64 }
 
 /// What has to happen outside for the state to come true.
 @derive(Eq, Show)

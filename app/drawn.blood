@@ -1,0 +1,198 @@
+/// Services that need no engine, no network and no disk, for tests and until the real ones are joined. Pages are drawn
+/// from numbers and say so in their titles. Some hosts behave in a way of their own:
+/// `slow.test` never answers, `gone.test` doesn't exist, `expired.test` has a bad certificate, `file.test` sends a file,
+/// `crash.test` ends right after its first picture, and `hang.test` stops listening after it.
+namespace app
+
+priv struct Drawing {
+    id: PageId
+    url: str
+    room: (u32, u32)
+    w: u32
+    h: u32
+    scale: f32
+    dark: bool
+    scroll: f32
+    turn: u32
+    hangs: bool
+    said: Vec<PageEvent>
+}
+
+priv struct Drawings { pages: Vec<Drawing>, next: u64, sent: Vec<(PageId, ipc.ToPage)>, closed: Vec<PageId> }
+
+/// What the test pages were told, for tests.
+pub service Pages.Log {
+    fn sent() -> Vec<(PageId, ipc.ToPage)>
+    fn open_pages() -> u64
+    /// Lets a page say something.
+    fn say(page: PageId, move message: ipc.FromPage)
+    /// Ends a page as a crash does.
+    fn crash(page: PageId)
+}
+
+priv fn Drawings.find(d: Drawings, page: PageId) -> Option<u64> { d.pages.find_index { p => p.id == page } }
+
+/// Finishes a picture in the other one of two places.
+priv fn Drawing.paint(mut p: Drawing) {
+    p.turn += 1
+    p.said.push(.Said { message: .Frame { slot: p.turn % 2, w: p.w, h: p.h } })
+}
+
+priv fn Drawing.hear(mut p: Drawing, message: ipc.ToPage) {
+    if p.hangs { return }
+    match message {
+        .Start { width, height, scale, dark, .. } => { p.w = width; p.h = height; p.scale = scale; p.dark = dark; p.said.push(.Said { message: .Ready }) }
+        .Load { url, .. } => {
+            p.url = url.clone()
+            p.scroll = 0.0
+            let site = shell.short_site(url)
+            p.said.push(.Said { message: .Title { text: "Página de prueba · $site" } })
+            p.scrolled()
+            p.paint()
+            p.said.push(.Said { message: .Settled })
+            if site == "crash.test" { p.said.push(.Gone { why: "it was asked to" }) }
+            if site == "hang.test" { p.hangs = true }
+        }
+        .Resize { width, height, scale } => { p.w = width; p.h = height; p.scale = scale; p.paint() }
+        .Appearance { dark } => { p.dark = dark; p.paint() }
+        .Input { event: .Wheel { dy, .. } } => {
+            let most = std.num.max(TEST_PAGE_HEIGHT - p.h.to_f32() / p.scale, 0.0)
+            let to = std.num.clamp(p.scroll + dy, 0.0, most)
+            if to != p.scroll { p.scroll = to; p.scrolled(); p.paint() }
+        }
+        .Input { event: .Move { y, .. } } => {
+            // The heading is a link, so that there is one to try.
+            let on = y + p.scroll > 48.0 && y + p.scroll < 78.0
+            p.said.push(.Said { message: .Pointer { shape: if on { .Pointer } else { .Default } } })
+            p.said.push(.Said { message: .Hover { url: if on { "https://example.com/heading" } else { "" } } })
+        }
+        .Input { event: .KeyDown { key: "c", keys, .. } } => if keys.command { p.said.push(.Said { message: .Selection { text: "text of ${p.url}" } }) }
+        .Find { text, .. } => p.said.push(.Said { message: .Found { at: if text.is_empty() { 0 } else { 1 }, of: text.len().to_u32() } })
+        _ => ()
+    }
+}
+
+priv fn Drawing.scrolled(mut p: Drawing) { p.said.push(.Said { message: .Scrolled { x: 0.0, y: p.scroll, width: p.w.to_f32() / p.scale, height: TEST_PAGE_HEIGHT } }) }
+
+pub layer Pages.Drawn: Pages, Pages.Log {
+    let all: std.sync.Mutex<Drawings> = std.sync.Mutex.new<Drawings>(Drawings { pages: [], next: 1, sent: [], closed: [] })
+    defer drop_drawings(move all)
+
+    fn open(w: u32, h: u32) -> PageId fails { std.sys.IoError } {
+        all.with { mut d =>
+            let id = PageId { n: d.next }
+            d.next += 1
+            d.pages.push(Drawing { id, url: "", room: (w, h), w, h, scale: 1.0, dark: false, scroll: 0.0, turn: 0, hangs: false, said: [] })
+            id
+        }
+    }
+    fn send(page: PageId, move message: ipc.ToPage) {
+        all.with { mut d =>
+            if d.find(page) is .Some(at) { d.pages[at].hear(message) }
+            d.sent.push((page, message.clone()))
+        }
+    }
+    fn poll(mut into: Vec<(PageId, PageEvent)>) {
+        all.with { mut d =>
+            let gone: Vec<PageId> = []
+            for p in mut d.pages {
+                for e in std.mem.take(mut p.said) {
+                    if e is .Gone { .. } { gone.push(p.id) }
+                    into.push((p.id, e.clone()))
+                }
+            }
+            d.pages.retain { p => !gone.contains(p.id) }
+        }
+    }
+    fn frame(page: PageId, slot: u32, w: u32, h: u32, mut into: Vec<u8>) -> bool {
+        all.with { mut d =>
+            let .Some(at) = d.find(page) else { return false }
+            let p = d.pages[at]
+            if slot > 1 || w > p.room.0 || h > p.room.1 { return false }
+            into = draw_test_page(p.url, w, h, p.scale, p.scroll, p.dark)
+            true
+        }
+    }
+    fn close(page: PageId) { all.with { mut d => d.pages.retain { p => p.id != page }; d.closed.push(page) } }
+
+    fn sent() -> Vec<(PageId, ipc.ToPage)> { all.with { mut d => d.sent.clone() } }
+    fn open_pages() -> u64 { all.with { mut d => d.pages.len() } }
+    fn say(page: PageId, move message: ipc.FromPage) { all.with { mut d => if d.find(page) is .Some(at) { d.pages[at].said.push(.Said { message: message.clone() }) } } }
+    fn crash(page: PageId) { all.with { mut d => if d.find(page) is .Some(at) { d.pages[at].said.push(.Gone { why: "a test ended it" }) } } }
+}
+
+priv fn drop_drawings(move all: std.sync.Mutex<Drawings>) { let _ = std.sync.Mutex.into_inner<Drawings>(move all) }
+
+priv struct Loads { ready: Vec<(u64, Loaded)>, started: Vec<(u64, Wanted)>, forgotten: u64 }
+
+/// What was loaded, for tests.
+pub service Loader.Log {
+    fn started() -> Vec<Wanted>
+    /// How often private data was forgotten.
+    fn forgotten() -> u64
+    /// Answers the oldest load of `url` with something else than usual.
+    fn answer(url: str, move what: Loaded)
+}
+
+pub layer Loader.Drawn: Loader, Loader.Log {
+    let all: std.sync.Mutex<Loads> = std.sync.Mutex.new<Loads>(Loads { ready: [], started: [], forgotten: 0 })
+    defer drop_loads(move all)
+
+    fn start(id: u64, move wanted: Wanted) {
+        all.with { mut l =>
+            if usual_answer(wanted) is .Some(what) { l.ready.push((id, what)) }
+            l.started.push((id, wanted.clone()))
+        }
+    }
+    fn cancel(id: u64) { all.with { mut l => l.ready.retain { r => r.0 != id } } }
+    fn poll(mut into: Vec<(u64, Loaded)>) { all.with { mut l => for r in std.mem.take(mut l.ready) { into.push((r.0, r.1.clone())) } } }
+    fn forget_private() { all.with { mut l => l.forgotten += 1 } }
+    fn forget_all() {}
+
+    fn started() -> Vec<Wanted> { all.with { mut l => [s.1.clone() for s in l.started] } }
+    fn forgotten() -> u64 { all.with { mut l => l.forgotten } }
+    fn answer(url: str, move what: Loaded) { all.with { mut l => if l.started.find_index({ s => s.1.url == url }) is .Some(at) { l.ready.push((l.started[at].0, what.clone())) } } }
+}
+
+priv fn drop_loads(move all: std.sync.Mutex<Loads>) { let _ = std.sync.Mutex.into_inner<Loads>(move all) }
+
+priv fn usual_answer(w: Wanted) -> Option<Loaded> {
+    if !(w.purpose is .Page) { return .Some(.Failed { why: .Unsupported }) }
+    let site = shell.short_site(w.url)
+    let type_of = if site == "file.test" { "application/zip" } else { "text/html" }
+    if site == "slow.test" { return .None }
+    if site == "gone.test" { return .Some(.Failed { why: .NoSuchHost }) }
+    if site == "expired.test" { return .Some(.Failed { why: .BadCertificate { why: .Expired } }) }
+    .Some(.Arrived {
+        reply: ipc.Reply { url: w.url.clone(), status: 200, headers: [("Content-Type", type_of)], body: [] }
+        connection: if w.url.starts_with("https:") { .Secure } else { .Plain }
+    })
+}
+
+/// Keeps things for as long as the program runs.
+pub layer Store.Memory(move first: Kept): Store {
+    let kept: std.sync.Mutex<Kept> = keep(move first)
+    defer drop_kept(move kept)
+
+    fn load() -> Kept { kept.with { mut k => k.clone() } }
+    fn save_settings(settings: shell.Settings) { kept.with { mut k => k.settings = settings.clone() } }
+    fn save_bookmarks(list: Vec<shell.Bookmark>) { kept.with { mut k => k.bookmarks = list.clone() } }
+    fn save_history(list: Vec<shell.Visited>) { kept.with { mut k => k.visited = list.clone() } }
+    fn save_session(windows: Vec<shell.SavedWindow>) { kept.with { mut k => k.session = windows.clone() } }
+}
+
+priv fn keep(move first: Kept) -> std.sync.Mutex<Kept> { std.sync.Mutex.new<Kept>(first) }
+priv fn drop_kept(move kept: std.sync.Mutex<Kept>) { let _ = std.sync.Mutex.into_inner<Kept>(move kept) }
+
+/// A Mac that is always the same: Sunday, 27 December 2026, 19:41, light, in Spanish. Its ticks go up by one each time.
+pub layer Desk.Fixed: Desk {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn now() -> u64 { 1_798_400_460 }
+    fn ticks() -> u64 { count.fetch_add(1, .Relaxed) }
+    fn is_dark() -> bool { false }
+    fn language() -> str { "es-CO" }
+    fn open(url: str) { let _ = url }
+    fn seed() -> [u8; 16] { [7; 16] }
+    fn fonts(mut into: Vec<(Vec<u8>, u32)>) { into.clear() }
+}

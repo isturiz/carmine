@@ -218,6 +218,36 @@ test "the settings have one tab" {
     assert s.windows[0].tabs.len() == 2 && front(s).content == .Settings
 }
 
+test "a session comes back with one page loading and the others asleep" {
+    let s = at_home()
+    let _ = run(mut s, .NewTab)
+    let _ = load(mut s, "https://a.test/")
+    let _ = run(mut s, .NewTab)
+    let _ = run(mut s, .NewPrivateWindow)
+    let _ = run(mut s, .PickTabAt { place: 1 })
+    let kept = s.session()
+    assert kept.len() == 1 && kept[0].tabs.len() == 2 && kept[0].front == 0
+    let again = State.fresh()
+    let out: Vec<Effect> = []
+    again.restore(kept, mut out)
+    assert again.windows.len() == 1 && urls(again) == [HOME, "https://a.test/"]
+    assert out.len() == 1 && out[0] is .Load { request, .. } && request.url == HOME
+    assert again.windows[0].tabs[1].content is .Asleep
+    let loads = run(mut again, .NextTab)
+    assert loads.any({ e => e is .Load { request, .. } && request.url == "https://a.test/" })
+    let _ = arrive(mut again)
+    assert front(again).stops.len() == 1 && front(again).content is .Site
+}
+
+test "a broken session is left alone" {
+    let s = at_home()
+    let out: Vec<Effect> = []
+    s.restore([SavedWindow { tabs: [Closed { stops: [], at: 0, index: 0 }, Closed { stops: [Stop { url: "carmine:settings", title: "" }], at: 0, index: 0 }], front: 9 }], mut out)
+    assert urls(s) == [HOME] && out.is_empty()
+    s.restore([SavedWindow { tabs: [Closed { stops: [Stop { url: "https://b.test/", title: "" }], at: 0, index: 0 }], front: 9 }], mut out)
+    assert urls(s) == ["https://b.test/"]
+}
+
 /// What has to hold after anything at all.
 priv fn sound(s: State) -> bool {
     let ids: Set<u64> = Set.new()

@@ -1,0 +1,111 @@
+/// Puts the browser on the screen: windows, input, pictures of pages, the clipboard, and the shape of the mouse.
+namespace app
+
+/// The place for the page's picture. Each window has places of its own.
+priv const PAGE_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 1 }
+priv const LEAST: ui.app.Size = ui.app.Size { w: 500.0, h: 360.0 }
+
+/// Says which windows there are.
+priv fn declare(b: Browser, mut sh: ui.app.Shell<shell.WindowId, look.Msg>) {
+    for w in b.state.windows {
+        let l = b.look(w)
+        let title = look.window_title(l, w)
+        let id = w.id
+        sh.window_with(id, title, ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(WINDOW_W, WINDOW_H), min: .Some(LEAST), tabbed: true }
+            theme: l.theme(), capacity: 2048
+        })
+        sh.on_close(l.run(.CloseWindow))
+        sh.on_change { info => .Changed { window: id, info } }
+    }
+}
+
+/// Runs until the last window has closed. Answers 2 when no window could be opened.
+pub fn run() -> u8 needs { ui.WindowHost, Pages, Loader, Store, Desk } {
+    let b = Browser.start()
+    let r = ui.app.Runner.open<shell.WindowId, look.Msg>()
+    defer r.close()
+    let pixels: Vec<u8> = []
+    let opened = false
+    while turn(mut b, mut r, mut pixels) {
+        if !opened && r.open_error_count() > 0 { b.finish(); return 2 }
+        opened = true
+    }
+    b.finish()
+    0
+}
+
+/// Draws what has changed, waits a little for input, and does the work that came with it. Says `false` when the program is over.
+fn turn(mut b: Browser, mut r: ui.app.Runner<shell.WindowId, look.Msg>, mut pixels: Vec<u8>) -> bool needs { ui.WindowHost, Pages, Loader, Store, Desk } {
+    r.set_idle_wait_ms(b.patience())
+    if b.take_changed() { r.invalidate_all() }
+    if !r.next(mut b, declare, { id, s, mut v => s.draw(id, mut v) }, { mut s, move msg, mut cmds => s.on(move msg, mut cmds) }) { return false }
+    for need in b.work() { fulfil(mut b, mut r, mut pixels, need) }
+    for w in b.state.windows { compose(b, mut r, w) }
+    true
+}
+
+/// Does what only a window can.
+priv fn fulfil(mut b: Browser, mut r: ui.app.Runner<shell.WindowId, look.Msg>, mut pixels: Vec<u8>, need: Need) needs { ui.WindowHost, Pages } {
+    match need {
+        .Show { window, picture } => {
+            let .Some(at) = b.view(window) else { return }
+            if !Pages.frame(picture.page, picture.slot, picture.w, picture.h, mut pixels) { return }
+            if pixels.len() != picture.w.to_u64() * picture.h.to_u64() * 4 { return }
+            let done = false
+            let _ = r.with_window(window, |mut sh| { done = sh.upload_external(PAGE_SLOT, pixels, picture.w.to_u64(), picture.h.to_u64(), .Bgra8) })
+            if !done { return }
+            // Its own size in points: one pixel of the page is one of the screen, whatever the window's size is by now.
+            let scale = b.views[at].info.scale
+            b.views[at].shown.pictures.page = ui.ImageId.external(PAGE_SLOT)
+            b.views[at].shown.pictures.page_size = ui.Size { w: picture.w.to_f32() / scale, h: picture.h.to_f32() / scale }
+            if b.views[at].screen is .None { learn_screen(mut b, mut r, at, window) }
+        }
+        .Clear { window } => if b.view(window) is .Some(at) { b.views[at].shown.pictures.page = ui.ImageId.none() }
+        .Icon { window, url } => {
+            let .Some(at) = b.view(window) else { return }
+            let .Some(have) = b.icon(url) else { return }
+            let image = ui.ImageId.none()
+            let _ = r.with_window(window, |mut sh| { image = sh.upload_image(have, ICON_SIDE.to_u64(), ICON_SIDE.to_u64()) })
+            if !image.is_none() { b.views[at].shown.pictures.icons.insert(url.clone(), image) }
+        }
+        .Scenery { window, w, h } => {
+            let .Some(at) = b.view(window) else { return }
+            let .Some(in_state) = b.state.window_at(window) else { return }
+            let picture = look.paint_scenery(b.look(b.state.windows[in_state]).ink, w, h)
+            let old = b.views[at].shown.pictures.scenery
+            let image = old
+            let _ = r.with_window(window, |mut sh| { image = if old.is_none() { sh.upload_image(picture, w.to_u64(), h.to_u64()) } else { sh.replace_image(old, picture, w.to_u64(), h.to_u64()) } })
+            b.views[at].shown.pictures.scenery = image
+            b.views[at].shown.pictures.scenery_size = ui.Size { w: w.to_f32(), h: h.to_f32() }
+        }
+        .Cursor { window, shape } => {
+            let cursor: ui.PointerCursor = match shape { .Default => .Default, .Pointer => .Pointer, .Text => .Text, .ResizeEw => .ResizeEW, .ResizeNs => .ResizeNS }
+            let _ = r.with_window(window, |mut sh| { let _ = sh.set_cursor(cursor) })
+        }
+        .Copy { text } => if b.state.windows.len() > 0 { let id = b.state.windows[0].id; let _ = r.with_window(id, |mut sh| { let _ = sh.clipboard_write(text) }) }
+        .Paste { tab } => {
+            let .Some((w, _)) = b.state.place(tab) else { return }
+            let id = b.state.windows[w].id
+            let got: Option<str> = .None
+            let _ = r.with_window(id, |mut sh| { got = sh.clipboard_read() })
+            if got is .Some(text) { b.paste(tab, text) }
+        }
+        .Follow { window } => { let _ = r.send(mut b, window, .Follow { window }, { mut s, move msg, mut cmds => s.on(move msg, mut cmds) }) }
+    }
+    b.mark_changed()
+}
+
+priv fn learn_screen(mut b: Browser, mut r: ui.app.Runner<shell.WindowId, look.Msg>, at: u64, window: shell.WindowId) needs { ui.WindowHost } {
+    let found: Option<Extent> = .None
+    let _ = r.with_window(window, |mut sh| { if sh.window_display() is .Some(d) { let f = d.frame_rect(); found = .Some(Extent { w: (f.w * d.scale).to_u32(), h: (f.h * d.scale).to_u32() }) } })
+    b.views[at].screen = found
+}
+
+/// Lets the system's input methods work while a page has the keyboard. Without it, accents and the signs behind the Option key, `@` on a Spanish keyboard among them, never arrive.
+priv fn compose(b: Browser, mut r: ui.app.Runner<shell.WindowId, look.Msg>, w: shell.Window) needs { ui.WindowHost } {
+    if !(w.focus is .Page) || !(w.tab().content is .Site) || !(w.menu is .None) { return }
+    let .Some(at) = b.view(w.id) else { return }
+    let place = b.views[at].pressed
+    let _ = r.with_window(w.id, |mut sh| { let _ = sh.set_ime_cursor(ui.ImeCursor.at(ui.Rect.new(place.w, place.h, 1.0, 16.0), 0, 0)) })
+}
