@@ -52,11 +52,11 @@ priv fn put(mut table: Vec<u64>, lo: u64, hi: u64, shift: u64, bits: u64, value:
     for cp in lo..=hi { table[cp] = (table[cp] & ~mask) | (value << shift) }
 }
 
-/// Two digits of seven bits, moved so that small numbers are visible characters.
-priv fn digits(mut out: str, value: u64) {
-    assert value < 16384
-    for d in [value >> 7, value & 127] {
-        let b = (d + 32) % 128
+/// So many digits of seven bits, moved so that small numbers are visible characters.
+fn digits(mut out: str, value: u64, count: u64 = 2) {
+    assert value >> count * 7 == 0
+    for i in 0..count {
+        let b = ((value >> (count - 1 - i) * 7 & 127) + 32) % 128
         if b == '$' {
             out.push("$$$$")
         } else if b == '"' || b == '\\' {

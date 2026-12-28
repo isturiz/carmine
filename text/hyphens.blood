@@ -1,0 +1,125 @@
+/// Where words may be divided with a hyphen (`hyphens: auto`), by the patterns of F. M. Liang, "Word Hy-phen-a-tion by Com-put-er", 1983: each pattern puts numbers between some letters, the highest one at each place counts, and an odd one allows a hyphen.
+namespace text
+
+/// Shorter words stay whole, as CSS Text 4, section 6.3.4, suggests.
+priv const SHORTEST: u64 = 5
+/// Longer ones aren't words. The limit also keeps a text without an end from being read again for each of its pieces.
+priv const LONGEST: u64 = 64
+
+/// Places in the bytes `from..to` of `all` where a hyphen may divide a word. Each is after `from`, and the last one may be `to` itself, for a word that goes on behind it. Empty when `lang`, the text's own language (`lang="es-CO"`), isn't Spanish or English. American rules are for English that doesn't say more, British ones where they are usual.
+///
+/// A word that has a soft hyphen isn't divided elsewhere, nor is one with digits or with letters that its language doesn't have.
+pub fn hyphens(all: str, from: u64, to: u64, lang: str) -> Vec<u32> {
+    let parts = std.text.ascii_lower_str(lang).split("-")
+    match parts[0] {
+        "es" => divided(all, from, to, HYPHENS_ES, LEVELS_ES, 2, true)
+        "en" => if parts.len() > 1 && (parts[1] is "gb" | "au" | "ie" | "in" | "nz" | "za") { divided(all, from, to, HYPHENS_EN_GB, LEVELS_EN_GB, 3, false) } else { divided(all, from, to, HYPHENS_EN_US, LEVELS_EN_US, 3, false) }
+        _ => []
+    }
+}
+
+/// `after` is how many letters must follow a hyphen. Before it there are two in each of the languages.
+priv fn divided(all: str, from: u64, to: u64, table: str, levels: str, after: u64, spanish: bool) -> Vec<u32> {
+    let b: [u8] = all
+    let out: Vec<u32> = []
+    if from >= to || to > b.len() || !all.is_char_boundary(from) { return out }
+    // The word may begin before the piece. One letter more than the longest word shows that it is none.
+    let at = from
+    for _ in 0..=LONGEST {
+        if at == 0 { break }
+        let before = all.floor_char_boundary(at - 1)
+        if !is_in_word(unicode(decode(b, before).0)) { break }
+        at = before
+    }
+    let letters: Vec<u8> = []
+    let places: Vec<u32> = []
+    while at < to {
+        letters.clear()
+        places.clear()
+        // The edges of a word count as a letter of their own in the patterns.
+        letters.push(0u8)
+        places.push(at.to_u32())
+        let known = true
+        while at < b.len() {
+            let (ch, len) = decode(b, at)
+            if ch >= 128 || !is_ascii_letter(ch) { if !is_in_word(unicode(ch)) { break } }
+            if letters.len() > LONGEST {
+                known = false
+                if at >= to { return out }
+            } else if letter_code(ch, spanish) is .Some(code) {
+                letters.push(code)
+                places.push(at.to_u32())
+            } else { known = false }
+            at += len
+        }
+        let count = letters.len() - 1
+        if known && count >= SHORTEST {
+            letters.push(0u8)
+            let heights = word_levels(letters, table, levels)
+            for i in 3..=count + 1 - after {
+                let place = places[i].to_u64()
+                if heights[i] % 2 == 1 && place > from && place <= to { out.push(places[i]) }
+            }
+        }
+        if at < b.len() { at += decode(b, at).1 }
+    }
+    out
+}
+
+@inline priv fn is_ascii_letter(ch: u32) -> bool { (ch | 32) >= 'a' && (ch | 32) <= 'z' }
+
+/// Letters, marks, digits, `_` and what is invisible inside of words, such as the soft hyphen.
+priv fn is_in_word(u: u64) -> bool {
+    let c = word_class(u)
+    c == WB_LETTER || c == WB_EXTEND || c == WB_NUMERIC || c == WB_FORMAT || c == WB_ZWJ || c == WB_EXTEND_NUM_LET || c == WB_HEBREW || c == WB_KATAKANA
+}
+
+/// The number that the tables have for a letter, in capitals or not: its place in the `ALPHABET` of `textview/patterns.blood`. No pattern has `ü`, but Spanish does.
+priv fn letter_code(ch: u32, spanish: bool) -> Option<u8> {
+    if is_ascii_letter(ch) { return .Some(((ch | 32) - 96).to_u8()) }
+    if !spanish { return .None }
+    match ch {
+        0xE1 | 0xC1 => .Some(27)
+        0xE9 | 0xC9 => .Some(28)
+        0xED | 0xCD => .Some(29)
+        0xF1 | 0xD1 => .Some(30)
+        0xF3 | 0xD3 => .Some(31)
+        0xFA | 0xDA => .Some(32)
+        0xFC | 0xDC => .Some(33)
+        _ => .None
+    }
+}
+
+/// The highest number of all patterns before each letter of a word. `textview/patterns.blood` says how the tables are made.
+priv fn word_levels(letters: Vec<u8>, table: str, levels: str) -> Vec<u8> {
+    let out = Vec.filled<u8>(letters.len() + 1, 0u8)
+    for start in 0..letters.len() {
+        let node: u64 = 0
+        for i in start..letters.len() {
+            let .Some(next) = follow_letter(table, node, letters[i]) else { break }
+            node = next
+            let row = two_digits(table.byte(node + 1), table.byte(node + 2))
+            if row == 0 { continue }
+            for n in 0..(levels.byte(row) - '0').to_u64() {
+                let height = levels.byte(row + 1 + n) - '0'
+                if height > out[start + n] { out[start + n] = height }
+            }
+        }
+    }
+    out
+}
+
+/// The node that a letter leads to. A node has the number of its branches and the place of its row in the levels, and then each branch, in the order of their letters: the letter and three digits for the place of a node.
+priv fn follow_letter(table: str, node: u64, letter: u8) -> Option<u64> {
+    let (low, high): (u64, u64) = (0, one_digit(table.byte(node)))
+    while low < high {
+        let mid = (low + high) / 2
+        let at = node + 3 + mid * 4
+        let here = one_digit(table.byte(at)).to_u8()
+        if here == letter { return .Some((two_digits(table.byte(at + 1), table.byte(at + 2)) << 7) | one_digit(table.byte(at + 3))) }
+        if here < letter { low = mid + 1 } else { high = mid }
+    }
+    .None
+}
+
+@inline priv fn one_digit(a: u8) -> u64 { (a.to_u64() + 96) & 127 }
