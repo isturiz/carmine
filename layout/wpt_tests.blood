@@ -298,3 +298,10 @@ test "percentages move table parts by the height that the box around them asked 
     let p = page("<table style='border-spacing:0'><tr style='height:10px'><td id=a style='padding:0;position:relative;top:100%'><div style='height:100px'></div></td></tr></table>")
     assert p.at("a") == "0 10 0 100"
 }
+
+test "an ellipsis never takes the place of the first thing on a line" {
+    // css-overflow/text-overflow-008.html, text-overflow-009.html
+    let p = page("<div id=a style='overflow:hidden;text-overflow:ellipsis;width:5px'>xyz</div><div style='overflow:hidden;text-overflow:ellipsis;width:15px;white-space:nowrap'><b id=b style='display:inline-block;width:30px'>y</b>zz</div>")
+    assert p.words("a") == "x@0,0 | \u{2026}@10,0"
+    assert p.at("b") == "0 20 30 20"
+}

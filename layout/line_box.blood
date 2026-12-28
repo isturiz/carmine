@@ -306,6 +306,8 @@ priv fn cut_off(p: Paragraph, mut bits: Vec<Bit>, room: f32, indent: f32, dots: 
     let x = indent
     let most = at_least(room - dots, 0.0)
     let full = false
+    // The first character or atomic box of a line is clipped but never left out (CSS Overflow 4, 5.1).
+    let any = false
     for i in 0..bits.len() {
         let b = bits[i]
         let it = p.items[b.item.to_u64()]
@@ -313,15 +315,17 @@ priv fn cut_off(p: Paragraph, mut bits: Vec<Bit>, room: f32, indent: f32, dots: 
             if it.kind is .Open | .Close { bits[i].w = 0.0 } else { bits[i].gone = true }
             continue
         }
-        if x + b.w <= most + SLACK { x += b.w; continue }
+        let solid = it.kind is .Text | .Atomic | .Tab
+        if x + b.w <= most + SLACK { x += b.w; if solid && b.w > 0.0 { any = true }; continue }
         full = true
+        if it.kind == .Atomic && !any { x += b.w; continue }
         if it.kind != .Text || b.frag != NIL {
             if it.kind is .Open | .Close { bits[i].w = 0.0 } else { bits[i].gone = true }
             continue
         }
         let end = b.start
         for to in b.start + 1..=b.end {
-            if x + p.advance(b.start, to) > most + SLACK { break }
+            if x + p.advance(b.start, to) > most + SLACK && (any || end > b.start) { break }
             if p.text.is_char_boundary(to.to_u64()) { end = to }
         }
         bits[i].end = end
