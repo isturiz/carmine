@@ -104,3 +104,16 @@ test "the thumb shows how much is seen and where" {
     assert paint.thumb(l, scrolls, 0, .Vertical) is .Some(t) && std.f32.abs(t.thumb.bottom() - 998.0) < 0.01
     assert paint.thumb(l, scrolls, 0, .Horizontal).is_none()
 }
+
+test "bytes are those of the node, also where runs are out of order" {
+    let p = Sketch.new(300.0, 60.0)
+    let t = p.words(1, 0.0, 30.0, "abcdef", 20.0)
+    // The second half is shown first.
+    let (late, early) = (p.hand.shape("def", 20.0, false, 3), p.hand.shape("abc", 20.0))
+    let w = late.width
+    p.fragments[t.to_u64()].content = layout.Content.Text { runs: [late, early], baseline: 19.0, start: 0, end: 6 }
+    let l = p.list()
+    let still = no_scrolls()
+    assert paint.hit(l, p.tree(), still, base.Point { x: 1.0, y: 25.0 }) is .Some(h) && h.byte == Option.Some(3u32)
+    assert paint.hit(l, p.tree(), still, base.Point { x: w + 1.0, y: 25.0 }) is .Some(h) && h.byte == Option.Some(0u32)
+}

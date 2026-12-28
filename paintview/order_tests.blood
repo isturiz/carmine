@@ -194,3 +194,37 @@ test "a blurred edge is a Gaussian with half the blur as its deviation" {
         assert std.f64.abs((t.at(x, 60) & 255u32).to_f64() - want) <= 2.0
     }
 }
+
+test "an absolute box fades with its parent, wherever its fragment hangs" {
+    let p = Sketch.new(60.0, 20.0)
+    let faded = p.block(1, rect(0.0, 0.0, 60.0, 20.0), css.Computed { display: .Block, opacity: 0.5 })
+    let box_ = plain(rgb(0x000000)); box_.position = .Absolute
+    let a = p.block(faded, rect(0.0, 0.0, 20.0, 20.0), move box_)
+    // Layout makes it a child of its containing block, here the page.
+    p.fragments[faded.to_u64()].children = []
+    p.fragments[0].children = [a, 1]
+    let c = shot(p).at(10, 10) & 255u32
+    assert c == 127 || c == 128
+}
+
+test "positioned boxes go by the document, not by where their fragments hang" {
+    let p = Sketch.new(20.0, 20.0)
+    let one = plain(rgb(RED)); one.position = .Absolute
+    let two = plain(rgb(BLUE)); two.position = .Relative
+    let a = p.block(1, rect(0.0, 0.0, 20.0, 20.0), move one)
+    let _ = p.block(1, rect(0.0, 0.0, 20.0, 20.0), move two)
+    assert shot(p).at(5, 5) == BLUE
+    p.fragments[1].children = [3]
+    p.fragments[0].children = [1, a]
+    assert shot(p).at(5, 5) == BLUE
+}
+
+test "a picture larger than its box is cut off" {
+    let p = Sketch.new(40.0, 40.0)
+    let s = scene("", move p)
+    let at = s.page.picture(1, rect(10.0, 10.0, 10.0, 10.0), css.Computed { display: .Block })
+    s.page.fragments[at.to_u64()].content = layout.Content.Replaced { rect: rect(0.0, 0.0, 40.0, 40.0) }
+    s.pictures.by_node.insert(s.page.node(at).ix, image.Image { w: 1, h: 1, pixels: [255u8, 0u8, 0u8, 255u8] })
+    let t = shoot(s)
+    assert t.at(15, 15) == RED && t.at(5, 15) == SKIN && t.at(25, 15) == SKIN
+}

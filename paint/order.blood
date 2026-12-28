@@ -88,7 +88,20 @@ priv fn turned(t: css.Transform, s: css.Computed, r: base.Rect) -> Matrix {
 }
 
 /// First pass: a place for every fragment, and which layer paints it.
-struct Sorter { layers: Vec<Layer>, own: Vec<Own>, seen: Vec<bool>, around: Vec<Around>, stack: Vec<Visit> }
+struct Sorter {
+    layers: Vec<Layer>
+    own: Vec<Own>
+    seen: Vec<bool>
+    around: Vec<Around>
+    stack: Vec<Visit>
+    /// Positioned boxes and stacking contexts, to be put in a context once all of them are known.
+    placed: Vec<Placed> = []
+    /// For each node, the stacking context it makes, or 0.
+    made: Vec<u32>
+}
+
+@derive(Copy)
+struct Placed { layer: u32, context: u32, node: dom.NodeId, part: layout.Part, away: bool }
 
 /// Puts the page in painting order (CSS 2.2, appendix E).
 pub fn list(doc: dom.Document, styles: css.Styles, tree: layout.Tree) -> List {
@@ -101,10 +114,11 @@ pub fn list(doc: dom.Document, styles: css.Styles, tree: layout.Tree) -> List {
     l.view = base.Size { w: first.w, h: first.h }
     let (canvas, root) = canvas_of(doc, styles)
     l.draw_canvas(styles, tree, canvas, root)
-    let s = Sorter { layers: [Layer { f: 0, real: true }], own: Vec.filled<Own>(n, Own {}), seen: Vec.filled<bool>(n, false), around: [Around { holder: base.Rect { w: tree.size.w, h: tree.size.h } }], stack: [Visit { f: 0, around: 0 }] }
+    let s = Sorter { layers: [Layer { f: 0, real: true }], own: Vec.filled<Own>(n, Own {}), seen: Vec.filled<bool>(n, false), around: [Around { holder: base.Rect { w: tree.size.w, h: tree.size.h } }], stack: [Visit { f: 0, around: 0 }], made: Vec.filled<u32>(doc.nodes.len(), 0u32) }
     let ends = line_ends(styles, tree)
     while s.stack.try_pop() is .Some(v) { sort_one(mut s, mut l, styles, tree, v, canvas, root, ends) }
-    emit(mut l, mut s, styles, tree, canvas)
+    settle(mut s, doc)
+    emit(mut l, s, styles, tree, canvas)
     l.count = l.items.len()
     move l
 }
@@ -181,7 +195,8 @@ priv fn sort_one(mut s: Sorter, mut l: List, styles: css.Styles, tree: layout.Tr
         let at = s.layers.len().to_u32()
         s.layers.push(Layer { f: v.f, real, z, opacity: if opacity >= 0.0 { opacity } else { 0.0 } })
         if real || positioned {
-            if z < 0i32 { s.layers[c.context.to_u64()].below.push(at) } else { s.layers[c.context.to_u64()].above.push(at) }
+            s.placed.push(Placed { layer: at, context: c.context, node: f.node, part: f.part, away: out_of_flow })
+            if real && f.part is .Itself && f.node.at() < s.made.len() { s.made[f.node.at()] = at }
         } else if floating { s.layers[c.layer.to_u64()].floats.push(at) }
         else { s.layers[c.layer.to_u64()].lines.push(Piece.Layer { at }) }
         inside_of.layer = at
@@ -241,6 +256,54 @@ priv fn sort_one(mut s: Sorter, mut l: List, styles: css.Styles, tree: layout.Tr
     if inside_of.items { by_order(mut s.stack, from, styles, tree) }
 }
 
+/// Where a node begins and ends in the document, and the stacking context inside it.
+@derive(Copy)
+priv struct Spot { begin: u32 = 0, end: u32 = 0, context: u32 = 0 }
+
+/// Puts layers in their stacking contexts, in document order. The tree of fragments can't tell either for a box that is out of the flow: it hangs
+/// from its containing block, and a parent that fades without being positioned is somewhere else.
+priv fn settle(mut s: Sorter, doc: dom.Document) {
+    if s.placed.is_empty() { return }
+    let spots = Vec.filled<Spot>(doc.nodes.len(), Spot {})
+    let at = dom.DOCUMENT
+    let time: u32 = 0
+    while !at.is_none() {
+        let n = doc.node(at)
+        time += 2
+        spots[at.at()].begin = time
+        let outer = if n.parent.is_none() { 0u32 } else { spots[n.parent.at()].context }
+        spots[at.at()].context = if s.made[at.at()] != 0u32 { s.made[at.at()] } else { outer }
+        if !n.first.is_none() { at = n.first; continue }
+        // Up until there is a next one, ending what is left behind.
+        while !at.is_none() {
+            time += 1
+            spots[at.at()].end = time
+            let here = doc.node(at)
+            if !here.next.is_none() && at != dom.DOCUMENT { at = here.next; break }
+            at = here.parent
+        }
+    }
+    let ranks = Vec.filled<u32>(s.layers.len(), 0u32)
+    for p in s.placed {
+        let context = p.context
+        if p.node.at() < spots.len() && spots[p.node.at()].begin != 0u32 {
+            let spot = spots[p.node.at()]
+            ranks[p.layer.to_u64()] = match p.part { .Itself | .Anonymous => spot.begin, .After => spot.end, _ => spot.begin + 1 }
+            if p.away {
+                // Generated content is inside of its element.
+                let around = if p.part is .Itself { doc.node(p.node).parent } else { p.node }
+                context = if around.is_none() { 0u32 } else { spots[around.at()].context }
+            }
+        }
+        if s.layers[p.layer.to_u64()].z < 0i32 { s.layers[context.to_u64()].below.push(p.layer) } else { s.layers[context.to_u64()].above.push(p.layer) }
+    }
+    let zs = [y.z for y in s.layers]
+    for y in mut s.layers {
+        y.below.sort_by_key { k => (zs[k.to_u64()], ranks[k.to_u64()], k) }
+        y.above.sort_by_key { k => (zs[k.to_u64()], ranks[k.to_u64()], k) }
+    }
+}
+
 priv fn order_of(v: Visit, styles: css.Styles, tree: layout.Tree) -> i32 {
     let at = tree.fragments[v.f.to_u64()].style.to_u64()
     if at < styles.list.len() { styles.list[at].order } else { 0 }
@@ -272,9 +335,7 @@ priv fn List.stick(mut l: List, tree: layout.Tree, st: css.Computed, f: layout.F
 }
 
 /// Second pass: the layers one after the other, each in the steps of appendix E.
-priv fn emit(mut l: List, mut s: Sorter, styles: css.Styles, tree: layout.Tree, canvas: dom.NodeId) {
-    let zs = [y.z for y in s.layers]
-    for y in mut s.layers { y.sort(zs) }
+priv fn emit(mut l: List, s: Sorter, styles: css.Styles, tree: layout.Tree, canvas: dom.NodeId) {
     let steps: Vec<Step> = [Step.Open { at: 0 }]
     // Layers that are fully transparent are still under the pointer, but not drawn.
     let mute: u32 = 0
@@ -340,12 +401,6 @@ priv fn List.mark_lone(mut l: List, opacity: f32) {
     if n >= 2 && l.items[n - 2].what is .Open { .. } && l.items[n - 1].what is .Fill { .. } { l.items[n - 2].what = What.Open { opacity, lone: true } }
 }
 
-/// By `z-index`, and by the order of the tree where it is equal.
-priv fn Layer.sort(mut y: Layer, zs: Vec<i32>) {
-    y.below.sort_by_key { at => (zs[at.to_u64()], at) }
-    y.above.sort_by_key { at => (zs[at.to_u64()], at) }
-}
-
 /// The box of a fragment, or its text.
 priv fn List.draw_fragment(mut l: List, s: Sorter, styles: css.Styles, tree: layout.Tree, ix: u32, canvas: dom.NodeId, mute: bool) {
     let f = tree.fragments[ix.to_u64()]
@@ -372,8 +427,11 @@ priv fn List.draw_body(mut l: List, s: Sorter, styles: css.Styles, tree: layout.
     let own = s.own[ix.to_u64()]
     let place = own.place
     let corners = l.inner_corners(own.corners, f.rect, sum(f.border, f.padding))
-    if corners != 0 {
-        l.clips.push(Clip { parent: place.clip, space: place.space, rect: inside(f.rect, sum(f.border, f.padding)), corners })
+    let room = inside(f.rect, sum(f.border, f.padding))
+    // A picture that covers its box can be larger than it.
+    let fits = rect.x >= room.x && rect.y >= room.y && rect.right() <= room.right() + 0.01 && rect.bottom() <= room.bottom() + 0.01
+    if corners != 0 || !fits {
+        l.clips.push(Clip { parent: place.clip, space: place.space, rect: room, corners })
         place.clip = (l.clips.len() - 1).to_u32()
     }
     l.add(What.Picture, rect, place, f.node, ix)

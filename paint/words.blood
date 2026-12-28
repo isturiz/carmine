@@ -60,7 +60,6 @@ fn Drawing.draw_words<G: Glyphs>(mut d: Drawing, mut p: Painter, l: List, t: Lin
 fn List.span_of(l: List, t: Line, start: u32, end: u32) -> Option<(f32, f32)> {
     let (a, b) = (std.num.max(start, t.start), std.num.min(end, t.end))
     if a >= b || t.from == t.to { return .None }
-    let origin = l.runs[t.from.to_u64()].start
     let lo: Option<f32> = .None
     let hi: f32 = 0.0
     for at in t.from..t.to {
@@ -68,7 +67,7 @@ fn List.span_of(l: List, t: Line, start: u32, end: u32) -> Option<(f32, f32)> {
         let x = run.x
         for i in run.from..run.to {
             let g = l.glyphs[i.to_u64()]
-            let byte = byte_of_cluster(t, origin, g.cluster)
+            let byte = within(t, g.cluster)
             if byte >= a && byte < b {
                 if lo is .Some(v) { lo = .Some(std.f32.min(v, x)) } else { lo = .Some(x) }
                 hi = std.f32.max(hi, x + g.advance)
@@ -79,11 +78,8 @@ fn List.span_of(l: List, t: Line, start: u32, end: u32) -> Option<(f32, f32)> {
     if lo is .Some(v) && hi > v { .Some((v, hi)) } else { .None }
 }
 
-/// The byte of the node's text for a glyph. Clusters count from where the runs of the fragment do.
-fn byte_of_cluster(t: Line, origin: u32, cluster: u32) -> u32 {
-    let by = if cluster > origin { cluster - origin } else { 0u32 }
-    if by > t.end - std.num.min(t.start, t.end) { t.end } else { t.start + by }
-}
+/// The byte of the node's text for a glyph, never outside of the line.
+fn within(t: Line, cluster: u32) -> u32 { std.num.max(std.num.min(cluster, t.end), t.start) }
 
 /// Lines under and over the text, or those through it. Lines of outer elements are drawn first.
 priv fn Drawing.draw_lines<G: Glyphs>(mut d: Drawing, prints: Prints, l: List, t: Line, mut g: G, k: f64, line_y: i32, span: (i32, i32), stamps: (u64, u64), below: bool, seen: Seen) {
@@ -284,7 +280,6 @@ fn List.caret_place(l: List, node: dom.NodeId, byte: u32) -> Option<(base.Rect, 
 /// The distance from the left edge of a line to the caret before `byte`.
 fn List.x_of(l: List, t: Line, byte: u32) -> f32 {
     if t.from == t.to { return 0.0 }
-    let origin = l.runs[t.from.to_u64()].start
     let end: f32 = 0.0
     let rtl = false
     for at in t.from..t.to {
@@ -293,8 +288,8 @@ fn List.x_of(l: List, t: Line, byte: u32) -> f32 {
         for i in run.from..run.to {
             let g = l.glyphs[i.to_u64()]
             // A right-to-left glyph has its beginning at the right.
-            if byte_of_cluster(t, origin, g.cluster) >= byte && !run.rtl { return x }
-            if byte_of_cluster(t, origin, g.cluster) == byte && run.rtl { return x + g.advance }
+            if within(t, g.cluster) >= byte && !run.rtl { return x }
+            if within(t, g.cluster) == byte && run.rtl { return x + g.advance }
             x += g.advance
         }
         if !run.rtl { end = std.f32.max(end, run.x + run.width) }

@@ -75,13 +75,12 @@ fn List.clip_bounds(l: List, ms: Vec<Matrix>) -> Vec<Span2> {
 /// The byte whose beginning is nearest to `x`, which counts from the left edge of the line.
 fn List.byte_at(l: List, t: Line, x: f32) -> u32 {
     if t.from == t.to { return t.start }
-    let origin = l.runs[t.from.to_u64()].start
     let last = t.to - 1u32
     for at in t.from..t.to {
         let run = l.runs[at.to_u64()]
         if x >= run.x + run.width && at != last { continue }
         let (lo, hi) = (run.from.to_u64(), run.to.to_u64())
-        if lo == hi { return byte_of_cluster(t, origin, run.start) }
+        if lo == hi { return within(t, run.start) }
         let left = run.x
         let i = lo
         while i < hi {
@@ -94,7 +93,7 @@ fn List.byte_at(l: List, t: Line, x: f32) -> u32 {
                 // The byte after the cluster, which is at its right, or at its left in right-to-left text.
                 let after = if run.rtl { if first == lo { run.end } else { l.glyphs[first - 1].cluster } } else if i == hi { run.end } else { l.glyphs[i].cluster }
                 let near_left = x < (left + right) / 2.0
-                return byte_of_cluster(t, origin, if near_left != run.rtl { c } else { after })
+                return within(t, if near_left != run.rtl { c } else { after })
             }
             left = right
         }
