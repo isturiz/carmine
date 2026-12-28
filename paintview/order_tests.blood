@@ -238,3 +238,27 @@ test "a marker draws its bullet, unless it has text for it" {
     let _ = p.words(2, 0.0, 15.0, ".", 10.0)
     assert shot(p).at(10, 10) == SKIN
 }
+
+test "an inline element over two lines fades as one, with the float in it" {
+    let p = Sketch.new(40.0, 40.0)
+    let faded = css.Computed { background_color: base.BLACK, opacity: 0.5 }
+    let a = p.block(1, rect(0.0, 0.0, 20.0, 12.0), faded.clone())
+    // The second line overlaps the first.
+    let style = p.fragments[a.to_u64()].style
+    p.fragments.push(layout.Fragment { node: p.node(a), style, rect: rect(0.0, 8.0, 20.0, 12.0) })
+    let side = plain(base.BLACK); side.float = .Left
+    let f = p.block(a, rect(25.0, 0.0, 10.0, 10.0), move side)
+    p.fragments[a.to_u64()].children = []
+    p.fragments[1].children = [a, a + 1, f]
+    let s = shot(p)
+    assert s.at(5, 4) == s.at(5, 10) && s.at(5, 4) == s.at(5, 16) && s.at(5, 4) == s.at(30, 5)
+    assert s.at(5, 4) != SKIN && s.at(5, 4) != 0
+}
+
+test "a root without a box paints nothing" {
+    let p = Sketch.new(20.0, 20.0)
+    p.styles[1] = plain(rgb(RED))
+    p.styles[1].display = .None
+    p.fragments[0].children = []
+    assert shot(p).at(5, 5) == SKIN
+}

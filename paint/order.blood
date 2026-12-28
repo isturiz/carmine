@@ -72,6 +72,8 @@ priv fn style_of(styles: css.Styles, id: dom.NodeId) -> Option<u64> {
 
 priv fn has_background(styles: css.Styles, id: dom.NodeId) -> bool {
     let .Some(at) = style_of(styles, id) else { return false }
+    // Without a box there is nothing that the page could show.
+    if styles.list[at].display is .None | .Contents { return false }
     if paints(styles.list[at].background_color) { return true }
     for b in styles.list[at].backgrounds { if !(b.image is .None) { return true } }
     false
@@ -94,14 +96,18 @@ struct Sorter {
     seen: Vec<bool>
     around: Vec<Around>
     stack: Vec<Visit>
-    /// Positioned boxes and stacking contexts, to be put in a context once all of them are known.
+    /// Positioned boxes, stacking contexts and floats, to be put in a layer once all of them are known.
     placed: Vec<Placed> = []
     /// For each node, the stacking context it makes, or 0.
     made: Vec<u32>
 }
 
 @derive(Copy)
-struct Placed { layer: u32, context: u32, node: dom.NodeId, part: layout.Part, away: bool }
+struct Placed { layer: u32, context: u32, node: dom.NodeId, part: layout.Part, how: Hang }
+
+/// Boxes in the flow stay in the context that the tree of fragments has for them. Those that are out of it ask the document. A float has the layer around it too.
+@derive(Copy)
+enum Hang { Flow, Away, Float { layer: u32 } }
 
 /// Puts the page in painting order (CSS 2.2, appendix E).
 pub fn list(doc: dom.Document, styles: css.Styles, tree: layout.Tree) -> List {
@@ -140,7 +146,7 @@ priv fn line_ends(styles: css.Styles, tree: layout.Tree) -> std.BTreeMap<u32, (u
 
 /// The background of the page is endless; its images are placed as if on the root element.
 priv fn List.draw_canvas(mut l: List, styles: css.Styles, tree: layout.Tree, canvas: dom.NodeId, root: dom.NodeId) {
-    if canvas.is_none() { return }
+    if canvas.is_none() || !has_background(styles, canvas) { return }
     let .Some(at) = style_of(styles, canvas) else { return }
     let s = styles.list[at]
     l.background = flat_over(base.WHITE, s.background_color)
@@ -190,14 +196,21 @@ priv fn sort_one(mut s: Sorter, mut l: List, styles: css.Styles, tree: layout.Tr
     let real = !anonymous && (opacity < 1.0 || turns || position is .Fixed | .Sticky || (st.z_index.is_some() && (!(position is .Static) || c.items)))
     let positioned = !(position is .Static)
     let inside_of = c
-    if real || positioned || floating || atomic {
+    // An inline element that goes on in the next line is still one group.
+    let begun = if real && inline && f.part is .Itself && f.node.at() < s.made.len() { s.made[f.node.at()] } else { 0u32 }
+    if begun != 0u32 {
+        s.layers[begun.to_u64()].lines.push(Piece.Box { f: v.f })
+        inside_of.layer = begun
+        inside_of.context = begun
+        inside_of.decor = 0
+    } else if real || positioned || floating || atomic {
         let z = if real { st.z_index ?? 0i32 } else { 0i32 }
         let at = s.layers.len().to_u32()
         s.layers.push(Layer { f: v.f, real, z, opacity: if opacity >= 0.0 { opacity } else { 0.0 } })
         if real || positioned {
-            s.placed.push(Placed { layer: at, context: c.context, node: f.node, part: f.part, away: out_of_flow })
+            s.placed.push(Placed { layer: at, context: c.context, node: f.node, part: f.part, how: if out_of_flow { Hang.Away } else { Hang.Flow } })
             if real && f.part is .Itself && f.node.at() < s.made.len() { s.made[f.node.at()] = at }
-        } else if floating { s.layers[c.layer.to_u64()].floats.push(at) }
+        } else if floating { s.placed.push(Placed { layer: at, context: c.context, node: f.node, part: f.part, how: Hang.Float { layer: c.layer } }) }
         else { s.layers[c.layer.to_u64()].lines.push(Piece.Layer { at }) }
         inside_of.layer = at
         if real { inside_of.context = at }
@@ -289,13 +302,16 @@ priv fn settle(mut s: Sorter, doc: dom.Document) {
         if p.node.at() < spots.len() && spots[p.node.at()].begin != 0u32 {
             let spot = spots[p.node.at()]
             ranks[p.layer.to_u64()] = match p.part { .Itself | .Anonymous => spot.begin, .After => spot.end, _ => spot.begin + 1 }
-            if p.away {
+            if !(p.how is .Flow) {
                 // Generated content is inside of its element.
                 let around = if p.part is .Itself { doc.node(p.node).parent } else { p.node }
                 context = if around.is_none() { 0u32 } else { spots[around.at()].context }
             }
         }
-        if s.layers[p.layer.to_u64()].z < 0i32 { s.layers[context.to_u64()].below.push(p.layer) } else { s.layers[context.to_u64()].above.push(p.layer) }
+        if p.how is .Float { layer } {
+            // Inside of a faded inline element, a float hangs from the block around that.
+            s.layers[(if context == p.context { layer } else { context }).to_u64()].floats.push(p.layer)
+        } else if s.layers[p.layer.to_u64()].z < 0i32 { s.layers[context.to_u64()].below.push(p.layer) } else { s.layers[context.to_u64()].above.push(p.layer) }
     }
     let zs = [y.z for y in s.layers]
     for y in mut s.layers {
