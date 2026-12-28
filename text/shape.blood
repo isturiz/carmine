@@ -248,13 +248,13 @@ priv fn fill(font: Font, data: [u8], letters: [Letter], boxes: bool, forms: Vec<
             continue
         }
         let slot = Slot {
-            glyph: if boxes { 0 } else { font.glyph(data, ch) }
+            glyph: if boxes || is_strange(ch) { 0 } else { font.glyph(data, ch) }
             ch
             cluster: l.at
             mask: MASK_ALWAYS | (if first + i < forms.len() { forms[first + i] } else { 0 }) | (if rtl { MASK_RTL } else { 0 })
             class: if is_nonspacing(l.info) { 3 } else { 1 }
             attach_class: 0
-            hidden: is_ignorable(l.info) || ch < 0x20 || ch >= 0x7F && ch < 0xA0
+            hidden: is_ignorable(l.info) || ch == 0x09 || ch == 0x0A || ch == 0x0D
         }
         if slot.glyph == 0 && !slot.hidden && taken_apart(ch) is .Some((a, z)) {
             // Two steps are enough for every letter with accents: Vietnamese has two.
@@ -268,7 +268,7 @@ priv fn fill(font: Font, data: [u8], letters: [Letter], boxes: bool, forms: Vec<
             }
         }
         // Similar characters for some that many fonts lack.
-        if slot.glyph == 0 && !boxes { slot.glyph = font.glyph(data, if ch == 0x2011 { 0x2010 } else if ch == 0x2010 || ch == 0x2212 { 0x2D } else if ch == 0xA0 || ch >= 0x2000 && ch <= 0x200A || ch == 0x202F || ch == 0x09 { 0x20 } else { ch }) }
+        if slot.glyph == 0 && !boxes && !is_strange(ch) { slot.glyph = font.glyph(data, if ch == 0x2011 { 0x2010 } else if ch == 0x2010 || ch == 0x2212 { 0x2D } else if ch == 0xA0 || ch >= 0x2000 && ch <= 0x200A || ch == 0x202F || ch == 0x09 { 0x20 } else { ch }) }
         b.slots.push(slot)
     }
 }

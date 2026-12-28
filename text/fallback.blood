@@ -14,6 +14,12 @@ priv fn wants_emoji(letters: [Letter]) -> bool {
     shows_as_emoji(first) || line_class(first) == LB_RI && letters.len() > 1
 }
 
+/// Category Cc.
+fn is_control(ch: u32) -> bool { ch < 0x20 || ch >= 0x7F && ch < 0xA0 }
+
+/// Those that end lines or fill them are no characters to see. All others must be visible, whatever a font has for them (CSS Text 3, section 4).
+fn is_strange(ch: u32) -> bool { is_control(ch) && ch != 0x09 && ch != 0x0A && ch != 0x0D }
+
 /// Characters without a meaning of their own, which every font can use as it likes.
 fn is_private(ch: u32) -> bool { ch >= 0xE000 && ch < 0xF900 || ch >= 0xF0000 }
 
@@ -40,7 +46,7 @@ fn Fonts.covers(f: Fonts, i: u32, letters: [Letter]) -> bool {
     let data = f.files[font.file.to_u64()].view_of()
     let last: u32 = 0
     for l in letters {
-        if is_ignorable(l.info) || l.ch < 0x20 { continue }
+        if is_ignorable(l.info) || is_control(l.ch) { continue }
         if font.glyph(data, l.ch) != 0 {
             last = l.ch
             continue

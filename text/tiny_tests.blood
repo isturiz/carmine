@@ -255,6 +255,14 @@ test "tiny: a page's own font needs no other" {
 }
 
 @tag("fuzz")
+test "tiny: control characters can be seen, except those of lines" {
+    let f = tiny()?
+    for c in ["\u{1}", "\u{c}", "\u{1b}", "\u{7f}", "\u{81}", "\u{9f}"] {
+        assert ids(f.shape("A${c}A", thin(400), 100.0)) == [A, BOX, A]
+    }
+    assert ids(f.shape("A\tA\r", thin(400), 100.0)) == [A, A]
+}
+
 test "tiny: private characters come only from fonts that the page names" {
     let f = tiny()?
     assert ids(f.shape("\u{e000}A", thin(400), 100.0)) == [ROUND, A]
