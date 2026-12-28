@@ -16,6 +16,7 @@ struct Shade {
     pub none: u8 = 0
 }
 
+/// The matrices of css-color-4, 19 ("Sample code for Color Conversions"); see `THIRD-PARTY.md`.
 priv const SRGB_XYZ: [f64; 9] = [506752.0 / 1228815.0, 87881.0 / 245763.0, 12673.0 / 70218.0, 87098.0 / 409605.0, 175762.0 / 245763.0, 12673.0 / 175545.0, 7918.0 / 409605.0, 87881.0 / 737289.0, 1001167.0 / 1053270.0]
 priv const XYZ_SRGB: [f64; 9] = [12831.0 / 3959.0, -329.0 / 214.0, -1974.0 / 3959.0, -851781.0 / 878810.0, 1648619.0 / 878810.0, 36519.0 / 878810.0, 705.0 / 12673.0, -2585.0 / 12673.0, 705.0 / 667.0]
 priv const P3_XYZ: [f64; 9] = [608311.0 / 1250200.0, 189793.0 / 714400.0, 198249.0 / 1000160.0, 35783.0 / 156275.0, 247089.0 / 357200.0, 198249.0 / 2500400.0, 0.0, 32229.0 / 714400.0, 5220557.0 / 5000800.0]
@@ -97,7 +98,7 @@ priv fn to_xyz(space: Space, v: [f64; 3]) -> [f64; 3] {
         .Hsl => to_xyz(.Srgb, hsl_rgb(v[0], v[1], v[2])), .Hwb => to_xyz(.Srgb, hwb_rgb(v))
         .DisplayP3 => apply(P3_XYZ, each(v) { x => from_gamma(x) }), .A98 => apply(A98_XYZ, each(v) { x => powered(x, 563.0 / 256.0) })
         .ProPhoto => apply(D50_D65, apply(PROPHOTO_XYZ50, each(v) { x => if x.abs() <= 16.0 / 512.0 { x / 16.0 } else { powered(x, 1.8) } }))
-        .Rec2020 => apply(REC2020_XYZ, each(v) { x => mirrored(x) { y => if y < 0.018053968510807 * 4.5 { y / 4.5 } else { std.f64.pow((y + 0.09929682680944) / 1.09929682680944, 1.0 / 0.45) } } })
+        .Rec2020 => apply(REC2020_XYZ, each(v) { x => powered(x, 2.4) })
         .Lab => apply(D50_D65, lab_xyz50(v)), .Lch => apply(D50_D65, lab_xyz50(from_polar(v)))
         .Oklab => oklab_xyz(v), .Oklch => oklab_xyz(from_polar(v))
     }
@@ -110,7 +111,7 @@ priv fn from_xyz(space: Space, v: [f64; 3]) -> [f64; 3] {
         .Hsl => rgb_hsl(from_xyz(.Srgb, v)), .Hwb => rgb_hwb(from_xyz(.Srgb, v))
         .DisplayP3 => each(apply(inverse(P3_XYZ), v)) { x => to_gamma(x) }, .A98 => each(apply(inverse(A98_XYZ), v)) { x => powered(x, 256.0 / 563.0) }
         .ProPhoto => each(apply(inverse(PROPHOTO_XYZ50), apply(D65_D50, v))) { x => if x.abs() >= 1.0 / 512.0 { powered(x, 1.0 / 1.8) } else { x * 16.0 } }
-        .Rec2020 => each(apply(inverse(REC2020_XYZ), v)) { x => mirrored(x) { y => if y > 0.018053968510807 { 1.09929682680944 * std.f64.pow(y, 0.45) - 0.09929682680944 } else { y * 4.5 } } }
+        .Rec2020 => each(apply(inverse(REC2020_XYZ), v)) { x => powered(x, 1.0 / 2.4) }
         .Lab => xyz50_lab(apply(D65_D50, v)), .Lch => to_polar(xyz50_lab(apply(D65_D50, v)))
         .Oklab => xyz_oklab(v), .Oklch => to_polar(xyz_oklab(v))
     }
