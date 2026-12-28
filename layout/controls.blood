@@ -98,6 +98,9 @@ priv fn attr_px(doc: dom.Document, node: dom.NodeId, name: str) -> Option<f32> {
     if n < 0 || v.ends_with("%") { .None } else { .Some(n.to_f32()) }
 }
 
+/// The shape of a replaced element: the one that its style insists on, its natural one, or the style's as a stand-in.
+priv fn shape_of(st: css.Computed, n: Natural) -> Option<f32> { if st.ratio_is_fallback && n.ratio.is_some() { n.ratio } else if st.aspect_ratio is .Some(r) && r > 0.0 { st.aspect_ratio } else { n.ratio } }
+
 priv fn natural_size(e: Env, b: u32) -> Natural {
     let x = e.box(b)
     match x.control {

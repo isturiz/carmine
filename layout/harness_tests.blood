@@ -307,7 +307,10 @@ fn declare(mut st: css.Computed, css_text: str) {
             "min-height" => st.min_height = extent_from(v)
             "max-width" => st.max_width = extent_from(v)
             "max-height" => st.max_height = extent_from(v)
-            "aspect-ratio" => st.aspect_ratio = .Some(number_from(v))
+            // `auto 2` is only a stand-in for a natural shape.
+            "aspect-ratio" => { st.ratio_is_fallback = v.starts_with("auto "); st.aspect_ratio = .Some(number_from(v.replace("auto ", ""))) }
+            "object-fit" => st.object_fit = match v { "contain" => css.ObjectFit.Contain, "cover" => css.ObjectFit.Cover, "none" => css.ObjectFit.None, "scale-down" => css.ObjectFit.ScaleDown, _ => css.ObjectFit.Fill }
+            "object-position" => { let p = v.split(" "); st.object_x = length(p[0]); st.object_y = length(p[1]) }
             "margin" => for i in 0..4u64 { st.margin[i] = edge_from(four(v)[i]) }
             "margin-top" => st.margin[0] = edge_from(v)
             "margin-right" => st.margin[1] = edge_from(v)

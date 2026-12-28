@@ -26,6 +26,26 @@ test "a picture with border and padding says where its content goes" {
     assert p.fragment("a").content is .Replaced { rect } && show_rect(rect) == "15 15 70 35"
 }
 
+test "object-fit and object-position" {
+    // 200 by 100 in a square of 100, inside a border of 5.
+    for (fit, want) in [("fill", "5 5 100 100"), ("contain", "5 30 100 50"), ("cover", "-45 5 200 100"), ("none", "-45 5 200 100"), ("scale-down", "5 30 100 50"), ("contain;object-position:0% 100%", "5 55 100 50"), ("none;object-position:10px 20px", "15 25 200 100")] {
+        let p = with_pictures("<img id=a src=p style='width:100px;height:100px;border:5px;object-fit:$fit'>")
+        let got = if p.fragment("a").content is .Replaced { rect } { show_rect(rect) } else { "" }
+        assert "$fit: $got" == "$fit: $want"
+    }
+    // A small picture isn't enlarged by scale-down.
+    let p = with_pictures("<img id=a src=p style='width:400px;height:300px;object-fit:scale-down'>")
+    assert p.fragment("a").content is .Replaced { rect } && show_rect(rect) == "100 100 200 100"
+}
+
+test "a shape from attributes gives way to that of the picture" {
+    let p = with_pictures("<img id=a src=p style='width:100px;aspect-ratio:auto 1;display:block'><img id=b src=late style='width:100px;aspect-ratio:auto 1;display:block'><img id=c src=p style='width:100px;aspect-ratio:1;display:block'><div style='display:flex;align-items:flex-start'><img id=d src=p style='height:50px;aspect-ratio:auto 1'></div>")
+    assert p.at("a") == "0 0 100 50"
+    assert p.at("b") == "0 50 100 100"
+    assert p.at("c") == "0 150 100 100"
+    assert p.at("d") == "0 250 100 50"
+}
+
 test "pictures that haven't arrived" {
     let p = page("<img id=a src=x width=300 height=150 style='width:100px'><img id=b src=x alt='a dog'><img id=c src=x><img id=d src=x alt='' style='width:10px'>")
     // The attributes give the shape.

@@ -181,7 +181,7 @@ priv fn flex_item(e: Env, mut o: Out, c: FlexBox, container: css.Computed, b: u3
     let basis = if st.basis == .Auto { size } else { st.basis }
     let main = if c.row { Option<f32>.Some(c.w) } else { c.base_h }
     let definite = fixed(st, basis, main, frame)
-    let ratio: Option<f32> = if st.aspect_ratio.is_some() { st.aspect_ratio } else if x.kind == .Replaced { natural_size(e, b).ratio } else { .None }
+    let ratio = if x.kind == .Replaced { shape_of(st, natural_size(e, b)) } else { st.aspect_ratio }
     // The cross size, if it doesn't depend on the content: it may give the main size through the ratio.
     let cross = known_cross(st, fr, m, align, c)
     let transferred: Option<f32> = if ratio is .Some(r) && cross is .Some(k) && r > 0.0 { .Some(by_ratio(st, fr, r, k, c.row)) } else { .None }
@@ -236,7 +236,7 @@ priv fn clamp_fixed_width(st: css.Computed, fr: Frame, w: f32, base: f32) -> f32
 /// The main size that belongs to a cross size.
 priv fn by_ratio(st: css.Computed, fr: Frame, r: f32, cross: f32, row: bool) -> f32 {
     // A shape from the style is that of the box which `box-sizing` names, a natural one that of the content.
-    let border = st.sizing == .Border && st.aspect_ratio.is_some()
+    let border = st.sizing == .Border && st.aspect_ratio.is_some() && !st.ratio_is_fallback
     if row {
         if border { snap(cross * r).max(fr.across()) } else { snap(at_least(cross - fr.along(), 0.0) * r) + fr.across() }
     } else if border { snap(cross / r).max(fr.along()) } else { snap(at_least(cross - fr.across(), 0.0) / r) + fr.along() }
@@ -264,7 +264,7 @@ priv fn main_range(e: Env, mut o: Out, c: FlexBox, b: u32, st: css.Computed, fr:
 /// The main size of a replaced item by itself: its natural size, or what its shape makes of the limits of its cross size. The limits of the main size come later.
 priv fn natural_main(e: Env, b: u32, c: FlexBox, st: css.Computed, fr: Frame) -> f32 {
     let n = natural_size(e, b)
-    let ratio = if st.aspect_ratio.is_some() { st.aspect_ratio } else { n.ratio }
+    let ratio = shape_of(st, n)
     let w = n.w ?? (if n.h is .Some(h) && ratio is .Some(r) { h * r } else if ratio.is_some() { at_least(c.w - fr.across(), 0.0) } else { 300.0 })
     let h = if ratio is .Some(r) && r > 0.0 && (n.h.is_none() || n.w.is_none()) { w / r } else { n.h ?? 150.0 }
     let (own, across_size) = if c.row { (w + fr.across(), h + fr.along()) } else { (h + fr.along(), w + fr.across()) }
