@@ -33,6 +33,8 @@ priv struct Group {
     priv http2: Option<bool> = .None
     /// It said that it wants HTTP/1.1 after all.
     priv only_http1: bool = false
+    /// The last connection broke off before it was ready, and nobody has been told yet.
+    priv stumbled: bool = false
 }
 
 /// The addresses of a host. While they are being looked up, `until` is 0.
@@ -383,6 +385,7 @@ priv fn conn_ready(mut e: Engine, i: u64, http2: bool) needs { Tls, std.sys.Net,
     let key = e.conns[i].group.clone()
     let g = group_index(mut e, key)
     e.groups[g].http2 = .Some(http2)
+    e.groups[g].stumbled = false
     flush(mut e, i)
     dispatch(mut e, key)
 }

@@ -209,3 +209,129 @@ test "a server that only speaks TLS 1.2" {
         assert load_one(l, Request.page("https://example.test:${server.port}/", .None)).result == .Err(.Secure { host: "example.test", fault: .OldVersion })
     }
 }
+
+/// Stands between a client and a server, and passes bytes on in pieces of any size.
+priv struct Relay { priv port: u16, priv log: std.sync.Shared<std.sync.Mutex<Seen>>, priv thread: std.sys.Thread<()> }
+
+/// `drops` is how many connections it breaks off first, once the client has said something.
+priv struct RelayArgs { priv listener: std.os.Fd, priv to: u16, priv piece: u64, priv drops: u64, priv log: std.sync.Shared<std.sync.Mutex<Seen>> }
+
+priv struct Pair { priv client: std.os.Fd, priv server: std.os.Fd }
+
+priv fn relay(to: u16, piece: u64, drops: u64) -> Relay needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let log = std.sync.Shared.new_mutex(Seen { requests: [], connections: 0, most: 0, stop: false })
+    match std.sys.Thread.spawn(RelayArgs { listener, to, piece, drops, log: std.sync.Shared.share(log) }, std.sys.Thread.Options {}, { move a => run_relay(move a) }) {
+        .Ok(thread) => Relay { port, log, thread }
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error } = failed
+            let RelayArgs { listener, log: other, .. } = arg
+            std.sys.Net.close(move listener) ?? ()
+            std.sync.Shared.release_mutex(move other)
+            std.sync.Shared.release_mutex(move log)
+            fail error
+        }
+    }
+}
+
+priv fn end_relay(move r: Relay) {
+    std.sync.Shared.with_mutex(r.log, { mut l => l.stop = true })
+    let Relay { log, thread, .. } = r
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_mutex(move log)
+}
+
+priv fn run_relay(move a: RelayArgs) needs { std.sys.Net, std.sys.Clock } {
+    let RelayArgs { listener, to, piece, drops, log } = a
+    let pairs: Vec<Pair> = Vec.new_linear()
+    while !std.sync.Shared.with_mutex(log, { l => l.stop }) {
+        if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(client) {
+            std.sync.Shared.with_mutex(log, { mut l => l.connections += 1 })
+            let hello = std.bytes.Bytes.new()
+            if drops > 0 {
+                drops -= 1
+                for _ in 0..1000 { if (try std.sys.Net.recv(client, mut hello)) is .Ok { break }; std.sys.Clock.sleep(std.time.millis(1)) }
+                std.sys.Net.close(move client) ?? ()
+            } else {
+                match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(to), .None)) {
+                    .Ok(server) => { std.sys.Net.set_nonblocking(server, true) ?? (); pairs.push_linear(Pair { client, server }) }
+                    .Err(_) => std.sys.Net.close(move client) ?? ()
+                }
+            }
+        }
+        let i: u64 = 0
+        while i < pairs.len_linear() {
+            if pass_on(pairs[i].client, pairs[i].server, piece) && pass_on(pairs[i].server, pairs[i].client, piece) { i += 1 }
+            else if (try pairs.swap_remove(i)) is .Ok(p) { end_pair(move p) }
+        }
+        std.sys.Clock.sleep(std.time.nanos(50000))
+    }
+    std.Vec.drain_with(move pairs) { move p => end_pair(move p) }
+    std.sys.Net.close(move listener) ?? ()
+    std.sync.Shared.release_mutex(move log)
+}
+
+priv fn end_pair(move p: Pair) needs { std.sys.Net } {
+    let Pair { client, server } = p
+    std.sys.Net.close(move client) ?? ()
+    std.sys.Net.close(move server) ?? ()
+}
+
+/// Moves one piece, and says whether the connection still stands.
+priv fn pass_on(from: std.os.Fd, to: std.os.Fd, piece: u64) -> bool needs { std.sys.Net } {
+    let held = std.bytes.Bytes.new()
+    match (try std.sys.Net.recv_upto(from, mut held, piece)) {
+        .Ok(0) => false
+        .Ok(_) => (try std.sys.Net.send(to, held)) is .Ok
+        .Err(e) => e.kind is .WouldBlock
+    }
+}
+
+test "a handshake whose bytes arrive one by one" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let now = std.sys.Clock.wall()
+        let s = serve_secure(true, [forge(Forged {}, now), forge(test_middle(), now)])?
+        defer end_secure(move s)
+        for piece in [1u64, 5, 6, 97, 1400] {
+            let r = relay(s.port, piece, 0)?
+            defer end_relay(move r)
+            let l = Loader.start(secure_config(now))?
+            defer Loader.close(move l)
+            assert (piece, said(load_one(l, Request.page("https://example.test:${r.port}/a", .None)))) == (piece, "answer to /a")
+        }
+    }
+}
+
+test "a connection that breaks off at the start gets one more try" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let now = std.sys.Clock.wall()
+        let s = serve_secure(true, [forge(Forged {}, now), forge(test_middle(), now)])?
+        defer end_secure(move s)
+        for (drops, answer, connections) in [(1u64, "answer to /a", 2u64), (2, "Error.Secure { host: example.test, fault: SecureFault.Closed }", 2)] {
+            let r = relay(s.port, 65536, drops)?
+            defer end_relay(move r)
+            let l = Loader.start(secure_config(now))?
+            defer Loader.close(move l)
+            assert said(load_one(l, Request.page("https://example.test:${r.port}/a", .None))) == answer
+            assert std.sync.Shared.with_mutex(r.log, { g => g.connections }) == connections
+            // It starts afresh for the next one.
+            assert said(load_one(l, Request.page("https://example.test:${r.port}/a", .None))) == "answer to /a"
+        }
+    }
+}
+
+test "a server that wants another key first" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let now = std.sys.Clock.wall()
+        let dir = std.r#test.TempDir.with_prefix("carmine-tls")?
+        defer dir.close_quiet()
+        // The first message carries a key for X25519 only, so this one has to ask for P-256 (HelloRetryRequest).
+        let server = show_chain(dir, [forge(Forged {}, now), forge(test_middle(), now)], SITE_KEY, ["-groups", "P-256"])?
+        defer stop_server(move server)
+        let l = Loader.start(secure_config(now))?
+        defer Loader.close(move l)
+        assert load_one(l, Request.page("https://example.test:${server.port}/", .None)).result is .Ok(r) && r.status == 200
+    }
+}

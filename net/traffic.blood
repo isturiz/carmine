@@ -337,10 +337,22 @@ priv fn conn_failed(mut e: Engine, i: u64, error: Error) needs { Tls, std.sys.Ne
     for c in 0..e.conns.len_linear() { if e.conns[c].stage is .Ready && e.conns[c].group == key { others = true } }
     if !was_open && !others {
         let g = group_index(mut e, key)
+        // Once in a while a server or something on the way breaks off the start of a connection, and the next one works.
+        if is_stumble(error) && !e.groups[g].stumbled { e.groups[g].stumbled = true; return dispatch(mut e, key) }
+        e.groups[g].stumbled = false
         let waiting = std.mem.take(mut e.groups[g].waiting)
         for id in waiting { fail_load(mut e, id, error) }
     }
     dispatch(mut e, key)
+}
+
+/// Whether the start of a connection failed in a way that says nothing about the server. A bad certificate does, and so does a refusal.
+priv fn is_stumble(error: Error) -> bool {
+    match error {
+        .Secure { fault, .. } => !(fault is .OldVersion)
+        .Connect { fault, .. } => fault is .Closed
+        _ => false
+    }
 }
 
 priv fn loads_on(c: Conn) -> Vec<u64> {
