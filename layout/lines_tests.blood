@@ -126,6 +126,12 @@ test "lines go around floats" {
     assert q.words("a") == "aaaaaaaa bb@0,30"
 }
 
+test "a line stays where it is when no place further down is better" {
+    let p = page("<div id=a style='width:100px;text-indent:200px'><div style='float:left;width:50px;height:30px'></div><br>x</div>")
+    assert p.at("a") == "0 0 100 70"
+    assert p.words("a") == "x@0,50"
+}
+
 test "a float in the middle of a line" {
     let p = page("<div id=a style='width:200px'>aaa <div id=f style='float:left;width:50px;height:10px'></div>bbb</div><div id=b style='width:100px'>aaa bbb <div id=g style='float:right;width:50px;height:10px'></div>ccc ddd</div>")
     assert p.at("f") == "0 0 50 10"

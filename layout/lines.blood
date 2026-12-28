@@ -30,6 +30,8 @@ struct Lines {
     later: Vec<u32> = []
     /// Inline boxes that go on from the line before.
     open: Vec<u32> = []
+    /// The line has to be here, however little room there is.
+    stay: bool = false
 }
 
 /// Whether an item gives its line a height even when nothing else is on it (CSS 2.2, 9.4.2).
@@ -66,7 +68,7 @@ priv fn flow_lines(e: Env, mut o: Out, mut f: Flow, b: u32, cb: Cb, mut top: Opt
         let cut = break_line(e, mut o, mut f, p, mut l, y, tall)
         while cut.narrow {
             let next = f.next_bottom(y)
-            if next <= y { break }
+            if next <= y { l.stay = true }
             y = next
             cut = break_line(e, mut o, mut f, p, mut l, y, tall)
         }
@@ -77,10 +79,12 @@ priv fn flow_lines(e: Env, mut o: Out, mut f: Flow, b: u32, cb: Cb, mut top: Opt
             let (left, right) = f.band(y, line.h, cb.x, cb.x + cb.w)
             if (left > cut.left || right < cut.right) && line.w > right - left {
                 o.stack.truncate(mark)
+                l.stay = true
                 cut = break_line(e, mut o, mut f, p, mut l, y, line.h)
                 line = build_line(e, mut o, p, l, cut, y)
             }
         }
+        l.stay = false
         lines.note(y + line.baseline)
         f.y = y + line.h
         l.advance(p, cut.end)
@@ -232,7 +236,7 @@ priv fn break_line(e: Env, mut o: Out, mut f: Flow, p: Paragraph, mut l: Lines, 
 /// The line can't end before `limit`, and up to there it's too wide.
 priv fn too_wide(e: Env, o: Out, p: Paragraph, l: Lines, limit: Spot, left: f32, right: f32) -> Cut {
     let cb = l.cb
-    if left > cb.x || right < cb.x + cb.w { return Cut { end: limit, forced: false, left, right, narrow: true } }
+    if !l.stay && (left > cb.x || right < cb.x + cb.w) { return Cut { end: limit, forced: false, left, right, narrow: true } }
     let forced = limit.item.to_u64() >= p.items.len()
     let whole = Cut { end: limit, forced, left, right }
     // `overflow-wrap`: break the word where the line is full, after at least one character.

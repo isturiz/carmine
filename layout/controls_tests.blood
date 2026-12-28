@@ -1,0 +1,81 @@
+namespace layout
+
+priv const PICTURES: [(str, f32, f32); 2] = [("p", 200.0, 100.0), ("tall", 100.0, 400.0)]
+
+fn with_pictures(html: str) -> Page { page(html, .{ images: [(n.clone(), w, h) for (n, w, h) in PICTURES] }) }
+
+test "pictures have their own size, or keep their shape" {
+    let p = with_pictures("<img id=a src=p><img id=b src=p style='width:50px'><img id=c src=p style='height:50px'><img id=d src=p style='width:30px;height:30px'><br><img id=e src=p style='width:50%'>")
+    assert p.at("a") == "0 0 200 100"
+    assert p.at("b") == "200 75 50 25"
+    assert p.at("c") == "250 50 100 50"
+    assert p.at("d") == "350 70 30 30"
+    assert p.at("e") == "0 104 400 200"
+}
+
+test "limits keep the shape of a picture" {
+    let p = with_pictures("<div style='width:100px'><img id=a src=p style='max-width:100%;display:block'><img id=b src=tall style='max-height:200px;max-width:100%;display:block'><img id=c src=p style='min-width:300px;display:block'></div>")
+    assert p.at("a") == "0 0 100 50"
+    assert p.at("b") == "0 50 50 200"
+    assert p.at("c") == "0 250 300 150"
+}
+
+test "a picture with border and padding says where its content goes" {
+    let p = with_pictures("<img id=a src=p style='border:5px;padding:10px;width:100px;box-sizing:border-box'>")
+    assert p.at("a") == "0 0 100 65"
+    assert p.fragment("a").content is .Replaced { rect } && show_rect(rect) == "15 15 70 35"
+}
+
+test "pictures that haven't arrived" {
+    let p = page("<img id=a src=x width=300 height=150 style='width:100px'><img id=b src=x alt='a dog'><img id=c src=x><img id=d src=x alt='' style='width:10px'>")
+    // The attributes give the shape.
+    assert p.at("a") == "0 0 100 50"
+    assert p.at("b") == "100 34 50 20"
+    assert p.at("c") == "150 50 0 0"
+    assert p.at("d") == "150 50 10 0"
+}
+
+test "embedded content and SVG" {
+    let p = page("<iframe id=a></iframe><canvas id=b width=40 height=20></canvas>")
+    assert p.at("a") == "0 0 300 150"
+    assert view_box_ratio("0 0 200 100") == .Some(2.0)
+    assert view_box_ratio("0,0,50,100") == .Some(0.5)
+    assert view_box_ratio("0 0 0 0").is_none()
+    assert view_box_ratio("nonsense").is_none()
+}
+
+test "text fields are twenty characters wide and one line high" {
+    let p = page("<div><input id=a value='hello'></div><div><input id=b type=text size=5 style='border:1px;padding:2px'></div><input id=c style='width:100%'><textarea id=d style='white-space:pre-wrap'>one\ntwo</textarea>")
+    assert p.at("a") == "0 0 200 20"
+    assert p.words("a") == "hello@0,0"
+    assert p.at("b") == "0 20 56 26"
+    assert p.fragment("c").rect.w == 800.0
+    assert p.fragment("d").rect.w == 200.0 && p.fragment("d").rect.h == 40.0
+    assert p.words("d").starts_with("one@") && p.words("d").contains("two@")
+}
+
+test "buttons are as wide as their label and hold it in the middle" {
+    let p = page("<button id=a>go</button><button id=b style='width:100px;height:60px;text-align:center'>go</button><input id=c type=submit><div><button id=d style='display:block'>block</button></div>")
+    assert p.fragment("a").rect.w == 20.0
+    let b = p.fragment("b").rect
+    assert p.words("b") == "go@${plain(b.x + 40.0)},${plain(b.y + 20.0)}"
+    assert p.fragment("c").rect.w == 60.0
+    assert p.fragment("d").rect.w == 50.0
+}
+
+test "lists show the chosen option, checkboxes and bars have their usual size" {
+    let p = page("<select id=a><option>one</option><option selected>two  words</option></select><input id=b type=checkbox><progress id=c></progress><input id=d type=hidden>")
+    assert p.words("a").starts_with("two words@")
+    assert p.fragment("b").rect.w == 13.0 && p.fragment("b").rect.h == 13.0
+    assert p.fragment("c").rect.w == 200.0 && p.fragment("c").rect.h == 20.0
+    assert p.at("d") == ""
+}
+
+test "what controls show" {
+    let p = page("<input id=a type=password value=abc><input id=b placeholder='your name'><input id=c type=reset><input id=d type=file><select id=e><option label=short>long</option></select>")
+    assert shown_text(p.doc, p.node("a")) == "\u{2022}\u{2022}\u{2022}"
+    assert shown_text(p.doc, p.node("b")) == "your name"
+    assert shown_text(p.doc, p.node("c")) == "Reset"
+    assert shown_text(p.doc, p.node("d")) == "Choose File"
+    assert shown_text(p.doc, p.node("e")) == "short"
+}

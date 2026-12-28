@@ -185,13 +185,13 @@ priv fn length(v: str) -> css.Length {
         let sign: f32 = if parts[1] == "-" { -1.0 } else { 1.0 }
         return css.Length { px: a.px + sign * c.px, percent: a.percent + sign * c.percent }
     }
-    if v.ends_with("%") { return css.Length { percent: number(v[0..v.len() - 1]) } }
-    if v.ends_with("em") { return css.Length { px: number(v[0..v.len() - 2]) * 20.0 } }
-    if v.ends_with("px") { return css.Length { px: number(v[0..v.len() - 2]) } }
-    css.Length { px: number(v) }
+    if v.ends_with("%") { return css.Length { percent: number_from(v[0..v.len() - 1]) } }
+    if v.ends_with("em") { return css.Length { px: number_from(v[0..v.len() - 2]) * 20.0 } }
+    if v.ends_with("px") { return css.Length { px: number_from(v[0..v.len() - 2]) } }
+    css.Length { px: number_from(v) }
 }
 
-priv fn number(v: str) -> f32 { (std.num.parse_f64(v) ?? 0.0).to_f32() }
+priv fn number_from(v: str) -> f32 { (std.num.parse_f64(v) ?? 0.0).to_f32() }
 
 priv fn extent_from(v: str) -> css.Extent {
     match v {
@@ -238,10 +238,10 @@ priv fn track_from(v: str) -> css.Track {
     if v.starts_with("minmax(") {
         let inside = v[7..v.len() - 1].clone()
         let p = inside.split(",")
-        return css.Track.Between { min: length(p[0]), max_fr: number(p[1][0..p[1].len() - 2]) }
+        return css.Track.Between { min: length(p[0]), max_fr: number_from(p[1][0..p[1].len() - 2]) }
     }
     if v.starts_with("fit-content(") { return css.Track.FitContent { limit: length(v[12..v.len() - 1]) } }
-    if v.ends_with("fr") { return css.Track.Fr { of: number(v[0..v.len() - 2]) } }
+    if v.ends_with("fr") { return css.Track.Fr { of: number_from(v[0..v.len() - 2]) } }
     match v {
         "auto" => css.Track.Auto
         "min-content" => css.Track.MinContent
@@ -252,8 +252,8 @@ priv fn track_from(v: str) -> css.Track {
 
 priv fn grid_line(v: str) -> css.GridLine {
     if v == "auto" { return css.GridLine.Auto }
-    if v.starts_with("span ") { return css.GridLine.Span { tracks: number(v[5..v.len()]).to_u32() } }
-    css.GridLine.At { line: number(v).to_i32() }
+    if v.starts_with("span ") { return css.GridLine.Span { tracks: number_from(v[5..v.len()]).to_u32() } }
+    css.GridLine.At { line: number_from(v).to_i32() }
 }
 
 /// Applies declarations. A property that it doesn't know fails the test.
@@ -274,7 +274,7 @@ fn declare(mut st: css.Computed, css_text: str) {
             "min-height" => st.min_height = extent_from(v)
             "max-width" => st.max_width = extent_from(v)
             "max-height" => st.max_height = extent_from(v)
-            "aspect-ratio" => st.aspect_ratio = .Some(number(v))
+            "aspect-ratio" => st.aspect_ratio = .Some(number_from(v))
             "margin" => for i in 0..4u64 { st.margin[i] = edge_from(four(v)[i]) }
             "margin-top" => st.margin[0] = edge_from(v)
             "margin-right" => st.margin[1] = edge_from(v)
@@ -313,21 +313,21 @@ fn declare(mut st: css.Computed, css_text: str) {
             "list-style-position" => st.text.marker_inside = v == "inside"
             "text-overflow" => st.ellipsis = v == "ellipsis"
             "transform" => st.transform = .Some(css.Transform {})
-            "z-index" => st.z_index = .Some(number(v).to_i32())
+            "z-index" => st.z_index = .Some(number_from(v).to_i32())
             "flex-direction" => st.flex_direction = match v { "row-reverse" => css.FlexDirection.RowReverse, "column" => css.FlexDirection.Column, "column-reverse" => css.FlexDirection.ColumnReverse, _ => css.FlexDirection.Row }
             "flex-wrap" => st.flex_wrap = match v { "wrap" => css.FlexWrap.Wrap, "wrap-reverse" => css.FlexWrap.WrapReverse, _ => css.FlexWrap.NoWrap }
             "flex" => {
                 let p = v.split(" ")
                 if v == "none" { st.grow = 0.0; st.shrink = 0.0 } else {
-                    st.grow = number(p[0])
-                    st.shrink = if p.len() > 1 { number(p[1]) } else { 1.0 }
+                    st.grow = number_from(p[0])
+                    st.shrink = if p.len() > 1 { number_from(p[1]) } else { 1.0 }
                     st.basis = if p.len() > 2 { extent_from(p[2]) } else { css.Extent.Set { to: css.Length {} } }
                 }
             }
-            "flex-grow" => st.grow = number(v)
-            "flex-shrink" => st.shrink = number(v)
+            "flex-grow" => st.grow = number_from(v)
+            "flex-shrink" => st.shrink = number_from(v)
             "flex-basis" => st.basis = extent_from(v)
-            "order" => st.order = number(v).to_i32()
+            "order" => st.order = number_from(v).to_i32()
             "gap" => { let p = v.split(" "); st.row_gap = length(p[0]); st.column_gap = length(p[if p.len() > 1 { 1u64 } else { 0u64 }]) }
             "justify-content" => st.justify_content = align_from(v)
             "justify-items" => st.justify_items = align_from(v)
@@ -387,7 +387,7 @@ fn Page.node(p: Page, id: str) -> dom.NodeId {
 /// The fragments of the element with an `id`, as `x y w h`, one for each line of an inline box.
 fn Page.at(p: Page, id: str) -> str {
     let n = p.node(id)
-    std.text.join([show_rect(f.rect) for f in p.tree.fragments if f.node == n && f.part == .Itself], ", ")
+    std.text.join([show_rect(f.rect) for f in p.tree.fragments if f.node == n && f.part == .Itself && !(f.content is .Text { .. })], ", ")
 }
 
 fn Page.fragment(p: Page, id: str) -> view Fragment {

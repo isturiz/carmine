@@ -1,0 +1,131 @@
+namespace layout
+
+/// Random numbers that are the same for the same seed.
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.next(mut d: Dice, below: u64) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    (d.state >> 11) % below
+}
+
+fn Dice.pick(mut d: Dice, from: [str]) -> str { from[d.next(from.len())].clone() }
+
+priv const TAGS: [str; 22] = ["div", "div", "div", "p", "span", "span", "b", "a", "ul", "li", "table", "tr", "td", "tbody", "center", "pre", "button", "caption", "ol", "fieldset", "thead", "th"]
+priv const LEAVES: [str; 6] = ["<br>", "<img src=p>", "<img src=q width=10 height=0>", "<input value=x>", "<wbr>", "<input type=checkbox>"]
+priv const SIZES: [str; 18] = ["0", "1px", "10px", "33.3px", "200px", "50%", "100%", "150%", "auto", "min-content", "max-content", "fit-content", "calc(50% - 30px)", "-20px", "1000000000px", "99999999999999999999px", "0.001px", "3em"]
+priv const EDGES: [str; 12] = ["0", "1px", "7.77px", "-15px", "10%", "auto", "-50%", "30px", "2000000000px", "-2000000000px", "0.4px", "5px"]
+priv const DISPLAYS: [str; 16] = ["block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "table", "inline-table", "table-cell", "table-row", "table-row-group", "table-caption", "flow-root", "contents", "list-item"]
+priv const WORDS: [str; 9] = ["a", "word ", " two words ", "\n", "longlonglonglonglong", "x\ty", "ünï çödé", "  ", "soft&shy;hyphen-and more text in here"]
+priv const TRACKS: [str; 8] = ["1fr", "100px", "auto", "min-content", "max-content", "minmax(10px,2fr)", "fit-content(50px)", "0.3fr"]
+
+fn Dice.style(mut d: Dice) -> str {
+    let out = ""
+    for _ in 0..d.next(5) {
+        let one = match d.next(40) {
+            0 | 1 | 2 | 3 => "display:${d.pick(DISPLAYS)}"
+            4 | 5 => "float:${d.pick(["left", "right"])}"
+            6 => "position:${d.pick(["relative", "absolute", "fixed", "sticky"])}"
+            7 => "clear:${d.pick(["left", "right", "both"])}"
+            8 | 9 => "width:${d.pick(SIZES)}"
+            10 => "height:${d.pick(SIZES)}"
+            11 => "min-width:${d.pick(SIZES)}"
+            12 => "max-width:${d.pick(SIZES)}"
+            13 => "min-height:${d.pick(SIZES)}"
+            14 => "max-height:${d.pick(SIZES)}"
+            15 | 16 => "margin:${d.pick(EDGES)} ${d.pick(EDGES)}"
+            17 => "padding:${d.pick(["0", "3px", "10%", "1000000000px", "1.7px"])}"
+            18 => "border:${d.pick(["1px", "3.5px", "0", "1000000000px"])}"
+            19 => "inset:${d.pick(EDGES)} ${d.pick(EDGES)}"
+            20 => "overflow:${d.pick(["hidden", "auto", "clip"])}"
+            21 => "vertical-align:${d.pick(["top", "bottom", "middle", "sub", "super", "text-top", "text-bottom", "10px", "-100000000px"])}"
+            22 => "line-height:${d.pick(["0", "5px", "40px", "1000000000px", "normal"])}"
+            23 => "font-size:${d.pick(["0", "1px", "7.3px", "300px", "1000000000px"])}"
+            24 => "text-align:${d.pick(["right", "center", "justify", "end"])}"
+            25 => "white-space:${d.pick(["nowrap", "pre", "pre-wrap", "pre-line", "break-spaces"])}"
+            26 => "text-indent:${d.pick(EDGES).replace("auto", "0")}"
+            27 => "flex:${d.pick(["1", "2 1 10%", "0 0 auto", "1000000000 1 0", "none", "0.1 100000000000 200px"])}"
+            28 => "flex-direction:${d.pick(["row-reverse", "column", "column-reverse"])}"
+            29 => "flex-wrap:${d.pick(["wrap", "wrap-reverse"])}"
+            30 => "grid-template-columns:${d.pick(TRACKS)} ${d.pick(TRACKS)}"
+            31 => "grid-column:${d.pick(["1", "span 3", "-5", "7", "2000000000", "2 / 1"])}"
+            32 => "align-items:${d.pick(["center", "baseline", "end", "start"])};justify-content:${d.pick(["center", "space-between", "end", "space-evenly"])}"
+            33 => "gap:${d.pick(["1px", "10%", "1000000000px", "3px 7px"])}"
+            34 => "aspect-ratio:${d.pick(["1", "0.0001", "100000000", "0", "2"])}"
+            35 => "box-sizing:border-box"
+            36 => "border-collapse:collapse"
+            37 => "table-layout:fixed"
+            38 => "direction:rtl;letter-spacing:${d.pick(["1px", "-3px", "-1000000000px", "0"])}"
+            _ => "overflow-wrap:break-word;word-break:${d.pick(["break-all", "normal"])}"
+        }
+        out.push(one)
+        out.push(";")
+    }
+    out
+}
+
+fn Dice.html(mut d: Dice, mut out: std.bytes.Bytes, depth: u64) {
+    for _ in 0..1 + d.next(5) {
+        let kind = d.next(10)
+        if kind < 4 || depth == 0 { out.push_str(d.pick(WORDS)); continue }
+        if kind == 4 { out.push_str(d.pick(LEAVES)); continue }
+        let tag = d.pick(TAGS)
+        out.push_str("<$tag style='${d.style()}'")
+        if d.next(8) == 0 { out.push_str(" colspan=${d.pick(["2", "0", "1000", "-1", "99999999999"])} rowspan=${d.pick(["2", "0", "70000"])}") }
+        if d.next(12) == 0 { out.push_str(" before='« ' before-style='${d.style()}'") }
+        out.push_str(">")
+        d.html(mut out, depth - 1)
+        out.push_str("</$tag>")
+    }
+}
+
+priv fn is_finite(x: f32) -> bool { x > -1.0e12 && x < 1.0e12 }
+
+/// What has to hold for every page: nothing, or what is wrong.
+fn problem(p: Page) -> str {
+    let t = p.tree
+    let parents = Vec.filled<u32>(t.fragments.len(), 0)
+    // How many characters of each text node have glyphs.
+    let shown = Vec.filled<u64>(p.doc.nodes.len(), 0)
+    for i in 0..t.fragments.len() {
+        let f = t.fragments[i]
+        let r = f.rect
+        if !(is_finite(r.x) && is_finite(r.y) && is_finite(r.w) && is_finite(r.h) && r.w >= 0.0 && r.h >= 0.0) { return "bad rectangle ${show_rect(r)}" }
+        for c in f.children {
+            if c.to_u64() <= i || parents[c.to_u64()] != 0 { return "bad child" }
+            parents[c.to_u64()] = 1
+        }
+        if f.content is .Text { runs, start, end, .. } && f.part == .Itself && p.doc.node(f.node).kind == .Text {
+            let words = p.doc.node(f.node).text
+            if start > end || end.to_u64() > words.len() || !words.is_char_boundary(start.to_u64()) || !words.is_char_boundary(end.to_u64()) { return "bad bytes" }
+            for r in runs { for g in r.glyphs { if g.id != 32 && g.id != 45 && g.id != 0xad && g.id != 0xa0 { shown[f.node.at()] += 1 } } }
+        }
+    }
+    for i in 1..parents.len() { if parents[i] == 0 { return "a fragment without a parent" } }
+    if !is_finite(t.size.w) || !is_finite(t.size.h) { return "bad size" }
+    for i in 0..p.doc.nodes.len() {
+        if p.doc.nodes[i].kind != .Text { continue }
+        let want: u64 = 0
+        for c in p.doc.nodes[i].text.chars() { if c > 32 && c != 45 && c != 0xad && c != 0xa0 { want += 1 } }
+        if shown[i] != want { return "${shown[i]} of $want characters of '${p.doc.nodes[i].text}'" }
+    }
+    ""
+}
+
+test "random pages lay out completely and with finite numbers" (seed: u64) {
+    let d = Dice { state: seed * 7919 + 12345 }
+    for round in 0..150u64 {
+        let out = std.bytes.Bytes.new()
+        d.html(mut out, 1 + round / 30)
+        let html = out.to_str()?
+        let quirks = d.next(2) == 0
+        let p = page(html, .{ w: [800.0f32, 0.0, 320.5][d.next(3)], quirks, images: [("p", 30.0, 20.0), ("q", 1.0e30, 0.0)] })
+        let wrong = problem(p)
+        if wrong != "" {
+            assert "$wrong in $html" == ""
+        }
+        assert dump(p.doc, p.tree).len() > 0
+    }
+}

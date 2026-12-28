@@ -1,0 +1,149 @@
+/// The fragments as text: for people, for tests that compare two states, and for a runner of the public tests, which asks for the numbers that scripts would see.
+namespace layout
+
+/// The sizes of one element as scripts see them (CSSOM View 1), in pixels: `offsetLeft` and so on, `clientWidth`, `scrollWidth`, and the border box on the page.
+@derive(Copy, Eq, Show)
+pub struct Measures {
+    pub offset: base.Rect
+    pub client: base.Rect
+    pub scroll: base.Size
+    pub bounds: base.Rect
+}
+
+/// The fragments of each node, by its number.
+pub struct Index { pub first: Vec<u32>, pub next: Vec<u32> }
+
+/// For a node without a fragment, and after the last one.
+pub const NO_FRAGMENT: u32 = 0xffffffffu32
+
+/// Finds the fragments of the boxes that belong to elements themselves, not to their markers or generated content. `nodes` is how many the document has.
+pub fn Tree.index(t: Tree, nodes: u64) -> Index {
+    let ix = Index { first: Vec.filled<u32>(nodes, NO_FRAGMENT), next: Vec.filled<u32>(t.fragments.len(), NO_FRAGMENT) }
+    let i = t.fragments.len()
+    while i > 0 {
+        i -= 1
+        let f = t.fragments[i]
+        if f.part != .Itself || f.node.at() >= nodes { continue }
+        ix.next[i] = ix.first[f.node.at()]
+        ix.first[f.node.at()] = i.to_u32()
+    }
+    ix
+}
+
+/// The numbers of an element, or `None` when it has no box. An inline box in several pieces counts from the first of them, with the rectangle around all as `bounds`.
+pub fn Tree.measures(t: Tree, doc: dom.Document, styles: css.Styles, ix: Index, node: dom.NodeId) -> Option<Measures> {
+    let at = ix.first[node.at()]
+    if at == NO_FRAGMENT { return .None }
+    let f = t.fragments[at.to_u64()]
+    let (x0, y0, x1, y1) = (f.rect.x, f.rect.y, f.rect.right(), f.rect.bottom())
+    let more = ix.next[at.to_u64()]
+    while more != NO_FRAGMENT {
+        let r = t.fragments[more.to_u64()].rect
+        x0 = x0.min(r.x)
+        y0 = y0.min(r.y)
+        x1 = x1.max(r.right())
+        y1 = y1.max(r.bottom())
+        more = ix.next[more.to_u64()]
+    }
+    let bounds = base.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    // `offsetParent`: the next positioned element, else a cell or table, else the body, whose own offset doesn't count.
+    let corner = base.Point {}
+    let up = doc.node(node).parent
+    let own = styles.get(node)
+    while !up.is_none() && doc.node(up).kind == .Element {
+        let p = ix.first[up.at()]
+        let st = styles.get(up)
+        let body = doc.is(up, "body")
+        if p != NO_FRAGMENT && (st.position != .Static || body || !(st.transform.is_none()) || (own.position == .Static && (doc.is(up, "td") || doc.is(up, "th") || doc.is(up, "table")))) {
+            let g = t.fragments[p.to_u64()]
+            if !body || st.position != .Static { corner = base.Point { x: g.rect.x + g.border.left, y: g.rect.y + g.border.top } }
+            break
+        }
+        up = doc.node(up).parent
+    }
+    let inner = base.Rect { x: f.border.left, y: f.border.top, w: f.rect.w - f.border.left - f.border.right, h: f.rect.h - f.border.top - f.border.bottom }
+    let inline = own.display == .Inline && !(f.content is .Replaced { .. })
+    let scroll = f.scroll ?? t.reach(at)
+    .Some(Measures {
+        offset: base.Rect { x: f.rect.x - corner.x, y: f.rect.y - corner.y, w: bounds.w, h: bounds.h }
+        client: if inline { base.Rect {} } else { inner }
+        scroll: base.Size { w: scroll.w.max(inner.w), h: scroll.h.max(inner.h) }
+        bounds
+    })
+}
+
+/// How far the content of a box that doesn't scroll reaches from its padding edge, for `scrollWidth`.
+fn Tree.reach(t: Tree, at: u32) -> base.Size {
+    let f = t.fragments[at.to_u64()]
+    let (right, bottom) = (f.rect.right() - f.border.right, f.rect.bottom() - f.border.bottom)
+    let todo: Vec<u32> = f.children.clone()
+    while todo.try_pop() is .Some(c) {
+        let g = t.fragments[c.to_u64()]
+        right = right.max(g.rect.right())
+        bottom = bottom.max(g.rect.bottom())
+        if g.scroll.is_none() { for k in g.children { todo.push(k) } }
+    }
+    base.Size { w: right - f.rect.x - f.border.left, h: bottom - f.rect.y - f.border.top }
+}
+
+/// Every fragment on a line of its own, indented by its depth: the element, its part if it isn't the box itself, the rectangle, and for text the characters of the document.
+pub fn dump(doc: dom.Document, t: Tree) -> str {
+    let out = std.bytes.Bytes.new()
+    let todo: Vec<(u32, u32)> = [(0, 0)]
+    while todo.try_pop() is .Some(next) {
+        let (at, depth) = next
+        let f = t.fragments[at.to_u64()]
+        for _ in 0..std.num.min(depth, 100) { out.push_str("  ") }
+        let n = doc.node(f.node)
+        match n.kind {
+            .Element => {
+                out.push_str(doc.names.text(n.name))
+                if doc.attr(f.node, "id") is .Some(id) { out.push_str("#$id") }
+            }
+            .Document => out.push_str("page")
+            _ => {}
+        }
+        match f.part {
+            .Itself => {}
+            .Before => out.push_str("::before")
+            .After => out.push_str("::after")
+            .Marker => out.push_str("::marker")
+            .Anonymous => out.push_str("(anonymous)")
+        }
+        match f.content {
+            .Text { start, end, baseline, .. } => {
+                if n.kind == .Text && end.to_u64() <= n.text.len() && start <= end && n.text.is_char_boundary(start.to_u64()) && n.text.is_char_boundary(end.to_u64()) { push_quoted(mut out, n.text[start.to_u64()..end.to_u64()]) } else { out.push_str(" text") }
+                out.push_str(" baseline ${number(baseline)}")
+            }
+            .Replaced { rect } => out.push_str(" content ${rect_text(rect)}")
+            .Box => {}
+        }
+        out.push_str(" at ${rect_text(f.rect)}")
+        if f.scroll is .Some(s) { out.push_str(" scrolls ${number(s.w)}x${number(s.h)}") }
+        out.push_byte(10)
+        for i in 0..f.children.len() { todo.push((f.children[f.children.len() - 1 - i], depth + 1)) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Text of a page in quotes, with line ends and control characters written out, so that it can't pass for another line.
+priv fn push_quoted(mut out: std.bytes.Bytes, words: str) {
+    out.push_byte(34)
+    for c in words.chars() {
+        if c == 10 { out.push_str("\\n") } else if c < 32 || c == 127 { out.push_str("\\?") } else if c == 34 { out.push_str("\\\"") } else if c == 92 { out.push_str("\\\\") } else { out.push_str(std.text.from_scalar(c)) }
+    }
+    out.push_byte(34)
+}
+
+priv fn rect_text(r: base.Rect) -> str { "${number(r.x)},${number(r.y)} ${number(r.w)}x${number(r.h)}" }
+
+/// A number with at most two decimals.
+priv fn number(x: f32) -> str {
+    let n = (finite_px(x) * 100.0 + (if x < 0.0 { -0.5 } else { 0.5 })).to_i64()
+    let sign = if n < 0 { "-" } else { "" }
+    let m = if n < 0 { -n } else { n }
+    let (whole, rest) = (m / 100, m % 100)
+    if rest == 0 { "$sign$whole" } else if rest % 10 == 0 { "$sign$whole.${rest / 10}" } else if rest < 10 { "$sign$whole.0$rest" } else { "$sign$whole.$rest" }
+}
+
+priv fn finite_px(x: f32) -> f32 { if x > -1.0e12 && x < 1.0e12 { x } else { 0.0 } }

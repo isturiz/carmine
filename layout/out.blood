@@ -111,9 +111,10 @@ fn Out.new(boxes: u64) -> Out {
 
 fn Out.frag(o: Out, f: u32) -> Frag { o.frags[f.to_u64()] }
 
+/// Adds a piece. Its size isn't negative, even where sums of huge lengths have lost their last digits.
 fn Out.add(mut o: Out, f: Frag) -> u32 {
     let id = o.frags.len().to_u32()
-    o.frags.push(f)
+    o.frags.push(Frag { w: at_least(f.w, 0.0), h: at_least(f.h, 0.0), ..f })
     id
 }
 
