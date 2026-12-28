@@ -27,6 +27,8 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 
 ## Done
 
+- `wpt`: runner for reference tests and for layout tests with expected geometry, in several processes.
+- `dom` and `markup`: shadow trees, slots, the flat tree, declarative shadow roots, XML documents.
 - `paint`: painting order, borders, gradients, shadows, images, SVG files, text, opacity, transforms, clips, scrolling without a new list, hit testing, caret and selection, and what differs between two lists.
 - `css`: parsing, selectors, cascade, custom properties, `calc()`, colours, media queries, masks, restyling of what changed (`Styler.restyle`), and `Query` for scripts. 5,000 elements against 5,000 rules in about 3 ms (`blood bench -k bench_ css/speed_tests.blood`).
 - `layout`: blocks, floats, lines, flexbox, grid, tables, positioned boxes, replaced elements and form controls, scroll sizes, and a dump of the fragments.
@@ -46,6 +48,7 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 | WPT tree construction, scripts on and off | 66e15b9a | 3,890 / 3,898 | 2026-12-27 |
 | WPT tree construction, `scripted_*` | 66e15b9a | 0 / 6 | 2026-12-27 |
 | WPT URL data | 66e15b9a | 3,851 / 4,051 | 2026-12-27 |
+| WPT `css/` tests that need no scripts, of the folders in the checkout | 66e15b9a | 8,486 / 13,865 | 2026-12-27 |
 | Unicode LineBreakTest | 18.0.0 | 19,346 / 19,346 | 2026-12-27 |
 | Unicode BidiCharacterTest | 18.0.0 | 91,707 / 91,707 | 2026-12-27 |
 | WPT and html5lib encodings | 66e15b9a, c5495c5 | 493 / 499 | 2026-12-27 |
@@ -57,6 +60,8 @@ The suites are in `third_party/`, which isn't in Git: `html5lib-tests` c5495c5 (
 Nothing yet.
 
 ## Notes for the next session
+
+- `blood build wpt.main -o build/wpt && build/wpt css` runs 13,865 CSS tests in about 11 s and compares with the lists in `tests/expected/wpt`; `--update` writes them. 4,285 more need scripts and 436 are left out for other reasons, both counted apart. Weakest: overflow 24%, grid 32%, position 35%, text 38%. 105 passes compare pages of a single colour.
 
 - `css`: keep one `Styler` per document, and make a new one when sheets or the window change. Load each entry of `Sheet.imports` and give it to `Sheet.attach(n, child)`; fonts to fetch are in `Sheet.fonts`. Pass `quirks` to `parse_sheet`. `Media.scripts` is false while scripts don't run, or `<noscript>` stays hidden. Set `focus_visible: false` for mouse focus outside text fields.
 - Missing in `css`: running transitions and animations, `@container`, `@scope`, shadow scopes, font metrics for `ex` and `ch`, `conic-gradient`, `clip-path`, `::first-line` and `::first-letter`, and state that the user typed or ticked for `:checked` and `:placeholder-shown`.
