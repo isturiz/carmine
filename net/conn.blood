@@ -1,0 +1,157 @@
+/// One connection to a server: finding it, dialling, encrypting, and moving bytes. What the bytes mean is the engine's business.
+namespace net
+
+/// The way bytes take.
+priv enum Line {
+    Plain { fd: std.os.Fd }
+    Secure { link: TlsLink }
+    Gone
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    /// The place is empty.
+    Free
+    /// Waiting for the addresses of the host.
+    Naming
+    Dialling
+    Securing
+    Ready
+}
+
+/// An address that is being tried. Several race when the first one is slow.
+priv struct Dial { priv fd: std.os.Fd, priv attempt: u32 }
+
+priv struct Conn {
+    /// Goes up when the place is taken again, so that a late event of the old connection isn't taken for one of the new.
+    priv gen: u32 = 0
+    priv stage: Stage = .Free
+    /// The key of its group: connections of one tab's site to one origin.
+    priv group: str = ""
+    priv host: str = ""
+    priv port: u16 = 0
+    priv secure: bool = false
+    priv dials: Vec<Dial>
+    priv attempts: u32 = 0
+    /// Addresses not tried yet, the next one last.
+    priv left: Vec<std.sys.SocketAddr> = []
+    priv next_dial: u64 = 0
+    priv last_fault: ConnectFault = .Other
+    priv line: Line
+    /// What the poller knows about the line's socket.
+    priv watched: Option<(i32, std.sys.Interest)> = .None
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// When the stage it is in has taken too long, or an idle connection is let go. In nanoseconds of the monotonic clock.
+    priv deadline: u64 = 0
+    priv last_used: u64 = 0
+    /// Requests it has taken so far. The first one on a used connection may find it dead.
+    priv served: u64 = 0
+    /// Takes no more requests.
+    priv closing: bool = false
+    /// HTTP/1.1: the load it works for, or 0.
+    priv load: u64 = 0
+    priv reader: Option<BodyReader> = .None
+    /// HTTP/1.1: the bytes of an unwanted body that it may still read to stay usable.
+    priv skip: u64 = 0
+    priv speaks_h2: bool = false
+    /// Means something only if it speaks HTTP/2.
+    priv h2: http.H2Conn
+    /// HTTP/2: which stream works for which load.
+    priv streams: Vec<(u32, u64)> = []
+}
+
+priv fn empty_conn(gen: u32) -> Conn {
+    let unsent = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open_with_key(.Client, http.H2Config {}, std.crypto.SipKey.from_bytes([0; 16]), mut unsent)
+    Conn { gen, dials: Vec.new_linear<Dial>(), line: .Gone, h2 }
+}
+
+/// Appends what has arrived to `into`.
+priv fn line_read(mut line: Line, mut into: std.bytes.Bytes) -> Moved needs { Tls, std.sys.Net } {
+    let taken = move line
+    match move taken {
+        .Plain { fd } => {
+            let got = try std.sys.Net.recv_upto(fd, mut into, 65536)
+            line = .Plain { fd }
+            match got {
+                .Ok(0) => .Ended
+                .Ok(n) => .Some { n }
+                .Err(e) => if e.kind is .WouldBlock { .Blocked } else { .Failed { fault: connect_fault(e.kind) } }
+            }
+        }
+        .Secure { link } => {
+            let got = Tls.read(mut link, mut into)
+            line = .Secure { link }
+            got
+        }
+        .Gone => { line = .Gone; .Failed { fault: .Closed } }
+    }
+}
+
+/// Sends from the front of `tx` as much as goes. `Blocked` means that some is left.
+priv fn line_write(mut line: Line, mut tx: std.bytes.Bytes) -> Moved needs { Tls, std.sys.Net } {
+    let taken = move line
+    match move taken {
+        .Plain { fd } => {
+            let end: Moved = loop {
+                if tx.len() == 0 { break .Some { n: 0 } }
+                match (try std.sys.Net.send_from(fd, tx, 0)) {
+                    .Ok(n) => tx.consume(n)
+                    .Err(e) => break if e.kind is .WouldBlock { .Blocked } else { .Failed { fault: connect_fault(e.kind) } }
+                }
+            }
+            line = .Plain { fd }
+            end
+        }
+        .Secure { link } => {
+            let sent = Tls.write(mut link, tx.view_of())
+            if sent is .Some { tx.clear() }
+            let more = link.wants_write()
+            line = .Secure { link }
+            if sent is .Some && more { .Blocked } else { sent }
+        }
+        .Gone => { line = .Gone; .Failed { fault: .Closed } }
+    }
+}
+
+priv fn line_close(move line: Line) needs { Tls, std.sys.Net } {
+    match move line {
+        .Plain { fd } => std.sys.Net.close(move fd) ?? ()
+        .Secure { link } => Tls.close(move link)
+        .Gone => ()
+    }
+}
+
+priv fn line_fd(line: Line) -> Option<i32> {
+    match line {
+        .Plain { fd } => .Some(fd.borrow().raw_fd())
+        .Secure { link } => link.raw_fd()
+        .Gone => .None
+    }
+}
+
+priv fn line_wants_write(line: Line) -> bool { if line is .Secure { link } { link.wants_write() } else { false } }
+
+/// Which connection an event of the poller is for. The last byte is the attempt that a dial has, or this for the line itself.
+priv const LINE: u32 = 255
+
+priv fn token_of(gen: u32, slot: u64, attempt: u32) -> std.sys.Token { std.sys.Token { raw: ((gen & 0x7fffffff).to_u64() << 32) | (slot << 8) | attempt.to_u64() } }
+
+priv fn token_parts(t: std.sys.Token) -> (u32, u64, u32) { ((t.raw >> 32).to_u32(), (t.raw >> 8) & 0xffffff, (t.raw & 255).to_u32()) }
+
+/// The order to try addresses in: the resolver's, but with the two families taking turns, so that a dead one costs one attempt only (RFC 8305, section 4). The first comes last, where `pop` finds it.
+priv fn dial_order(addresses: Vec<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> {
+    if addresses.is_empty() { return [] }
+    let six_first = addresses[0].text().starts_with("[")
+    let first = [a for a in addresses if a.text().starts_with("[") == six_first]
+    let second = [a for a in addresses if a.text().starts_with("[") != six_first]
+    let out: Vec<std.sys.SocketAddr> = []
+    for i in 0..std.num.max(first.len(), second.len()) {
+        if i < first.len() { out.push(first[i]) }
+        if i < second.len() { out.push(second[i]) }
+    }
+    out.truncate(16)
+    out.reverse()
+    out
+}

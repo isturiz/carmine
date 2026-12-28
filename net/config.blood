@@ -1,0 +1,44 @@
+/// How a loader is set up.
+namespace net
+
+/// It names Carmine and its version, and claims no other browser's engine. `Mozilla/5.0` and the system are what every browser says, and what old scripts look for.
+pub const USER_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Carmine/0.1"
+
+@derive(Eq, Show)
+pub struct Config {
+    pub user_agent: str = USER_AGENT
+    /// The value of `Accept-Language`.
+    pub languages: str = "es,en;q=0.8"
+    /// Where answers are kept between runs. Empty for a private window: nothing is written then.
+    pub cache_folder: str = ""
+    pub cache: CacheLimits = CacheLimits {}
+    /// What the profile has kept.
+    pub cookies: Vec<net.kept.Cookie> = []
+    pub secure_hosts: Vec<net.kept.SecureHost> = []
+    /// Cookies for other sites' things inside a page.
+    pub third_party_cookies: bool = false
+    pub limits: Limits = Limits {}
+    /// Names with fixed addresses, asked before the system. For tests and the command line.
+    pub hosts: Vec<(str, str)> = []
+    /// Authorities to trust besides the system's, as DER. For tests with a server of their own.
+    pub roots: Vec<Vec<u8>> = []
+    pub system_roots: bool = true
+}
+
+/// Times are in milliseconds.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// Connections to one origin at a time with HTTP/1.1, which is what browsers agreed on. HTTP/2 needs one.
+    pub per_host: u64 = 6
+    pub connections: u64 = 200
+    /// For the address, the connection and the encryption together.
+    pub connect_ms: u64 = 20000
+    /// From the request to the head of the answer.
+    pub response_ms: u64 = 60000
+    /// Between two pieces of a body.
+    pub idle_ms: u64 = 60000
+    /// How long an unused connection stays open.
+    pub keep_ms: u64 = 90000
+    /// Bytes that wait for `poll`. Over it, the loader stops reading until some are taken.
+    pub queue: u64 = 67108864
+}

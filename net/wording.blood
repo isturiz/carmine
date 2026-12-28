@@ -1,0 +1,86 @@
+/// The headers that this browser sends, in the words that servers know from others.
+namespace net
+
+/// All headers of a request, `host` first. `cookies` is the value of `Cookie`, or empty.
+priv fn request_headers(l: Load, config: Config, cookies: str) -> Vec<(str, str)> {
+    let r = l.request
+    let out: Vec<(str, str)> = [("host", host_header(l.url))]
+    push_common(mut out, l, config)
+    let origin = origin_header(l)
+    if !origin.is_empty() { out.push(("origin", origin)) }
+    let referrer = if l.tainted && l.request.mode is .Cors { "" } else { referer(r.referrer, l.url, l.referrer_policy) }
+    if !referrer.is_empty() { out.push(("referer", referrer)) }
+    if !cookies.is_empty() { out.push(("cookie", cookies.clone())) }
+    if r.mode is .Navigate { out.push(("upgrade-insecure-requests", "1")) }
+    push_sec_fetch(mut out, l, mode_name(r.mode), purpose_name(r.purpose))
+    match r.cache {
+        .Reload => { out.push(("cache-control", "no-cache")); out.push(("pragma", "no-cache")) }
+        .Revalidate => out.push(("cache-control", "max-age=0"))
+        _ => ()
+    }
+    for h in l.headers { set_header(mut out, h.0, h.1) }
+    let sends = match l.method { "POST" | "PUT" | "PATCH" => true, _ => !l.body.is_empty() }
+    if sends { out.push(("content-length", "${l.body.len()}")) }
+    out
+}
+
+/// The headers of the question whether a request may be sent (Fetch, "CORS-preflight fetch"). It never has cookies.
+priv fn preflight_request(l: Load, config: Config) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("host", host_header(l.url))]
+    push_common(mut out, l, config)
+    for h in preflight_headers(l.method, l.headers) { set_header(mut out, h.0, h.1) }
+    out.push(("origin", asking_origin(l).text()))
+    let referrer = referer(l.request.referrer, l.url, l.referrer_policy)
+    if !referrer.is_empty() { out.push(("referer", referrer)) }
+    push_sec_fetch(mut out, l, "cors", "empty")
+    out
+}
+
+priv fn push_common(mut out: Vec<(str, str)>, l: Load, config: Config) {
+    out.push(("user-agent", config.user_agent.clone()))
+    out.push(("accept", accept_of(l.request.purpose)))
+    if !config.languages.is_empty() { out.push(("accept-language", config.languages.clone())) }
+    out.push(("accept-encoding", ACCEPT_ENCODING))
+}
+
+/// Only what the engine can show: no AVIF, for example.
+priv fn accept_of(p: Purpose) -> str {
+    match p {
+        .Page => "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
+        .Style => "text/css,*/*;q=0.1"
+        .Image => "image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5"
+        .Script | .Font | .Fetch => "*/*"
+    }
+}
+
+/// `Origin` goes with every CORS request, and with everything but GET and HEAD, as far as the referrer policy allows it (Fetch, "append a request Origin header").
+priv fn origin_header(l: Load) -> str {
+    if l.request.origin is .None { return "" }
+    let from = asking_origin(l)
+    if l.crossed && l.request.mode is .Cors { return from.text() }
+    if l.method == "GET" || l.method == "HEAD" { return "" }
+    let target = Origin.of(l.url)
+    let hidden = match l.referrer_policy {
+        .NoReferrer => true
+        .NoReferrerWhenDowngrade | .StrictOrigin | .StrictOriginWhenCrossOrigin => from.is_trustworthy() && !target.is_trustworthy()
+        .SameOrigin => !from.same_as(target)
+        _ => false
+    }
+    if hidden { "null" } else { from.text() }
+}
+
+/// What kind of request this is, for servers that refuse strange ones (Fetch Metadata). Encrypted addresses only.
+priv fn push_sec_fetch(mut out: Vec<(str, str)>, l: Load, mode: str, dest: str) {
+    if !Origin.of(l.url).is_trustworthy() { return }
+    let site = if l.request.origin is .None { "none" } else { match l.relation { .Same => "same-origin", .SameSite => "same-site", .Cross => "cross-site" } }
+    out.push(("sec-fetch-dest", dest.clone()))
+    out.push(("sec-fetch-mode", mode.clone()))
+    out.push(("sec-fetch-site", site))
+    if l.request.mode is .Navigate && (l.request.by_user || l.request.origin is .None) { out.push(("sec-fetch-user", "?1")) }
+}
+
+priv fn mode_name(m: Mode) -> str { match m { .Navigate => "navigate", .NoCors => "no-cors", .Cors => "cors", .SameOrigin => "same-origin" } }
+
+priv fn purpose_name(p: Purpose) -> str { match p { .Page => "document", .Style => "style", .Script => "script", .Image => "image", .Font => "font", .Fetch => "empty" } }
+
+priv fn host_header(url: std.url.Url) -> str { if url.port is .Some(p) { "${url.host}:$p" } else { url.host.clone() } }

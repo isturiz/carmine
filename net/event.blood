@@ -1,0 +1,65 @@
+/// What the loader tells about its loads.
+namespace net
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct LoadId { pub n: u64 }
+
+/// In this order: any number of `Redirected`, then `Head`, any number of `Body`, and `Done`. `Failed` can take the place of any of them, and nothing follows it or `Done`.
+@derive(Eq, Show)
+pub enum Event {
+    /// The load goes on at another address.
+    Redirected { url: str }
+    Head { head: ResponseHead }
+    /// The next piece of the body, decompressed. It can be empty when only the count has moved.
+    Body { bytes: Vec<u8>, progress: Progress }
+    Done { progress: Progress }
+    Failed { error: Error }
+}
+
+/// The start of an answer, as the page may see it.
+@derive(Eq, Show)
+pub struct ResponseHead {
+    /// The address after all redirects.
+    pub url: str
+    pub status: u16
+    /// Names are in lower case. Without what the page may not know: see `readable_headers`.
+    pub headers: Vec<(str, str)>
+    pub view: View
+    pub from_cache: bool
+    pub protocol: Protocol
+}
+
+@derive(Copy, Eq, Show)
+pub enum Protocol { Http1, Http2, Local }
+
+/// Bytes on the wire, for a progress bar. `total` is known when the server says it.
+@derive(Copy, Eq, Show)
+pub struct Progress { pub received: u64 = 0, pub total: Option<u64> = .None }
+
+/// A whole answer, in the shape that `ipc.Reply` has.
+@derive(Eq, Show)
+pub struct Reply { pub url: str, pub status: u16, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+
+/// Puts the events of loads together to whole answers, for callers who have no use for the pieces.
+pub struct Gatherer { priv open: Vec<(LoadId, Reply)> = [] }
+
+/// Takes one event. Gives the answer or the error once it's complete.
+pub fn Gatherer.take(mut g: Gatherer, id: LoadId, move event: Event) -> Option<Result<Reply, Error>> {
+    let at = g.open.find_index({ o => o.0 == id }) ?? g.open.len()
+    match move event {
+        .Redirected { .. } => .None
+        .Head { head } => {
+            g.open.push((id, Reply { url: head.url, status: head.status, headers: head.headers, body: [] }))
+            .None
+        }
+        .Body { bytes, .. } => {
+            if at < g.open.len() { g.open[at].1.body.push_bytes(bytes) }
+            .None
+        }
+        .Done { .. } => if g.open.try_remove(at) is .Some(o) { .Some(.Ok(o.1.clone())) } else { .None }
+        .Failed { error } => { let _ = g.open.try_remove(at); .Some(.Err(error)) }
+    }
+}
+
+/// Forgets a load that was cancelled.
+pub fn Gatherer.forget(mut g: Gatherer, id: LoadId) { g.open.retain({ o => o.0 != id }) }

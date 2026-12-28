@@ -1,0 +1,125 @@
+/// Undoing `Content-Encoding`: gzip and zstd as the bytes arrive, deflate and Brotli once all of them have, because their decoders take whole bodies only.
+namespace net
+
+/// What requests offer, in the order of browsers.
+pub const ACCEPT_ENCODING: str = "gzip, deflate, br, zstd"
+
+/// What a body can't be decompressed for.
+@derive(Copy, Eq, Show)
+pub enum DecodeFault { Damaged, TooLarge }
+
+@derive(Copy, Eq)
+priv enum Coding { Gzip, Zstd, Deflate, Brotli }
+
+/// One encoding on its way back. Only the part that `coding` names is used.
+priv struct Codec {
+    priv coding: Coding
+    priv gzip: std.compress.gzip.Decoder
+    priv zstd: std.compress.zstd.Decoder
+    /// What has arrived, for the decoders that need all of it.
+    priv wire: Vec<u8> = []
+    /// Nothing that comes after counts.
+    priv ended: bool = false
+}
+
+priv fn codec(coding: Coding, limit: u64) -> Codec {
+    Codec {
+        coding
+        gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: limit })
+        // RFC 9659 allows servers a window of 8 MB.
+        zstd: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(limit, 8388608))
+    }
+}
+
+/// Undoes one or more encodings of a body that arrives in pieces.
+pub struct BodyDecoder {
+    /// The one applied last comes first.
+    priv codecs: Vec<Codec>
+    priv limit: u64
+    priv made: u64 = 0
+}
+
+/// For a `Content-Encoding`, with room for `limit` bytes. An encoding that nobody offered leaves the body as it is, like other browsers do.
+pub fn BodyDecoder.new(encoding: str, limit: u64) -> BodyDecoder {
+    let codecs: Vec<Codec> = []
+    let names = list_items(lower(encoding))
+    // More than three in a row is nothing an honest server sends.
+    let known = names.len() <= 3 && names.all { n => match n { "gzip" | "x-gzip" | "zstd" | "deflate" | "br" | "identity" => true, _ => false } }
+    let i = if known { names.len() } else { 0 }
+    while i > 0 {
+        i -= 1
+        match names[i] {
+            "gzip" | "x-gzip" => codecs.push(codec(.Gzip, limit))
+            "zstd" => codecs.push(codec(.Zstd, limit))
+            "deflate" => codecs.push(codec(.Deflate, limit))
+            "br" => codecs.push(codec(.Brotli, limit))
+            _ => ()
+        }
+    }
+    BodyDecoder { codecs, limit }
+}
+
+/// Whether there is anything to undo.
+pub fn BodyDecoder.is_plain(d: BodyDecoder) -> bool { d.codecs.is_empty() }
+
+/// Takes a piece of the body and appends what it gives to `out`.
+pub fn BodyDecoder.push(mut d: BodyDecoder, piece: [u8], mut out: Vec<u8>) fails { DecodeFault } {
+    let before = out.len()
+    d.run(0, piece, false, mut out)?
+    d.made += out.len() - before
+    if d.made > d.limit { fail DecodeFault.TooLarge }
+}
+
+/// Ends the body. A cut off gzip or zstd gives what there is, as in other browsers.
+pub fn BodyDecoder.finish(mut d: BodyDecoder, mut out: Vec<u8>) fails { DecodeFault } {
+    let before = out.len()
+    d.run(0, [], true, mut out)?
+    d.made += out.len() - before
+    if d.made > d.limit { fail DecodeFault.TooLarge }
+}
+
+/// Sends `piece` through the codecs from `at` on.
+priv fn BodyDecoder.run(mut d: BodyDecoder, at: u64, piece: [u8], last: bool, mut out: Vec<u8>) fails { DecodeFault } {
+    if at == d.codecs.len() { out.push_bytes(piece); return }
+    let made: Vec<u8> = []
+    d.codecs[at].step(piece, last, d.limit, mut made)?
+    if made.len() > 0 || last { d.run(at + 1, made, last, mut out)? }
+}
+
+priv fn Codec.step(mut c: Codec, piece: [u8], last: bool, limit: u64, mut out: Vec<u8>) fails { DecodeFault } {
+    if c.ended { return }
+    let fault: Option<DecodeFault> = match c.coding {
+        .Gzip => try {
+            let _ = c.gzip.push_bounded(piece, 0, mut out)?
+            if last { let _ = c.gzip.finish(mut out)? }
+            .None
+        } catch { e => if e is .Truncated { .None } else { .Some(if e is .OutputTooLarge { .TooLarge } else { .Damaged }) } }
+        .Zstd => try {
+            c.zstd.push(piece, mut out)?
+            if last { let _ = c.zstd.finish_reuse(mut out)? }
+            .None
+        } catch { e => if e is .Truncated { .None } else { .Some(if e is .OutputTooLarge | .WindowTooLarge { .TooLarge } else { .Damaged }) } }
+        .Deflate | .Brotli => {
+            c.wire.push_bytes(piece)
+            if c.wire.len() > limit { .Some(.TooLarge) }
+            else if !last || c.wire.is_empty() { .None }
+            else if c.coding is .Brotli { try { let _ = brotli.decompress_into(c.wire, limit, mut out)?; .None } catch { e => .Some(if e is .OutputTooLarge { .TooLarge } else { .Damaged }) } }
+            else { inflate_any(c.wire, limit, mut out) }
+        }
+    }
+    if fault is .Some(f) {
+        // Some servers send more after a whole stream. What came out before it is good.
+        if f is .Damaged && c.coding is .Gzip && c.gzip.members() > 0 { c.ended = true } else { fail f }
+    }
+}
+
+/// `deflate` should be the zlib format (RFC 9110, section 8.4.1.2), but some servers send the bare one.
+priv fn inflate_any(wire: [u8], limit: u64, mut out: Vec<u8>) -> Option<DecodeFault> {
+    let options = std.compress.deflate.Options { max_out: limit, max_blocks: std.num.max(wire.len(), 1024) }
+    let before = out.len()
+    let first: Option<std.compress.deflate.Error> = try { let _ = std.compress.deflate.inflate_zlib_into(wire, options, mut out)?; .None } catch { e => .Some(e) }
+    let .Some(why) = first else { return .None }
+    if why is .OutputTooLarge { return .Some(.TooLarge) }
+    out.truncate(before)
+    try { let _ = std.compress.deflate.inflate_into(wire, options, mut out)?; .None } catch { e => .Some(if e is .OutputTooLarge { .TooLarge } else { .Damaged }) }
+}

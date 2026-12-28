@@ -1,0 +1,156 @@
+/// HTTP/1.1 as bytes: writing requests and reading answers (RFC 9112). `http` has a reader too, but it refuses answers that every browser accepts, such as a status without a reason, lines that end in a bare LF, or a length next to chunks.
+namespace net
+
+/// The most that the head of an answer may take, and how many lines.
+priv const MAX_HEAD: u64 = 262144
+priv const MAX_LINES: u64 = 1000
+
+/// The head of an answer. Names are in lower case.
+@derive(Eq, Show)
+pub struct Head { pub status: u16, pub headers: Vec<(str, str)> }
+
+/// How a body ends.
+@derive(Copy, Eq, Show)
+priv enum Framing { Empty, Sized { left: u64 }, Chunked, UntilClose }
+
+/// What a head says about its connection.
+@derive(Eq, Show)
+priv struct Reading { priv head: Head, priv framing: Framing, priv keeps_open: bool, priv length: u64 }
+
+/// The bytes of a request without its body. `target` is the path with the query.
+priv fn write_request(method: str, target: str, headers: Vec<(str, str)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("$method $target HTTP/1.1\r\n")
+    for h in headers {
+        // Names look as they do in other browsers, because some servers care.
+        let start = true
+        for b in std.bytes.of_str(h.0) {
+            out.push_byte(if start && b >= 'a' && b <= 'z' { b - 32 } else { b })
+            start = b == '-'
+        }
+        out.push_str(": ")
+        out.push_str(h.1)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.into_vec()
+}
+
+/// Reads a head from the start of `bytes`, or gives `None` when its end hasn't arrived. `length` is how many bytes it took. For HEAD, there is no body whatever the head says.
+priv fn read_head(bytes: [u8], for_head: bool) -> Option<Reading> fails { ResponseFault } {
+    let at: u64 = 0
+    // Blank lines may be left from the answer before.
+    while at < bytes.len() && (bytes[at] == '\r' || bytes[at] == '\n') { at += 1 }
+    let early = bytes[at..std.num.min(bytes.len(), at + 5)]
+    if !std.bytes.eq(early, "HTTP/"[0..early.len()]) { fail ResponseFault.NotHttp }
+    let lines: Vec<str> = []
+    let ended = false
+    while !ended {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        if end > MAX_HEAD || lines.len() > MAX_LINES { fail ResponseFault.Protocol }
+        if end == bytes.len() { return .None }
+        let stop = if end > at && bytes[end - 1] == '\r' { end - 1 } else { end }
+        let line = header_text(bytes[at..stop])
+        at = end + 1
+        if line.is_empty() { ended = true }
+        // A line that begins with a blank goes on with the one before (section 5.2).
+        else if lines.len() > 1 && (line.starts_with(" ") || line.starts_with("\t")) {
+            let last = lines.len() - 1
+            lines[last].push(" ")
+            lines[last].push(trim_blank(line))
+        } else { lines.push(line) }
+    }
+    if lines.is_empty() { fail ResponseFault.NotHttp }
+    let (old, status) = read_status(lines[0])?
+    let headers: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        let name = lower(trim_blank(line[0..colon]))
+        // A line that is no header is left out, as in other browsers. A zero byte is a sign of an attack.
+        if std.bytes.find_byte(line, 0, line.len(), 0) < line.len() { fail ResponseFault.Protocol }
+        if colon == line.len() || !is_token(name) { continue }
+        headers.push((name, trim_blank(line[colon + 1..line.len()]).to_owned()))
+    }
+    let connection = [lower(t) for t in list_items(header(headers, "connection") ?? "")]
+    let keeps_open = if old { connection.contains("keep-alive") } else { !connection.contains("close") }
+    let framing: Framing = .UntilClose
+    if for_head || status < 200 || status == 204 || status == 304 { framing = .Empty }
+    else if header(headers, "transfer-encoding") is .Some(coding) {
+        // Chunks win over a length, but then nobody can be sure where the next answer begins (section 6.3).
+        if has_header(headers, "content-length") { keeps_open = false }
+        let codings = list_items(lower(coding))
+        framing = if codings.len() > 0 && codings[codings.len() - 1] == "chunked" { .Chunked } else { .UntilClose }
+    } else if header(headers, "content-length") is .Some(text) { framing = .Sized { left: read_length(text)? } }
+    if framing is .UntilClose { keeps_open = false }
+    .Some(Reading { head: Head { status, headers }, framing, keeps_open, length: at })
+}
+
+/// Whether the version is 1.0, and the status.
+priv fn read_status(line: str) -> (bool, u16) fails { ResponseFault } {
+    let b: [u8] = line
+    if b.len() < 12 || b[5] != '1' || b[6] != '.' || b[8] != ' ' { fail ResponseFault.NotHttp }
+    let status: u16 = 0
+    for i in 9..12 {
+        if b[i] < '0' || b[i] > '9' { fail ResponseFault.NotHttp }
+        status = status * 10 + (b[i] - '0').to_u16()
+    }
+    if status < 100 || (b.len() > 12 && b[12] != ' ') { fail ResponseFault.NotHttp }
+    (b[7] == '0', status)
+}
+
+/// A length may be said twice, but not in two ways (RFC 9110, section 8.6).
+priv fn read_length(text: str) -> u64 fails { ResponseFault } {
+    let out: Option<u64> = .None
+    for item in list_items(text) {
+        if item.len() > 18 || !is_digits(item) { fail ResponseFault.Protocol }
+        let n = std.num.parse_u64(item) ?? fail ResponseFault.Protocol
+        if out is .Some(before) && before != n { fail ResponseFault.Protocol }
+        out = .Some(n)
+    }
+    out ?? fail ResponseFault.Protocol
+}
+
+/// Header bytes as text. What isn't UTF-8 is read as Latin-1, one character to a byte.
+priv fn header_text(bytes: [u8]) -> str {
+    try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { .. } => {
+            let out = ""
+            for b in bytes { std.text.push_scalar(mut out, b.to_u32()) }
+            out
+        }
+    }
+}
+
+/// A body on its way in.
+priv struct BodyReader { priv framing: Framing, priv chunks: http.ChunkedDecoder }
+
+priv fn body_reader(framing: Framing) -> BodyReader { BodyReader { framing, chunks: http.ChunkedDecoder.new() } }
+
+/// Whether all of it has arrived. A body that ends with the connection is never done before that.
+priv fn body_done(r: BodyReader) -> bool {
+    match r.framing { .Empty | .Sized { left: 0 } => true, .Chunked => r.chunks.is_done(), _ => false }
+}
+
+/// Takes what belongs to the body from the front of `wire` and appends the content to `out`.
+priv fn body_feed(mut r: BodyReader, mut wire: std.bytes.Bytes, mut out: Vec<u8>) fails { ResponseFault } {
+    match r.framing {
+        .Empty => ()
+        .Sized { left } => {
+            let n = std.num.min(left, wire.len())
+            out.push_bytes(wire.view_range(0, n))
+            wire.consume(n)
+            r.framing = .Sized { left: left - n }
+        }
+        .UntilClose => { out.push_bytes(wire.view_of()); wire.clear() }
+        .Chunked => {
+            let content = std.bytes.Bytes.new()
+            let used = r.chunks.feed(wire.view_of(), mut content) catch { http.BadReply { .. } => fail ResponseFault.Protocol }
+            wire.consume(used)
+            out.push_bytes(content)
+        }
+    }
+}
+
+/// Whether a connection that ended here cut the body off. Chunks without their end count as cut off, which is how a page notices.
+priv fn body_cut_off(r: BodyReader) -> bool { !body_done(r) && !(r.framing is .UntilClose) }

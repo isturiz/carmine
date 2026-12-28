@@ -39,8 +39,10 @@ pub enum Block {
     CrossOrigin
     /// The request is for the page's own origin only, and the address isn't there.
     NotSameOrigin
-    /// A header or method that a page may not set.
+    /// A method that pages may not use.
     Forbidden
+    /// The answer isn't of a type that can be what was asked for, such as a picture for a script.
+    WrongType
 }
 
 @derive(Copy, Eq, Show)
@@ -146,6 +148,7 @@ priv fn Block.message(b: Block) -> Message {
         .CrossOrigin => say("Not allowed", "The other site doesn't let this page read its answer.", "")
         .NotSameOrigin => say("Not allowed", "This page may only load it from its own site.", "")
         .Forbidden => say("Not allowed", "Pages may not send a request like this.", "")
+        .WrongType => say("Not allowed", "What came back isn't the kind of thing that was asked for.", "")
     }
 }
 

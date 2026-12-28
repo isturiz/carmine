@@ -1,0 +1,193 @@
+namespace net
+
+test "pages, one after the other and many at once" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let s = serve([page_line("/a", "Content-Type: text/html\r\nX-A: 1\r\nSet-Cookie: a=1\r\n", "hello"), page_line("/b", "", "")])?
+        defer end_server(move s)
+        let l = Loader.start(test_config())?
+        defer Loader.close(move l)
+        let base = "http://a.test:${s.port}"
+        let one = load_one(mut l, Request.page("$base/a#here", .None))
+        let .Some(head) = one.head else { assert false; return }
+        assert head == ResponseHead { url: "$base/a#here", status: 200, headers: [("content-length", "5"), ("content-type", "text/html"), ("x-a", "1")], view: .Basic, from_cache: false, protocol: .Http1 }
+        assert said(one) == "hello"
+        assert said(load_one(mut l, Request.page("$base/b", .None))) == ""
+        // One connection did for both.
+        assert server_connections(s) == (1, 1)
+        let many = load_all(mut l, [Request.page("$base/a", .None) for _ in 0..40])
+        assert many.all { o => said(o) == "hello" }
+        assert server_connections(s).1 <= 6 && server_log(s).len() == 42
+    }
+}
+
+/// The part of a logged request that a header line makes, or an empty text.
+priv fn logged(request: str, name: str) -> str {
+    for line in request.lines() { if line.starts_with("$name: ") { return line[name.len() + 2..line.len()].clone() } }
+    ""
+}
+
+test "redirects" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let s = serve([
+            moved_line("/1", 301, "/2", "Set-Cookie: seen=1\r\n"), moved_line("/2", 302, "deep/3?x", ""), page_line("/deep/3?x", "", "there"), moved_line("/loop", 302, "/loop", ""),
+            moved_line("/file", 302, "file:///etc/passwd", ""), moved_line("/data", 302, "data:text/html,x", ""), moved_line("/bad", 302, "http://[", ""), raw_line("/none", "HTTP/1.1 302 x\r\nContent-Length: 2\r\n\r\nhi", .Keep),
+            moved_line("/303", 303, "/echo", ""), moved_line("/302", 302, "/echo", ""), moved_line("/307", 307, "/echo", ""), moved_line("/308", 308, "/echo#new", ""), page_line("/echo", "", "ok"),
+        ])?
+        defer end_server(move s)
+        let l = Loader.start(test_config())?
+        defer Loader.close(move l)
+        let base = "http://a.test:${s.port}"
+        let one = load_one(mut l, Request.page("$base/1#part", .None))
+        assert said(one) == "there" && one.moves == ["$base/2#part", "$base/deep/3?x#part"]
+        assert logged(server_log(s)[2], "Cookie") == "seen=1"
+        assert load_one(mut l, Request.page("$base/loop", .None)).result == .Err(.TooManyRedirects { url: "$base/loop" })
+        for path in ["file", "data"] { assert load_one(mut l, Request.page("$base/$path", .None)).result == .Err(.Blocked { why: .Scheme }) }
+        assert load_one(mut l, Request.page("$base/bad", .None)).result == .Err(.BadAddress { url: "http://[" })
+        assert said(load_one(mut l, Request.page("$base/none", .None))) == "hi"
+        // What happens to a form on its way.
+        for (path, method, body) in [("303", "GET", ""), ("302", "GET", ""), ("307", "POST", "a=1"), ("308", "POST", "a=1")] {
+            let form = Request { method: "POST", body: std.bytes.of_str("a=1"), headers: [("Content-Type", "application/x-www-form-urlencoded")], ..Request.page("$base/$path#old", .None) }
+            assert said(load_one(mut l, form)) == "ok"
+            let log = server_log(s)
+            let last = log[log.len() - 1].clone()
+            assert (path.clone(), last.starts_with("$method /echo "), last.ends_with("\r\n\r\n$body")) == (path.clone(), true, true)
+            assert (logged(last, "Content-Type").is_empty()) == (method == "GET")
+        }
+    }
+}
+
+test "what a request says" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let s = serve([page_line("/", "", "ok"), page_line("/i", "", "ok")])?
+        defer end_server(move s)
+        let l = Loader.start(test_config())?
+        defer Loader.close(move l)
+        let base = "http://localhost:${s.port}"
+        let _ = load_one(mut l, Request.page("$base/", .None))
+        let r = Request.resource("$base/i", .Image, "$base/page?q#f")
+        r.headers = [("Host", "bank.com"), ("Cookie", "stolen=1"), ("X-Mine", "1"), ("Accept", "x/y")]
+        let _ = load_one(mut l, r)
+        let log = server_log(s)
+        assert log[0] == "GET / HTTP/1.1\r\nHost: localhost:${s.port}\r\nUser-Agent: $USER_AGENT\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8\r\nAccept-Language: es,en;q=0.8\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nUpgrade-Insecure-Requests: 1\r\nSec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Site: none\r\nSec-Fetch-User: ?1\r\nConnection: keep-alive\r\n\r\n"
+        assert logged(log[1], "Host") == "localhost:${s.port}" && logged(log[1], "Cookie") == "" && logged(log[1], "X-Mine") == "1" && logged(log[1], "Accept") == "x/y"
+        assert logged(log[1], "Referer") == "$base/page?q" && logged(log[1], "Sec-Fetch-Site") == "same-origin" && logged(log[1], "Origin") == ""
+    }
+}
+
+test "compressed, in chunks, and cut off" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let text = "Carmine ".repeat(20000)
+        let zipped = std.compress.gzip.compress(text)
+        let gz = Scripted { path: "/gz", bytes: std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${zipped.len()}\r\n\r\n"), then: .Keep }
+        gz.bytes.push_bytes(zipped)
+        let s = serve([
+            gz, raw_line("/chunks", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n", .Keep),
+            raw_line("/end", "HTTP/1.0 200 OK\r\n\r\nto the end", .Close), raw_line("/short", "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort", .Close),
+            raw_line("/shortchunks", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n", .Close), raw_line("/nothing", "", .Close), raw_line("/ssh", "SSH-2.0-OpenSSH_9.9\r\n", .Hang),
+            raw_line("/badgz", "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 7\r\n\r\nrubbish", .Keep), raw_line("/early", "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", .Keep),
+            raw_line("/extra", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil", .Keep), page_line("/ok", "", "fine"),
+        ])?
+        defer end_server(move s)
+        let l = Loader.start(test_config())?
+        defer Loader.close(move l)
+        let base = "http://a.test:${s.port}"
+        let whole = load_one(mut l, Request.page("$base/gz", .None))
+        assert said(whole) == text
+        let .Some(head) = whole.head else { assert false; return }
+        // The page sees neither the encoding nor the length that belongs to it.
+        assert head.headers.is_empty()
+        assert said(load_one(mut l, Request.page("$base/chunks", .None))) == "Wikipedia" && said(load_one(mut l, Request.page("$base/end", .None))) == "to the end" && said(load_one(mut l, Request.page("$base/early", .None))) == "ok"
+        for (path, fault) in [("short", ResponseFault.CutOff), ("shortchunks", .CutOff), ("nothing", .Empty), ("ssh", .NotHttp), ("badgz", .BadEncoding)] {
+            assert (path.clone(), load_one(mut l, Request.page("$base/$path", .None)).result) == (path.clone(), .Err(.BadResponse { host: "a.test", fault }))
+        }
+        // An answer that nobody asked for must not reach the next request.
+        assert said(load_one(mut l, Request.page("$base/extra", .None))) == "ok" && said(load_one(mut l, Request.page("$base/ok", .None))) == "fine"
+        let small = Request { max_body: 1000, ..Request.page("$base/gz", .None) }
+        assert load_one(mut l, small).result == .Err(.TooLarge { limit: 1000 })
+        assert said(load_one(mut l, Request.page("$base/ok", .None))) == "fine"
+    }
+}
+
+test "cookies and third parties" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let s = serve([page_line("/set", "Set-Cookie: a=1; HttpOnly\r\nSet-Cookie: b=2\r\nSet-Cookie: c=3; Domain=test\r\n", ""), page_line("/", "", "")])?
+        defer end_server(move s)
+        let l = Loader.start(test_config())?
+        defer Loader.close(move l)
+        let a = "http://a.test:${s.port}"
+        let b = "http://b.test:${s.port}"
+        let top = Origin.parse(a)
+        let _ = load_one(mut l, Request.page("$a/set", .None))
+        // b.test tries to set and get cookies from inside a page of a.test, and then as a page of its own.
+        let _ = load_one(mut l, Request.resource("$b/set", .Image, "$a/"))
+        let _ = load_one(mut l, Request.page("$b/", .None))
+        let _ = load_one(mut l, Request.resource("$a/", .Image, "$a/"))
+        let _ = load_one(mut l, Request.resource("$a/", .Image, "$b/"))
+        let _ = load_one(mut l, Request { credentials: .Omit, ..Request.resource("$a/", .Image, "$a/") })
+        let got = [logged(r, "Cookie") for r in server_log(s)]
+        assert got == ["", "", "", "a=1; b=2", "", ""]
+        assert l.page_cookies("$a/", top) == "b=2" && l.page_cookies("$a/", Origin.parse(b)) == ""
+        l.set_page_cookie("d=4", "$a/", top)
+        l.set_page_cookie("a=stolen", "$a/", top)
+        let _ = load_one(mut l, Request.page("$a/", .None))
+        let log = server_log(s)
+        assert logged(log[log.len() - 1], "Cookie") == "a=1; b=2; d=4"
+        assert l.take_cookie_changes().len() == 3 && l.take_cookie_changes().len() == 0
+        l.clear_cookies(.None)
+        assert l.page_cookies("$a/", top) == ""
+    }
+}
+
+test "the cache" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let s = serve([
+            page_line("/fresh", "Cache-Control: max-age=100\r\n", "one"), raw_line("/moved", "HTTP/1.1 301 x\r\nLocation: /fresh\r\nCache-Control: max-age=100\r\nContent-Length: 0\r\n\r\n", .Keep),
+            page_line("/check", "ETag: \"v1\"\r\nCache-Control: no-cache\r\n", "two"), page_line("/no", "Cache-Control: no-store\r\n", "three"), page_line("/vary", "Vary: X-A\r\nCache-Control: max-age=100\r\n", "four"),
+        ])?
+        defer end_server(move s)
+        let l = Loader.start(test_config())?
+        defer Loader.close(move l)
+        let base = "http://a.test:${s.port}"
+        let count = server_log(s).len()
+        for path in ["fresh", "fresh", "moved", "moved"] { let _ = load_one(mut l, Request.page("$base/$path", .None)) }
+        assert server_log(s).len() == 2
+        let again = load_one(mut l, Request.page("$base/fresh", .None))
+        assert said(again) == "one" && again.head is .Some(h) && h.from_cache && h.protocol is .Local
+        // Another site's tab can't tell that it was loaded.
+        let _ = load_one(mut l, Request.resource("$base/fresh", .Image, "http://b.test/"))
+        assert server_log(s).len() == 3
+        let _ = load_one(mut l, Request { cache: .Reload, ..Request.page("$base/fresh", .None) })
+        assert server_log(s).len() == 4 && logged(server_log(s)[3], "Cache-Control") == "no-cache"
+        let _ = load_one(mut l, Request.page("$base/check", .None))
+        assert said(load_one(mut l, Request.page("$base/check", .None))) == "two"
+        assert logged(server_log(s)[5], "If-None-Match") == "\"v1\""
+        for _ in 0..2 { let _ = load_one(mut l, Request.page("$base/no", .None)) }
+        assert server_log(s).len() == 8
+        for v in ["1", "1", "2"] { let _ = load_one(mut l, Request { headers: [("x-a", v.clone())], ..Request.page("$base/vary", .None) }) }
+        assert server_log(s).len() == 10 && count == 0
+        l.clear_cache()
+        let _ = load_one(mut l, Request.page("$base/fresh", .None))
+        assert server_log(s).len() == 11
+    }
+}
+
+test "an answer that still holds isn't sent again" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let s = serve([raw_line("/", "HTTP/1.1 304 x\r\nETag: \"v1\"\r\nCache-Control: max-age=100\r\nX-New: 1\r\n\r\n", .Keep)])?
+        defer end_server(move s)
+        let dir = std.r#test.TempDir.with_prefix("carmine-cache")?
+        defer dir.close_quiet()
+        let base = "http://a.test:${s.port}"
+        // As an earlier run left it.
+        let old = Cache.open(std.crypto.SipKey.from_bytes([1; 16]), dir.path(), CacheLimits {})
+        let now = seconds_now()
+        old.put(cache_key("http://a.test", u("$base/")?), Stored { answer: Answer { status: 200, headers: [("etag", "\"v1\"")], body: std.bytes.of_str("kept") }, vary: [], asked: now, received: now })
+        let l = Loader.start(Config { cache_folder: dir.path(), ..test_config() })?
+        defer Loader.close(move l)
+        for _ in 0..2 {
+            let o = load_one(mut l, Request.page("$base/", .None))
+            assert said(o) == "kept" && o.head is .Some(h) && h.status == 200 && has_header(h.headers, "x-new")
+        }
+        assert server_log(s).len() == 1 && logged(server_log(s)[0], "If-None-Match") == "\"v1\""
+    }
+}

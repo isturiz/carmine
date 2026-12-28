@@ -1,0 +1,144 @@
+namespace net
+
+priv fn head_of(text: str) -> Option<Reading> fails { ResponseFault } { read_head(text, false)? }
+
+test "a request" {
+    let bytes = write_request("GET", "/a?b", [("host", "example.com"), ("user-agent", "x"), ("sec-fetch-dest", "document")])
+    assert std.text.from_utf8(bytes)? == "GET /a?b HTTP/1.1\r\nHost: example.com\r\nUser-Agent: x\r\nSec-Fetch-Dest: document\r\n\r\n"
+}
+
+test "heads as servers send them" {
+    let .Some(r) = head_of("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCONTENT-length: 5\r\n\r\nhello")? else { assert false; return }
+    assert r.head.status == 200 && r.head.headers == [("content-type", "text/html"), ("content-length", "5")] && r.framing == .Sized { left: 5 } && r.keeps_open && r.length == 63
+    // Bare LF, no reason, blank lines before, a folded line, a line that is no header, a blank before the colon, Latin-1.
+    let odd: Vec<u8> = std.bytes.of_str("\r\nHTTP/1.1 404\nA: 1\n  2\nrubbish\nB : 3\nC: ")
+    odd.push(0xe9)
+    odd.push_bytes("\n\n")
+    let .Some(o) = read_head(odd, false)? else { assert false; return }
+    assert o.head == Head { status: 404, headers: [("a", "1 2"), ("b", "3"), ("c", "é")] } && o.framing is .UntilClose && !o.keeps_open
+}
+
+test "how bodies end" {
+    let cases: Vec<(str, Framing, bool)> = [
+        ("HTTP/1.1 204 x\r\nContent-Length: 5", .Empty, true), ("HTTP/1.1 304 x\r\nTransfer-Encoding: chunked", .Empty, true), ("HTTP/1.1 100 x", .Empty, true),
+        ("HTTP/1.1 200 x\r\nTransfer-Encoding: Chunked", .Chunked, true), ("HTTP/1.1 200 x\r\nTransfer-Encoding: chunked\r\nContent-Length: 5", .Chunked, false),
+        ("HTTP/1.1 200 x\r\nTransfer-Encoding: gzip", .UntilClose, false), ("HTTP/1.1 200 x\r\nContent-Length: 5, 5", .Sized { left: 5 }, true),
+        ("HTTP/1.1 200 x\r\nContent-Length: 5\r\nConnection: foo, Close", .Sized { left: 5 }, false), ("HTTP/1.0 200 x\r\nContent-Length: 5", .Sized { left: 5 }, false),
+        ("HTTP/1.0 200 x\r\nContent-Length: 5\r\nConnection: keep-alive", .Sized { left: 5 }, true),
+    ]
+    for (text, framing, open) in cases {
+        let .Some(r) = head_of("$text\r\n\r\n")? else { assert false; return }
+        assert (text.clone(), r.framing, r.keeps_open) == (text.clone(), framing, open)
+    }
+}
+
+test "what isn't an answer" {
+    for bad in ["SSH-2.0-OpenSSH\r\n", "<html>", "HTTP/2 200\r\n\r\n", "HTTP/1.1 20x OK\r\n\r\n", "HTTP/1.1 099 x\r\n\r\n", "HTTP/1.1 2000\r\n\r\n", "HTTP/1.1200 OK!\r\n\r\n"] {
+        assert (bad.clone(), try head_of(bad)) == (bad.clone(), .Err(.NotHttp))
+    }
+    for bad in ["Content-Length: 5\r\nContent-Length: 6", "Content-Length: -1", "Content-Length: ", "Content-Length: 1e3", "Content-Length: 99999999999999999999", "A: \u{0}"] {
+        assert (bad.clone(), try head_of("HTTP/1.1 200 x\r\n$bad\r\n\r\n")) == (bad.clone(), .Err(.Protocol))
+    }
+    assert (try head_of("HTTP/1.1 200 x\r\nA: ${"x".repeat(300000)}\r\n\r\n")) == .Err(.Protocol)
+    assert (try head_of("HTTP/1.1 200 x\r\n${"a: b\r\n".repeat(1500)}\r\n")) == .Err(.Protocol)
+    assert head_of("HT")? is .None && head_of("")? is .None && head_of("HTTP/1.1 200 OK\r\nA: b\r\n")? is .None
+}
+
+/// Feeds `wire` in pieces of `size` and gives the content, and whether it was complete.
+priv fn read_all(framing: Framing, wire: str, size: u64) -> (str, bool) fails { ResponseFault, std.Malformed } {
+    let r = body_reader(framing)
+    let held = std.bytes.Bytes.new()
+    let out: Vec<u8> = []
+    let bytes: [u8] = wire
+    let at: u64 = 0
+    while at < bytes.len() && !body_done(r) {
+        let end = std.num.min(at + size, bytes.len())
+        held.push_bytes(bytes[at..end])
+        body_feed(mut r, mut held, mut out)?
+        at = end
+    }
+    (std.text.from_utf8(out)?, !body_cut_off(r))
+}
+
+test "bodies in pieces of any size" {
+    for size in 1..40 {
+        assert read_all(.Sized { left: 5 }, "hello and more", size)? == ("hello", true)
+        assert read_all(.Chunked, "5;x=y\r\nhello\r\nA\r\n, world!!!\r\n0\r\nTrailer: 1\r\n\r\nmore", size)? == ("hello, world!!!", true)
+        assert read_all(.UntilClose, "hello", size)? == ("hello", true)
+        assert read_all(.Sized { left: 9 }, "hello", size)? == ("hello", false)
+        assert read_all(.Chunked, "5\r\nhello\r\n", size)? == ("hello", false)
+    }
+    let broken: Option<(str, bool)> = try read_all(.Chunked, "zz\r\n", 9)
+    assert broken is .None
+}
+
+test "any bytes end in an answer or an error" (seed: u64, mut t: std.Tape) {
+    let parts: [str; 16] = ["HTTP/1.1 200 OK\r\n", "HTTP/1.0 301 \n", "\r\n", "\n", "a: b\r\n", "content-length: 5\r\n", "transfer-encoding: chunked\r\n", "5\r\nhello\r\n", "0\r\n\r\n", ":", " ", "é", "ffffffffffffffffff\r\n", "connection: close\r\n", "x", "\u{0}"]
+    let wire = if t.pick(4) > 0 { "HTTP/1.1 200 OK\r\n" } else { "" }
+    for _ in 0..t.pick(16) { wire.push(parts[t.pick(16)]) }
+    let bytes: [u8] = wire
+    match (try read_head(bytes, false)) {
+        .Ok(.Some(r)) => {
+            assert r.length <= bytes.len() && r.head.status >= 100
+            let body = body_reader(r.framing)
+            let held = std.bytes.Bytes.from_vec(bytes[r.length..bytes.len()].to_vec())
+            let out: Vec<u8> = []
+            let fed = try body_feed(mut body, mut held, mut out)
+            assert out.len() <= bytes.len() && (fed is .Ok || r.framing is .Chunked)
+        }
+        .Ok(.None) => assert !wire.contains("\r\n\r\n") || !wire.starts_with("HTTP/")
+        .Err(e) => assert e is .NotHttp | .Protocol
+    }
+}
+
+test "encodings" {
+    let text = "Carmine ".repeat(5000)
+    let plain: [u8] = text
+    let bare = std.compress.deflate.deflate(plain)
+    let cases: Vec<(str, Vec<u8>)> = [
+        ("gzip", std.compress.gzip.compress(plain)), ("X-GZIP", std.compress.gzip.compress(plain)), ("zstd", std.compress.zstd.compress(plain)),
+        ("deflate", std.compress.deflate.deflate_zlib(plain)), ("deflate", bare), ("", plain.to_vec()), ("identity", plain.to_vec()), ("unheard-of", plain.to_vec()),
+        ("deflate, gzip", std.compress.gzip.compress(std.compress.deflate.deflate_zlib(plain))),
+    ]
+    for (name, wire) in cases {
+        for size in [1u64, 7, 1000, 100000] { assert (name.clone(), size, decoded(name, wire, size, 100000)? == plain.to_vec()) == (name.clone(), size, true) }
+    }
+    // Made by Node's zlib.
+    let hello = "hello hello hello hello hello, Carmine. ".repeat(20)
+    let small = std.enc.hex_decode_vec("1b1f03f81d89b18da2fd8681ea433d148626a74158d8de4459aa424f6179c00d2225d520f8c12f2b")?
+    for size in [1u64, 7, 100] { assert decoded("br", small, size, 1000)? == std.bytes.of_str(hello) }
+    assert (try decoded("br", small, 7, 100)) == .Err(.TooLarge)
+    for name in ["gzip", "br", "zstd", "deflate"] { assert (name.clone(), try decoded(name, "this is no such thing", 5, 1000)) == (name.clone(), .Err(.Damaged)) }
+}
+
+test "a compressed body that was cut off gives what there is" {
+    let text = "Carmine ".repeat(5000)
+    for (name, wire) in [("gzip", std.compress.gzip.compress(text)), ("zstd", std.compress.zstd.compress(text))] {
+        let part = decoded(name, wire[0..wire.len() - 3], 1000, 100000)?
+        assert (name.clone(), text.starts_with(std.text.from_utf8(part)?)) == (name.clone(), true)
+    }
+    // More after the end does no harm.
+    let padded = std.compress.gzip.compress(text)
+    padded.push_bytes("rubbish")
+    assert decoded("gzip", padded, 10, 100000)? == std.bytes.of_str(text)
+}
+
+priv fn decoded(name: str, wire: [u8], size: u64, limit: u64) -> Vec<u8> fails { DecodeFault } {
+    let d = BodyDecoder.new(name, limit)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < wire.len() {
+        let end = std.num.min(at + size, wire.len())
+        d.push(wire[at..end], mut out)?
+        at = end
+    }
+    d.finish(mut out)?
+    out
+}
+
+test "a small body can't become a huge one" {
+    let zeros: Vec<u8> = Vec.filled(4000000, 0u8)
+    for (name, wire) in [("gzip", std.compress.gzip.compress(zeros)), ("zstd", std.compress.zstd.compress(zeros)), ("deflate", std.compress.deflate.deflate_zlib(zeros)), ("", zeros.clone())] {
+        assert (name.clone(), try decoded(name, wire, 65536, 1000000)) == (name.clone(), .Err(.TooLarge))
+    }
+}

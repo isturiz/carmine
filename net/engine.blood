@@ -1,0 +1,384 @@
+/// The loader's thread: it owns the sockets, and turns between them and the loads. Nothing here waits, except for the poller.
+namespace net
+
+/// Until its answer is complete, a load is in exactly one of three places: waiting in a group, on a connection, or done without one.
+priv struct Engine {
+    priv config: Config
+    priv key: std.crypto.SipKey
+    priv poll: std.sys.Poller
+    priv conns: Vec<Conn>
+    priv groups: Vec<Group> = []
+    priv loads: Vec<Load> = []
+    priv names: std.SecureMap<str, Named>
+    priv cache: Cache
+    priv permissions: std.SecureMap<str, Permission>
+    /// Cookies and hosts, which the browser's thread looks at too.
+    priv memory: std.sync.Shared<std.sync.Mutex<Memory>>
+    /// Names to look up, for the threads that do. It ends them when it goes.
+    priv lookups: std.sync.Channel<str>
+    priv events: std.sync.Sink<(LoadId, Event)>
+    /// Bytes in `events` that nobody has taken yet.
+    priv queued: std.sync.Shared<std.sync.Atomic<u64>>
+    /// Reading has stopped until some of them are taken.
+    priv paused: bool = false
+    priv now: u64 = 0
+}
+
+/// What a tab's site shares with an origin: connections, and loads that wait for one.
+priv struct Group {
+    priv key: str
+    /// The most urgent first.
+    priv waiting: Vec<u64> = []
+    /// What the server chose last time. `None` before the first connection.
+    priv http2: Option<bool> = .None
+    /// It said that it wants HTTP/1.1 after all.
+    priv only_http1: bool = false
+}
+
+/// The addresses of a host. While they are being looked up, `until` is 0.
+priv struct Named { priv addresses: Vec<str>, priv until: u64 }
+
+/// How long a looked-up address holds. The system doesn't tell how long it really does.
+priv const NAME_NS: u64 = 60000000000
+/// After this long without a connection, the next address joins the race (RFC 8305, section 5).
+priv const RACE_NS: u64 = 250000000
+priv const MS: u64 = 1000000
+
+/// What the browser's thread, and the threads that look up names, ask of the engine.
+priv enum Command {
+    Start { id: LoadId, request: Request }
+    Cancel { id: LoadId }
+    Named { host: str, found: Result<Vec<str>, NameFault> }
+    ClearCache
+    /// Some events were taken, so there may be room again.
+    Taken
+    Stop
+}
+
+/// Runs until it's told to stop.
+priv fn run_engine(move e: Engine, commands: std.sync.Channel<Command>)
+    needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let ready: Vec<std.sys.PollEvent> = []
+    loop {
+        e.now = std.sys.Clock.now()
+        let stop = false
+        while (ch_next(commands)) is .Some(c) {
+            if c is .Stop { stop = true; break }
+            obey(mut e, c)
+        }
+        if stop { break }
+        if e.paused && std.sync.Shared.with(e.queued, { q => q.load(.Acquire) }) < e.config.limits.queue / 2 { resume(mut e) }
+        let wait = timers(mut e)
+        let _ = std.sys.Poll.wait(mut e.poll, mut ready, wait) ?? 0
+        e.now = std.sys.Clock.now()
+        for event in ready { on_ready(mut e, event) }
+    }
+    let Engine { poll, conns, memory, lookups, events, queued, .. } = e
+    std.Vec.drain_with(move conns) { move c => drop_conn(move c) }
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sync.Channel.release(move lookups)
+    events.release()
+    std.sync.Shared.release_atomic(move queued)
+    std.sync.Shared.release_mutex(move memory)
+}
+
+priv fn ch_next(commands: std.sync.Channel<Command>) -> Option<Command> { if commands.try_recv() is .Ok(c) { .Some(c) } else { .None } }
+
+priv fn obey(mut e: Engine, c: Command) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    match c {
+        .Start { id, request } => start_load(mut e, id, request)
+        .Cancel { id } => cancel_load(mut e, id.n)
+        .Named { host, found } => on_named(mut e, host, found)
+        .ClearCache => e.cache.clear()
+        .Taken | .Stop => ()
+    }
+}
+
+/// Hands an event to the browser's thread.
+priv fn tell(mut e: Engine, id: u64, move event: Event) {
+    if event is .Body { bytes, .. } {
+        let n = bytes.len()
+        let before = std.sync.Shared.with(e.queued, { q => q.fetch_add(n, .AcqRel) })
+        if before + n > e.config.limits.queue { e.paused = true }
+    }
+    let _ = e.events.try_send((LoadId { n: id }, event))
+}
+
+/// Reads again from connections that had to wait. The poller tells about them on its own once they are watched again.
+priv fn resume(mut e: Engine) needs { std.sys.Poll } {
+    e.paused = false
+    for i in 0..e.conns.len_linear() { watch(mut e, i) }
+}
+
+// Groups.
+
+priv fn group_index(mut e: Engine, key: str) -> u64 {
+    for i in 0..e.groups.len() { if e.groups[i].key == key { return i } }
+    e.groups.push(Group { key: key.clone() })
+    e.groups.len() - 1
+}
+
+/// Puts a load in line for a connection, behind those that are as urgent.
+priv fn enqueue(mut e: Engine, id: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let l = load_index(e, id)
+    if l == e.loads.len() { return }
+    let key = e.loads[l].group.clone()
+    let urgency = urgency_of(e.loads[l].request.purpose)
+    let g = group_index(mut e, key)
+    let at: u64 = 0
+    while at < e.groups[g].waiting.len() {
+        let other = load_index(e, e.groups[g].waiting[at])
+        if other < e.loads.len() && urgency_of(e.loads[other].request.purpose) > urgency { break }
+        at += 1
+    }
+    e.groups[g].waiting.insert(at, id) ?? ()
+    dispatch(mut e, key)
+}
+
+/// What the page can't show anything without goes first.
+priv fn urgency_of(p: Purpose) -> u8 { match p { .Page => 0, .Style => 1, .Script => 2, .Font => 3, .Fetch => 4, .Image => 5 } }
+
+/// Gives waiting loads of a group to connections, and opens new ones as long as that helps.
+priv fn dispatch(mut e: Engine, key: str) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    loop {
+        let g = group_index(mut e, key)
+        if e.groups[g].waiting.is_empty() { return }
+        let id = e.groups[g].waiting[0]
+        let l = load_index(e, id)
+        if l == e.loads.len() { let _ = e.groups[g].waiting.try_remove(0); continue }
+        let safe = is_repeatable(e.loads[l].sent_method)
+        let free: Option<u64> = .None
+        let open: u64 = 0
+        let coming: u64 = 0
+        for i in 0..e.conns.len_linear() {
+            if e.conns[i].stage is .Free || e.conns[i].group != key { continue }
+            open += 1
+            if !(e.conns[i].stage is .Ready) { coming += 1 } else if free is .None && can_take(e.conns[i], safe, e.now) { free = .Some(i) }
+        }
+        if free is .Some(i) {
+            let _ = e.groups[g].waiting.try_remove(0)
+            send_load(mut e, i, l)
+            continue
+        }
+        // Until the first connection tells whether the server speaks HTTP/2, more of them would be a waste.
+        let enough = match e.groups[g].http2 { .Some(false) => e.config.limits.per_host, _ => 1 }
+        if open >= enough || coming >= e.groups[g].waiting.len() { return }
+        if !open_conn(mut e, l) { return }
+    }
+}
+
+/// Whether a connection can work for one more load now.
+priv fn can_take(c: Conn, safe: bool, now: u64) -> bool {
+    if c.closing { return false }
+    if c.speaks_h2 { return !c.h2.draining() && c.h2.active() < 100 }
+    // An idle connection may have been closed by the server a moment ago. What can't be sent twice only goes on one that was used just now.
+    c.load == 0 && (safe || c.served == 0 || now - c.last_used < 5000 * MS)
+}
+
+// Connections.
+
+/// Opens a connection for the group of a load. `false` when there are too many already.
+priv fn open_conn(mut e: Engine, l: u64) -> bool needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let used: u64 = 0
+    let slot = e.conns.len_linear()
+    let idle: Option<u64> = .None
+    for i in 0..e.conns.len_linear() {
+        if e.conns[i].stage is .Free { slot = i; continue }
+        used += 1
+        if e.conns[i].stage is .Ready && e.conns[i].load == 0 && e.conns[i].streams.is_empty() {
+            let older = match idle { .Some(o) => e.conns[i].last_used < e.conns[o].last_used, .None => true }
+            if older { idle = .Some(i) }
+        }
+    }
+    if used >= e.config.limits.connections {
+        let .Some(i) = idle else { return false }
+        free_conn(mut e, i)
+        slot = i
+    }
+    if slot == e.conns.len_linear() { e.conns.push_linear(empty_conn(0)) }
+    let url = e.loads[l].url.clone()
+    e.conns[slot].stage = .Naming
+    e.conns[slot].group = e.loads[l].group.clone()
+    e.conns[slot].host = url.host.clone()
+    e.conns[slot].secure = url.scheme == "https"
+    e.conns[slot].port = url.port ?? (if url.scheme == "https" { 443 } else { 80 })
+    e.conns[slot].deadline = e.now + e.config.limits.connect_ms * MS
+    e.conns[slot].last_used = e.now
+    find_address(mut e, slot)
+    true
+}
+
+/// Empties a place. The loads that were on it have to be taken care of before.
+priv fn free_conn(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll } {
+    if e.conns[i].stage is .Free { return }
+    if e.conns[i].watched is .Some(w) { std.sys.Poll.deregister(mut e.poll, w.0) ?? () }
+    while e.conns[i].dials.len_linear() > 0 {
+        let d = e.conns[i].dials.pop_linear() ?? break
+        close_dial(mut e.poll, move d)
+    }
+    let gen = e.conns[i].gen + 1
+    drop_conn(std.mem.replace(mut e.conns[i], empty_conn(gen)))
+}
+
+priv fn drop_conn(move c: Conn) needs { Tls, std.sys.Net } {
+    let Conn { line, dials, .. } = c
+    line_close(move line)
+    drop_dials(move dials)
+}
+
+priv fn close_dial(mut poll: std.sys.Poller, move d: Dial) needs { std.sys.Net, std.sys.Poll } {
+    let Dial { fd, .. } = move d
+    std.sys.Poll.deregister(mut poll, fd.borrow().raw_fd()) ?? ()
+    std.sys.Net.close(move fd) ?? ()
+}
+
+priv fn drop_dials(move dials: Vec<Dial>) needs { std.sys.Net } {
+    std.Vec.drain_with(move dials) { move d =>
+        let Dial { fd, .. } = move d
+        std.sys.Net.close(move fd) ?? ()
+    }
+}
+
+/// Finds out the addresses of a connection's host, or waits for a thread that does.
+priv fn find_address(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let host = e.conns[i].host.clone()
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    for h in e.config.hosts { if h.0 == host { return dial(mut e, i, [h.1.clone()]) } }
+    if is_ip(host) { return dial(mut e, i, [bare]) }
+    // Never asked of a server, who could send them elsewhere (Let 'localhost' be localhost).
+    if is_loopback(host) { return dial(mut e, i, ["127.0.0.1", "::1"]) }
+    if e.names.get_view_str(host) is .Some(n) {
+        if n.until == 0 { return }
+        if n.until > e.now { return dial(mut e, i, n.addresses.clone()) }
+    }
+    if e.names.len() > 1000 { let t = e.now; e.names.retain({ _k, n => n.until == 0 || n.until > t }) }
+    e.names.insert(host.clone(), Named { addresses: [], until: 0 })
+    let _ = e.lookups.try_send(host)
+}
+
+priv fn on_named(mut e: Engine, host: str, found: Result<Vec<str>, NameFault>) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    match found {
+        .Ok(a) => e.names.insert(host.clone(), Named { addresses: a.clone(), until: e.now + NAME_NS })
+        .Err(_) => { let _ = e.names.remove(host) }
+    }
+    for i in 0..e.conns.len_linear() {
+        if !(e.conns[i].stage is .Naming) || e.conns[i].host != host { continue }
+        match found {
+            .Ok(a) => dial(mut e, i, a)
+            .Err(fault) => conn_failed(mut e, i, .Name { host: host.clone(), fault })
+        }
+    }
+}
+
+/// Starts to connect to the first of the addresses.
+priv fn dial(mut e: Engine, i: u64, addresses: Vec<str>) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let port = e.conns[i].port
+    let known: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(addresses, port) ?? []
+    e.conns[i].left = dial_order(known)
+    e.conns[i].stage = .Dialling
+    if known.is_empty() { return conn_failed(mut e, i, .Name { host: e.conns[i].host.clone(), fault: .NotFound }) }
+    dial_next(mut e, i)
+}
+
+/// Adds the next address to the race. When none is left and none is running, the connection has failed.
+priv fn dial_next(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    loop {
+        let .Ok(address) = (try e.conns[i].left.pop()) else {
+            if e.conns[i].dials.len_linear() == 0 {
+                let c = Error.Connect { host: e.conns[i].host.clone(), port: e.conns[i].port, fault: e.conns[i].last_fault }
+                conn_failed(mut e, i, c)
+            }
+            return
+        }
+        match (try std.sys.Net.connect_start(address)) {
+            .Ok(started) => {
+                let fd = match move started { .Connected { fd } => fd, .InProgress { fd } => fd }
+                e.conns[i].attempts += 1
+                let attempt = e.conns[i].attempts % LINE
+                let token = token_of(e.conns[i].gen, i, attempt)
+                let ok = try std.sys.Poll.register(mut e.poll, fd.borrow().raw_fd(), token, std.sys.Interest.of(.Writable))
+                e.conns[i].dials.push_linear(Dial { fd, attempt })
+                if ok is .Ok { e.conns[i].next_dial = e.now + RACE_NS; return }
+            }
+            .Err(err) => e.conns[i].last_fault = connect_fault(err.kind)
+        }
+    }
+}
+
+/// One of the addresses has answered, well or badly.
+priv fn on_dial(mut e: Engine, i: u64, attempt: u32) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let at: u64 = 0
+    while at < e.conns[i].dials.len_linear() && e.conns[i].dials[at].attempt != attempt { at += 1 }
+    if at == e.conns[i].dials.len_linear() { return }
+    let .Ok(d) = (try e.conns[i].dials.swap_remove(at)) else { return }
+    let Dial { fd, .. } = move d
+    std.sys.Poll.deregister(mut e.poll, fd.borrow().raw_fd()) ?? ()
+    if (try std.sys.Net.connect_finish(fd)) is .Err(err) {
+        std.sys.Net.close(move fd) ?? ()
+        e.conns[i].last_fault = connect_fault(err.kind)
+        return dial_next(mut e, i)
+    }
+    while e.conns[i].dials.len_linear() > 0 {
+        let other = e.conns[i].dials.pop_linear() ?? break
+        close_dial(mut e.poll, move other)
+    }
+    e.conns[i].left.clear()
+    if e.conns[i].secure {
+        let g = group_index(mut e, e.conns[i].group)
+        let offer: Vec<str> = if e.groups[g].only_http1 { ["http/1.1"] } else { ["h2", "http/1.1"] }
+        put_line(mut e, i, .Secure { link: Tls.start(move fd, e.conns[i].host, offer) })
+        e.conns[i].stage = .Securing
+        secure_step(mut e, i)
+    } else {
+        put_line(mut e, i, .Plain { fd })
+        conn_ready(mut e, i, false)
+    }
+}
+
+/// Gives a connection its line, in the place of one that's gone.
+priv fn put_line(mut e: Engine, i: u64, move line: Line) needs { Tls, std.sys.Net } { line_close(std.mem.replace(mut e.conns[i].line, line)) }
+
+/// Goes on with the handshake.
+priv fn secure_step(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let step: TlsStep = match std.mem.replace(mut e.conns[i].line, Line.Gone) {
+        .Secure { link } => {
+            let s = Tls.advance(mut link)
+            put_line(mut e, i, .Secure { link })
+            s
+        }
+        other => return put_line(mut e, i, move other)
+    }
+    match step {
+        .Waiting => watch(mut e, i)
+        .Open { alpn } => conn_ready(mut e, i, alpn == .Some("h2"))
+        .Failed { error } => {
+            // The socket went with the handshake, and the poller let go of it when it closed.
+            conn_failed(mut e, i, error)
+        }
+    }
+}
+
+/// A connection is open and can work.
+priv fn conn_ready(mut e: Engine, i: u64, http2: bool) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    e.conns[i].stage = .Ready
+    e.conns[i].last_used = e.now
+    e.conns[i].deadline = e.now + e.config.limits.keep_ms * MS
+    if http2 {
+        let config = http.H2Config {
+            max_streams: 1000
+            max_header_list: 262144
+            max_header_fields: 1000
+            max_resets: 10000
+            max_send_body: 1073741824
+            max_send_buffered: 1073741824
+            ..http.H2Config.streaming()
+        }
+        e.conns[i].speaks_h2 = true
+        e.conns[i].h2 = http.H2Conn.open_with_key(.Client, config, e.key, mut e.conns[i].tx)
+    }
+    let key = e.conns[i].group.clone()
+    let g = group_index(mut e, key)
+    e.groups[g].http2 = .Some(http2)
+    flush(mut e, i)
+    dispatch(mut e, key)
+}

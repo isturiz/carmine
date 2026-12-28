@@ -1,0 +1,166 @@
+/// A server for the tests that answers from a table, byte for byte, so that it can also do what no proper server would.
+namespace net
+
+/// What it says to requests for `path`, or for `METHOD path` when it begins with a method. The first line that fits counts.
+priv struct Scripted { priv path: str, priv bytes: Vec<u8>, priv then: Then }
+
+@derive(Copy, Eq)
+priv enum Then {
+    Keep
+    Close
+    /// Sends the bytes and then nothing more, without closing.
+    Hang
+}
+
+priv struct TestServer {
+    priv port: u16
+    priv log: std.sync.Shared<std.sync.Mutex<Seen>>
+    priv thread: std.sys.Thread<()>
+}
+
+/// What has happened so far.
+priv struct Seen { priv requests: Vec<str>, priv connections: u64, priv most: u64, priv stop: bool }
+
+priv struct ServerArgs { priv listener: std.os.Fd, priv lines: Vec<Scripted>, priv log: std.sync.Shared<std.sync.Mutex<Seen>> }
+
+priv struct ServerConn { priv fd: std.os.Fd, priv rx: std.bytes.Bytes, priv hangs: bool }
+
+priv fn page_line(path: str, headers: str, body: str) -> Scripted {
+    Scripted { path: path.clone(), bytes: std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n$headers\r\n$body"), then: .Keep }
+}
+
+priv fn raw_line(path: str, bytes: str, then: Then) -> Scripted { Scripted { path: path.clone(), bytes: std.bytes.of_str(bytes), then } }
+
+priv fn moved_line(path: str, status: u16, to: str, headers: str) -> Scripted {
+    raw_line(path, "HTTP/1.1 $status Moved\r\nLocation: $to\r\nContent-Length: 5\r\n$headers\r\nmoved", .Keep)
+}
+
+priv fn serve(lines: Vec<Scripted>) -> TestServer needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let log = std.sync.Shared.new_mutex(Seen { requests: [], connections: 0, most: 0, stop: false })
+    let args = ServerArgs { listener, lines: lines.clone(), log: std.sync.Shared.share(log) }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, { move a => run_server(move a) }) {
+        .Ok(thread) => TestServer { port, log, thread }
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error } = failed
+            let ServerArgs { listener, log: other, .. } = arg
+            std.sys.Net.close(move listener) ?? ()
+            std.sync.Shared.release_mutex(move other)
+            std.sync.Shared.release_mutex(move log)
+            fail error
+        }
+    }
+}
+
+priv fn server_log(s: TestServer) -> Vec<str> { std.sync.Shared.with_mutex(s.log, { l => l.requests.clone() }) }
+
+/// How many connections it got, and how many of them were open at the same time.
+priv fn server_connections(s: TestServer) -> (u64, u64) { std.sync.Shared.with_mutex(s.log, { l => (l.connections, l.most) }) }
+
+priv fn end_server(move s: TestServer) {
+    std.sync.Shared.with_mutex(s.log, { mut l => l.stop = true })
+    let TestServer { log, thread, .. } = s
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_mutex(move log)
+}
+
+priv fn run_server(move a: ServerArgs) needs { std.sys.Net, std.sys.Clock } {
+    let ServerArgs { listener, lines, log } = a
+    let conns: Vec<ServerConn> = Vec.new_linear()
+    while !std.sync.Shared.with_mutex(log, { l => l.stop }) {
+        while (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) {
+            conns.push_linear(ServerConn { fd, rx: std.bytes.Bytes.new(), hangs: false })
+            let n = conns.len_linear()
+            std.sync.Shared.with_mutex(log, { mut l => l.connections += 1; l.most = std.num.max(l.most, n) })
+        }
+        let i: u64 = 0
+        while i < conns.len_linear() {
+            if has_left(mut conns[i]) || !answer_requests(mut conns[i], lines, log) {
+                if (try conns.swap_remove(i)) is .Ok(c) {
+                    let ServerConn { fd, .. } = c
+                    std.sys.Net.shutdown_write(fd) ?? ()
+                    std.sys.Net.close(move fd) ?? ()
+                }
+            } else { i += 1 }
+        }
+        std.sys.Clock.sleep(std.time.nanos(300000))
+    }
+    std.Vec.drain_with(move conns) { move c => { let ServerConn { fd, .. } = c; std.sys.Net.close(move fd) ?? () } }
+    std.sys.Net.close(move listener) ?? ()
+    std.sync.Shared.release_mutex(move log)
+}
+
+/// Reads what has arrived, and says whether the other side has closed.
+priv fn has_left(mut c: ServerConn) -> bool needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(c.fd, mut c.rx, 65536)) { .Ok(0) => true, .Ok(_) => false, .Err(e) => !(e.kind is .WouldBlock) }
+}
+
+/// Answers every whole request in the buffer. `false` when the connection is to be closed.
+priv fn answer_requests(mut c: ServerConn, lines: Vec<Scripted>, log: std.sync.Shared<std.sync.Mutex<Seen>>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        if c.hangs { return true }
+        let text = std.text.from_utf8_lossy(c.rx.view_of())
+        let end = text.find("\r\n\r\n") ?? return true
+        let length: u64 = 0
+        for line in text[0..end].clone().lines() { if lower(line).starts_with("content-length: ") { length = std.num.parse_u64(line[16..line.len()].clone()) ?? 0 } }
+        if c.rx.len() < end + 4 + length { return true }
+        let request = text[0..end + 4 + length].clone()
+        c.rx.consume(end + 4 + length)
+        std.sync.Shared.with_mutex(log, { mut l => l.requests.push(request.clone()) })
+        let first = request.split(" ")
+        let found: Option<u64> = .None
+        for i in 0..lines.len() { if found is .None && (lines[i].path == first[1] || lines[i].path == "${first[0]} ${first[1]}") { found = .Some(i) } }
+        let .Some(at) = found else { return false }
+        let left = std.bytes.Bytes.from_vec(lines[at].bytes.clone())
+        while left.len() > 0 {
+            match (try std.sys.Net.send_from(c.fd, left, 0)) {
+                .Ok(n) => left.consume(n)
+                .Err(e) => { if !(e.kind is .WouldBlock) { return false }; std.sys.Clock.sleep(std.time.millis(1)) }
+            }
+        }
+        match lines[at].then { .Keep => (), .Close => return false, .Hang => c.hangs = true }
+    }
+}
+
+/// Waits until the server has got so many requests, or for two seconds.
+priv fn until_requests(s: TestServer, n: u64) needs { std.sys.Clock } {
+    for _ in 0..2000 { if server_log(s).len() >= n { return }; std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+/// How a load went: the answer, and the addresses it was sent on to.
+@derive(Eq, Show)
+priv struct Outcome { priv result: Result<Reply, Error>, priv moves: Vec<str>, priv head: Option<ResponseHead> }
+
+/// Loads all of these at the same time and waits for every one.
+priv fn load_all(mut l: Loader, requests: Vec<Request>) -> Vec<Outcome> {
+    let ids: Vec<LoadId> = [l.load(r) for r in requests]
+    let out: Vec<Outcome> = [Outcome { result: .Err(.Cancelled), moves: [], head: .None } for _ in requests]
+    let left = ids.len()
+    let g = Gatherer {}
+    let turns: u64 = 0
+    while left > 0 && turns < 3000 {
+        turns += 1
+        let _ = l.wait(10)
+        let events: Vec<(LoadId, Event)> = []
+        l.poll(mut events)
+        for (id, event) in events {
+            let at = ids.find_index({ i => i == id }) ?? continue
+            if event is .Redirected { url } { out[at].moves.push(url.clone()) }
+            if event is .Head { head } { out[at].head = .Some(head.clone()) }
+            if g.take(id, event.clone()) is .Some(result) { out[at].result = result; left -= 1 }
+        }
+    }
+    out
+}
+
+priv fn load_one(mut l: Loader, request: Request) -> Outcome { load_all(mut l, [request.clone()])[0].clone() }
+
+/// The body of an answer, or the error, as text.
+priv fn said(o: Outcome) -> str { match o.result { .Ok(r) => std.text.from_utf8_lossy(r.body), .Err(e) => "$e" } }
+
+/// `name.test` is this computer.
+priv fn test_config() -> Config {
+    Config { system_roots: false, hosts: [(h.clone(), "127.0.0.1") for h in ["a.test", "www.a.test", "b.test", "c.test", "example.test"]], limits: Limits { connect_ms: 3000, response_ms: 3000, idle_ms: 3000 } }
+}

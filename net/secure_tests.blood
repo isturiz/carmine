@@ -1,0 +1,193 @@
+/// Encrypted connections from the loader's side: certificates, HTTP/2, and what follows from a good connection.
+namespace net
+
+/// Serves example.test with Blood's own TLS, one connection after the other.
+priv struct SecureServer { priv port: u16, priv log: std.sync.Shared<std.sync.Mutex<Seen>>, priv thread: std.sys.Thread<()> }
+
+priv struct SecureArgs { priv listener: std.os.Fd, priv http2: bool, priv chain: Vec<Vec<u8>>, priv log: std.sync.Shared<std.sync.Mutex<Seen>> }
+
+priv fn serve_secure(http2: bool, chain: Vec<Vec<u8>>) -> SecureServer needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let log = std.sync.Shared.new_mutex(Seen { requests: [], connections: 0, most: 0, stop: false })
+    let args = SecureArgs { listener, http2, chain: chain.clone(), log: std.sync.Shared.share(log) }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, { move a => run_secure(move a) }) {
+        .Ok(thread) => SecureServer { port, log, thread }
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error } = failed
+            let SecureArgs { listener, log: other, .. } = arg
+            std.sys.Net.close(move listener) ?? ()
+            std.sync.Shared.release_mutex(move other)
+            std.sync.Shared.release_mutex(move log)
+            fail error
+        }
+    }
+}
+
+priv fn end_secure(move s: SecureServer) {
+    std.sync.Shared.with_mutex(s.log, { mut l => l.stop = true })
+    let SecureServer { log, thread, .. } = s
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_mutex(move log)
+}
+
+/// Every connection gets a thread of its own.
+priv fn run_secure(move a: SecureArgs) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads } {
+    let SecureArgs { listener, http2, chain, log } = a
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    while !std.sync.Shared.with_mutex(log, { l => l.stop }) {
+        match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1))
+            .Ok(fd) => {
+                std.sync.Shared.with_mutex(log, { mut l => l.connections += 1 })
+                let args = SecureArgs { listener: fd, http2, chain: chain.clone(), log: std.sync.Shared.share(log) }
+                match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, { move c => run_connection(move c) }) {
+                    .Ok(t) => threads.push_linear(t)
+                    .Err(failed) => {
+                        let std.sys.Thread.SpawnError { arg, .. } = failed
+                        let SecureArgs { listener: other, log: theirs, .. } = arg
+                        std.sys.Net.close(move other) ?? ()
+                        std.sync.Shared.release_mutex(move theirs)
+                    }
+                }
+            }
+        }
+    }
+    std.Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    std.sys.Net.close(move listener) ?? ()
+    std.sync.Shared.release_mutex(move log)
+}
+
+priv fn run_connection(move a: SecureArgs) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let SecureArgs { listener: fd, http2, chain, log } = a
+    // A chain that Blood's server won't show closes the connection, and the test fails with it.
+    let made: Option<tls.TlsServer> = try secure_identity(http2, chain)
+    match move made {
+        .Some(server) => { serve_connection(move fd, server, log); server.close() }
+        .None => std.sys.Net.close(move fd) ?? ()
+    }
+    std.sync.Shared.release_mutex(move log)
+}
+
+priv fn secure_identity(http2: bool, chain: Vec<Vec<u8>>) -> tls.TlsServer fails { tls.ServerConfigError } {
+    let key = tls.ServerKey.p256([SITE_KEY; 32])?
+    let alpn: Vec<str> = if http2 { ["h2", "http/1.1"] } else { ["http/1.1"] }
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [tls.ServerIdentity { chain: chain.clone(), key, names: ["example.test"] }], fallback: .Some(0), alpn })?
+}
+
+/// Errors end the connection only. The client's side of the test says what they mean.
+priv fn serve_connection(move fd: std.os.Fd, server: tls.TlsServer, log: std.sync.Shared<std.sync.Mutex<Seen>>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
+    let config = http.H2Config { max_body: 16777216, max_send_body: 16777216, max_buffered: 67108864, max_send_buffered: 67108864, initial_stream_window: 1048576, connection_window: 4194304 }
+    match (try http.accept_tls(move fd, server, config, std.sys.Clock.now() + 3000000000)) {
+        .Err(_) => ()
+        .Ok(.Http1 { peer: one }) => {
+            let reply = http.PreparedReply.new(200, "text/plain", std.bytes.Bytes.from_vec(std.bytes.of_str("over http/1.1")))
+            one.serve(mut reply, http.Config { idle_ms: 500 }) ?? ()
+        }
+        .Ok(.Http2 { peer: two }) => {
+            let _: Option<()> = try answer_http2(mut two, log)
+            two.close()
+        }
+    }
+}
+
+priv fn answer_http2(mut peer: http.H2Socket, log: std.sync.Shared<std.sync.Mutex<Seen>>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { http.FetchError, http.H2Error, std.NotFound, std.Malformed } {
+    let refused = false
+    while !std.sync.Shared.with_mutex(log, { l => l.stop }) {
+        let next = peer.next(std.sys.Clock.now() + 50000000) catch { http.FetchError.Timeout {} => continue, _ => ? }
+        let .Some(event) = next else { return }
+        let http.H2Event.Message { stream, message } = event else { continue }
+        let path = http.h2_text(message.headers, ":path")?
+        std.sync.Shared.with_mutex(log, { mut l => l.requests.push("$path ${message.body.len()}") })
+        if path == "/refuse" && !refused { refused = true; peer.reset(stream, .RefusedStream); peer.flush(std.sys.Clock.now() + 1000000000)?; continue }
+        if path == "/away" { peer.drain() }
+        let body: Vec<u8> = match path { "/big" => Vec.filled(5000000, 'x'), _ => std.bytes.of_str("answer to $path") }
+        let reply = http.H2Message.response(200, body)
+        reply.headers.push(http.H2Field.new("strict-transport-security", "max-age=1000"))
+        peer.respond(stream, move reply)?
+        peer.flush(std.sys.Clock.now() + 3000000000)?
+        if path == "/away" { return }
+    }
+}
+
+priv fn secure_config(now: std.time.Timestamp) -> Config { Config { roots: [forge(test_root(), now)], ..test_config() } }
+
+test "many answers over one HTTP/2 connection" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let now = std.sys.Clock.wall()
+        let s = serve_secure(true, [forge(Forged {}, now), forge(test_middle(), now)])?
+        defer end_secure(move s)
+        let l = Loader.start(secure_config(now))?
+        defer Loader.close(move l)
+        let base = "https://example.test:${s.port}"
+        let many = load_all(mut l, [Request.page("$base/$i", .None) for i in 0..150])
+        for i in 0..150 { assert said(many[i]) == "answer to /$i" }
+        assert many[0].head is .Some(h) && h.protocol is .Http2
+        assert std.sync.Shared.with_mutex(s.log, { g => g.connections }) == 1
+        // More than the window of the stream and of the connection.
+        let big = load_all(mut l, [Request.page("$base/big", .None) for _ in 0..4])
+        assert big.all { o => o.result is .Ok(r) && r.body.len() == 5000000 }
+        let upload = Request { method: "POST", body: Vec.filled(3000000, 'y'), ..Request.page("$base/up", .None) }
+        assert said(load_one(mut l, upload)) == "answer to /up" && std.sync.Shared.with_mutex(s.log, { g => g.requests.contains("/up 3000000") })
+        assert said(load_one(mut l, Request.page("$base/refuse", .None))) == "answer to /refuse"
+        // The server says goodbye, and the next request finds another connection.
+        assert said(load_one(mut l, Request.page("$base/away", .None))) == "answer to /away" && said(load_one(mut l, Request.page("$base/after", .None))) == "answer to /after"
+        assert std.sync.Shared.with_mutex(s.log, { g => g.connections }) == 2
+    }
+}
+
+test "HTTP/1.1 over TLS, and strict transport security" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let now = std.sys.Clock.wall()
+        let s = serve_secure(true, [forge(Forged {}, now), forge(test_middle(), now)])?
+        defer end_secure(move s)
+        let old = serve_secure(false, [forge(Forged {}, now), forge(test_middle(), now)])?
+        defer end_secure(move old)
+        let l = Loader.start(secure_config(now))?
+        defer Loader.close(move l)
+        let one = load_one(mut l, Request.page("https://example.test:${old.port}/", .None))
+        assert said(one) == "over http/1.1" && one.head is .Some(h) && h.protocol is .Http1
+        assert load_one(mut l, Request.page("http://example.test:${s.port}/a", .None)).result is .Err
+        assert said(load_one(mut l, Request.page("https://example.test:${s.port}/a", .None))) == "answer to /a"
+        // From now on, the address without encryption becomes the one with it.
+        let up = load_one(mut l, Request.page("http://example.test:${s.port}/b", .None))
+        assert said(up) == "answer to /b" && up.head is .Some(g) && g.url == "https://example.test:${s.port}/b"
+        assert l.take_host_changes().len() > 0
+        // A picture for an encrypted page is loaded over an encrypted connection, and a script is not loaded at all.
+        let page = "https://b.test/"
+        assert load_one(mut l, Request.resource("http://a.test:${s.port}/x", .Script, page)).result == .Err(.Blocked { why: .MixedContent })
+        assert load_one(mut l, Request.resource("http://a.test:${s.port}/x", .Image, page)).result == .Err(.Certificate { host: "a.test", fault: .WrongHost })
+    }
+}
+
+test "nothing is sent to a server with a bad certificate" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let now = std.sys.Clock.wall()
+        let s = serve_secure(true, [forge(Forged { from: -20000, until: -10000 }, now), forge(test_middle(), now)])?
+        defer end_secure(move s)
+        let l = Loader.start(secure_config(now))?
+        defer Loader.close(move l)
+        let all = load_all(mut l, [Request.page("https://example.test:${s.port}/$i", .None) for i in 0..3])
+        assert all.all { o => o.result == .Err(.Certificate { host: "example.test", fault: .Expired }) }
+        let strangers = Loader.start(Config { roots: [], ..secure_config(now) })?
+        defer Loader.close(move strangers)
+        let good = serve_secure(true, [forge(Forged {}, now), forge(test_middle(), now)])?
+        defer end_secure(move good)
+        assert load_one(mut strangers, Request.page("https://example.test:${good.port}/", .None)).result == .Err(.Certificate { host: "example.test", fault: .Untrusted })
+        assert std.sync.Shared.with_mutex(s.log, { g => g.requests.len() }) == 0 && std.sync.Shared.with_mutex(good.log, { g => g.requests.len() }) == 0
+    }
+}
+
+test "a server that only speaks TLS 1.2" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let now = std.sys.Clock.wall()
+        let dir = std.r#test.TempDir.with_prefix("carmine-tls")?
+        defer dir.close_quiet()
+        let server = show_chain(dir, [forge(Forged {}, now), forge(test_middle(), now)], SITE_KEY, ["-tls1_2"])?
+        defer stop_server(move server)
+        let l = Loader.start(secure_config(now))?
+        defer Loader.close(move l)
+        assert load_one(mut l, Request.page("https://example.test:${server.port}/", .None)).result == .Err(.Secure { host: "example.test", fault: .OldVersion })
+    }
+}

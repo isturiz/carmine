@@ -1,0 +1,233 @@
+/// Loads things for the browser process without holding up its window.
+///
+/// A loader has a thread of its own for all sockets, and a few more that look up names. The window's loop hands requests over and takes what has arrived, both without waiting:
+///
+///     let loader = net.Loader.start(net.Config { cache_folder: "$profile/cache" })?
+///     let id = loader.load(net.Request.page("https://example.com/", .None))
+///     // On every turn of the loop:
+///     let events: Vec<(net.LoadId, net.Event)> = []
+///     loader.poll(mut events)
+///     for (id, event) in events { .. }
+///     // Now and then, for the profile:
+///     profile.keep_cookies(loader.take_cookie_changes())
+///
+/// A program without a loop calls `wait` before `poll`. A private window gets a loader of its own, with no folder and nothing kept.
+namespace net
+
+/// How many names can be looked up at the same time. The system's call waits, for half a minute if the network is bad.
+priv const LOOKUPS: u64 = 4
+
+/// What both threads look at, never for long.
+priv struct Memory { priv jar: CookieJar, priv hosts: SecureHosts }
+
+pub linear struct Loader {
+    priv commands: std.sync.Sink<Command>
+    priv waker: std.sys.Waker
+    priv events: std.sync.Channel<(LoadId, Event)>
+    /// Taken by `wait`, for the next `poll`.
+    priv held: Vec<(LoadId, Event)>
+    priv queued: std.sync.Shared<std.sync.Atomic<u64>>
+    priv low: u64
+    priv memory: std.sync.Shared<std.sync.Mutex<Memory>>
+    priv last: u64
+    priv engine: std.sys.Thread<()>
+    priv lookups: Vec<std.sys.Thread<()>>
+}
+
+priv struct EngineArgs {
+    priv poll: std.sys.Poller
+    priv config: Config
+    priv key: std.crypto.SipKey
+    priv commands: std.sync.Channel<Command>
+    priv lookups: std.sync.Channel<str>
+    priv events: std.sync.Sink<(LoadId, Event)>
+    priv queued: std.sync.Shared<std.sync.Atomic<u64>>
+    priv memory: std.sync.Shared<std.sync.Mutex<Memory>>
+}
+
+priv struct LookupArgs { priv hosts: std.sync.Receiver<str>, priv commands: std.sync.Sink<Command>, priv waker: std.sys.Waker }
+
+/// Starts the threads. Fails when the system has no more of them, or no random numbers.
+pub fn Loader.start(config: Config) -> Loader
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads } fails { std.sys.IoError } {
+    let key = std.crypto.SipKey.from_bytes(random_16()?)
+    let poll = std.sys.Poll.open()?
+    let waker = poll.waker(std.sys.WAKE_TOKEN)?
+    let now = seconds_now()
+    let memory = std.sync.Shared.new_mutex(Memory { jar: CookieJar.new(config.cookies.clone(), now), hosts: SecureHosts.new(key, config.secure_hosts.clone(), now) })
+    let commands: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+    let sink = commands.sink()
+    let events: std.sync.Channel<(LoadId, Event)> = std.sync.Channel.unbounded()
+    let hosts: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    let queued = std.sync.Shared.new_atomic<u64>(0)
+    let lookups: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    for _ in 0..LOOKUPS {
+        let receiver = hosts.with_receiver { r => r.share() }
+        let args = LookupArgs { hosts: receiver, commands: sink.share(), waker: waker.share() }
+        match std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("carmine names") }, { move a => run_lookups(move a) }) {
+            .Ok(t) => lookups.push_linear(t)
+            .Err(failed) => { let std.sys.Thread.SpawnError { arg, .. } = failed; drop_lookup(move arg) }
+        }
+    }
+    let args = EngineArgs {
+        poll, config: config.clone(), key, commands, lookups: hosts, events: events.sink()
+        queued: std.sync.Shared.share(queued), memory: std.sync.Shared.share(memory)
+    }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("carmine net") }, { move a => run_loader(move a) }) {
+        .Ok(engine) => Loader { commands: sink, waker, events, held: [], queued, low: config.limits.queue / 2, memory, last: 0, engine, lookups }
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error } = failed
+            drop_engine(move arg)
+            for t in move lookups { std.sys.Thread.join(move t) }
+            sink.release()
+            waker.release()
+            std.sync.Channel.release(move events)
+            std.sync.Shared.release_atomic(move queued)
+            std.sync.Shared.release_mutex(move memory)
+            fail error
+        }
+    }
+}
+
+priv fn random_16() -> [u8; 16] needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { code } => fail std.sys.io_of(code, "random numbers") }
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = bytes[i] }
+    out
+}
+
+/// Begins to load. Whatever comes of it arrives through `poll` with this number.
+pub fn Loader.load(mut l: Loader, request: Request) -> LoadId {
+    l.last += 1
+    let id = LoadId { n: l.last }
+    l.send(.Start { id, request: request.clone() })
+    id
+}
+
+/// Ends a load early. It answers with `Failed` and `Cancelled`, unless it was complete already.
+pub fn Loader.cancel(l: Loader, id: LoadId) { l.send(.Cancel { id }) }
+
+/// Moves everything that has arrived to the end of `into`, without waiting.
+pub fn Loader.poll(mut l: Loader, mut into: Vec<(LoadId, Event)>) {
+    let first = into.len()
+    for e in std.mem.take(mut l.held) { into.push(e.clone()) }
+    let _ = l.events.drain(mut into)
+    let taken: u64 = 0
+    for i in first..into.len() { if into[i].1 is .Body { bytes, .. } { taken += bytes.len() } }
+    if taken == 0 { return }
+    let before = std.sync.Shared.with(l.queued, { q => q.fetch_sub(taken, .AcqRel) })
+    if before >= l.low && before - taken < l.low { l.send(.Taken) }
+}
+
+/// Waits until there is something to `poll`, for so many milliseconds at most. For programs without a loop of their own.
+pub fn Loader.wait(mut l: Loader, ms: u64) -> bool {
+    if !l.held.is_empty() { return true }
+    match l.events.recv_timeout(ms * MS) {
+        .Ok(e) => { l.held.push(e); true }
+        .Err(_) => false
+    }
+}
+
+/// `document.cookie` of a page at `url` in a tab at `top`.
+pub fn Loader.page_cookies(l: Loader, url: str, top: Origin) -> str needs { std.sys.Clock } {
+    let .Some(address) = parse_url(url) else { return "" }
+    if !allows_cookies(address, .Fetch, .Some(top.clone())) { return "" }
+    let now = seconds_now()
+    std.sync.Shared.with_mutex(l.memory, { mut m => m.jar.header(address, CookieUse { script: true }, now) })
+}
+
+/// An assignment to `document.cookie`.
+pub fn Loader.set_page_cookie(l: Loader, text: str, url: str, top: Origin) needs { std.sys.Clock } {
+    let .Some(address) = parse_url(url) else { return }
+    if !allows_cookies(address, .Fetch, .Some(top.clone())) { return }
+    let now = seconds_now()
+    let _ = std.sync.Shared.with_mutex(l.memory, { mut m => m.jar.set(text, address, CookieUse { script: true }, now) })
+}
+
+/// Cookies set and deleted since the last call, for the profile.
+pub fn Loader.take_cookie_changes(l: Loader) -> Vec<net.kept.CookieChange> { std.sync.Shared.with_mutex(l.memory, { mut m => m.jar.take_changes() }) }
+
+/// Hosts that asked for encryption since the last call, for the profile.
+pub fn Loader.take_host_changes(l: Loader) -> Vec<net.kept.HostChange> { std.sync.Shared.with_mutex(l.memory, { mut m => m.hosts.take_changes() }) }
+
+/// Forgets cookies: all, or those of one host's site. The changes tell the profile.
+pub fn Loader.clear_cookies(l: Loader, host: Option<str>) { std.sync.Shared.with_mutex(l.memory, { mut m => m.jar.clear(host) }) }
+
+pub fn Loader.clear_cache(l: Loader) { l.send(.ClearCache) }
+
+/// Asks the threads to end, without waiting for them. A lookup that is under way can take a while.
+pub fn Loader.stop(l: Loader) { l.send(.Stop) }
+
+/// Whether all threads have ended, so that `close` won't wait.
+pub fn Loader.has_stopped(l: Loader) -> bool { l.engine.is_finished() && l.lookups.view_linear().all({ t => t.is_finished() }) }
+
+/// Ends everything and waits for it. A window calls `stop` first, and this once `has_stopped`. A program that is about to end needs neither.
+pub fn Loader.close(move l: Loader) {
+    l.stop()
+    let Loader { commands, waker, events, queued, memory, engine, lookups, .. } = l
+    std.sys.Thread.join(move engine)
+    std.Vec.drain_with(move lookups) { move t => std.sys.Thread.join(move t) }
+    commands.release()
+    waker.release()
+    std.sync.Channel.release(move events)
+    std.sync.Shared.release_atomic(move queued)
+    std.sync.Shared.release_mutex(move memory)
+}
+
+priv fn Loader.send(l: Loader, move c: Command) {
+    let _ = l.commands.try_send(move c)
+    l.waker.wake()
+}
+
+/// A thread that looks up one name after the other.
+priv fn run_lookups(move a: LookupArgs) needs { std.sys.Dns } {
+    loop {
+        let host = a.hosts.recv() catch { std.sync.ChannelClosed => break }
+        let found: Result<Vec<str>, NameFault> = try { .Ok(std.sys.Dns.resolve(host)?) } catch {
+            std.sys.DnsError.NotFound { .. } | std.sys.DnsError.InvalidHost { .. } => .Err(.NotFound)
+            std.sys.DnsError.TemporaryFailure { .. } => .Err(.Temporary)
+            _ => .Err(.Broken)
+        }
+        let _ = a.commands.try_send(.Named { host, found })
+        a.waker.wake()
+    }
+    drop_lookup(move a)
+}
+
+priv fn drop_lookup(move a: LookupArgs) {
+    let LookupArgs { hosts, commands, waker } = a
+    hosts.release()
+    commands.release()
+    waker.release()
+}
+
+/// The loader's thread from beginning to end.
+priv fn run_loader(move a: EngineArgs) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots } {
+    let EngineArgs { poll, config, key, commands, lookups, events, queued, memory } = a
+    let roots = std.sync.Shared.new(trusted_roots(config))
+    let e = Engine {
+        cache: Cache.open(key, config.cache_folder, config.cache), config, key, poll, conns: Vec.new_linear(), names: std.SecureMap.with_key(key), permissions: std.SecureMap.with_key(key)
+        memory, lookups, events, queued
+    }
+    provide { Tls.Blood(roots) } { run_engine(move e, commands) }
+    std.sync.Channel.release(move commands)
+    std.sync.Shared.release(move roots)
+}
+
+priv fn drop_engine(move a: EngineArgs) needs { std.sys.Poll } {
+    let EngineArgs { poll, commands, lookups, events, queued, memory, .. } = a
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move lookups)
+    events.release()
+    std.sync.Shared.release_atomic(move queued)
+    std.sync.Shared.release_mutex(move memory)
+}
+
+/// The system's authorities and those of the configuration. Without any, no certificate is good.
+priv fn trusted_roots(config: Config) -> tls.TrustStore needs { std.sys.TlsRoots } {
+    let none = tls.TrustStore.new()
+    let store = if config.system_roots { tls.TrustStore.system() ?? none } else { none }
+    for der in config.roots { store.insert_der(der) ?? () }
+    store
+}

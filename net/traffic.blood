@@ -1,0 +1,392 @@
+/// What goes over open connections: requests out, answers in, for HTTP/1.1 and HTTP/2, and the clocks that run meanwhile.
+namespace net
+
+/// The most of an unwanted body that is worth reading to keep a connection.
+priv const SKIP_LIMIT: u64 = 65536
+/// Stands in for a load on a connection that reads the rest of an unwanted body.
+priv const NOBODY: u64 = 18446744073709551615
+
+/// Sends a load's request over a connection that can take it.
+priv fn send_load(mut e: Engine, i: u64, l: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let id = e.loads[l].id
+    e.loads[l].on_used = e.conns[i].served > 0
+    e.loads[l].deadline = e.now + e.config.limits.response_ms * MS
+    e.loads[l].waits_for = .Response
+    e.loads[l].asked = seconds_now()
+    e.conns[i].served += 1
+    e.conns[i].last_used = e.now
+    let url = e.loads[l].url.clone()
+    let target = "${if url.path.is_empty() { "/" } else { url.path.clone() }}${if url.query is .Some(q) { "?$q" } else { "" }}"
+    let method = e.loads[l].sent_method.clone()
+    if !e.conns[i].speaks_h2 {
+        let headers = e.loads[l].sent.clone()
+        headers.push(("connection", "keep-alive"))
+        e.conns[i].load = id
+        e.conns[i].reader = .None
+        e.conns[i].tx.push_bytes(write_request(method, target, headers))
+        e.conns[i].tx.push_bytes(e.loads[l].sent_body)
+        return flush(mut e, i)
+    }
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(":method", method), http.H2Field.new(":scheme", url.scheme),
+        http.H2Field.new(":authority", header(e.loads[l].sent, "host") ?? url.host.clone()), http.H2Field.new(":path", target),
+    ]
+    for h in e.loads[l].sent { if h.0 != "host" { fields.push(http.H2Field.new(h.0, h.1)) } }
+    let empty = e.loads[l].sent_body.is_empty()
+    match (try e.conns[i].h2.open_stream(fields, empty, mut e.conns[i].tx)) {
+        .Ok(stream) => {
+            e.conns[i].streams.push((stream, id))
+            if !empty { e.conns[i].h2.send_data(stream, e.loads[l].sent_body, true, mut e.conns[i].tx) ?? () }
+            flush(mut e, i)
+        }
+        // The server has just said that it takes no more. Another connection will do.
+        .Err(_) => { e.conns[i].closing = true; enqueue(mut e, id) }
+    }
+}
+
+/// Sends what is waiting to go out, and has the poller watch for the rest.
+priv fn flush(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let sent = line_write(mut e.conns[i].line, mut e.conns[i].tx)
+    if sent is .Failed { fault } { return conn_broke(mut e, i, fault) }
+    watch(mut e, i)
+}
+
+/// Tells the poller what the connection is waiting for.
+priv fn watch(mut e: Engine, i: u64) needs { std.sys.Poll } {
+    let .Some(fd) = line_fd(e.conns[i].line) else { return }
+    let out = e.conns[i].tx.len() > 0 || line_wants_write(e.conns[i].line)
+    // A paused connection is watched for writing only, which keeps it quiet.
+    let wanted = if e.paused && !out { std.sys.Interest.empty() } else if e.paused { std.sys.Interest.of(.Writable) } else if out { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if e.conns[i].watched is .Some(w) {
+        if w == (fd, wanted) { return }
+        std.sys.Poll.deregister(mut e.poll, w.0) ?? ()
+    }
+    e.conns[i].watched = .Some((fd, wanted))
+    if wanted.is_empty() { return }
+    std.sys.Poll.register(mut e.poll, fd, token_of(e.conns[i].gen, i, LINE), wanted) ?? ()
+}
+
+/// The poller says that something can go on.
+priv fn on_ready(mut e: Engine, event: std.sys.PollEvent) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if event.token == std.sys.WAKE_TOKEN { return }
+    let (gen, i, attempt) = token_parts(event.token)
+    if i >= e.conns.len_linear() || (e.conns[i].gen & 0x7fffffff) != gen { return }
+    match e.conns[i].stage {
+        .Free | .Naming => ()
+        .Dialling => on_dial(mut e, i, attempt)
+        .Securing => if attempt == LINE { secure_step(mut e, i) }
+        .Ready => {
+            if attempt != LINE { return }
+            if event.writable {
+                let sent = line_write(mut e.conns[i].line, mut e.conns[i].tx)
+                if sent is .Failed { fault } { return conn_broke(mut e, i, fault) }
+            }
+            if event.readable || event.hangup || event.error { read_line(mut e, i) }
+            // It may be another connection's place by now.
+            if (e.conns[i].gen & 0x7fffffff) == gen && e.conns[i].stage is .Ready { watch(mut e, i) }
+        }
+    }
+}
+
+/// Reads what has arrived, a megabyte at most so that others get their turn.
+priv fn read_line(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let gen = e.conns[i].gen
+    let total: u64 = 0
+    while total < 1048576 && !e.paused {
+        match line_read(mut e.conns[i].line, mut e.conns[i].rx) {
+            .Some { n } => { total += n; e.conns[i].last_used = e.now; digest(mut e, i) }
+            .Blocked => return
+            .Ended => return conn_ended(mut e, i)
+            .Failed { fault } => return conn_broke(mut e, i, fault)
+        }
+        // What came in may have closed the connection.
+        if e.conns[i].gen != gen || !(e.conns[i].stage is .Ready) { return }
+    }
+}
+
+/// Makes sense of the bytes read so far.
+priv fn digest(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if e.conns[i].speaks_h2 { digest_h2(mut e, i) } else { digest_h1(mut e, i) }
+}
+
+// HTTP/1.1: one answer after the other.
+
+priv fn digest_h1(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let gen = e.conns[i].gen
+    loop {
+        let id = e.conns[i].load
+        // Nobody has asked for anything: a goodbye, or something wrong.
+        if id == 0 { if e.conns[i].rx.len() > 0 { free_conn(mut e, i) }; return }
+        let l = load_index(e, id)
+        if e.conns[i].reader is .None {
+            let for_head = l < e.loads.len() && e.loads[l].sent_method == "HEAD"
+            match (try read_head(e.conns[i].rx.view_of(), for_head)) {
+                .Err(fault) => return conn_failed(mut e, i, .BadResponse { host: e.conns[i].host.clone(), fault })
+                .Ok(.None) => return
+                .Ok(.Some(r)) => {
+                    e.conns[i].rx.consume(r.length)
+                    // 103 Early Hints and the like. Nobody asked to change the protocol, so 101 is an error.
+                    if r.head.status == 101 { return conn_failed(mut e, i, .BadResponse { host: e.conns[i].host.clone(), fault: .Protocol }) }
+                    if r.head.status < 200 { continue }
+                    if !r.keeps_open { e.conns[i].closing = true }
+                    e.conns[i].reader = .Some(body_reader(r.framing))
+                    let wanted = on_head(mut e, id, r.head, .Http1)
+                    if e.conns[i].gen != gen { return }
+                    if !wanted {
+                        // The load has moved on, but this body still stands in the way of the next answer.
+                        if e.conns[i].closing || !worth_reading(r.framing) { return retire(mut e, i) }
+                        e.conns[i].load = NOBODY
+                        e.conns[i].skip = SKIP_LIMIT
+                    }
+                }
+            }
+            continue
+        }
+        let .Some(reader) = e.conns[i].reader else { return }
+        let content: Vec<u8> = []
+        let before = e.conns[i].rx.len()
+        if (try body_feed(mut reader, mut e.conns[i].rx, mut content)) is .Err(fault) { return conn_failed(mut e, i, .BadResponse { host: e.conns[i].host.clone(), fault }) }
+        let taken = before - e.conns[i].rx.len()
+        let done = body_done(reader)
+        e.conns[i].reader = .Some(reader)
+        if e.conns[i].load == NOBODY {
+            if taken > e.conns[i].skip { return retire(mut e, i) }
+            e.conns[i].skip -= taken
+        } else if taken > 0 {
+            on_body(mut e, id, content, taken)
+            if e.conns[i].gen != gen || e.conns[i].load != id { return }
+        }
+        if !done { return }
+        e.conns[i].load = 0
+        e.conns[i].reader = .None
+        e.conns[i].deadline = e.now + e.config.limits.keep_ms * MS
+        if id != NOBODY { on_end(mut e, id) }
+        if e.conns[i].gen != gen { return }
+        // More than was asked for can't be told from an answer to the next request.
+        if e.conns[i].closing || e.conns[i].rx.len() > 0 { return retire(mut e, i) }
+        return dispatch(mut e, e.conns[i].group.clone())
+    }
+}
+
+priv fn worth_reading(f: Framing) -> bool { match f { .Empty | .Chunked => true, .Sized { left } => left <= SKIP_LIMIT, .UntilClose => false } }
+
+/// Lets a connection go that works for nobody, and gives its place to those who wait.
+priv fn retire(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let key = e.conns[i].group.clone()
+    free_conn(mut e, i)
+    dispatch(mut e, key)
+}
+
+// HTTP/2: many answers at once.
+
+priv fn digest_h2(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let gen = e.conns[i].gen
+    let at: u64 = 0
+    loop {
+        let got = try e.conns[i].h2.receive_stream(e.conns[i].rx.view_of(), mut at, mut e.conns[i].tx)
+        match move got {
+            .Ok(.Some(event)) => on_h2(mut e, i, event)
+            .Ok(.None) => break
+            .Err(err) => {
+                if err.stream == 0 { return conn_failed(mut e, i, .BadResponse { host: e.conns[i].host.clone(), fault: .Protocol }) }
+                if end_stream(mut e, i, err.stream) is .Some(id) { fail_load(mut e, id, .BadResponse { host: e.conns[i].host.clone(), fault: .Protocol }) }
+            }
+        }
+        if e.conns[i].gen != gen { return }
+    }
+    e.conns[i].rx.consume(at)
+    flush(mut e, i)
+    // Streams that ended made room for loads that wait.
+    if e.conns[i].gen == gen { dispatch(mut e, e.conns[i].group.clone()) }
+}
+
+priv fn on_h2(mut e: Engine, i: u64, move event: http.H2StreamEvent) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    match move event {
+        .Headers { stream, headers, end_stream: last } => {
+            let .Some(id) = stream_load(e.conns[i], stream) else { return }
+            let status: u16 = 0
+            let list: Vec<(str, str)> = []
+            for h in headers {
+                let name = header_text(h.name)
+                if name == ":status" { status = (std.num.parse_u64(header_text(h.value)) ?? 0).to_u16() } else if !name.starts_with(":") { list.push((name, header_text(h.value))) }
+            }
+            let gen = e.conns[i].gen
+            let wanted = on_head(mut e, id, Head { status, headers: list }, .Http2)
+            if e.conns[i].gen != gen { return }
+            if last { let _ = end_stream(mut e, i, stream); if wanted { on_end(mut e, id) } }
+            else if !wanted { drop_stream(mut e, i, stream) }
+        }
+        .Data { stream, bytes, end_stream: last } => {
+            let id = stream_load(e.conns[i], stream)
+            e.conns[i].h2.release_stream_capacity(stream, bytes.len(), mut e.conns[i].tx) ?? ()
+            let .Some(id) = id else { return }
+            if bytes.len() > 0 { on_body(mut e, id, bytes, bytes.len()) }
+            if last && end_stream(mut e, i, stream) is .Some { on_end(mut e, id) }
+        }
+        .Trailers { stream, .. } => if end_stream(mut e, i, stream) is .Some(id) { on_end(mut e, id) }
+        .Informational { .. } => ()
+        .Reset { stream, code } => {
+            let .Some(id) = end_stream(mut e, i, stream) else { return }
+            // REFUSED_STREAM promises that nothing was done, and HTTP_1_1_REQUIRED says how to ask (RFC 9113, sections 8.7 and 7).
+            if code == 13 {
+                let g = group_index(mut e, e.conns[i].group)
+                e.groups[g].only_http1 = true
+                e.groups[g].http2 = .None
+                e.conns[i].closing = true
+            }
+            let l = load_index(e, id)
+            if l < e.loads.len() && (code == 7 || code == 13) && !e.loads[l].answered && e.loads[l].retries < 3 {
+                e.loads[l].retries += 1
+                enqueue(mut e, id)
+            } else { fail_load(mut e, id, .BadResponse { host: e.conns[i].host.clone(), fault: .CutOff }) }
+        }
+        .GoAway { last, .. } => {
+            e.conns[i].closing = true
+            // Streams after the last one were never looked at.
+            let unseen = [s for s in e.conns[i].streams if s.0 > last]
+            e.conns[i].streams.retain({ s => s.0 <= last })
+            for s in unseen { enqueue(mut e, s.1) }
+        }
+    }
+}
+
+priv fn stream_load(c: Conn, stream: u32) -> Option<u64> { for s in c.streams { if s.0 == stream { return .Some(s.1) } }; .None }
+
+/// Forgets a stream that is over, and gives the load it worked for.
+priv fn end_stream(mut e: Engine, i: u64, stream: u32) -> Option<u64> {
+    let id = stream_load(e.conns[i], stream)
+    e.conns[i].streams.retain({ s => s.0 != stream })
+    e.conns[i].deadline = e.now + e.config.limits.keep_ms * MS
+    id
+}
+
+/// Stops a stream whose answer nobody wants any more.
+priv fn drop_stream(mut e: Engine, i: u64, stream: u32) {
+    let _ = end_stream(mut e, i, stream)
+    e.conns[i].h2.cancel(stream, mut e.conns[i].tx)
+}
+
+// Ends.
+
+/// The server closed the connection in good order.
+priv fn conn_ended(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let id = e.conns[i].load
+    if id != 0 && id != NOBODY {
+        // This is how some bodies end.
+        if e.conns[i].reader is .Some(r) && !body_cut_off(r) {
+            e.conns[i].load = 0
+            on_end(mut e, id)
+            return retire(mut e, i)
+        }
+    }
+    conn_broke(mut e, i, .Closed)
+}
+
+/// The connection is gone in the middle of its work.
+priv fn conn_broke(mut e: Engine, i: u64, fault: ConnectFault) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    // Many servers cut a TLS connection without a goodbye. A body that ends with the connection is complete then too, as far as anyone can tell.
+    if fault is .Closed && e.conns[i].load != 0 && e.conns[i].load != NOBODY && e.conns[i].reader is .Some(r) && r.framing is .UntilClose {
+        let id = e.conns[i].load
+        e.conns[i].load = 0
+        on_end(mut e, id)
+        return retire(mut e, i)
+    }
+    let host = e.conns[i].host.clone()
+    let port = e.conns[i].port
+    let ids = loads_on(e.conns[i])
+    let key = e.conns[i].group.clone()
+    free_conn(mut e, i)
+    for id in ids {
+        let l = load_index(e, id)
+        if l == e.loads.len() { continue }
+        if e.loads[l].answered { fail_load(mut e, id, .BadResponse { host: host.clone(), fault: .CutOff }); continue }
+        // A kept connection may have died before the request reached it.
+        if e.loads[l].on_used && is_repeatable(e.loads[l].sent_method) && e.loads[l].retries < 3 { e.loads[l].retries += 1; enqueue(mut e, id); continue }
+        fail_load(mut e, id, if fault is .Closed { .BadResponse { host: host.clone(), fault: .Empty } } else { .Connect { host: host.clone(), port, fault } })
+    }
+    dispatch(mut e, key)
+}
+
+/// No connection came about, or the other side can't be talked to. Everyone who waits for this server hears it, unless another connection to it works.
+priv fn conn_failed(mut e: Engine, i: u64, error: Error) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let ids = loads_on(e.conns[i])
+    let key = e.conns[i].group.clone()
+    let was_open = e.conns[i].stage is .Ready
+    free_conn(mut e, i)
+    for id in ids { fail_load(mut e, id, error) }
+    let others = false
+    for c in 0..e.conns.len_linear() { if e.conns[c].stage is .Ready && e.conns[c].group == key { others = true } }
+    if !was_open && !others {
+        let g = group_index(mut e, key)
+        let waiting = std.mem.take(mut e.groups[g].waiting)
+        for id in waiting { fail_load(mut e, id, error) }
+    }
+    dispatch(mut e, key)
+}
+
+priv fn loads_on(c: Conn) -> Vec<u64> {
+    if c.speaks_h2 { return [s.1 for s in c.streams] }
+    if c.load == 0 || c.load == NOBODY { [] } else { [c.load] }
+}
+
+/// Takes a load off whatever it is on or waiting for.
+priv fn unhook(mut e: Engine, id: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    for g in 0..e.groups.len() { e.groups[g].waiting.retain({ w => w != id }) }
+    for i in 0..e.conns.len_linear() {
+        if e.conns[i].speaks_h2 {
+            let stream: Option<u32> = .None
+            for s in e.conns[i].streams { if s.1 == id { stream = .Some(s.0) } }
+            if stream is .Some(s) { drop_stream(mut e, i, s); flush(mut e, i); return }
+        } else if e.conns[i].load == id && !(e.conns[i].stage is .Free) {
+            // The rest of the answer would come first, so the connection is of no more use.
+            e.conns[i].load = 0
+            return retire(mut e, i)
+        }
+    }
+}
+
+// Clocks.
+
+/// Ends what has taken too long, and says how long the poller may sleep.
+priv fn timers(mut e: Engine) -> Option<u64> needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let next: u64 = std.u64.MAX
+    for i in 0..e.conns.len_linear() {
+        match e.conns[i].stage {
+            .Free => continue
+            .Naming | .Dialling | .Securing => {
+                if e.now >= e.conns[i].deadline { conn_failed(mut e, i, .Timeout { host: e.conns[i].host.clone(), phase: .Connect }); next = 0; continue }
+                if e.conns[i].stage is .Dialling && !e.conns[i].left.is_empty() {
+                    if e.now >= e.conns[i].next_dial { dial_next(mut e, i); next = 0; continue }
+                    next = std.num.min(next, e.conns[i].next_dial)
+                }
+                next = std.num.min(next, e.conns[i].deadline)
+            }
+            .Ready => {
+                if e.conns[i].load != 0 && e.conns[i].load != NOBODY { continue }
+                if !e.conns[i].streams.is_empty() { continue }
+                if e.now >= e.conns[i].deadline { free_conn(mut e, i); continue }
+                next = std.num.min(next, e.conns[i].deadline)
+            }
+        }
+    }
+    let late: Vec<u64> = []
+    for l in e.loads {
+        if l.deadline == 0 || e.paused { continue }
+        if e.now >= l.deadline { late.push(l.id) } else { next = std.num.min(next, l.deadline) }
+    }
+    for id in late {
+        let l = load_index(e, id)
+        if l == e.loads.len() { continue }
+        let error = Error.Timeout { host: e.loads[l].url.host.clone(), phase: e.loads[l].waits_for }
+        unhook(mut e, id)
+        fail_load(mut e, id, error)
+        next = 0
+    }
+    // Groups that nobody uses any more.
+    let used: Vec<str> = []
+    for i in 0..e.conns.len_linear() { if !(e.conns[i].stage is .Free) { used.push(e.conns[i].group.clone()) } }
+    if e.groups.len() > 200 { e.groups.retain({ g => !g.waiting.is_empty() || used.contains(g.key) }) }
+    if next == std.u64.MAX { .None } else if next <= e.now { .Some(0) } else { .Some(next - e.now) }
+}
+
+priv fn seconds_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }

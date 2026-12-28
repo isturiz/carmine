@@ -1,0 +1,394 @@
+/// One request from beginning to end: the rules before it, the redirects, the question to the other side, the cache, and what the page gets to see (Fetch, "main fetch" and "HTTP fetch").
+namespace net
+
+priv struct Load {
+    priv id: u64
+    priv request: Request
+    /// Where it is now, after the redirects so far.
+    priv url: std.url.Url
+    priv method: str
+    /// What the page asked for, in lower case.
+    priv headers: Vec<(str, str)>
+    priv body: Vec<u8>
+    priv referrer_policy: ReferrerPolicy
+    /// The key of its group, and the site that its answer is kept for.
+    priv group: str = ""
+    priv site: str = ""
+    priv hops: u32 = 0
+    /// The worst relation so far between who asks and where it goes, for `Sec-Fetch-Site`.
+    priv relation: Relation = .Same
+    /// It has left the origin of the page, and what comes back counts as another origin's from then on.
+    priv crossed: bool = false
+    /// A redirect between two other origins: the page's origin is no longer told (Fetch, "HTTP-redirect fetch", step 10).
+    priv tainted: bool = false
+    /// Asking for permission first.
+    priv preflight: bool = false
+    /// The address that a preflight has just allowed it to go to.
+    priv permitted: str = ""
+    /// The request on its way, which may be a preflight.
+    priv sent: Vec<(str, str)> = []
+    priv sent_method: str = ""
+    priv sent_body: Vec<u8> = []
+    priv with_cookies: bool = false
+    /// The answer in the cache that the server is asked about.
+    priv stale: Option<Stored> = .None
+    priv asked: i64 = 0
+    /// Its connection had served others before.
+    priv on_used: bool = false
+    priv retries: u32 = 0
+    /// The head of the answer has arrived.
+    priv answered: bool = false
+    priv decoder: BodyDecoder
+    priv progress: Progress = Progress {}
+    /// What will go into the cache once the body is complete.
+    priv keep: Option<Stored> = .None
+    /// 0 for none, in nanoseconds of the monotonic clock.
+    priv deadline: u64 = 0
+    priv waits_for: Phase = .Connect
+}
+
+@derive(Copy, Eq, Ord, Show)
+priv enum Relation { Same, SameSite, Cross }
+
+/// Like other browsers (Fetch, "HTTP-redirect fetch", step 5).
+priv const MAX_REDIRECTS: u32 = 20
+
+/// The place of a load in the list, or the length.
+priv fn load_index(e: Engine, id: u64) -> u64 { e.loads.find_index({ l => l.id == id }) ?? e.loads.len() }
+
+/// Methods that do no harm when a server gets them twice (RFC 9110, section 9.2.2).
+priv fn is_repeatable(method: str) -> bool { match method { "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" => true, _ => false } }
+
+priv fn start_load(mut e: Engine, id: LoadId, request: Request) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let .Some(url) = parse_url(request.url) else { return tell(mut e, id.n, .Failed { error: .BadAddress { url: request.url.clone() } }) }
+    let .Some(method) = page_method(request.method) else { return tell(mut e, id.n, .Failed { error: .Blocked { why: .Forbidden } }) }
+    e.loads.push(Load {
+        id: id.n, url, method, headers: page_headers(request.headers), body: request.body.clone(), referrer_policy: request.referrer_policy, request: request.clone()
+        decoder: BodyDecoder.new("", 0)
+    })
+    go(mut e, id.n)
+}
+
+priv fn cancel_load(mut e: Engine, id: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if load_index(e, id) == e.loads.len() { return }
+    unhook(mut e, id)
+    fail_load(mut e, id, .Cancelled)
+}
+
+priv fn fail_load(mut e: Engine, id: u64, error: Error) {
+    let l = load_index(e, id)
+    if l == e.loads.len() { return }
+    let _ = e.loads.try_remove(l)
+    tell(mut e, id, .Failed { error: error.clone() })
+}
+
+/// Sets out for the address that the load is at: at the start, and after every redirect.
+priv fn go(mut e: Engine, id: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let l = load_index(e, id)
+    if l == e.loads.len() { return }
+    let now = seconds_now()
+    let r = e.loads[l].request.clone()
+    let host = e.loads[l].url.host.clone()
+    if e.loads[l].url.scheme == "http" && std.sync.Shared.with_mutex(e.memory, { mut m => m.hosts.covers(host, now) }) { e.loads[l].url = with_https(e.loads[l].url) }
+    if e.loads[l].url.scheme == "file" && r.files { return answer_file(mut e, id) }
+    match may_load(e.loads[l].url, r.purpose, r.top) {
+        .Go => ()
+        .Upgrade => e.loads[l].url = with_https(e.loads[l].url)
+        .Stop { why } => return fail_load(mut e, id, .Blocked { why })
+    }
+    let url = e.loads[l].url.clone()
+    if url.scheme == "data" || url.scheme == "about" { return answer_here(mut e, id) }
+    let target = Origin.of(url)
+    if r.origin is .Some(from) {
+        let relation: Relation = if from.same_as(target) { .Same } else if from.same_site(target) { .SameSite } else { .Cross }
+        if relation > e.loads[l].relation { e.loads[l].relation = relation }
+        if !(relation is .Same) && !(r.mode is .Navigate) { e.loads[l].crossed = true }
+    }
+    if e.loads[l].crossed && r.mode is .SameOrigin { return fail_load(mut e, id, .Blocked { why: .NotSameOrigin }) }
+    let site = match r.top { .Some(t) if !(r.purpose is .Page) => t.site(), _ => target.site() }
+    e.loads[l].group = "$site ${url.scheme}://${url.host}:${port_of(url)}"
+    e.loads[l].site = site.clone()
+    e.loads[l].with_cookies = match r.credentials { .Omit => false, .Include => true, .SameOrigin => !e.loads[l].crossed }
+    e.loads[l].answered = false
+    e.loads[l].stale = .None
+    if e.loads[l].crossed && r.mode is .Cors && needs_preflight(e.loads[l].method, e.loads[l].headers) && !is_permitted(e, e.loads[l], now) {
+        e.loads[l].preflight = true
+        e.loads[l].sent = preflight_request(e.loads[l], e.config)
+        e.loads[l].sent_method = "OPTIONS"
+        e.loads[l].sent_body = []
+        return enqueue(mut e, id)
+    }
+    let cookies = if uses_cookies(e.loads[l], e.config) {
+        let how = cookie_use(e.loads[l])
+        std.sync.Shared.with_mutex(e.memory, { mut m => m.jar.header(url, how, now) })
+    } else { "" }
+    e.loads[l].preflight = false
+    e.loads[l].sent = request_headers(e.loads[l], e.config, cookies)
+    e.loads[l].sent_method = e.loads[l].method.clone()
+    e.loads[l].sent_body = e.loads[l].body.clone()
+    if e.loads[l].method == "GET" && !asks_itself(e.loads[l].headers) {
+        if e.cache.get(cache_key(site, url)) is .Some(stored) {
+            match worth(stored, e.loads[l].sent, r.cache, now) {
+                .Fresh => return answer_stored(mut e, id, stored)
+                .Stale => {
+                    let extra = conditions(stored)
+                    for h in extra { e.loads[l].sent.push(h.clone()) }
+                    if !extra.is_empty() { e.loads[l].stale = .Some(stored) }
+                }
+                .Other => ()
+            }
+        }
+    }
+    enqueue(mut e, id)
+}
+
+priv fn with_https(url: std.url.Url) -> std.url.Url {
+    // Port 80 was the scheme's own and goes with it. Another port stays (RFC 6797, section 8.3).
+    parse_url("https${url.text[4..url.text.len()]}") ?? url.clone()
+}
+
+priv fn port_of(url: std.url.Url) -> u16 { url.port ?? (if url.scheme == "https" { 443 } else { 80 }) }
+
+/// Whether the page does its own conditional or partial request, which the cache then stays out of (Fetch, "HTTP-network-or-cache fetch", step 16).
+priv fn asks_itself(headers: Vec<(str, str)>) -> bool {
+    headers.any { h => match h.0 { "if-modified-since" | "if-none-match" | "if-unmodified-since" | "if-match" | "if-range" | "range" => true, _ => false } }
+}
+
+/// The origin that the other side is told.
+priv fn asking_origin(l: Load) -> Origin { if l.tainted { .Opaque { n: 0 } } else { l.request.origin.clone() ?? .Opaque { n: 0 } } }
+
+priv fn permission_key(l: Load) -> str { "${asking_origin(l).text()} ${l.url.text}" }
+
+priv fn is_permitted(e: Engine, l: Load, now: i64) -> bool {
+    if l.permitted == l.url.text { return true }
+    if e.permissions.get_view_str(permission_key(l)) is .Some(p) { p.until > now && p.covers(l.method, l.headers, l.with_cookies) } else { false }
+}
+
+priv fn uses_cookies(l: Load, config: Config) -> bool { l.with_cookies && (config.third_party_cookies || allows_cookies(l.url, l.request.purpose, l.request.top)) }
+
+priv fn cookie_use(l: Load) -> CookieUse {
+    let target = Origin.of(l.url)
+    CookieUse {
+        same_site: if l.request.origin is .Some(o) { o.same_site(target) } else { true }
+        navigation: l.request.mode is .Navigate
+        safe: l.method == "GET" || l.method == "HEAD"
+    }
+}
+
+/// The answer to a preflight, or to the request itself. `false` when the body isn't wanted.
+priv fn on_head(mut e: Engine, id: u64, head: Head, protocol: Protocol) -> bool needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let l = load_index(e, id)
+    if l == e.loads.len() { return false }
+    let now = seconds_now()
+    e.loads[l].deadline = e.now + e.config.limits.idle_ms * MS
+    e.loads[l].waits_for = .Body
+    e.loads[l].answered = true
+    if e.loads[l].preflight {
+        let ok = read_preflight(asking_origin(e.loads[l]), e.loads[l].with_cookies, head.status, head.headers, now)
+        if ok is .Some(p) && p.covers(e.loads[l].method, e.loads[l].headers, e.loads[l].with_cookies) {
+            if e.permissions.len() > 1000 { e.permissions.clear() }
+            e.permissions.insert(permission_key(e.loads[l]), p.clone())
+            e.loads[l].permitted = e.loads[l].url.text.clone()
+            go(mut e, id)
+        } else { fail_load(mut e, id, .Blocked { why: .CrossOrigin }) }
+        return false
+    }
+    let url = e.loads[l].url.clone()
+    let cookies = if uses_cookies(e.loads[l], e.config) { header_values(head.headers, "set-cookie") } else { [] }
+    let hsts: Option<str> = if url.scheme == "https" { header(head.headers, "strict-transport-security") } else { .None }
+    if !cookies.is_empty() || hsts is .Some {
+        let how = cookie_use(e.loads[l])
+        std.sync.Shared.with_mutex(e.memory, { mut m =>
+            for c in cookies { let _ = m.jar.set(c, url, how, now) }
+            if hsts is .Some(h) { m.hosts.note(url.host, h, now) }
+        })
+    }
+    let key = cache_key(e.loads[l].site, url)
+    if head.status == 304 && e.loads[l].stale is .Some(s) {
+        let stored = s.clone()
+        freshen(mut stored, head.headers, e.loads[l].asked, now)
+        e.cache.put(key, stored)
+        answer_stored(mut e, id, stored)
+        return false
+    }
+    // Whoever changes something at an address makes what was kept of it void (RFC 9111, section 4.4).
+    if !(e.loads[l].method == "GET" || e.loads[l].method == "HEAD" || e.loads[l].method == "OPTIONS") && head.status < 400 { e.cache.remove(key) }
+    e.loads[l].keep = .None
+    if may_store(e.loads[l].method, e.loads[l].sent, head.status, head.headers) && !asks_itself(e.loads[l].headers) {
+        let kept = [h.clone() for h in head.headers if h.0 != "set-cookie"]
+        e.loads[l].keep = .Some(Stored { answer: Answer { status: head.status, headers: kept, body: [] }, vary: vary_values(e.loads[l].sent, head.headers), asked: e.loads[l].asked, received: now })
+    }
+    if is_redirect(head) {
+        if e.loads[l].keep is .Some(k) { e.cache.put(key, k.clone()); e.loads[l].keep = .None }
+        redirect(mut e, id, head)
+        return false
+    }
+    let encoding = header(head.headers, "content-encoding") ?? ""
+    let total: Option<u64> = if header(head.headers, "content-length") is .Some(n) { try { .Some(std.num.parse_u64(n)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None } } else { .None }
+    e.loads[l].progress = Progress { received: 0, total }
+    e.loads[l].decoder = BodyDecoder.new(encoding, e.loads[l].request.max_body)
+    show_head(mut e, id, head, protocol, false)
+}
+
+priv fn is_redirect(h: Head) -> bool { match h.status { 301 | 302 | 303 | 307 | 308 => has_header(h.headers, "location"), _ => false } }
+
+/// Checks that the page may have the answer, and gives it the head. `false` when it may not.
+priv fn show_head(mut e: Engine, id: u64, head: Head, protocol: Protocol, from_cache: bool) -> bool {
+    let l = load_index(e, id)
+    if l == e.loads.len() { return false }
+    let with_cookies = e.loads[l].with_cookies
+    let view: View = if !e.loads[l].crossed { .Basic } else if e.loads[l].request.mode is .Cors { .Cors { with_cookies } } else { .Opaque }
+    if view is .Cors && !cors_check(asking_origin(e.loads[l]), with_cookies, head.headers) {
+        fail_load(mut e, id, .Blocked { why: .CrossOrigin })
+        return false
+    }
+    if has_wrong_type(e.loads[l].request.purpose, head.headers) {
+        fail_load(mut e, id, .Blocked { why: .WrongType })
+        return false
+    }
+    // The page gets the body as it is without these.
+    let encoded = has_header(head.headers, "content-encoding")
+    let headers = [h.clone() for h in readable_headers(head.headers, view) if !(h.0 == "content-encoding" || h.0 == "transfer-encoding" || (encoded && h.0 == "content-length"))]
+    let shown = ResponseHead { url: e.loads[l].url.text.clone(), status: head.status, headers, view, from_cache, protocol }
+    tell(mut e, id, .Head { head: shown })
+    true
+}
+
+/// Goes on to where a redirect points (Fetch, "HTTP-redirect fetch").
+priv fn redirect(mut e: Engine, id: u64, head: Head) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let l = load_index(e, id)
+    if l == e.loads.len() { return }
+    let from = e.loads[l].url.clone()
+    let place = header_values(head.headers, "location")
+    let next: Option<std.url.Url> = try { .Some(from.resolve(place[0])?) } catch { std.Malformed { .. } => .None }
+    let .Some(to) = next else { return fail_load(mut e, id, .BadAddress { url: place[0].clone() }) }
+    if to.scheme != "http" && to.scheme != "https" { return fail_load(mut e, id, .Blocked { why: .Scheme }) }
+    e.loads[l].hops += 1
+    if e.loads[l].hops > MAX_REDIRECTS { return fail_load(mut e, id, .TooManyRedirects { url: e.loads[l].request.url.clone() }) }
+    if e.loads[l].crossed && e.loads[l].request.mode is .Cors {
+        // The place that sends the page on has to allow it as well, and names and passwords in the address are not for it.
+        if !cors_check(asking_origin(e.loads[l]), e.loads[l].with_cookies, head.headers) || !to.userinfo.is_empty() { return fail_load(mut e, id, .Blocked { why: .CrossOrigin }) }
+    }
+    // The part after `#` goes along, unless the new address has its own.
+    if to.fragment is .None && from.fragment is .Some(f) { to = parse_url("${to.text}#$f") ?? to }
+    let there = Origin.of(to)
+    let moved = !Origin.of(from).same_as(there)
+    if moved && e.loads[l].crossed { e.loads[l].tainted = true }
+    if moved { e.loads[l].headers.retain({ h => h.0 != "authorization" }) }
+    let method = e.loads[l].method.clone()
+    if ((head.status == 301 || head.status == 302) && method == "POST") || (head.status == 303 && method != "GET" && method != "HEAD") {
+        e.loads[l].method = "GET"
+        e.loads[l].body = []
+        e.loads[l].headers.retain({ h => !h.0.starts_with("content-") })
+    }
+    if ReferrerPolicy.parse(header(head.headers, "referrer-policy") ?? "") is .Some(p) { e.loads[l].referrer_policy = p }
+    e.loads[l].permitted = ""
+    e.loads[l].retries = 0
+    e.loads[l].url = to.clone()
+    e.loads[l].deadline = 0
+    tell(mut e, id, .Redirected { url: to.text })
+    go(mut e, id)
+}
+
+/// Bytes of the body as they came over the wire, without their framing. `taken` counts the framing too.
+priv fn on_body(mut e: Engine, id: u64, bytes: [u8], taken: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let l = load_index(e, id)
+    if l == e.loads.len() { return }
+    e.loads[l].deadline = e.now + e.config.limits.idle_ms * MS
+    e.loads[l].progress = Progress { received: e.loads[l].progress.received + bytes.len(), total: e.loads[l].progress.total }
+    let _ = taken
+    let content: Vec<u8> = []
+    if (try e.loads[l].decoder.push(bytes, mut content)) is .Err(fault) {
+        unhook(mut e, id)
+        return fail_load(mut e, id, decode_error(e, l, fault))
+    }
+    hand_over(mut e, l, content)
+}
+
+priv fn decode_error(e: Engine, l: u64, fault: DecodeFault) -> Error {
+    if fault is .TooLarge { .TooLarge { limit: e.loads[l].request.max_body } } else { .BadResponse { host: e.loads[l].url.host.clone(), fault: .BadEncoding } }
+}
+
+/// Gives a piece of the body to the page, and to the cache.
+priv fn hand_over(mut e: Engine, l: u64, move content: Vec<u8>) {
+    let limit = e.config.cache.entry
+    if e.loads[l].keep is .Some(k) {
+        if k.answer.body.len() + content.len() > limit { e.loads[l].keep = .None } else {
+            let kept = std.mem.replace(mut e.loads[l].keep, Option<Stored>.None)
+            if move kept is .Some(s) { s.answer.body.push_bytes(content); e.loads[l].keep = .Some(s) }
+        }
+    }
+    let progress = e.loads[l].progress
+    tell(mut e, e.loads[l].id, .Body { bytes: content, progress })
+}
+
+/// The answer is complete.
+priv fn on_end(mut e: Engine, id: u64) needs { std.sys.Fs } {
+    let l = load_index(e, id)
+    if l == e.loads.len() { return }
+    let content: Vec<u8> = []
+    if (try e.loads[l].decoder.finish(mut content)) is .Err(fault) { return fail_load(mut e, id, decode_error(e, l, fault)) }
+    if content.len() > 0 { hand_over(mut e, l, content) }
+    if e.loads[l].keep is .Some(k) { e.cache.put(cache_key(e.loads[l].site, e.loads[l].url), plain_answer(k)) }
+    let progress = e.loads[l].progress
+    let _ = e.loads.try_remove(l)
+    tell(mut e, id, .Done { progress })
+}
+
+/// A stored body is decompressed, so its headers may not say otherwise.
+priv fn plain_answer(s: Stored) -> Stored {
+    let out = s.clone()
+    if has_header(out.answer.headers, "content-encoding") { out.answer.headers.retain({ h => h.0 != "content-encoding" && h.0 != "content-length" }) }
+    out
+}
+
+/// Answers from the cache, which goes through the same rules as the network.
+priv fn answer_stored(mut e: Engine, id: u64, stored: Stored) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let head = Head { status: stored.answer.status, headers: stored.answer.headers.clone() }
+    if is_redirect(head) { return redirect(mut e, id, head) }
+    if show_head(mut e, id, head, .Local, true) { complete(mut e, id, stored.answer.body.clone()) }
+}
+
+/// Gives a whole body at once.
+priv fn complete(mut e: Engine, id: u64, move body: Vec<u8>) {
+    let n = body.len()
+    let progress = Progress { received: n, total: .Some(n) }
+    let _ = e.loads.try_remove(load_index(e, id))
+    if n > 0 { tell(mut e, id, .Body { bytes: body, progress }) }
+    tell(mut e, id, .Done { progress })
+}
+
+/// `data:` and `about:blank`.
+priv fn answer_here(mut e: Engine, id: u64) {
+    let l = load_index(e, id)
+    let url = e.loads[l].url.clone()
+    // A link to a whole page in `data:` would put a page with nobody's address into the tab, which only helps deceivers.
+    if url.scheme == "data" && e.loads[l].request.mode is .Navigate && e.loads[l].request.origin is .Some { return fail_load(mut e, id, .Blocked { why: .Scheme }) }
+    let content: Option<(str, Vec<u8>)> = if url.scheme == "about" { .Some(("text/html;charset=utf-8", [])) } else { read_data_url(url) }
+    let .Some((kind, body)) = content else { return fail_load(mut e, id, .BadAddress { url: url.text.clone() }) }
+    e.loads[l].crossed = false
+    if show_head(mut e, id, Head { status: 200, headers: [("content-type", kind)] }, .Local, false) { complete(mut e, id, body) }
+}
+
+/// A file of this computer, for the command line.
+priv fn answer_file(mut e: Engine, id: u64) needs { std.sys.Fs } {
+    let l = load_index(e, id)
+    let path = std.text.from_utf8_lossy(percent_decode(e.loads[l].url.path))
+    match (try std.sys.Fs.read_regular_bounded(path, e.loads[l].request.max_body)) {
+        .Ok(bytes) => {
+            e.loads[l].crossed = false
+            if show_head(mut e, id, Head { status: 200, headers: [("content-type", type_of_file(path))] }, .Local, false) { complete(mut e, id, bytes.into_vec()) }
+        }
+        .Err(err) => fail_load(mut e, id, .File { path, missing: err.kind is .NotFound })
+    }
+}
+
+priv fn type_of_file(path: str) -> str {
+    let name = lower(path)
+    let types: [(str, str); 18] = [
+        (".html", "text/html"), (".htm", "text/html"), (".xhtml", "application/xhtml+xml"), (".css", "text/css"), (".js", "text/javascript"), (".mjs", "text/javascript"), (".json", "application/json"), (".xml", "application/xml"), (".svg", "image/svg+xml"),
+        (".png", "image/png"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp"), (".woff2", "font/woff2"), (".woff", "font/woff"), (".ttf", "font/ttf"), (".txt", "text/plain"),
+    ]
+    for t in types { if name.ends_with(t.0) { return t.1.clone() } }
+    "application/octet-stream"
+}

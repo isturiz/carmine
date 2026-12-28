@@ -1,0 +1,65 @@
+/// Loads addresses, all at the same time, and prints what the loader says about them.
+///
+///     blood run net.get.main -- [-v] [-o FILE] [-a USER-AGENT] URL...
+namespace net.get
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let config = net.Config {}
+        let urls: Vec<str> = []
+        let verbose = false
+        let output = ""
+        let args = std.os.args()
+        let i: u64 = 0
+        while i < args.len() {
+            match args[i] {
+                "-v" => verbose = true
+                "-o" if i + 1 < args.len() => { output = args[i + 1].clone(); i += 1 }
+                "-a" if i + 1 < args.len() => { config.user_agent = args[i + 1].clone(); i += 1 }
+                _ => urls.push(args[i].clone())
+            }
+            i += 1
+        }
+        let loader = net.Loader.start(config)?
+        defer net.Loader.close(move loader)
+        let begun = std.sys.Clock.now()
+        let open: Vec<(net.LoadId, str)> = []
+        for u in urls {
+            let r = net.Request.page(u, .None)
+            r.files = true
+            open.push((loader.load(r), u.clone()))
+        }
+        let lines: Vec<str> = []
+        let failed = false
+        let all: Vec<u8> = []
+        while !open.is_empty() {
+            let _ = loader.wait(1000)
+            let events: Vec<(net.LoadId, net.Event)> = []
+            loader.poll(mut events)
+            for (id, event) in events {
+                let ms = (std.sys.Clock.now() - begun) / 1000000
+                let at = open.find_index({ o => o.0 == id }) ?? continue
+                let url = open[at].1.clone()
+                match event {
+                    .Redirected { url: to } => if verbose { lines.push("$ms ms  $url -> $to") }
+                    .Head { head } => {
+                        lines.push("$ms ms  $url: ${head.status} ${head.protocol} ${net.media_type(head.headers)}")
+                        if verbose { for h in head.headers { lines.push("        ${h.0}: ${h.1}") } }
+                    }
+                    .Body { bytes, .. } => if !output.is_empty() { all.push_bytes(bytes) }
+                    .Done { progress } => { lines.push("$ms ms  $url: ${progress.received} bytes on the wire"); let _ = open.try_remove(at) }
+                    .Failed { error } => {
+                        let m = error.message()
+                        lines.push("$ms ms  $url: FAILED ${m.title}. ${m.text} [$error]")
+                        failed = true
+                        let _ = open.try_remove(at)
+                    }
+                }
+            }
+            for l in lines { std.sys.Stdio.write_out("$l\n")? }
+            lines.clear()
+        }
+        if !output.is_empty() { std.sys.Fs.write(output, all)? }
+        if failed { 1 } else { 0 }
+    }
+}
