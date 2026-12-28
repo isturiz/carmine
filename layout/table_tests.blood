@@ -141,6 +141,25 @@ test "hidden borders win and equal ones become one line" {
     assert [show_rect(r.rect) for r in q.tree.rules] == ["0 1 2 44", "12 1 2 44", "24 1 2 44", "0 0 26 2", "0 22 26 2", "0 44 26 2"]
 }
 
+/// A row as on Hacker News: a rank and an arrow with `valign=top`, and a title that is centered as `tbody` asks. The arrow's block decides about the height of the row.
+fn news_row(arrow: str, quirks: bool) -> Page {
+    page("<table><tr><td id=rank style='vertical-align:top'>1.</td><td style='vertical-align:top'><center><a><div style='$arrow'></div></a></center></td><td id=title style='vertical-align:middle;overflow:hidden'><span><a>Title</a><span style='font-size:10px'> (site)</span></span></td></tr></table>", .{ quirks })
+}
+
+test "a title in the middle of its row is lower than the rank at its top" {
+    for quirks in [true, false] {
+        // The arrow needs 3 + 10 + 17 = 30 px, and the title's line has 20.
+        let high = news_row("width:10px;height:10px;margin:3px 2px 17px", quirks)
+        assert high.words("rank") == "1.@0,0"
+        // The small text ends the line and doesn't move it: its own baseline is 8 px down, at 5 + 16.
+        assert high.words("title") == "Title@34,5 |  (site)@84,13"
+        // Without the high arrow both share a baseline.
+        let low = news_row("width:10px;height:10px", quirks)
+        assert low.words("rank") == "1.@0,0"
+        assert low.words("title") == "Title@30,0 |  (site)@80,8"
+    }
+}
+
 test "tables center in a center element" {
     let p = page("<center><table id=t style='width:100px'><tr><td>a</td></tr></table></center>")
     assert p.at("t") == "350 0 100 20"
