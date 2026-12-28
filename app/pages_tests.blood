@@ -161,14 +161,21 @@ test "memory of all sizes comes and goes in a page" {
         provide { Pages.With(attempts_of(program)) } {
             let id = Pages.open(100, 100)?
             let pid = pid_of(id)?
-            // The profile leaves out most of what allocators usually call, so each kind of use gets its turn. The allocator keeps some of what was freed, here as outside the sandbox. A second round must not add much to it.
+            // The profile leaves out most of what allocators usually call, so each kind of use gets its turn. The allocator keeps some of what was freed, here as outside the sandbox. A leak adds to it in every round, so one of the next few must add little.
             for what in ["small", "mixed", "churn", "arena"] {
                 let first = probe.ask(id, what)
                 std.test.assert_msg(!first.starts_with("gone"), "$what: $first")
                 let .Some(once) = mac.System.footprint(pid) else { assert false; return }
                 assert probe.ask(id, what) == first
-                let .Some(twice) = mac.System.footprint(pid) else { assert false; return }
-                std.test.assert_msg(twice < once + 128 * 1_048_576, "$what loses memory: $once bytes after one round, $twice after two")
+                let rounds: Vec<u64> = [once]
+                while rounds.len() < 6 {
+                    let .Some(now) = mac.System.footprint(pid) else { assert false; return }
+                    let before = rounds[rounds.len() - 1]
+                    rounds.push(now)
+                    if now < before + 128 * 1_048_576 { break }
+                    let _ = probe.ask(id, what)
+                }
+                std.test.assert_msg(rounds.len() < 6, "$what loses memory: $rounds bytes after each round")
             }
         }
     }

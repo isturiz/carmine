@@ -1,0 +1,53 @@
+namespace app
+
+/// A face of two glyphs with pictures of 20, 40 and 160 pixels, whose bytes say which size they are.
+priv fn small_font() -> Vec<u8> {
+    let sbix = std.bytes.Bytes.new()
+    sbix.push_u16_be(1)
+    sbix.push_u16_be(1)
+    sbix.push_u32_be(3)
+    let strike = 4u32 + 3 * 4 + 8
+    for i in 0u32..3 { sbix.push_u32_be(20 + i * strike) }
+    for size in [20u16, 40, 160] {
+        sbix.push_u16_be(size)
+        sbix.push_u16_be(72)
+        for at in [16u32, 20, 24] { sbix.push_u32_be(at) }
+        for _ in 0..8 { sbix.push_byte(size.to_u8()) }
+    }
+    let maxp = std.bytes.Bytes.new()
+    maxp.push_u32_be(0x10000)
+    maxp.push_u16_be(2)
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x10000)
+    out.push_u16_be(2)
+    for _ in 0..3 { out.push_u16_be(0) }
+    out.push_str("maxp")
+    for v in [0u32, 44, maxp.len().to_u32()] { out.push_u32_be(v) }
+    out.push_str("sbix")
+    for v in [0u32, 52, sbix.len().to_u32()] { out.push_u32_be(v) }
+    out.push_bytes(maxp.view_of())
+    out.push_u16_be(0)
+    out.push_bytes(sbix.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "a slim font keeps the pictures of one size" {
+    for (pixels, size) in [(48u64, 160u8), (40, 40), (30, 40), (10, 20), (500, 160)] {
+        let slim = slim_emoji(small_font(), pixels) ?? []
+        let kept = table(slim, 0, "sbix")
+        assert four(kept, 4) == 1 && two(kept, 12) == size.to_u64()
+        assert kept[kept.len - 1] == size && kept.len == 12 + 24
+        assert two(table(slim, 0, "maxp"), 4) == 2
+    }
+}
+
+test "a broken font gives nothing and never a trap" {
+    let whole = small_font()
+    assert slim_emoji([], 48) is .None
+    for cut in 0..whole.len() { let _ = slim_emoji(whole.slice(0, cut), 48) }
+    for at in 0..whole.len() {
+        let bad = whole.clone()
+        bad[at] = 0xff
+        let _ = slim_emoji(bad, 48)
+    }
+}

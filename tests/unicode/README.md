@@ -1,1 +1,0 @@
-Test files of the Unicode Character Database, version 18.0.0, from https://www.unicode.org/Public/18.0.0/ucd/, compressed with gzip and otherwise unchanged. `LICENSE.txt` holds for them and for the tables in `text/unicode_data.blood`.

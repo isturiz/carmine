@@ -4,7 +4,7 @@
 
 ```
 browser process                         page process, one per site
-  window, tabs, address bar (ui)          engine: html css layout text paint js web
+  window, tabs, address bar (ui)          Blood Browser's engine
   broker: decides what a page may do      caps: []
   network, cookies, cache, profile        locked in with sandbox_init before the first byte
         |                                        |
@@ -17,34 +17,44 @@ browser process                         page process, one per site
 - A crash, a hang or too much memory ends one page. The window shows that and offers to reload.
 - Pages of different sites never share a process.
 
-## Two workspaces
+## Two workspaces, two programs
 
-The project is moving to the engine of Blood Browser (`docs/DECISIONS.md`, 9). `engine/` is a Blood workspace of its own for the page process: the submodule `engine/blood-browser`, our patches in `engine/patches`, and what joins the engine to the browser. The root is the workspace of the browser process. Only `engine/ipc` and `engine/mac` belong to both. Until the page process of `engine/` shows pages in the window, the packages of our own engine below stay in the root and the program still uses them.
+The browser process and the page process share nothing but `ipc`, so they are two programs, and each has a Blood workspace of its own.
+
+- The root builds the browser: `app.main`.
+- `engine/` builds the page process, `process.main`, which lies beside the browser as `carmine-page`. It holds the submodule `engine/blood-browser`, whose engine it is, our patches for it in `engine/patches`, and what joins the engine to the browser.
+
+Only `engine/ipc` and `engine/mac` belong to both, and have to compile with the version of Blood that each side has. `docs/DECISIONS.md`, 9, says why.
+
+## Inside a page process
+
+The engine asks for its network over two channels (`net.Handle`) and sometimes waits there in the middle of a script: for a cookie, a font, or the answer to `confirm()`. So the engine has the main thread for itself, and three others keep its connections (`engine/process/held.blood`):
+
+- `hear` reads messages. What the engine waits for goes into its channel, everything else to the main thread, with an event that wakes it.
+- `ask` takes what the engine wants from the network and the disk, and asks the browser process for it.
+- `quote` takes what the engine says when a script opens a dialog.
+
+They start before the process locks itself in. After that it may read, write, wait, take memory and end, and nothing else (`engine/process/profile.blood`).
+
+The browser process decides what a page gets. It fetches for the address on its own record and never for one that the page names, hands out only fonts from its own list, and believes an index of the fonts only from a process that never had a page.
 
 ## Packages
 
 | Package | Holds | Capabilities |
 |---|---|---|
-| `base` | URL, encodings, interned strings, arenas | none |
-| `dom` | node arena, tree operations, ranges | none |
-| `markup` | HTML: encodings, tokenizer, tree builder, serializer. Not `html`, which is a package of Blood's own | none |
-| `css` | tokenizer, parser, selectors, cascade, computed values | none |
-| `text` | font files, shaping, line breaking, bidi, glyph raster | none |
-| `layout` | boxes and fragments: block, inline, flex, grid, table, positioned | none |
-| `paint` | display list, stacking, raster to tiles, hit testing | none |
-| `js` | parser, bytecode, interpreter, garbage collector, built-ins | none |
-| `web` | DOM bindings, events, event loop, fetch, storage, workers | none |
-| `page` | the page process: glues the engine to `ipc` | what `ipc` over a pipe needs |
-| `ipc` | message types, codec, limits | none |
-| `net` | HTTP, TLS, cache, cookies, HSTS, CORS and CSP decisions | clock, files, network, random, scheduler |
-| `profile` | history, bookmarks, settings, sessions in `bsqlite` | clock, files |
+| `app` | the browser process and its window, the command line | all of those below |
 | `shell` | what the browser's own interface knows and can do: windows, tabs, panels, commands, key map | none |
 | `look` | styles, and the components that draw `shell` with `ui` | none |
-| `mac` | `extern service` for sandbox, spawn, shared memory, system fonts | declares `ffi`; no C sources |
-| `app` | the browser process and its window, the command line | all of the above |
-| `wpt`, `test262` | runners for the public suites | clock, files, process |
+| `net` | HTTP, TLS, cache, cookies, HSTS, CORS | clock, files, network, random, scheduler |
+| `profile` | history, bookmarks, settings, sessions in `bsqlite` | clock, files |
+| `engine/ipc` | message types, codec, limits | none |
+| `engine/mac` | `extern service` for sandbox, spawn, shared memory, windows, menus | declares `ffi`; no C sources |
+| `engine/page` | what the browser says as calls of the engine, and what the engine draws and wants as messages | none |
+| `engine/process` | the page process: its threads, and how it locks itself in | clock, random and threads, before it locks itself in |
+| `engine/probe` | a page process that tries to get out, for tests | the same |
+| `engine/blood-browser` | HTML, CSS, layout, painting, JavaScript, the web's interfaces | none, except `netio` and `app`, which aren't built |
 
-Dependencies point one way: `app` → `page` → `web` → (`js`, `paint`) → `layout` → (`css`, `text`) → `dom` → `base`. `js` doesn't know the DOM; `web` binds the two. On the other side, `app` → `look` → `shell`, and `shell` knows neither `ui` nor any style.
+`app` → `look` → `shell`, and `shell` knows neither `ui` nor any style. `process` → `page` → the engine.
 
 ## Interface styles
 
@@ -69,7 +79,6 @@ Two styles exist from the first window on, so that the boundary is tested and no
 
 ## Principles
 
-- **Headless is the same engine.** `carmine render URL -o out.png`, `dump-dom`, `dump-layout` and the runners use the page process the window uses.
-- **Incremental from the start.** Every stage takes the dirty set of the one before: style, layout, paint and raster never have to start over for a small change.
+- **Headless is the same browser.** `build/shot` is the whole browser without a screen, with the page process that the window uses.
 - **Deterministic on request.** Clock, random numbers and network come in as services, so a test can fix all three.
 - **The window never waits for a page.** Scrolling, typing in the address bar and closing a tab work while a page hangs.

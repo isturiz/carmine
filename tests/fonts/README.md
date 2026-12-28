@@ -1,1 +1,0 @@
-`HasubiMono-Regular.woff2` is from https://github.com/eliheuer/hasubi-mono, by way of web-platform-tests (`fonts/hasubi-mono`), unchanged. `HasubiMono-LICENSE.txt`, the SIL Open Font License 1.1, holds for it. Other tests read fonts of the system from `/System/Library/Fonts`, which can't be copied here.

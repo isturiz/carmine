@@ -1,65 +1,41 @@
 # State
 
 Status: active
-Phase: 0
+Phase: 1
 
 `Status` is `active`, `blocked` (only a person can unblock everything that is left) or `complete` (every phase has met its exit criteria). `tools/autopilot.sh` reads that line.
 
 ## First version
 
-The goal ahead of all phases: a browser a person can open and use for reading. It cuts through phases 0 to 4 and doesn't replace their exit criteria.
+The goal ahead of all phases: a browser a person can open and use for reading. It is phase 1 of `docs/PLAN.md`.
 
 - [ ] The window opens in the `classic` style, light and dark: tabs in the title bar, back, forward, reload, bookmark, address bar, menu, new tab page. `side` works too, and changing between them loses nothing. *Built and tested; a person hasn't tried it yet.*
 - [ ] Tabs open, close, change and move. An address loads, and words search with DuckDuckGo. The usual macOS shortcuts work. *Built. A test goes through a first session with real pages; a person hasn't tried it yet.*
 - [ ] Pages come over HTTPS with redirects, compression and cookies. A bad certificate is refused with a page that says why. *Works, also with servers that only speak TLS 1.2. The start of a connection to MDN failed twice on a busy machine and then worked 14 times in a row; the cause isn't known. Revoked certificates are accepted.*
 - [x] Each page runs in a process that can't open files or sockets, which tests prove. Killing it leaves the window working.
 - [ ] example.com, Hacker News, a long Wikipedia article, the DuckDuckGo results, a GitHub repository page, a BBC article and MDN are readable. *All seven load live and read well, with their fonts, pictures and icons.*
-- [ ] Links, scrolling, text fields, buttons and forms work with mouse and keyboard. Text can be selected and copied. *Built in `page`; to be tried live, and to be moved to the models in `page/edit*.blood`.*
-- [ ] Scripts run: the language, the DOM, events, timers and fetch, well enough for simple interactive pages and for sites that need a little script. *They will come with Blood Browser's engine.*
+- [ ] Links, scrolling, text fields, buttons and forms work with mouse and keyboard. Text can be selected and copied. *Tests go through it with real page processes. A person hasn't tried it yet.*
+- [x] Scripts run: the language, the DOM, events, timers and fetch, well enough for interactive pages. *With Blood Browser's engine. Google Maps, OpenStreetMap, Discourse, Mastodon and GitHub work.*
 - [ ] It is an app that opens from Finder. *`blood run app.bundle.main` builds it.*
 
 ## Next
 
-The engine is Blood Browser's from now on (`docs/DECISIONS.md`, 9). Don't go on with `js`, `web`, `css`, `layout`, `paint`, `text`, `markup` or `dom`: they stay only until step 3.
-
-1. `engine/page`: a page process around `web.Page`, locked in with `mac` like today's. It turns `ipc.ToPage` into calls of the engine, `net.Cmd` of the engine into requests to the browser process, and pictures into the shared memory. First aim: example.com in the window.
-2. The window starts that program. `Carmine.app` then holds two programs. Compare the sites in `docs/SITES.md` with both engines.
-3. Take our own engine and its runners out of the root workspace, and rewrite the phases of `docs/PLAN.md` that were about building one.
-4. Mouse, keys and text input in a live window, selecting, find in page.
-5. The engine paints the whole window for each frame, 7 to 18 ms at 2560x1600 on a small page. Scrolling at 120 Hz needs less.
+1. Text that an input method is still working on (an accent before its letter) isn't shown in a page until it is complete.
+2. The engine paints the whole window for each frame. Scrolling at 120 Hz needs less.
+3. Frames, each site in a process of its own (`docs/PLAN.md`, 2). Until then they stay empty.
+4. `localStorage` lasts as long as the page process. The engine hands it over in `SaveCache`; `engine/process/ask.blood` drops that.
 
 ## Done
 
-- `js`: ECMAScript 2025 with a garbage collector, modules, RegExp and typed arrays. Its interface for the DOM isn't described in a document yet.
-- `net`, `profile`, `ipc`, `mac` and `page`: loading, cookies, cache, certificates, history and bookmarks, the locked-in page process, and the loop inside it. Joined with the window.
-- `wpt`: runner for reference tests and for layout tests with expected geometry, in several processes.
-- `dom` and `markup`: shadow trees, slots, the flat tree, declarative shadow roots, XML documents.
-- `paint`: painting order, borders, gradients, shadows, images, SVG files, text, opacity, transforms, clips, scrolling without a new list, hit testing, caret and selection, and what differs between two lists.
-- `css`: parsing, selectors, cascade, custom properties, `calc()`, colours, media queries, masks, restyling of what changed (`Styler.restyle`), and `Query` for scripts. 5,000 elements against 5,000 rules in about 3 ms (`blood bench -k bench_ css/speed_tests.blood`).
-- `layout`: blocks, floats, lines, flexbox, grid, tables, positioned boxes, replaced elements and form controls, scroll sizes, and a dump of the fragments.
-- `text`: font files (TrueType, OpenType, WOFF, WOFF2, variable, colour), matching, shaping, line breaking, bidi, glyph pictures.
-- `shell`, `look` and `app`: the window in both styles, light, dark and private, with drawn test pages. `Pages.Drawn`, `Loader.Drawn` and `Store.Memory` in `app/main.blood` wait for layers over the real packages. `blood run app.bundle.main` builds `build/Carmine.app`.
-
-- `markup` and `base`: HTML parsing, URLs and encodings, fed in pieces and stopping at scripts. Measured with `blood run --release html5lib.main -- THIRD_PARTY tests/expected`.
-
-- `spikes/frame`: page-sized frames reach the window fast enough (`docs/DECISIONS.md`, 2).
-- `spikes/fetch`: HTTPS to large sites works with Blood's TLS (`docs/DECISIONS.md`, 3).
+- `engine/page`, `engine/process`: the page process around Blood Browser's engine, with its threads and its lock. `engine/probe` tries to get out of it, for `app/pages_tests.blood`.
+- `net`, `profile`: loading, cookies, cache, certificates, history and bookmarks.
+- `shell`, `look` and `app`: the window in both styles, light, dark and private; downloads; the questions of scripts; menus.
+- `tools/vendor`: fetches the engine and moves it to a new version. The workflow `engine` does that daily and opens a pull request.
+- `spikes/frame`, `spikes/fetch`: measurements behind `docs/DECISIONS.md`, 2 and 3.
 
 ## Conformance
 
-| Suite | Revision | Passed / run | Date |
-|---|---|---|---|
-| html5lib tokenizer | c5495c5 | 7,043 / 7,050 | 2026-12-27 |
-| WPT tree construction, scripts on and off | 66e15b9a | 3,890 / 3,898 | 2026-12-27 |
-| WPT tree construction, `scripted_*` | 66e15b9a | 0 / 6 | 2026-12-27 |
-| WPT URL data | 66e15b9a | 3,851 / 4,051 | 2026-12-27 |
-| WPT `css/` tests that need no scripts, of the folders in the checkout | 66e15b9a | 9,806 / 13,865 | 2026-12-27 |
-| test262 without `intl402` and `staging`, both modes | 3bdf15a6 | 81,293 / 94,307 | 2026-12-27 |
-| Unicode LineBreakTest | 18.0.0 | 19,346 / 19,346 | 2026-12-27 |
-| Unicode BidiCharacterTest | 18.0.0 | 91,707 / 91,707 | 2026-12-27 |
-| WPT and html5lib encodings | 66e15b9a, c5495c5 | 493 / 499 | 2026-12-27 |
-
-The suites are in `third_party/`, which isn't in Git: `html5lib-tests` c5495c5 (tokenizer; its tree construction tests moved to WPT, `html/syntax/parsing/resources`), `test262` 3bdf15a6, `wpt` 66e15b9a (a sparse checkout: `css`, `dom`, `html/syntax`, `html/dom`, `url`, `encoding`, `interfaces`). A Blood program that fetches them at these revisions is still to be written.
+The engine's numbers are Blood Browser's own (`engine/blood-browser/docs/CONFORMANCE.md`). What we run of it are its unit tests with our patches and our version of Blood: `(cd engine && blood test)`.
 
 ## Blocked or refused
 
@@ -67,26 +43,15 @@ Nothing yet.
 
 ## Notes for the next session
 
-- `docs/SITES.md` has 102 public addresses with how they look, and the causes ranked by pages hit. 71 answered with their page: 45 good, 18 usable, 8 broken, all eight for want of scripts.
-
-- Not guarded yet: a page from the internet can ask for local and private addresses. That has to be closed before scripts can fetch.
-
-- `blood build --release wpt.main -o build/wpt && build/wpt css` runs 13,865 CSS tests in about 11 s and compares with the lists in `tests/expected/wpt`; `--update` writes them. 4,285 more need scripts and 436 are left out for other reasons, both counted apart. The runner draws glyphs without the thickening of macOS, which had failed 590 tests for no fault of the engine. Weakest: grid 35% (62% without the draft `grid-lanes`), position 37%, overflow 38%, text 47%. `docs/CSS-GAPS.md` groups the failures by cause. 108 passes compare pages of a single colour.
-- `blood build --release test262.main -o build/test262 && build/test262` takes about 40 s. 9,256 of the 13,014 failures are `Temporal`, 796 `Atomics`.
-- `build/shot PICTURE.png URL...` (`app.shot.main`) opens live addresses in the whole browser without a screen. It needs the GPU and the network, so it runs outside Claude Code's sandbox.
-
-- `css`: keep one `Styler` per document, and make a new one when sheets or the window change. Load each entry of `Sheet.imports` and give it to `Sheet.attach(n, child)`; fonts to fetch are in `Sheet.fonts`. Pass `quirks` to `parse_sheet`. `Media.scripts` is false while scripts don't run, or `<noscript>` stays hidden. Set `focus_visible: false` for mouse focus outside text fields.
-- Missing in `css`: running transitions and animations, `@container`, `@scope`, shadow scopes, font metrics for `ex` and `ch`, `conic-gradient`, `clip-path`, `::first-line` and `::first-letter`, and state that the user typed or ticked for `:checked` and `:placeholder-shown`.
-
-- `text`: give each page the `at_start` files of `text.system_fonts()`. After layout, `Fonts.take_wanted()` names files it misses: fetch them, `add_all`, lay out again. The browser process looks each path up in `system_fonts()` and never trusts the page. Pass the emoji font through `slim_emoji(file, 48)`: the original has 192 MB.
-- Missing in `text`: reordering for Indic scripts, breaks inside Thai, Lao, Khmer and Burmese, COLR version 1, `font-stretch` and `font-feature-settings`. Light text on dark is thinner than on macOS.
-
-- The operations of `Pages`, `Loader` and `Store` are called on the window's thread and must not wait. `app/services.blood` says what each has to do. `Loader` keeps the cookies of private windows apart and forgets them.
-- Open in the window: dragging a tab in `classic` probably moves the window too, until `mac` can set `movable`; mouse and keyboard haven't been tried in a real window; the page reflows only at the end of a resize; the system's menus stay in English.
-
-- `markup.Parser`: `feed`, then `step` until `Input`. At `Script { node }`: `begin_script`, run it (`write` is `document.write`), `end_script`. At `Restart { encoding }`, begin again with a new document and that charset. Without a charset in the header it waits for 1024 bytes or `finish`.
-- Trees can be 1024 levels deep. `dom` never uses a node's slot again, so pages that set `innerHTML` often keep growing.
-- Missing in `markup`: declarative shadow DOM, `<selectedcontent>`, quirks for `srcdoc`, and hosts that IDNA's joiner and direction rules forbid.
-
-- `std.buf.slice(b, start, end)` takes the end, not a length.
+- After a clone: `blood run vendor.main`. Without it `engine/` has no engine.
+- `blood pkg lock` writes to `/tmp`, which Claude Code's sandbox forbids. When a package that is already in one of the two lock files goes into the other, its entry can be copied. One that is only used by other packages has no `ref`.
+- The tests that start page processes need a run outside the sandbox: `blood test app mac net`. They build `engine/probe` first.
+- `build/shot --log --eval SCRIPT PICTURE.png URL` shows the console of a page, what didn't load, and what a script in it gives. `CARMINE_FONT_INDEX` names a file that saves it from looking into the fonts each time.
+- To tell a fault of ours from one of the engine, compare with Blood Browser's own program at the same version. It needs Blood 0.0.21 and builds from a checkout of its own: `BLOOD_TOOLCHAIN=0.0.21 blood build --release app.main`.
+- A page that isn't painted again after a change: `State.marks_now` in `engine/page/screen.blood` decides that. The engine works off what it has marked as changed before we look, so its counts have to show it.
+- The engine always has to get some time in `State.sleeps_until`. A moment in the past starves it.
+- Faults of the engine that sites show, not reported yet: DuckDuckGo's menu lies over the results, pictures of falabella.com.co stay broken, dailymotion.com stays empty.
+- `mac.System` has to stay `shareable`: the threads of the page process use it.
+- The operations of `Pages`, `Loader` and `Store` are called on the window's thread and must not wait. `app/services.blood` says what each has to do.
+- Revoked certificates are accepted.
 - `ui.Window.open` with `ui.SurfaceMode.Headless {}` draws without showing a window, and `screenshot` writes a PNG. It needs the GPU, so run it outside the sandbox.

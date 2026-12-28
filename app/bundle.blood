@@ -56,6 +56,15 @@ pub fn info_plist() -> str {
     out
 }
 
+/// The terms of what the two programs are made of: file, and its name in the app.
+priv const NOTICES: [(str, str); 9] = [
+    ("LICENSE", "Carmine.txt"), ("THIRD-PARTY.md", "Carmine-third-party.md")
+    ("engine/blood-browser/LICENSE", "Blood-Browser.txt"), ("engine/blood-browser/THIRD-PARTY.md", "Blood-Browser-third-party.md")
+    ("engine/blood-browser/packaging/blood-notices.md", "Blood.md"), ("engine/blood-browser/UNICODE-LICENSE.txt", "Unicode.txt")
+    ("engine/blood-browser/pkg/fonts/OFL.txt", "Fallback-font.txt"), ("engine/blood-browser/pkg/avif/NOTICE", "AVIF.txt")
+    ("engine/blood-browser/pkg/webcrypto/LICENSE", "WebCrypto.txt")
+]
+
 /// Runs a program and shows what it says when it fails. It gets only a few variables: `blood run` leaves one behind that
 /// keeps another `blood` from switching to the version of this workspace.
 priv fn step(program: str, args: Vec<str>, folder: str = ".") -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
@@ -86,6 +95,9 @@ pub fn main() -> u8 fails { std.sys.IoError, svg.Error, image.Error } {
         if !step(blood, ["build", "--release", "process.main", "-o", "$page/${app.PAGE_PROGRAM}"], "engine")? { return 1 }
         std.sys.Fs.write("$made/Contents/Info.plist", std.bytes.of_str(info_plist()))?
         std.sys.Fs.write("$made/Contents/Resources/$NAME.icns", icon_file()?)?
+        // What is inside was made by others too, and their terms ask that these go along.
+        std.sys.Fs.make_dir_all("$made/Contents/Resources/Notices")?
+        for (from, name) in NOTICES { std.sys.Fs.write("$made/Contents/Resources/Notices/$name", std.sys.Fs.read(from)?)? }
         // The one inside first: the seal of the app covers it.
         for what in ["$made/Contents/MacOS/${app.PAGE_PROGRAM}", made.clone()] { if !step("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", what.clone()])? { return 1 } }
         std.sys.Stdio.write_out("$made\n")?

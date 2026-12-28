@@ -3,7 +3,7 @@
 A web browser written in [Blood](https://blood-lang.org): a native window with its own network and locked-in page processes, around the engine of [Blood Browser](https://github.com/context-dot-dev/blood-browser). macOS on Apple silicon first.
 
 > [!WARNING]
-> **Carmine is an experiment, days old.** It opens and shows real sites, but scripts don't run in pages yet, so many sites are incomplete. Nobody has audited its security or the TLS it uses. Don't sign in anywhere with it, and don't use it for anything that matters.
+> **Carmine is an experiment, days old.** It opens real sites and runs their scripts, but not their sound, film or frames, and nobody has used it for long. Nobody has audited its security or the TLS it uses. Don't sign in anywhere with it, and don't use it for anything that matters.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/design/pictures/classic-dark-new-tab.png">
@@ -16,7 +16,7 @@ The interface is data, so it can be exchanged as a whole. This is the second sty
 
 ## Where it stands
 
-Live pages load over HTTPS, each in a locked-in process. The window is moving from an engine of its own, kept in the branch `own-engine`, to Blood Browser's; until that is done it still shows pages with the old one, without scripts. [`docs/STATE.md`](docs/STATE.md) has the list of what the first version must do, and what is done. [`docs/PLAN.md`](docs/PLAN.md) has the phases after that, each with a measurable end.
+Live pages load over HTTPS, each in a locked-in process. Of 102 public sites none ended a page, and maps, forums and newspapers work with their scripts: [`docs/SITES.md`](docs/SITES.md). An engine of our own, which came first, is kept in the branch `own-engine`. [`docs/STATE.md`](docs/STATE.md) has the list of what the first version must do, and what is done. [`docs/PLAN.md`](docs/PLAN.md) has the phases after that, each with a measurable end.
 
 ## What it aims for
 

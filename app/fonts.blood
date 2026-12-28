@@ -2,7 +2,7 @@
 namespace app
 
 /// Right for emoji in text of up to 24 points on a screen with two pixels to a point.
-priv const EMOJI_PIXELS: u32 = 48
+priv const EMOJI_PIXELS: u64 = 48
 
 /// The fonts that pages may ask for.
 pub struct FontShelf {
@@ -15,17 +15,17 @@ pub struct FontShelf {
 /// Looks which of the fonts this version of macOS has. One that is missing is one less to choose from.
 pub fn FontShelf.look() -> FontShelf needs { std.sys.Fs } {
     let s = FontShelf { files: [], emoji: [], emoji_path: "" }
-    for f in text.system_fonts() {
-        let .Ok(m) = try std.sys.Fs.stat(f.path) else { continue }
+    for path in system_fonts() {
+        let .Ok(m) = try std.sys.Fs.stat(path) else { continue }
         let size = m.len
-        if f.path.contains("Emoji") {
-            let .Ok(file) = try std.sys.Fs.read(f.path) else { continue }
-            s.emoji = text.slim_emoji(file, EMOJI_PIXELS) ?? []
+        if path.contains("Emoji") {
+            let .Ok(file) = try std.sys.Fs.read(path) else { continue }
+            s.emoji = slim_emoji(file, EMOJI_PIXELS) ?? []
             if s.emoji.is_empty() { continue }
-            s.emoji_path = f.path.clone()
+            s.emoji_path = path.clone()
             size = s.emoji.len()
         }
-        s.files.push(ipc.FontFile { path: f.path.clone(), size, changed: m.modified.ns / 1_000_000_000 })
+        s.files.push(ipc.FontFile { path: path.clone(), size, changed: m.modified.ns / 1_000_000_000 })
     }
     s
 }

@@ -1,0 +1,86 @@
+/// Makes the font of emoji small enough for a page: the file of macOS has pictures of every size and 192 MB.
+namespace app
+
+/// A number of two or four bytes at a place in a file that may be cut or wrong. Past its end everything is 0.
+priv fn two(b: [u8], at: u64) -> u64 { if at < b.len && b.len - at >= 2 { std.bytes.load_u16_be(b, at).to_u64() } else { 0 } }
+priv fn four(b: [u8], at: u64) -> u64 { if at < b.len && b.len - at >= 4 { std.bytes.load_u32_be(b, at).to_u64() } else { 0 } }
+
+/// The most tables that a face is searched for one.
+priv const MOST_TABLES: u64 = 64
+/// The most sizes of pictures that are looked at.
+priv const MOST_STRIKES: u64 = 64
+
+/// A table of the face that begins at `face` (OpenType, "Table directory"). Empty when there is none.
+priv fn table(file: [u8], face: u64, name: str) -> [u8] {
+    let want: [u8] = name
+    for i in 0..std.num.min(two(file, face + 4), MOST_TABLES) {
+        let row = face + 12 + i * 16
+        if row + 16 > file.len { break }
+        if file[row..row + 4] != want { continue }
+        let at = four(file, row + 8)
+        if at >= file.len { break }
+        return file[at..at + std.num.min(four(file, row + 12), file.len - at)]
+    }
+    file[0..0]
+}
+
+/// The first face of a font, with its pictures (`sbix`) in one size only: the smallest that has `pixels`, or else the largest. `None` when it has no such pictures.
+fn slim_emoji(file: [u8], pixels: u64) -> Option<Vec<u8>> {
+    let face = if file.len > 16 && file[0..4] == b"ttcf" { four(file, 12) } else { 0 }
+    let sbix = table(file, face, "sbix")
+    let glyphs = two(table(file, face, "maxp"), 4)
+    if sbix.len == 0 || glyphs == 0 { return .None }
+    let best = sbix[0..0]
+    let best_size = 0u64
+    for i in 0..std.num.min(four(sbix, 4), MOST_STRIKES) {
+        let at = four(sbix, 8 + i * 4)
+        if at == 0 || at >= sbix.len { continue }
+        let size = two(sbix, at)
+        if size > best_size && best_size < pixels || size >= pixels && size < best_size { best = sbix[at..sbix.len]; best_size = size }
+    }
+    // After the size and the resolution come the places of all glyphs and the end of the last one.
+    let end = four(best, 4 + glyphs * 4)
+    if best_size == 0 || end == 0 || end > best.len { return .None }
+    let pictures = std.bytes.Bytes.new()
+    pictures.push_u16_be(1)
+    pictures.push_u16_be(two(sbix, 2).to_u16())
+    pictures.push_u32_be(1)
+    pictures.push_u32_be(12)
+    pictures.push_bytes(best[0..end])
+    // Tables are found by name in a sorted list.
+    let names = ["OS/2", "cmap", "head", "hhea", "hmtx", "maxp", "morx", "name", "sbix", "trak"]
+    let kept = [n.clone() for n in names if n == "sbix" || table(file, face, n).len > 0]
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x10000)
+    out.push_u16_be(kept.len().to_u16())
+    let power = 1u64
+    let log = 0u64
+    while power * 2 <= kept.len() { power *= 2; log += 1 }
+    for v in [power * 16, log, kept.len() * 16 - power * 16] { out.push_u16_be(v.to_u16()) }
+    let at = 12 + kept.len() * 16
+    for n in kept {
+        let body: [u8] = if n == "sbix" { pictures.view_of() } else { table(file, face, n) }
+        out.push_str(n)
+        out.push_u32_be(checksum(body))
+        out.push_u32_be(at.to_u32())
+        out.push_u32_be(body.len.to_u32())
+        at += (body.len + 3) / 4 * 4
+    }
+    for n in kept {
+        out.push_bytes(if n == "sbix" { pictures.view_of() } else { table(file, face, n) })
+        while out.len() % 4 != 0 { out.push_byte(0) }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// The sum of a table's words (OpenType, "Calculating checksums").
+@overflow(wrap)
+priv fn checksum(b: [u8]) -> u32 {
+    let sum = 0u32
+    let at = 0u64
+    while at + 4 <= b.len { sum += std.bytes.load_u32_be(b, at); at += 4 }
+    let last = 0u32
+    for i in 0..4u64 { last = (last << 8) | (if at + i < b.len { b[at + i].to_u32() } else { 0 }) }
+    if at < b.len { sum += last }
+    sum
+}

@@ -53,3 +53,9 @@ Replaces 1, which had understood the user wrongly: they never wanted an engine o
 **New versions come as pull requests.** The workflow `engine` looks daily, builds and tests, and proposes. Nothing is merged by itself, because it is code of others that nobody has audited.
 
 What would change it: Blood Browser stops, changes its licence, or takes a direction that a window can't follow. Then the last good version is a fork away.
+
+## 10. Carmine names older browsers when it introduces itself (2026-12-28)
+
+`ipc.USER_AGENT` is what servers and scripts hear: the names that Chrome sends, with `Carmine/0.1` at the end. It was `Carmine/0.1` alone before, which claimed nobody else's engine. Forums made with Discourse take a name that they don't know for a crawler and send a page without scripts or styles, and they aren't the only ones. Every browser has solved it this way since the first ones. Ours still says who it is, and servers and scripts hear the same.
+
+What would change it: sites that ask for features and not for names.
