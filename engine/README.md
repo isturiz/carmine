@@ -1,0 +1,24 @@
+# The engine
+
+The page process of Carmine, as a Blood workspace of its own. `docs/DECISIONS.md`, 9, says why.
+
+- `blood-browser/`: [Blood Browser](https://github.com/context-dot-dev/blood-browser), a submodule. Never edit it in place: what isn't in a patch is lost with the next version.
+- `patches/`: what we change in it.
+- `ipc/`, `mac/`: shared with the browser process. They have to compile in both workspaces.
+- `pkg`: a link, because tests of Blood Browser read their own sources from there.
+
+`blood run vendor.main` in the root of the repository fetches the submodule and puts the patches on it. `blood run vendor.main -- newest` moves to the newest version; the workflow `engine` does that daily.
+
+## Patches
+
+`blood-0.0.25.patch` lets version 0.1.12, which is written for Blood 0.0.21, compile with 0.0.25:
+
+- Four fields of `css` and `dom` that `layout`, `paint` and `web` read are `pub`: newer versions of Blood keep `priv` fields inside their package.
+- `cookie_site` moves from `netio` to `net`, because the engine calls it and doesn't depend on `netio`.
+- Two tests clone a string that they use twice.
+
+Drop it when Blood Browser compiles with our version of Blood by itself.
+
+## When a new version doesn't fit
+
+`vendor` stops and names the patch. Fetch the version, take out of the patch what they have fixed, repair the rest in `blood-browser/`, and write it again with `git -C engine/blood-browser diff > engine/patches/NAME.patch`. If they have a newer Blood than `engine/workspace.blood`, raise the `toolchain` there first: the root can stay where it is as long as `ipc` and `mac` compile with both.

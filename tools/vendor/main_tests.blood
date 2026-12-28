@@ -1,0 +1,16 @@
+namespace vendor
+
+test "the newest version is found by its numbers" {
+    let listing = "aa\trefs/tags/v0.1.9\nbb\trefs/tags/v0.1.12\ncc\trefs/tags/v0.1.2\ndd\trefs/tags/nightly\nee\trefs/tags/v0.2.0-rc1\n"
+    assert newest(listing) == .Some(Version { tag: "v0.1.12", parts: (0, 1, 12), commit: "bb" })
+}
+
+test "a tag with a message stands for the commit behind it" {
+    let listing = "aa\trefs/tags/v1.0.0\nbb\trefs/tags/v1.0.0^{}\ncc\trefs/tags/v0.9.0\ndd\trefs/tags/v0.9.0^{}\n"
+    assert newest(listing) == .Some(Version { tag: "v1.0.0", parts: (1, 0, 0), commit: "bb" })
+}
+
+test "what isn't a finished version doesn't count" {
+    for tag in ["", "v", "1.2.3", "v1.2", "v1.2.3.4", "v1..3", "v1.2.x", "v1.2.99999999999999999999"] { assert numbers(tag) == .None }
+    assert newest("") == .None
+}

@@ -1,0 +1,139 @@
+/// `blood run vendor.main` makes the submodule ready to build: at the commit this repository names, with the patches of `engine/patches`.
+/// `blood run vendor.main -- newest` moves it to the newest version that Blood Browser has published, and says which one on its last line.
+/// Both run in the root of the repository and can be repeated.
+namespace vendor
+
+priv const ENGINE: str = "engine"
+priv const SUBMODULE: str = "engine/blood-browser"
+/// The same folder from inside of the submodule.
+priv const PATCHES: str = "../patches"
+
+/// Why it stopped, in words for a person.
+struct Stopped { why: str }
+
+/// How a program ended, and what it wrote.
+struct Ended { well: bool, said: str, complaint: str }
+
+priv fn run(program: str, args: Vec<str>, folder: str, env: Option<Vec<str>>) -> Ended needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = folder.clone()
+    cmd.env = env.clone()
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd)?
+    Ended { well: out.status is .Code { code: 0 }, said: out.stdout.trim(), complaint: out.stderr.trim() }
+}
+
+/// Runs git and gives what it wrote. `otherwise` says what couldn't be done when it fails.
+priv fn git(args: Vec<str>, folder: str, otherwise: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Stopped } {
+    let e = run("git", args, folder, .None)?
+    if !e.well { fail Stopped { why: "$otherwise:\n${e.complaint}" } }
+    e.said
+}
+
+/// Whether git can do something, or did it.
+priv fn can(args: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } { run("git", args, SUBMODULE, .None)?.well }
+
+/// Brings `engine/package.lock` up to date. `blood` gets only a few variables: `blood run` leaves one behind that keeps another `blood`
+/// from switching to the version of its workspace.
+priv fn lock() needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Stopped } {
+    let env: Vec<str> = []
+    for name in ["HOME", "PATH", "TMPDIR", "USER"] { if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") } }
+    let e = run("${std.sys.Env.var("HOME").unwrap_or("")}/.blood/bin/blood", ["pkg", "lock"], ENGINE, .Some(env))?
+    if !e.well { fail Stopped { why: "blood pkg lock failed in $ENGINE:\n${e.complaint}" } }
+}
+
+/// The patches, in the order of their names.
+priv fn patches() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list("$ENGINE/patches")? { if entry.name.ends_with(".patch") { out.push("$PATCHES/${entry.name}") } }
+    out.sort()
+    out
+}
+
+/// Puts each patch on the submodule that isn't on it yet.
+priv fn put_on() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Stopped } {
+    for p in patches()? {
+        if can(["apply", "--reverse", "--check", p.clone()])? { continue }
+        let _ = git(["apply", p.clone()], SUBMODULE, "$p doesn't fit this version of Blood Browser. Drop what they have fixed themselves, and renew the rest")?
+    }
+}
+
+/// Takes the patches off again, the last one first.
+priv fn take_off() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Stopped } {
+    let all = patches()?
+    all.reverse()
+    for p in all { let _ = can(["apply", "--reverse", p.clone()])? }
+    let left = git(["status", "--porcelain"], SUBMODULE, "git can't read $SUBMODULE")?
+    if !left.is_empty() { fail Stopped { why: "$SUBMODULE has changes that are in no patch:\n$left" } }
+}
+
+/// A published version, and the commit it stands for.
+@derive(Eq, Show)
+struct Version { tag: str, parts: (u64, u64, u64), commit: str }
+
+/// The numbers of `v1.2.3`. Anything else isn't a finished version.
+fn numbers(tag: str) -> Option<(u64, u64, u64)> {
+    if !tag.starts_with("v") { return .None }
+    let parts: Vec<u64> = []
+    let rest = tag[1..].clone()
+    for piece in rest.split(".") {
+        if piece.is_empty() || piece.len() > 9 { return .None }
+        let n: u64 = 0
+        for i in 0..piece.len() {
+            let b = piece.byte(i)
+            if b < '0' || b > '9' { return .None }
+            n = n * 10 + (b - '0').to_u64()
+        }
+        parts.push(n)
+    }
+    if parts.len() == 3 { .Some((parts[0], parts[1], parts[2])) } else { .None }
+}
+
+/// The newest version in what `git ls-remote --tags` says. A tag with a message has a second line, `^{}`, with the commit that it means.
+fn newest(listing: str) -> Option<Version> {
+    let best: Option<Version> = .None
+    for line in listing.lines() {
+        let cut = line.split("\trefs/tags/")
+        if cut.len() != 2 { continue }
+        let commit = cut[0].clone()
+        let peeled = cut[1].ends_with("^{}")
+        let tag = if peeled { cut[1].replace("^{}", "") } else { cut[1].clone() }
+        let .Some(parts) = numbers(tag) else { continue }
+        let better = match best { .None => true, .Some(b) => parts > b.parts || (peeled && parts == b.parts) }
+        if better { best = .Some(Version { tag, parts, commit }) }
+    }
+    best
+}
+
+priv fn prepare() needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Stopped } {
+    let _ = git(["submodule", "update", "--init", "--depth", "1", SUBMODULE], ".", "git can't fetch $SUBMODULE")?
+    put_on()?
+}
+
+priv fn move_on() -> Version needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, Stopped } {
+    prepare()?
+    let listing = git(["ls-remote", "--tags", "origin"], SUBMODULE, "git can't reach Blood Browser")?
+    let .Some(v) = newest(listing) else { fail Stopped { why: "Blood Browser has no version" } }
+    if git(["rev-parse", "HEAD"], SUBMODULE, "git can't read $SUBMODULE")? == v.commit { return v }
+    take_off()?
+    let _ = git(["fetch", "--depth", "1", "origin", "refs/tags/${v.tag}"], SUBMODULE, "git can't fetch ${v.tag}")?
+    let _ = git(["checkout", "--detach", v.commit.clone()], SUBMODULE, "git can't check out ${v.tag}")?
+    put_on()?
+    lock()?
+    v
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            if args.is_empty() { prepare()? }
+            else if args.len() == 1 && args[0] == "newest" { let v = move_on()?; std.sys.Stdio.write_out("${v.tag}\n")? }
+            else { std.sys.Stdio.eprintln("usage: vendor [newest]"); return 2 }
+        } catch {
+            Stopped { why } => { std.sys.Stdio.eprintln(why); return 1 }
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln(kind.message()); return 1 }
+        }
+    }
+    0
+}

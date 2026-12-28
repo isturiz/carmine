@@ -1,0 +1,105 @@
+diff --git a/pkg/css/engine.blood b/pkg/css/engine.blood
+index f742900..208bb4b 100644
+--- a/pkg/css/engine.blood
++++ b/pkg/css/engine.blood
+@@ -8,7 +8,7 @@ pub struct Resolved {
+     pub author_frame: bool = false
+     /// The same inherited size with the other generic default (fixed or proportional).
+     priv alternate_size: f32 = 13.0
+-    priv parent: u32
++    pub parent: u32
+     priv no_box_tree: bool = false
+     /// It inherits something by name that isn't inherited by itself.
+     priv asks_parent: bool = false
+@@ -18,7 +18,7 @@ pub struct Resolved {
+     pub ua_margin_bottom: bool = false
+     priv cw: f32 = 0.0
+     priv ch: f32 = 0.0
+-    priv props: Fields
++    pub props: Fields
+     /// Index of the owner when no local custom property changed.
+     priv var_source: u32 = NO_STYLE
+     /// Only changes made here. A missing value masks an inherited name
+diff --git a/pkg/dom/dom.blood b/pkg/dom/dom.blood
+index e300ff0..2fed508 100644
+--- a/pkg/dom/dom.blood
++++ b/pkg/dom/dom.blood
+@@ -61,7 +61,7 @@ pub struct Node {
+     /// How many children it has, so that a list of them can be counted, or read from its end, for free.
+     pub kids: u32 = 0
+     /// Next element with the same `id` in the index behind `by_id`.
+-    priv id_next: base.NodeId = base.NO_NODE
++    pub id_next: base.NodeId = base.NO_NODE
+     /// `ownerDocument`: scripts can make more documents, which live in the same arena (docs.blood).
+     pub owner: base.NodeId = base.NodeId { ix: 0 }
+     pub flags: u32 = 0
+@@ -157,7 +157,7 @@ pub struct Document {
+     pub watch_places: bool = false
+     pub places: Vec<Place> = []
+     /// By atom: the first element with that `id`, in no order and in the tree or not.
+-    priv id_heads: Vec<base.NodeId> = []
++    pub id_heads: Vec<base.NodeId> = []
+     /// Documents scripts made, by the index of their node.
+     pub more: Map<u32, DocInfo> = Map.new()
+     /// A table can separate a control from the parser's form element pointer.
+diff --git a/pkg/net/cookies.blood b/pkg/net/cookies.blood
+index db9db18..5c28b9e 100644
+--- a/pkg/net/cookies.blood
++++ b/pkg/net/cookies.blood
+@@ -45,3 +45,11 @@ test "cookie interchange preserves session and HttpOnly" {
+     assert cookies_from_json(cookies_to_json(list))? == list
+     assert cookies_from_netscape(cookies_to_netscape(list)) == list
+ }
++
++/// Ports are not part of a schemeful site. Opaque contexts cannot access
++/// the partitioned jar.
++pub fn cookie_site(url: str) -> str {
++    let u = std.url.parse(url) ?? return ""
++    if !(u.scheme is "http" | "https") || u.host == "" { return "" }
++    "${u.scheme}://${site_of(u.host)}"
++}
+diff --git a/pkg/netio/jar.blood b/pkg/netio/jar.blood
+index 45ec7c8..8c2c44a 100644
+--- a/pkg/netio/jar.blood
++++ b/pkg/netio/jar.blood
+@@ -9,14 +9,6 @@ pub struct Jar { priv list: Vec<Cookie> }
+ pub fn Jar.new() -> Jar { Jar { list: [] } }
+ pub fn Jar.clear(mut jar: Jar) { jar.list.clear() }
+ 
+-/// Ports are not part of a schemeful site. Opaque contexts cannot access
+-/// the partitioned jar.
+-pub fn cookie_site(url: str) -> str {
+-    let u = std.url.parse(url) ?? return ""
+-    if !(u.scheme is "http" | "https") || u.host == "" { return "" }
+-    "${u.scheme}://${site_of(u.host)}"
+-}
+-
+ priv fn matches_domain(host: str, domain: str) -> bool {
+     host == domain || (host.len() > domain.len() && host.ends_with(domain)
+         && host.byte(host.len() - domain.len() - 1) == '.' && host_ip(host) is .None)
+diff --git a/pkg/paint/svg_text_pattern_tests.blood b/pkg/paint/svg_text_pattern_tests.blood
+index 22611da..6be275e 100644
+--- a/pkg/paint/svg_text_pattern_tests.blood
++++ b/pkg/paint/svg_text_pattern_tests.blood
+@@ -11,7 +11,7 @@ priv fn striped(name:str) -> (u32,u32) {
+     let _ = element(mut d,tile,"rect",[("x","10"),("width","10"),("height","20"),("fill","blue")])
+     let _ = element(mut d,tile,"path",[("id","line"),("d","M 0 26 L 60 26")])
+     let ink = "url(#tile)"
+-    let line = element(mut d,svg,"text",[("y",if name == "textPath" { "0" } else { "26" }),("font-size","30"),("fill",if name == "text" { ink } else { "none" })])
++    let line = element(mut d,svg,"text",[("y",if name == "textPath" { "0" } else { "26" }),("font-size","30"),("fill",if name == "text" { ink.clone() } else { "none" })])
+     if name != "text" { line = element(mut d,line,name,[("href","#line"),("fill",ink)]) }
+     let chars = d.create_text("MM")
+     d.append(line,chars)
+diff --git a/pkg/webgl/raster_tests.blood b/pkg/webgl/raster_tests.blood
+index f172223..08d5c00 100644
+--- a/pkg/webgl/raster_tests.blood
++++ b/pkg/webgl/raster_tests.blood
+@@ -14,7 +14,7 @@ test "clip, interpolate, shade four at once, scissor, read back bottom up" {
+     let fs = "precision highp float;in vec2 uv;out vec4 c;void main(){c=vec4(uv,0.,1.);}"
+     let _ = call(mut g,"createProgram",[])
+     for i in 1u32..3 {
+-        let _ = execute(mut g,"shaderSource",Args { id:[i,0,0],text:if i == 1 { vs } else { fs } })
++        let _ = execute(mut g,"shaderSource",Args { id:[i,0,0],text:if i == 1 { vs.clone() } else { fs.clone() } })
+         let _ = execute(mut g,"compileShader",Args { id:[i,0,0] })
+         let _ = execute(mut g,"attachShader",Args { id:[1,i,0] })
+     }
