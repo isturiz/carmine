@@ -1,0 +1,166 @@
+/// Which cells of a grid each item takes (CSS Grid Layout 1, 8). That depends on styles alone, so it's done once, before any sizes.
+namespace layout
+
+/// Lines further out than this are cut off, and so are longer spans.
+priv const MAX_LINE: i32 = 2000
+/// How many cells are marked as taken before automatic placement stops looking for overlaps.
+priv const MAX_MARKS: u64 = 4000000
+
+/// An item and its tracks, from 0 in the implicit grid.
+@derive(Copy)
+struct GridItem { box: u32, row: u32, rows: u32, col: u32, cols: u32 }
+
+struct GridPlan {
+    items: Vec<GridItem> = []
+    absent: Vec<u32> = []
+    rows: u32 = 0
+    cols: u32 = 0
+    /// How many implicit tracks come before the explicit ones.
+    rows_before: u32 = 0
+    cols_before: u32 = 0
+}
+
+/// Where an item goes along one axis: at a track, or anywhere, with a span.
+@derive(Copy)
+struct Asked { at: Option<i32>, span: i32 }
+
+/// Reads the two lines of an item along an axis with `count` explicit tracks (8.3).
+priv fn asked(start: css.GridLine, end: css.GridLine, count: i32) -> Asked {
+    let (a, z) = (line_at(start, count), line_at(end, count))
+    let span = if start is .Span { tracks } { limited_span(tracks) } else if end is .Span { tracks } { limited_span(tracks) } else { 1 }
+    if a is .Some(from) {
+        if z is .Some(to) {
+            if from == to { return Asked { at: .Some(from), span: 1 } }
+            let (lo, hi) = (std.num.min(from, to), std.num.max(from, to))
+            return Asked { at: .Some(lo), span: hi - lo }
+        }
+        return Asked { at: .Some(from), span }
+    }
+    if z is .Some(to) { return Asked { at: .Some(to - span), span } }
+    Asked { at: .None, span }
+}
+
+priv fn limited_span(tracks: u32) -> i32 { std.num.clamp(tracks, 1, 1000).to_i32() }
+
+/// A line number as the track that starts there. Negative ones count from the end of the explicit grid.
+priv fn line_at(l: css.GridLine, count: i32) -> Option<i32> {
+    let .At { line } = l else { return .None }
+    if line == 0 { return .None }
+    let n = std.num.clamp(line, -MAX_LINE, MAX_LINE)
+    .Some(if n > 0 { n - 1 } else { count + 1 + n })
+}
+
+/// Cells that are taken, by row. Rows are only as long as they need to be.
+struct Taken { rows: Vec<Vec<bool>>, marks: u64 = 0 }
+
+fn Taken.is_free(t: Taken, row: u32, rows: u32, col: u32, cols: u32) -> bool {
+    for r in row.to_u64()..std.num.min((row + rows).to_u64(), t.rows.len()) {
+        for c in col.to_u64()..std.num.min((col + cols).to_u64(), t.rows[r].len()) { if t.rows[r][c] { return false } }
+    }
+    true
+}
+
+fn Taken.mark(mut t: Taken, row: u32, rows: u32, col: u32, cols: u32) {
+    t.marks += rows.to_u64() * cols.to_u64()
+    if t.marks > MAX_MARKS { return }
+    while t.rows.len() < (row + rows).to_u64() { t.rows.push([]) }
+    for r in row.to_u64()..(row + rows).to_u64() {
+        while t.rows[r].len() < (col + cols).to_u64() { t.rows[r].push(false) }
+        for c in col.to_u64()..(col + cols).to_u64() { t.rows[r][c] = true }
+    }
+}
+
+/// Places the items of the grid container `b`.
+fn Gen.grid_plan(g: Gen, styles: css.Styles, b: u32) -> GridPlan {
+    let st = g.style(styles, b)
+    let plan = GridPlan {}
+    // `major` is the axis that grows: rows, unless the flow goes by columns.
+    let by_col = st.flow_columns
+    let (rows, cols) = (std.num.min(st.rows.len(), 1000).to_i32(), std.num.min(st.columns.len(), 1000).to_i32())
+    let boxes: Vec<u32> = []
+    let major: Vec<Asked> = []
+    let minor: Vec<Asked> = []
+    let at = g.boxes[b.to_u64()].first
+    while at != NIL {
+        let x = g.boxes[at.to_u64()]
+        if x.is_out() { plan.absent.push(at) } else {
+            let area = if x.part == .Anonymous { [css.GridLine.Auto; 4] } else { g.style(styles, at).area }
+            let (r, c) = (asked(area[0], area[2], rows), asked(area[1], area[3], cols))
+            boxes.push(at)
+            major.push(if by_col { c } else { r })
+            minor.push(if by_col { r } else { c })
+        }
+        at = x.next
+    }
+    let (major_count, minor_count) = if by_col { (cols, rows) } else { (rows, cols) }
+    // The implicit grid starts at the first line that somebody names (8.5, step 2).
+    let (major_first, minor_first, minor_end) = (0i32, 0i32, minor_count)
+    for i in 0..boxes.len() {
+        if major[i].at is .Some(a) { major_first = std.num.min(major_first, a) }
+        if minor[i].at is .Some(a) {
+            minor_first = std.num.min(minor_first, a)
+            minor_end = std.num.max(minor_end, a + minor[i].span)
+        }
+    }
+    for i in 0..boxes.len() { minor_end = std.num.max(minor_end, minor_first + minor[i].span) }
+    let width = std.num.max(minor_end - minor_first, 1).to_u32()
+    let taken = Taken { rows: [] }
+    let spots = Vec.filled<Option<(u32, u32)>>(boxes.len(), .None)
+    // Step 1: items with both places set. Then those locked to a row, each behind the last one there.
+    for i in 0..boxes.len() {
+        if major[i].at is .Some(a) && minor[i].at is .Some(c) {
+            let spot = ((a - major_first).to_u32(), (c - minor_first).to_u32())
+            taken.mark(spot.0, major[i].span.to_u32(), spot.1, minor[i].span.to_u32())
+            spots[i] = .Some(spot)
+        }
+    }
+    let behind = Map.new<u32, u32>()
+    for i in 0..boxes.len() {
+        let .Some(a) = major[i].at else { continue }
+        if minor[i].at.is_some() { continue }
+        let r = (a - major_first).to_u32()
+        let (rs, cs) = (major[i].span.to_u32(), minor[i].span.to_u32())
+        let c = if st.dense { 0u32 } else { behind.get_cloned(r) ?? 0 }
+        while !taken.is_free(r, rs, c, cs) { c += 1 }
+        taken.mark(r, rs, c, cs)
+        behind.insert(r, c + cs)
+        width = std.num.max(width, c + cs)
+        spots[i] = .Some((r, c))
+    }
+    // Step 4: the rest, in order, from a cursor that only `dense` moves back.
+    let (row, col) = (0u32, 0u32)
+    for i in 0..boxes.len() {
+        if spots[i].is_some() { continue }
+        let (rs, cs) = (major[i].span.to_u32(), minor[i].span.to_u32())
+        if st.dense { row = 0; col = 0 }
+        if minor[i].at is .Some(a) {
+            let c = (a - minor_first).to_u32()
+            if c < col { row += 1 }
+            col = c
+            while !taken.is_free(row, rs, col, cs) { row += 1 }
+        } else {
+            while col + cs > width || !taken.is_free(row, rs, col, cs) {
+                col += 1
+                if col + cs > width { col = 0; row += 1 }
+            }
+        }
+        taken.mark(row, rs, col, cs)
+        spots[i] = .Some((row, col))
+        if minor[i].at.is_none() { col += cs }
+    }
+    let height = std.num.max(major_count - major_first, 0).to_u32()
+    for i in 0..boxes.len() {
+        let (r, c) = spots[i] ?? (0, 0)
+        let (rs, cs) = (major[i].span.to_u32(), minor[i].span.to_u32())
+        height = std.num.max(height, r + rs)
+        plan.items.push(if by_col { GridItem { box: boxes[i], row: c, rows: cs, col: r, cols: rs } } else { GridItem { box: boxes[i], row: r, rows: rs, col: c, cols: cs } })
+    }
+    // Without items and tracks there's no implicit track either.
+    if boxes.is_empty() { width = minor_count.to_u32() }
+    let (major_before, minor_before) = ((-major_first).to_u32(), (-minor_first).to_u32())
+    plan.rows = if by_col { width } else { height }
+    plan.cols = if by_col { height } else { width }
+    plan.rows_before = if by_col { minor_before } else { major_before }
+    plan.cols_before = if by_col { major_before } else { minor_before }
+    plan
+}
