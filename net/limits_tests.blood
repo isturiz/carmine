@@ -4,7 +4,7 @@ namespace net
 test "what other origins allow" {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let s = serve([
-            page_line("/open", "Access-Control-Allow-Origin: *\r\nX-A: 1\r\nX-B: 2\r\nAccess-Control-Expose-Headers: x-a\r\n", "open"), page_line("/closed", "", "closed"), page_line("/picture", "Content-Type: image/png\r\n", "png"),
+            page_line("/open", "Access-Control-Allow-Origin: *\r\nX-A: 1\r\nX-B: 2\r\nAccess-Control-Expose-Headers: x-a\r\n", "open"), page_line("/closed", "", "closed"), page_line("/picture", "Content-Type: image/png\r\n", "png"), page_line("/drawn", "X-A: 1\r\nAccess-Control-Expose-Headers: x-a\r\n", "GIF89a"),
             raw_line("OPTIONS /ask", "HTTP/1.1 204 x\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: PUT\r\nAccess-Control-Allow-Headers: x-mine\r\nAccess-Control-Max-Age: 100\r\n\r\n", .Keep),
             page_line("/ask", "Access-Control-Allow-Origin: *\r\n", "done"), page_line("OPTIONS /never", "", ""), page_line("/never", "Access-Control-Allow-Origin: *\r\n", ""),
             raw_line("OPTIONS /once", "HTTP/1.1 200 x\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: *\r\nAccess-Control-Max-Age: 0\r\nContent-Length: 0\r\n\r\n", .Keep), page_line("/once", "Access-Control-Allow-Origin: *\r\n", "done"),
@@ -25,7 +25,7 @@ test "what other origins allow" {
         assert load_one(l, Request { credentials: .Include, ..Request.resource("$b/open", .Fetch, page) }).result == blocked
         assert load_one(l, Request { mode: .SameOrigin, ..Request.resource("$b/open", .Fetch, page) }).result == .Err(.Blocked { why: .NotSameOrigin })
         // A picture may be shown, but nothing about it is told.
-        let picture = load_one(l, Request.resource("$b/open", .Image, page))
+        let picture = load_one(l, Request.resource("$b/drawn", .Image, page))
         assert picture.head is .Some(p) && p.view is .Opaque && p.headers.is_empty()
 
         let before = server_log(s).len()

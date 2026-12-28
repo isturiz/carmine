@@ -44,6 +44,8 @@ priv struct Load {
     /// The head of the answer has arrived.
     priv answered: bool = false
     priv decoder: BodyDecoder
+    /// The answer of another site, as long as it isn't clear whether the page may have it.
+    priv unseen: Option<Unseen> = .None
     /// Looks ahead in a page's text.
     priv early: Option<EarlyScan> = .None
     priv progress: Progress = Progress {}
@@ -228,6 +230,10 @@ priv fn on_head(mut e: Engine, id: u64, head: Head, protocol: Protocol) -> bool 
         let kept = [h.clone() for h in head.headers if h.0 != "set-cookie"]
         e.loads[l].keep = .Some(Stored { answer: Answer { status: head.status, headers: kept, body: [] }, vary: vary_values(e.loads[l].sent, head.headers), asked: e.loads[l].asked, received: now, address: e.loads[l].address.clone() })
     }
+    if e.loads[l].crossed && e.loads[l].request.mode is .NoCors && is_kept_back(head.headers, e.loads[l].request.origin.clone() ?? .Opaque { n: 0 }, url) {
+        fail_load(mut e, id, .Blocked { why: .NotForPages })
+        return false
+    }
     if is_redirect(head) {
         if e.loads[l].keep is .Some(k) { e.cache.put(key, k.clone()); e.loads[l].keep = .None }
         redirect(mut e, id, head)
@@ -262,7 +268,40 @@ priv fn show_head(mut e: Engine, id: u64, head: Head, protocol: Protocol, from_c
     let encoded = has_header(head.headers, "content-encoding")
     let headers = [h.clone() for h in readable_headers(head.headers, view) if !(h.0 == "content-encoding" || h.0 == "transfer-encoding" || (encoded && h.0 == "content-length"))]
     let shown = ResponseHead { url: e.loads[l].url.text.clone(), status: head.status, headers, view, from_cache, protocol }
+    if view is .Opaque {
+        let purpose = e.loads[l].request.purpose
+        // A script gets no more than that there was an answer (Fetch, "opaque filtered response"), so the rest stays here.
+        if purpose is .Fetch {
+            let _ = e.loads.try_remove(l)
+            tell(mut e, id, .Head { head: ResponseHead { url: "", status: 0, headers: [], ..shown } })
+            tell(mut e, id, .Done { progress: Progress {} })
+            return false
+        }
+        match look_at_head(purpose, head.status, head.headers) {
+            .Allow => ()
+            .Block => { fail_load(mut e, id, .Blocked { why: .NotForPages }); return false }
+            .More => { e.loads[l].unseen = .Some(Unseen { head: shown }); return true }
+        }
+    }
     tell(mut e, id, .Head { head: shown })
+    true
+}
+
+/// Shows an answer that has been held back, or ends its load, as soon as its bytes tell which. `false` when it ended.
+priv fn look_again(mut e: Engine, id: u64, piece: [u8], last: bool) -> bool {
+    let l = load_index(e, id)
+    let taken = std.mem.replace(mut e.loads[l].unseen, Option<Unseen>.None)
+    let .Some(u) = move taken else { return true }
+    u.held.push_bytes(piece)
+    match look_at_body(e.loads[l].request.purpose, u.held, last) {
+        .More => { e.loads[l].unseen = .Some(u) }
+        .Block => { fail_load(mut e, id, .Blocked { why: .NotForPages }); return false }
+        .Allow => {
+            let Unseen { head, held } = u
+            tell(mut e, id, .Head { head })
+            if held.len() > 0 { let progress = e.loads[l].progress; tell(mut e, id, .Body { bytes: held, progress }) }
+        }
+    }
     true
 }
 
@@ -318,7 +357,7 @@ priv fn on_body(mut e: Engine, id: u64, bytes: [u8], taken: u64) needs { Tls, st
     let origins = look_ahead(mut e, l, content)
     let site = e.loads[l].site.clone()
     let reach = space_of_text(e.config, e.loads[l].address) ?? .Public
-    hand_over(mut e, l, content)
+    if !hand_over(mut e, l, content) { return unhook(mut e, id) }
     for o in origins { open_early(mut e, site, o, reach) }
 }
 
@@ -335,8 +374,8 @@ priv fn decode_error(e: Engine, l: u64, fault: DecodeFault) -> Error {
     if fault is .TooLarge { .TooLarge { limit: e.loads[l].request.max_body } } else { .BadResponse { host: e.loads[l].url.host.clone(), fault: .BadEncoding } }
 }
 
-/// Gives a piece of the body to the page, and to the cache.
-priv fn hand_over(mut e: Engine, l: u64, move content: Vec<u8>) {
+/// Gives a piece of the body to the page, and to the cache. `false` when it isn't for the page, and the load has ended.
+priv fn hand_over(mut e: Engine, l: u64, move content: Vec<u8>) -> bool {
     let limit = e.config.cache.entry
     if e.loads[l].keep is .Some(k) {
         if k.answer.body.len() + content.len() > limit { e.loads[l].keep = .None } else {
@@ -344,8 +383,10 @@ priv fn hand_over(mut e: Engine, l: u64, move content: Vec<u8>) {
             if move kept is .Some(s) { s.answer.body.push_bytes(content); e.loads[l].keep = .Some(s) }
         }
     }
+    if e.loads[l].unseen is .Some { return look_again(mut e, e.loads[l].id, content, false) }
     let progress = e.loads[l].progress
     tell(mut e, e.loads[l].id, .Body { bytes: content, progress })
+    true
 }
 
 /// The answer is complete.
@@ -354,7 +395,8 @@ priv fn on_end(mut e: Engine, id: u64) needs { std.sys.Fs } {
     if l == e.loads.len() { return }
     let content: Vec<u8> = []
     if (try e.loads[l].decoder.finish(mut content)) is .Err(fault) { return fail_load(mut e, id, decode_error(e, l, fault)) }
-    if content.len() > 0 { hand_over(mut e, l, content) }
+    if content.len() > 0 && !hand_over(mut e, l, content) { return }
+    if !look_again(mut e, id, [], true) { return }
     if e.loads[l].keep is .Some(k) { e.cache.put(cache_key(e.loads[l].site, e.loads[l].url), plain_answer(k)) }
     let progress = e.loads[l].progress
     let _ = e.loads.try_remove(l)
@@ -379,6 +421,10 @@ priv fn answer_stored(mut e: Engine, id: u64, stored: Stored) needs { Tls, std.s
 
 /// Gives a whole body at once.
 priv fn complete(mut e: Engine, id: u64, move body: Vec<u8>) {
+    if e.loads[load_index(e, id)].unseen is .Some {
+        if !look_again(mut e, id, body, true) { return }
+        body = []
+    }
     let n = body.len()
     let progress = Progress { received: n, total: .Some(n) }
     let _ = e.loads.try_remove(load_index(e, id))

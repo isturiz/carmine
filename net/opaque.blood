@@ -1,0 +1,196 @@
+/// Keeps answers of other sites out of a page's process when the page has no use for them (opaque-response blocking, https://github.com/whatwg/fetch/pull/1442).
+///
+/// A page may show pictures and run scripts of any site without being able to read them. So it could ask for anything with `<img src>`, a letter or a bank statement, and although nothing of it can be shown, it would lie in the memory of the page's process, where a mistake in the engine or in the processor could give it away.
+///
+/// The draft doesn't know what an answer is for and so lets through what could be a picture or a script. Here the purpose is known. In one point this is weaker: the draft wants the whole body parsed as JavaScript, and this process shouldn't do that with what strangers send. Instead, what is JSON, markup or guarded against being read is stopped, and other text that isn't a script goes through.
+namespace net
+
+@derive(Copy, Eq, Show)
+priv enum Look {
+    Allow
+    Block
+    /// The next bytes will tell, or the end.
+    More
+}
+
+/// An answer that nobody has been told about yet.
+priv struct Unseen { priv head: ResponseHead, priv held: Vec<u8> = [] }
+
+/// How many bytes decide.
+priv const ENOUGH: u64 = 1024
+
+/// What the head alone says.
+priv fn look_at_head(purpose: Purpose, status: u16, headers: Vec<(str, str)>) -> Look {
+    let kind = media_type(headers)
+    match purpose {
+        // Of other sites, nothing else is ever used as a style sheet. Without a type it counts as one (CSS Object Model, "fetch a CSS style sheet").
+        .Style => return if kind == "text/css" || kind.is_empty() { .Allow } else { .Block }
+        .Image => return if kind == "image/svg+xml" { .Allow } else if is_never_wanted(kind) { .Block } else { .More }
+        _ => ()
+    }
+    if is_script_type(kind) || kind == "text/css" { return .Allow }
+    // A script of an answer that says that something went wrong isn't run.
+    if is_never_wanted(kind) || status < 200 || status > 299 { return .Block }
+    let is_data = kind == "text/html" || kind == "application/json" || kind == "text/json" || kind.ends_with("+json") || kind == "text/xml" || kind == "application/xml" || kind.ends_with("+xml")
+    if (is_data && status == 206) || ((is_data || kind == "text/plain") && is_nosniff(headers)) { return .Block }
+    .More
+}
+
+/// What the start of the body says. `last` when there is no more.
+priv fn look_at_body(purpose: Purpose, body: [u8], last: bool) -> Look {
+    if purpose is .Image {
+        if is_picture(body) { return .Allow }
+        return if last || body.len() >= ENOUGH { .Block } else { .More }
+    }
+    if !last && body.len() < ENOUGH { return .More }
+    if is_picture(body) || is_sound_or_film(body) { return .Block }
+    let at = after_blanks(body, if std.bytes.starts_with(body, b"\xef\xbb\xbf") { 3 } else { 0 })
+    if at == body.len() { return .Allow }
+    let text = body[at..body.len()]
+    for guard in [")]}'", "{}&&", "for(;;);", "for (;;);", "while(1);", "while (1);"] { if std.bytes.starts_with(text, std.bytes.of_str(guard)) { return .Block } }
+    let first = text[0]
+    if first == '<' { return if is_markup(text) { .Block } else { .Allow } }
+    if first == '{' && begins_object(text) { return .Block }
+    // All of these can also begin a script, so only the whole of it tells.
+    if !(first == '{' || first == '[' || first == '"' || first == '-' || (first >= '0' && first <= '9') || (last && (first == 't' || first == 'f' || first == 'n'))) { return .Allow }
+    if !last { return .More }
+    if is_json(text) { .Block } else { .Allow }
+}
+
+priv fn after_blanks(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && (b[at] == ' ' || (b[at] >= 9 && b[at] <= 13)) { at += 1 }
+    at
+}
+
+/// `<` followed by what makes a tag. A script may begin with `<!--`, which JavaScript takes for a comment (ECMAScript, annex B.1.1).
+priv fn is_markup(text: [u8]) -> bool {
+    let at: u64 = 0
+    while std.bytes.starts_with(text[at..text.len()], b"<!--") {
+        let end = std.bytes.find(text, at + 4, text.len(), "-->")
+        if end == text.len() { return false }
+        at = after_blanks(text, end + 3)
+    }
+    at < text.len() && text[at] == '<'
+}
+
+/// `{"name":`, which is no start of a script, and which also a stream of many objects has.
+priv fn begins_object(text: [u8]) -> bool {
+    let at = after_blanks(text, 1)
+    let end = json_string(text, at)
+    end > at && { let next = after_blanks(text, end); next < text.len() && text[next] == ':' }
+}
+
+/// The end of the string that begins at `at`, or `at` when there is none.
+priv fn json_string(b: [u8], at: u64) -> u64 {
+    if at >= b.len() || b[at] != '"' { return at }
+    let i = at + 1
+    while i < b.len() && b[i] != '"' {
+        if b[i] < 32 { return at }
+        i += if b[i] == '\\' { 2 } else { 1 }
+    }
+    if i < b.len() { i + 1 } else { at }
+}
+
+/// Whether all of it is one JSON value (RFC 8259). What is in strings and numbers isn't checked closely, since JavaScript is no stricter there.
+priv fn is_json(b: [u8]) -> bool {
+    // Open brackets, the innermost last.
+    let open: Vec<u8> = []
+    let at = after_blanks(b, 0)
+    let wants_value = true
+    loop {
+        if wants_value {
+            if at >= b.len() { return false }
+            let c = b[at]
+            if c == '{' || c == '[' {
+                open.push(c)
+                at = after_blanks(b, at + 1)
+                if at < b.len() && b[at] == (if c == '{' { '}' } else { ']' }) { let _ = open.pop() ?? 0; at += 1; wants_value = false }
+                else if c == '{' { at = json_name(b, at); if at == 0 { return false } }
+                continue
+            }
+            let end = if c == '"' { json_string(b, at) } else { json_word(b, at) }
+            if end == at { return false }
+            at = end
+            wants_value = false
+            continue
+        }
+        at = after_blanks(b, at)
+        if open.is_empty() { return at == b.len() }
+        if at >= b.len() { return false }
+        let inner = open[open.len() - 1]
+        if b[at] == ',' {
+            at = after_blanks(b, at + 1)
+            if inner == '{' { at = json_name(b, at); if at == 0 { return false } }
+            wants_value = true
+        } else if b[at] == (if inner == '{' { '}' } else { ']' }) {
+            let _ = open.pop() ?? 0
+            at += 1
+        } else { return false }
+    }
+}
+
+/// Where the value after `"name":` begins, or 0.
+priv fn json_name(b: [u8], at: u64) -> u64 {
+    let end = json_string(b, at)
+    if end == at { return 0 }
+    let colon = after_blanks(b, end)
+    if colon < b.len() && b[colon] == ':' { after_blanks(b, colon + 1) } else { 0 }
+}
+
+/// The end of a number or of `true`, `false` or `null`, or `at`.
+priv fn json_word(b: [u8], at: u64) -> u64 {
+    let end = at
+    while end < b.len() && (std.text.is_ascii_alnum(b[end]) || b[end] == '-' || b[end] == '+' || b[end] == '.') { end += 1 }
+    let word = b[at..end]
+    if std.bytes.eq(word, b"true") || std.bytes.eq(word, b"false") || std.bytes.eq(word, b"null") { return end }
+    if word.len() > 0 && word.all({ c => (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' }) && (word[0] == '-' || (word[0] >= '0' && word[0] <= '9')) { end } else { at }
+}
+
+/// Pictures by their first bytes (MIME Sniffing, section 6.1). AVIF, HEIC and JPEG XL aren't in its table.
+priv fn is_picture(b: [u8]) -> bool {
+    if begins(b, b"\x00\x00\x01\x00") || begins(b, b"\x00\x00\x02\x00") || begins(b, b"BM") || begins(b, b"GIF87a") || begins(b, b"GIF89a") || begins(b, b"\x89PNG\r\n\x1a\n") || begins(b, b"\xff\xd8\xff") { return true }
+    if begins(b, b"\xff\x0a") || begins(b, b"\x00\x00\x00\x0cJXL ") { return true }
+    if begins_riff(b, b"WEBPVP") { return true }
+    if b.len() < 12 || !std.bytes.eq(b[4..8], b"ftyp") { return false }
+    for brand in [b"avif", b"avis", b"heic", b"heix", b"mif1", b"msf1"] { if std.bytes.eq(b[8..12], brand) { return true } }
+    false
+}
+
+/// Sound and film by their first bytes (MIME Sniffing, section 6.2).
+priv fn is_sound_or_film(b: [u8]) -> bool {
+    if begins(b, b"ID3") || begins(b, b"OggS\x00") || begins(b, b"MThd\x00\x00\x00\x06") || begins(b, b"\x1a\x45\xdf\xa3") { return true }
+    if begins_riff(b, b"AVI ") || begins_riff(b, b"WAVE") || (b.len() >= 12 && std.bytes.starts_with(b, b"FORM") && std.bytes.eq(b[8..12], b"AIFF")) { return true }
+    if b.len() >= 8 && std.bytes.eq(b[4..8], b"ftyp") { return true }
+    // MP3 without a tag. Text in UTF-16 begins with FF FE.
+    b.len() >= 2 && b[0] == 0xff && b[1] >= 0xe0 && b[1] < 0xfe
+}
+
+priv fn begins(b: [u8], start: [u8]) -> bool { std.bytes.starts_with(b, start) }
+
+priv fn begins_riff(b: [u8], kind: [u8]) -> bool { std.bytes.starts_with(b, b"RIFF") && b.len() >= 8 + kind.len() && std.bytes.eq(b[8..8 + kind.len()], kind) }
+
+/// Types that no page shows or runs, whatever their servers mean by them.
+priv fn is_never_wanted(kind: str) -> bool {
+    match kind {
+        "application/gzip" | "application/x-gzip" | "application/zip" | "application/pdf" | "application/x-protobuf" | "application/x-protobuffer" | "application/dash+xml" | "application/vnd.apple.mpegurl" | "audio/mpegurl" => true
+        "multipart/byteranges" | "multipart/signed" | "text/event-stream" | "text/csv" | "text/vtt" | "application/msword" | "application/msexcel" | "application/mspowerpoint" | "application/msword-template" => true
+        _ => kind.starts_with("application/vnd.ces-quick") || kind.starts_with("application/vnd.ms-excel") || kind.starts_with("application/vnd.ms-powerpoint") || kind.starts_with("application/vnd.ms-word") || kind == "application/vnd.msword"
+            || kind.starts_with("application/vnd.openxmlformats-officedocument.") || kind.starts_with("application/vnd.presentation-openxml") || kind == "application/vnd.spreadsheet-openxml" || kind == "application/vnd.wordprocessing-openxml"
+    }
+}
+
+/// Whether a server keeps its answer to itself (Fetch, "cross-origin resource policy check").
+pub fn is_kept_back(headers: Vec<(str, str)>, from: Origin, url: std.url.Url) -> bool {
+    let there = Origin.of(url)
+    match header(headers, "cross-origin-resource-policy") ?? "" {
+        "same-origin" => !from.same_as(there)
+        "same-site" => {
+            // Without regard to the scheme, except that a page without encryption gets nothing that came with it.
+            let (.Tuple { scheme, host, .. }, .Tuple { host: other, .. }) = (from.clone(), there) else { return true }
+            let same = host == other || (registrable_domain(host) is .Some(a) && registrable_domain(other) is .Some(b) && a == b)
+            !same || (scheme != "https" && url.scheme == "https")
+        }
+        _ => false
+    }
+}
