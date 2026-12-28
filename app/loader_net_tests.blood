@@ -1,0 +1,177 @@
+/// The window's loader over the real one. What `net` does with servers is tested there; this is about who asks for what, what is kept apart, and what a person gets to read.
+namespace app
+
+/// A server that answers every request with a page that says which cookie came along, and sets one.
+priv struct Echo { port: u16, stop: std.sync.Shared<std.sync.Atomic<u64>>, thread: std.sys.Thread<()> }
+priv struct EchoArgs { listener: std.os.Fd, stop: std.sync.Shared<std.sync.Atomic<u64>> }
+
+priv fn echo() -> Echo needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let stop = std.sync.Shared.new_atomic<u64>(0)
+    match std.sys.Thread.spawn(EchoArgs { listener, stop: std.sync.Shared.share(stop) }, std.sys.Thread.Options {}, { move a => run_echo(move a) }) {
+        .Ok(thread) => Echo { port, stop, thread }
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error } = failed
+            let EchoArgs { listener, stop: other } = arg
+            std.sys.Net.close(move listener) ?? ()
+            std.sync.Shared.release_atomic(move other)
+            std.sync.Shared.release_atomic(move stop)
+            fail error
+        }
+    }
+}
+
+priv fn end_echo(move e: Echo) {
+    std.sync.Shared.with(e.stop, { s => s.store(1, .Release) })
+    let Echo { stop, thread, .. } = e
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn run_echo(move a: EchoArgs) needs { std.sys.Net, std.sys.Clock } {
+    let EchoArgs { listener, stop } = a
+    while std.sync.Shared.with(stop, { s => s.load(.Acquire) }) == 0 {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        match move accepted {
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1))
+            .Ok(fd) => {
+                let got = std.bytes.Bytes.new()
+                for _ in 0..2000 {
+                    if (try std.sys.Net.recv_upto(fd, mut got, 65536)) is .Ok(0) { break }
+                    if std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n") { break }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                }
+                let text = std.text.from_utf8_lossy(got.view_of())
+                let path = text.split(" ")[1]
+                let cookie = ""
+                let origin = ""
+                for line in text.lines() {
+                    let low = std.text.lower(line)
+                    if low.starts_with("cookie:") { cookie = line[7..line.len()].trim() }
+                    if low.starts_with("origin:") { origin = line[7..line.len()].trim() }
+                }
+                let kind = if path == "/file" { "application/zip" } else { "text/html" }
+                let body = "cookie=$cookie origin=$origin"
+                let reply = std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: $kind\r\nSet-Cookie: seen=yes\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"))
+                while reply.len() > 0 { match (try std.sys.Net.send_from(fd, reply, 0)) { .Ok(n) => reply.consume(n), .Err(_) => std.sys.Clock.sleep(std.time.millis(1)) } }
+                std.sys.Net.shutdown_write(fd) ?? ()
+                std.sys.Net.close(move fd) ?? ()
+            }
+        }
+    }
+    std.sys.Net.close(move listener) ?? ()
+    std.sync.Shared.release_atomic(move stop)
+}
+
+/// Nothing here goes further than this Mac: `site.test` is an address of its own, and no other name is known.
+priv fn here() -> net.Config { net.Config { system_roots: false, hosts: [("site.test", "127.0.0.1"), ("other.test", "127.0.0.1")], limits: net.Limits { connect_ms: 3000, response_ms: 3000, idle_ms: 3000 } } }
+
+/// Waits for the answer to `id`, for three seconds at most.
+priv fn answer(id: u64) -> Option<Loaded> needs { Loader, std.sys.Clock } {
+    for _ in 0..3000 {
+        let got: Vec<(u64, Loaded)> = []
+        Loader.poll(mut got)
+        for (n, what) in got { if n == id { return .Some(what.clone()) } }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+priv fn body(what: Option<Loaded>) -> str { if what is .Some(.Arrived { reply, .. }) { std.text.from_utf8_lossy(reply.body) } else { "$what" } }
+priv fn page_from(url: str, private: bool) -> Wanted { Wanted { url: url.clone(), purpose: .Page, private, by_user: true } }
+
+test "private windows start without cookies, and leave none behind" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let server = echo()?
+        defer end_echo(move server)
+        let url = "http://site.test:${server.port}/"
+        provide { Loader.Net(here()) } {
+            Loader.start(1, page_from(url, false))
+            assert body(answer(1)) == "cookie= origin="
+            Loader.start(2, page_from(url, false))
+            assert body(answer(2)) == "cookie=seen=yes origin="
+            // The usual window's cookie isn't here, and the private one's is its own.
+            Loader.start(3, page_from(url, true))
+            assert body(answer(3)) == "cookie= origin="
+            Loader.start(4, page_from(url, true))
+            assert body(answer(4)) == "cookie=seen=yes origin="
+            Loader.forget_private()
+            Loader.start(5, page_from(url, true))
+            assert body(answer(5)) == "cookie= origin="
+            Loader.start(6, page_from(url, false))
+            assert body(answer(6)) == "cookie=seen=yes origin="
+            Loader.forget_all()
+            Loader.start(7, page_from(url, false))
+            assert body(answer(7)) == "cookie= origin="
+        }
+    }
+}
+
+test "files are refused before they are loaded, and cancelled loads stay silent" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let server = echo()?
+        defer end_echo(move server)
+        provide { Loader.Net(here()) } {
+            Loader.start(1, page_from("http://site.test:${server.port}/file", false))
+            assert answer(1) == .Some(.Failed { why: .Unsupported })
+            Loader.start(2, page_from("http://site.test:${server.port}/", false))
+            Loader.cancel(2)
+            Loader.start(3, page_from("http://site.test:${server.port}/", false))
+            let ids: Vec<u64> = []
+            for _ in 0..300 {
+                let got: Vec<(u64, Loaded)> = []
+                Loader.poll(mut got)
+                for (n, _) in got { ids.push(n) }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            assert ids == [3]
+        }
+    }
+}
+
+test "loads without a server end in a reason" {
+    provide { std.sys.Host, std.sys.Threads.Live, Loader.Net(here()) } {
+        Loader.start(1, page_from("https://nobody.invalid/", false))
+        assert answer(1) is .Some(.Failed { why: .NoSuchHost | .LookupFailed | .Offline })
+        Loader.start(2, page_from("http://site.test:25/", false))
+        assert answer(2) == .Some(.Failed { why: .NotAllowed })
+        Loader.start(3, page_from("https://[bad/", false))
+        assert answer(3) == .Some(.Failed { why: .BadAddress })
+        Loader.start(4, page_from("about:blank", true))
+        assert answer(4) is .Some(.Arrived { connection: .Local, .. })
+        Loader.start(5, page_from("file:///no/such/file.html", false))
+        assert answer(5) == .Some(.Failed { why: .NoSuchFile })
+        // The same from a page isn't even tried.
+        Loader.start(6, Wanted { url: "file:///etc/hosts", purpose: .Page, page: "https://site.test/" })
+        assert answer(6) == .Some(.Failed { why: .NotAllowed })
+    }
+}
+
+test "a page asks in its own name and with its own headers only" {
+    let w = Wanted { url: "https://cdn.test/x", purpose: .Fetch, method: "post", headers: [("Cookie", "stolen=1"), ("Origin", "https://bank.test"), ("Host", "bank.test"), ("X-Own", "fine")], page: "https://site.test/a" }
+    let .Some(r) = request_for(w) else { assert false; return }
+    assert r.method == "POST" && r.headers == [("x-own", "fine")]
+    assert r.origin == .Some(net.Origin.parse("https://site.test")) && r.top == r.origin && r.referrer == "https://site.test/a" && !r.files
+    assert request_for(Wanted { method: "TRACE", ..w.clone() }) is .None
+    // Nobody asks for parts of a page without a page.
+    assert request_for(Wanted { page: "", ..w.clone() }) is .None
+    // A person may open a file, but nothing on the way may turn into one.
+    assert request_for(page_from("file:///a.html", false)) is .Some(f) && f.files
+    assert request_for(page_from("https://site.test/", false)) is .Some(f) && !f.files
+}
+
+test "every fault of a certificate has its reason in the window" {
+    let all: Vec<(net.CertificateFault, shell.Certificate)> = [
+        (.Expired, .Expired), (.NotYetValid, .NotYetValid), (.WrongHost, .WrongHost), (.Untrusted, .Untrusted), (.AuthorityAsSite, .Untrusted), (.IssuerNotAllowed, .IssuerNotAllowed)
+        (.NameNotAllowed, .IssuerNotAllowed), (.BadSignature, .BadSignature), (.WrongUse, .WrongUse), (.Unsupported, .Unreadable), (.Malformed, .Unreadable)
+    ]
+    for (fault, why) in all { assert failure_of(.Certificate { host: "a.test", fault }) == .BadCertificate { why } }
+    assert failure_of(.Secure { host: "a.test", fault: .OldVersion }) == .OldEncryption
+}
+
+test "only a checked connection is called encrypted" {
+    assert connection_of("https://a.test/") is .Secure && connection_of("http://a.test/") is .Plain
+    assert connection_of("http://localhost:3000/") is .Local && connection_of("about:blank") is .Local && connection_of("file:///a") is .Local
+}

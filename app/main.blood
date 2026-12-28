@@ -1,10 +1,28 @@
-/// The browser process. Its services are fakes until the engine, the network and the storage are joined to it: put their layers in place of the three marked ones.
+/// The program: the browser process, or one of its page processes when it was started as one.
 namespace app
 
 pub fn main() -> u8 {
-    provide {
-        std.sys.Host, ui.WindowHost, Desk.Mac
-        // To be replaced: pages without an engine, a loader without a network, a store without a disk.
-        Pages.Drawn, Loader.Drawn, Store.Memory(Kept {})
-    } { run() }
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live } {
+        if (std.sys.Env.arg(0) ?? "") == PAGE_ARGUMENT {
+            let .Some(cell) = enter_cell() else { return 3 }
+            provide { Socket(cell) } { page.run() }
+            cell.leave()
+            return 0
+        }
+        provide { ui.WindowHost, mac.AppKit, mac.Windows.Live, Desk.Mac } {
+            provide { Pages.Live, Loader.Net(network()), Store.Memory(Kept {}) } {
+                let code = run()
+                // Everything is saved by now. Taking the services down in order would wait for name lookups that the system may
+                // not finish for half a minute. Page processes end by themselves when this one is gone.
+                std.sys.Process.exit(code)
+                code
+            }
+        }
+    }
+}
+
+/// How the network is asked for things.
+fn network() -> net.Config needs { Desk } {
+    // Only two answers, so that the language says no more about a person than it has to.
+    net.Config { languages: if look.Lang.of(Desk.language()) is .Es { "es,en;q=0.8" } else { "en,es;q=0.5" } }
 }

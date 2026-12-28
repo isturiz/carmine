@@ -1,0 +1,256 @@
+/// `Loader` over `net`: one loader for all windows, and one for private windows, which has its own cookies, cache and connections, keeps nothing on disk, and ends with the last of them.
+namespace app
+
+/// A load that hasn't ended: the window's number for it, the loader's, and as much of the answer as is there.
+priv struct Open { id: u64, load: net.LoadId, private: bool, page: bool, reply: ipc.Reply }
+
+priv linear struct Nets {
+    /// Empty when it couldn't be started.
+    usual: Vec<net.Loader>
+    /// Asked for by the first load of a private window, and there a moment later.
+    private: Vec<net.Loader>
+    /// Whether a private one has been asked for and hasn't come yet.
+    awaited: bool
+    /// Loads that wait for it.
+    waiting: Vec<(u64, Wanted)>
+    open: Vec<Open>
+    /// Answers that need no loader.
+    ready: Vec<(u64, Loaded)>
+    keeper: Keeper
+}
+
+/// A thread that starts loaders for private windows and sees them out. Both take time, and an operation of a layer with state may not start threads itself.
+priv linear struct Keeper { orders: std.sync.Channel<Order>, made: std.sync.Channel<Made>, thread: Vec<std.sys.Thread<()>> }
+
+priv linear enum Order { Make { config: net.Config }, End { loader: net.Loader } }
+priv linear enum Made { Loader { loader: net.Loader }, Nothing }
+
+priv linear struct KeeperArgs { orders: std.sync.Receiver<Order>, made: std.sync.Sink<Made> }
+
+/// What the loader for private windows keeps of the usual configuration: how it asks, and nothing that was kept.
+fn private_config(c: net.Config) -> net.Config { net.Config { cache_folder: "", cookies: [], secure_hosts: [], ..c.clone() } }
+
+pub layer Loader.Net(move config: net.Config): Loader needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads } {
+    let nets: std.sync.Mutex<Nets> = open_nets(config)
+    defer close_nets(move nets)
+
+    fn start(id: u64, move wanted: Wanted) { nets.with { mut n => n.begin(id, wanted, config) } }
+    fn cancel(id: u64) { nets.with { mut n => n.cancel(id) } }
+    fn poll(mut into: Vec<(u64, Loaded)>) { nets.with { mut n => n.poll(mut into) } }
+    fn forget_private() { nets.with { mut n => n.forget_private() } }
+    fn forget_all() {
+        nets.with { mut n =>
+            for all in [n.usual.view_linear(), n.private.view_linear()] { for l in all { l.clear_cookies(.None); l.clear_cache() } }
+        }
+    }
+}
+
+priv fn open_nets(config: net.Config) -> std.sync.Mutex<Nets>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads } {
+    let orders: std.sync.Channel<Order> = std.sync.Channel.unbounded()
+    let made: std.sync.Channel<Made> = std.sync.Channel.unbounded()
+    let args = KeeperArgs { orders: orders.with_receiver { r => r.share() }, made: made.sink() }
+    let thread: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("carmine private") }, { move a => run_keeper(move a) }) {
+        .Ok(t) => thread.push_linear(t)
+        .Err(failed) => { let std.sys.Thread.SpawnError { arg, .. } = failed; drop_keeper(move arg) }
+    }
+    let n = Nets { usual: Vec.new_linear(), private: Vec.new_linear(), awaited: false, waiting: [], open: [], ready: [], keeper: Keeper { orders, made, thread } }
+    // A failure shows at every load, which then says that something in Carmine is broken.
+    let started = try net.Loader.start(config)
+    if move started is .Ok(l) { n.usual.push_linear(move l) }
+    std.sync.Mutex.new<Nets>(move n)
+}
+
+/// The keeper's thread from beginning to end.
+priv fn run_keeper(move a: KeeperArgs) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads } {
+    loop {
+        let order = a.orders.recv() catch { std.sync.ChannelClosed => break }
+        match move order {
+            .Make { config } => {
+                let started = try net.Loader.start(config)
+                let out: Made = match move started { .Ok(loader) => .Loader { loader: move loader }, .Err(_) => .Nothing }
+                if a.made.try_send(move out) is .Err(back) { drop_unsent(move back) }
+            }
+            .End { loader } => net.Loader.close(move loader)
+        }
+    }
+    drop_keeper(move a)
+}
+
+priv fn drop_unsent(move back: std.sync.SendError<Made>) {
+    match move back { .Full { item } | .Closed { item } => drop_made(move item) }
+}
+priv fn drop_unasked(move back: std.sync.SendError<Order>) {
+    match move back { .Full { item } | .Closed { item } => drop_order(move item) }
+}
+priv fn drop_made(move m: Made) { match move m { .Loader { loader } => net.Loader.close(move loader), .Nothing => () } }
+priv fn drop_order(move o: Order) { match move o { .End { loader } => net.Loader.close(move loader), .Make { .. } => () } }
+
+priv fn drop_keeper(move a: KeeperArgs) {
+    let KeeperArgs { orders, made } = a
+    orders.release()
+    made.release()
+}
+
+priv fn close_nets(move nets: std.sync.Mutex<Nets>) {
+    let Nets { usual, private, keeper, .. } = std.sync.Mutex.into_inner<Nets>(move nets)
+    for all in [usual.view_linear(), private.view_linear()] { for l in all { l.stop() } }
+    usual.drain_with { move l => net.Loader.close(move l) }
+    private.drain_with { move l => net.Loader.close(move l) }
+    let Keeper { orders, made, thread } = keeper
+    std.sync.Channel.close(orders)
+    thread.drain_with { move t => std.sys.Thread.join(move t) }
+    std.sync.Channel.close_drain(move orders) { move o => drop_order(move o) }
+    std.sync.Channel.close_drain(move made) { move m => drop_made(move m) }
+}
+
+priv fn Nets.begin(mut n: Nets, id: u64, wanted: Wanted, config: net.Config) {
+    if wanted.purpose is .Page && wanted.url.starts_with("about:") {
+        // Pages without a server. What stands behind the name is the page process's business.
+        let reply = ipc.Reply { url: wanted.url.clone(), status: 200, headers: [("content-type", "text/html;charset=utf-8")], body: [] }
+        n.ready.push((id, .Arrived { reply, connection: .Local }))
+        return
+    }
+    if wanted.private && n.private.is_empty_linear() {
+        n.waiting.push((id, wanted.clone()))
+        if n.awaited { return }
+        n.awaited = true
+        if n.keeper.orders.try_send(.Make { config: private_config(config) }) is .Err(back) { n.awaited = false; drop_unasked(move back) }
+        return
+    }
+    n.ask(id, wanted)
+}
+
+/// Hands a load to its loader.
+priv fn Nets.ask(mut n: Nets, id: u64, wanted: Wanted) {
+    let .Some(request) = request_for(wanted) else { n.ready.push((id, .Failed { why: .NotAllowed })); return }
+    if (if wanted.private { n.private.is_empty_linear() } else { n.usual.is_empty_linear() }) { n.ready.push((id, .Failed { why: .Internal })); return }
+    let load = if wanted.private { n.private[0].load(request) } else { n.usual[0].load(request) }
+    n.open.push(Open { id, load, private: wanted.private, page: wanted.purpose is .Page, reply: ipc.Reply { url: wanted.url.clone(), status: 0, headers: [], body: [] } })
+}
+
+/// What to ask of `net`. Only the address, the method, the headers and the body may come from a page, and the headers without those that belong to the browser. `None` when a page asks for something that pages may not.
+fn request_for(w: Wanted) -> Option<net.Request> {
+    if w.purpose is .Page {
+        let from: Option<net.Origin> = if w.page.is_empty() { .None } else { .Some(net.Origin.parse(w.page)) }
+        let .Some(method) = net.page_method(w.method) else { return .None }
+        let r = net.Request.page(w.url, from)
+        r.method = method
+        r.body = w.body.clone()
+        if !w.content_type.is_empty() { r.headers = net.page_headers([("content-type", w.content_type.clone())]) }
+        r.referrer = w.page.clone()
+        r.by_user = w.by_user
+        // Only an address that a person has entered, and only as it stands: a server can't send on to a file.
+        r.files = w.page.is_empty() && w.url.starts_with("file:")
+        r.cache = match w.reuse { .Usual => .Default, .Checked => .Revalidate, .None => .Reload, .Any => .Prefer }
+        return .Some(r)
+    }
+    if w.page.is_empty() { return .None }
+    let .Some(method) = net.page_method(w.method) else { return .None }
+    let purpose: net.Purpose = match w.purpose { .Page => .Page, .Style => .Style, .Script => .Script, .Image => .Image, .Font => .Font, .Fetch => .Fetch }
+    let r = net.Request.resource(w.url, purpose, w.page)
+    r.method = method
+    r.headers = net.page_headers(w.headers)
+    r.body = w.body.clone()
+    .Some(r)
+}
+
+priv fn Nets.cancel(mut n: Nets, id: u64) {
+    n.ready.retain { r => r.0 != id }
+    n.waiting.retain { w => w.0 != id }
+    let .Some(at) = n.open.find_index({ o => o.id == id }) else { return }
+    let .Some(o) = n.open.try_remove(at) else { return }
+    n.stop_load(o)
+}
+
+/// Ends a load of which nobody wants to hear any more.
+priv fn Nets.stop_load(mut n: Nets, o: Open) {
+    for l in if o.private { n.private.view_linear() } else { n.usual.view_linear() } { l.cancel(o.load) }
+}
+
+priv fn Nets.poll(mut n: Nets, mut into: Vec<(u64, Loaded)>) {
+    if n.awaited && n.keeper.made.try_recv() is .Ok(m) {
+        n.awaited = false
+        match move m { .Loader { loader } => n.private.push_linear(move loader), .Nothing => () }
+        for (id, wanted) in std.mem.take(mut n.waiting) { n.ask(id, wanted) }
+    }
+    into.append_move(std.mem.take(mut n.ready))
+    for private in [false, true] {
+        let events: Vec<(net.LoadId, net.Event)> = []
+        if private { if !n.private.is_empty_linear() { n.private[0].poll(mut events) } } else if !n.usual.is_empty_linear() { n.usual[0].poll(mut events) }
+        for (load, event) in move events { n.take(private, load, move event, mut into) }
+    }
+}
+
+priv fn Nets.take(mut n: Nets, private: bool, load: net.LoadId, move event: net.Event, mut into: Vec<(u64, Loaded)>) {
+    // A load that was cancelled still has something to say, and nobody listens.
+    let .Some(at) = n.open.find_index({ o => o.private == private && o.load == load }) else { return }
+    match move event {
+        .Redirected { .. } => ()
+        .Head { head } => {
+            if n.open[at].page && !can_show(head.headers) {
+                // Not a page. Better to know that now than after a gigabyte.
+                let .Some(o) = n.open.try_remove(at) else { return }
+                into.push((o.id, .Failed { why: .Unsupported }))
+                n.stop_load(o)
+                return
+            }
+            n.open[at].reply = ipc.Reply { url: head.url, status: head.status, headers: head.headers, body: [] }
+        }
+        .Body { bytes, .. } => n.open[at].reply.body.append_move(move bytes)
+        .Done { .. } => {
+            let .Some(o) = n.open.try_remove(at) else { return }
+            let Open { id, reply, .. } = move o
+            into.push((id, .Arrived { connection: connection_of(reply.url), reply }))
+        }
+        .Failed { error } => if n.open.try_remove(at) is .Some(o) { into.push((o.id, .Failed { why: failure_of(error) })) }
+    }
+}
+
+/// Lets the private loader go with all that it knows. The next private window gets a new one.
+priv fn Nets.forget_private(mut n: Nets) {
+    n.open.retain { o => !o.private }
+    n.waiting.clear()
+    while !n.private.is_empty_linear() {
+        if (try n.private.swap_remove(0)) is .Ok(l) {
+            l.stop()
+            // The keeper listens for as long as the layer lives.
+            if n.keeper.orders.try_send(.End { loader: move l }) is .Err(back) { drop_unasked(move back) }
+        }
+    }
+}
+
+/// `net` answers with `https:` only after it has checked the certificate.
+fn connection_of(url: str) -> shell.Connection {
+    let .Some(a) = shell.Address.parse(url) else { return .Local }
+    match a.scheme { "https" => .Secure, "http" => if a.is_local() { .Local } else { .Plain }, _ => .Local }
+}
+
+/// The reason in the words of the window. Nothing that `net` tells apart and a person can act on gets lost.
+fn failure_of(e: net.Error) -> shell.Failure {
+    match e {
+        .BadAddress { .. } => .BadAddress
+        .Blocked { .. } => .NotAllowed
+        .Name { fault, .. } => if fault is .NotFound { .NoSuchHost } else { .LookupFailed }
+        .Connect { fault, .. } => match fault { .Refused => .Refused, .Unreachable | .Other => .Unreachable, .Offline => .Offline, .Closed => .Closed }
+        .Certificate { fault, .. } => .BadCertificate { why: match fault {
+            .Expired => .Expired
+            .NotYetValid => .NotYetValid
+            .WrongHost => .WrongHost
+            .Untrusted | .AuthorityAsSite => .Untrusted
+            .IssuerNotAllowed | .NameNotAllowed => .IssuerNotAllowed
+            .BadSignature => .BadSignature
+            .WrongUse => .WrongUse
+            .Unsupported | .Malformed => .Unreadable
+        } }
+        .Secure { fault, .. } => if fault is .OldVersion { .OldEncryption } else { .NoEncryption }
+        .Timeout { .. } => .TimedOut
+        .BadResponse { fault, .. } => match fault { .CutOff => .CutOff, .Empty => .Closed, .NotHttp | .BadEncoding | .Protocol => .BadAnswer }
+        .TooManyRedirects { .. } => .TooManyRedirects
+        .TooLarge { .. } => .TooLarge
+        .File { .. } => .NoSuchFile
+        // The window has cancelled it and doesn't listen any more.
+        .Cancelled => .Closed
+    }
+}

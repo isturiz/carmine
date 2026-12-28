@@ -1,0 +1,48 @@
+/// The whole browser without a screen: opens addresses one after the other as a person would, and takes a picture of the window.
+/// `blood run app.shot.main -- PICTURE.png URL...`
+namespace app.shot
+
+/// How long an address may take, in milliseconds.
+priv const PATIENCE: u64 = 30_000
+/// How long the window goes on after a page says that it has everything, so that the last picture arrives.
+priv const AFTER: u64 = 400
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live } {
+        if (std.sys.Env.arg(0) ?? "") == app.PAGE_ARGUMENT {
+            let .Some(cell) = app.enter_cell() else { return 3 }
+            provide { app.Socket(cell) } { page.run() }
+            cell.leave()
+            return 0
+        }
+        let args = std.os.args()
+        if args.len() < 2 { std.sys.Stdio.eprintln("a file for the picture and an address are missing"); return 2 }
+        provide { ui.WindowHost, app.Desk.Fixed, app.Pages.Live, app.Loader.Net(net.Config {}), app.Store.Memory(app.Kept {}) } {
+            let b = app.Browser.start()
+            let r = ui.app.Runner.open_headless<shell.WindowId, look.Msg>()
+            defer r.close()
+            let pixels: Vec<u8> = []
+            for i in 1..args.len() {
+                let begun = std.sys.Clock.now()
+                app.enter(mut b, args[i])
+                let quiet_since: Option<u64> = .None
+                while true {
+                    let _ = app.turn(mut b, mut r, mut pixels)
+                    if r.open_error_count() > 0 { std.sys.Stdio.eprintln("no GPU to draw with"); return 3 }
+                    let now = std.sys.Clock.now()
+                    if b.state.windows[0].tab().is_loading() { quiet_since = .None } else if quiet_since is .None { quiet_since = .Some(now) }
+                    if quiet_since is .Some(t) && now - t > AFTER * 1_000_000 || now - begun > PATIENCE * 1_000_000 { break }
+                    std.sys.Clock.sleep(std.time.millis(2))
+                }
+                let t = b.state.windows[0].tab()
+                std.sys.Stdio.write_out("${(std.sys.Clock.now() - begun) / 1_000_000 - AFTER} ms  ${t.url}  ${t.content}  ${t.shown_connection()}  \"${t.title}\"\n")?
+            }
+            let id = b.state.windows[0].id
+            let done = false
+            let _ = r.with_window(id, |mut sh| { done = sh.screenshot(args[0]) })
+            if !done { std.sys.Stdio.eprintln("the picture couldn't be written"); return 1 }
+            b.finish()
+        }
+    }
+    0
+}
