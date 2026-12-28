@@ -28,7 +28,7 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 
 ## Done
 
-- `js`: ECMAScript 2025 with a garbage collector, modules, RegExp and typed arrays, with an interface for the DOM described in `js/README.md`.
+- `js`: ECMAScript 2025 with a garbage collector, modules, RegExp and typed arrays. Its interface for the DOM isn't described in a document yet.
 - `net`, `profile`, `ipc`, `mac` and `page`: loading, cookies, cache, certificates, history and bookmarks, the locked-in page process, and the loop inside it. Joined with the window.
 - `wpt`: runner for reference tests and for layout tests with expected geometry, in several processes.
 - `dom` and `markup`: shadow trees, slots, the flat tree, declarative shadow roots, XML documents.
@@ -51,7 +51,7 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 | WPT tree construction, scripts on and off | 66e15b9a | 3,890 / 3,898 | 2026-12-27 |
 | WPT tree construction, `scripted_*` | 66e15b9a | 0 / 6 | 2026-12-27 |
 | WPT URL data | 66e15b9a | 3,851 / 4,051 | 2026-12-27 |
-| WPT `css/` tests that need no scripts, of the folders in the checkout | 66e15b9a | 8,774 / 13,865 | 2026-12-27 |
+| WPT `css/` tests that need no scripts, of the folders in the checkout | 66e15b9a | 9,364 / 13,865 | 2026-12-27 |
 | test262 without `intl402` and `staging`, both modes | 3bdf15a6 | 81,293 / 94,307 | 2026-12-27 |
 | Unicode LineBreakTest | 18.0.0 | 19,346 / 19,346 | 2026-12-27 |
 | Unicode BidiCharacterTest | 18.0.0 | 91,707 / 91,707 | 2026-12-27 |
@@ -65,7 +65,7 @@ Nothing yet.
 
 ## Notes for the next session
 
-- `blood build --release wpt.main -o build/wpt && build/wpt css` runs 13,865 CSS tests in about 11 s and compares with the lists in `tests/expected/wpt`; `--update` writes them. 4,285 more need scripts and 436 are left out for other reasons, both counted apart. Weakest: grid 32%, overflow 35%, position 35%, text 40%. 108 passes compare pages of a single colour.
+- `blood build --release wpt.main -o build/wpt && build/wpt css` runs 13,865 CSS tests in about 11 s and compares with the lists in `tests/expected/wpt`; `--update` writes them. 4,285 more need scripts and 436 are left out for other reasons, both counted apart. The runner draws glyphs without the thickening of macOS, which had failed 590 tests for no fault of the engine. Weakest: grid 35% (62% without the draft `grid-lanes`), position 37%, overflow 38%, text 47%. `docs/CSS-GAPS.md` groups the failures by cause. 108 passes compare pages of a single colour.
 - `blood build --release test262.main -o build/test262 && build/test262` takes about 40 s. 9,256 of the 13,014 failures are `Temporal`, 796 `Atomics`.
 - `build/shot PICTURE.png URL...` (`app.shot.main`) opens live addresses in the whole browser without a screen. It needs the GPU and the network, so it runs outside Claude Code's sandbox.
 
