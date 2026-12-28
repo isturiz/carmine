@@ -1,0 +1,30 @@
+/// The way to the packages of the engine, so that a test can put small ones in their place.
+namespace page
+
+/// The steps from bytes to pixels, each with the function of the package that does it.
+pub service Engine {
+    fn parse(bytes: [u8], options: markup.Options, key: std.crypto.SipKey) -> dom.Document
+    fn sheet(text: str, origin: css.Origin, mut names: base.Names) -> css.Sheet
+    fn style(doc: dom.Document, sheets: Vec<css.Sheet>, media: css.Media, at: css.Interaction) -> css.Styles
+    fn lay_out(doc: dom.Document, styles: css.Styles, mut fonts: text.Fonts, images: layout.Images, view: base.Size) -> layout.Tree
+    fn list(doc: dom.Document, styles: css.Styles, tree: layout.Tree) -> paint.List
+    fn draw(l: paint.List, mut fonts: text.Fonts, pictures: paint.Pictures, scrolls: paint.Scrolls, area: base.Rect, scale: f32, mut out: paint.Surface)
+    fn hit(l: paint.List, tree: layout.Tree, scrolls: paint.Scrolls, at: base.Point) -> Option<paint.Hit>
+    /// A picture in its first frame, or `None` when it is broken or none that we know.
+    fn picture(bytes: [u8]) -> Option<image.Image>
+}
+
+/// The most pixels of one image: a photograph of 100 megapixels fits and takes 400 MB.
+priv const IMAGE_PIXELS: u64 = 100_000_000
+
+/// The real engine.
+pub layer Engine.Live: Engine {
+    fn parse(bytes: [u8], options: markup.Options, key: std.crypto.SipKey) -> dom.Document { markup.parse(bytes, options, key) }
+    fn sheet(text: str, origin: css.Origin, mut names: base.Names) -> css.Sheet { css.parse_sheet(text, origin, mut names) }
+    fn style(doc: dom.Document, sheets: Vec<css.Sheet>, media: css.Media, at: css.Interaction) -> css.Styles { css.compute(doc, sheets, media, at) }
+    fn lay_out(doc: dom.Document, styles: css.Styles, mut fonts: text.Fonts, images: layout.Images, view: base.Size) -> layout.Tree { layout.build(doc, styles, mut fonts, images, view) }
+    fn list(doc: dom.Document, styles: css.Styles, tree: layout.Tree) -> paint.List { paint.list(doc, styles, tree) }
+    fn draw(l: paint.List, mut fonts: text.Fonts, pictures: paint.Pictures, scrolls: paint.Scrolls, area: base.Rect, scale: f32, mut out: paint.Surface) { paint.draw(l, mut fonts, pictures, scrolls, area, scale, mut out) }
+    fn hit(l: paint.List, tree: layout.Tree, scrolls: paint.Scrolls, at: base.Point) -> Option<paint.Hit> { paint.hit(l, tree, scrolls, at) }
+    fn picture(bytes: [u8]) -> Option<image.Image> { (try image.decode(bytes, image.Caps { max_pixels: IMAGE_PIXELS })).ok() }
+}

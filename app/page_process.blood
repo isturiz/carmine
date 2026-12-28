@@ -3,14 +3,16 @@
 /// It has six descriptors. 0 and 1 are `/dev/null`, so that nothing else ever gets these numbers. The others are the constants below. It gets no environment and no arguments but the one that made it a page process.
 namespace app
 
-/// The argument that makes the program a page process instead of the browser. `main` looks for it before anything else, and then does only this. It has to stand in `main` itself, because only a `main` may provide a layer that calls C:
-///
-/// ```blood
-/// let .Some(cell) = enter_cell() else { return 3 }
-/// provide { Socket(cell) } { page.run() }
-/// cell.leave()
-/// ```
+/// The argument that makes the program a page process instead of the browser. `main` looks for it before anything else, and then only calls `page_main`.
 pub const PAGE_ARGUMENT: str = "--page-process"
+
+/// The whole life of a page process. Returns the exit status, when it returns at all.
+pub fn page_main() -> u8 needs { mac.System } {
+    let .Some(cell) = enter_cell() else { return 3 }
+    provide { Socket(cell), page.Engine.Live, page.Scripts.None } { page.run() }
+    cell.leave()
+    0
+}
 
 /// A socket for everything that isn't a message: that the process is locked in, that it is alive, and what the runtime writes when it traps, which goes to descriptor 2.
 priv const SIDE: i32 = 2

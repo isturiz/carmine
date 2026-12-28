@@ -1,0 +1,200 @@
+/// Bringing styles, boxes and their order up to date, and finding things among the boxes.
+namespace page
+
+/// What is asked about the boxes all the time, gathered once after each layout.
+struct Index {
+    /// The parent of each fragment. The page is its own.
+    parents: Vec<u32> = []
+    /// The first fragment of each node.
+    first: Map<u32, u32> = Map.new<u32, u32>()
+    /// The fragments that show each text or the text of each control, from the first to the last.
+    lines: Map<u32, Vec<u32>> = Map.new<u32, Vec<u32>>()
+    /// The place of each node in the document, by its number.
+    rank: Vec<u32> = []
+    /// Something doesn't move with the page, so scrolling has to draw all of it.
+    has_fixed: bool = false
+}
+
+/// Brings everything up to date as far as it is out of date, once there is something that may be shown.
+fn Page.update(mut p: Page) needs { Wire, Engine, Scripts } {
+    if !p.has_started || p.pattern.is_some() { return }
+    if p.loading.is_hidden() && Wire.now_ms() < p.loading.show_by { return }
+    if p.doc.revision != p.seen {
+        // A script has changed the document.
+        p.seen = p.doc.revision
+        p.mark(.Style)
+        p.collect()
+    }
+    if p.stale == .Nothing { return }
+    let view = p.view()
+    if p.stale == .Style {
+        let media = css.Media { width: view.w, height: view.h, scale: p.density(), dark: p.window.dark }
+        let styles = Engine.style(p.doc, p.loading.parsed, media, p.at)
+        // Most moves of the mouse change no style at all.
+        let same = !p.tree.fragments.is_empty() && !p.loading.is_new && styles.of == p.styles.of && styles.list == p.styles.list && styles.before == p.styles.before && styles.after == p.styles.after && styles.marker == p.styles.marker
+        let is_only_style = same && !p.needs_layout
+        p.styles = styles
+        if is_only_style { p.stale = .Nothing; return }
+        p.want_backgrounds()
+    }
+    p.needs_layout = false
+    p.stale = .Nothing
+    p.tree = Engine.lay_out(p.doc, p.styles, mut p.fonts, p.loading.images, view)
+    p.list = Engine.list(p.doc, p.styles, p.tree)
+    p.loading.is_new = false
+    p.make_index()
+    p.screen.spoil()
+    p.scroll_inside()
+    let where_it_was = p.scroll
+    p.scroll_to(where_it_was)
+    if p.goal is .Some(name) && p.scroll_to_name(name) && p.loading.waiting.is_empty() { p.goal = .None }
+    p.want_near()
+    p.find_again()
+    p.tell_scroll()
+}
+
+priv fn Page.make_index(mut p: Page) {
+    let count = p.tree.fragments.len()
+    p.index = Index { parents: Vec.filled<u32>(count, 0), rank: Vec.filled<u32>(p.doc.nodes.len(), 0) }
+    for at in 0..count {
+        let f = p.tree.fragments[at]
+        for child in f.children { if child.to_u64() < count { p.index.parents[child.to_u64()] = at.to_u32() } }
+        if f.part == .Itself && !p.index.first.contains(f.node.ix) { p.index.first.insert(f.node.ix, at.to_u32()) }
+        if f.part is .Itself | .Anonymous && f.content is .Text { .. } {
+            let lines = p.index.lines.remove(f.node.ix) ?? []
+            lines.push(at.to_u32())
+            p.index.lines.insert(f.node.ix, lines)
+        }
+        if !p.index.has_fixed && f.style.to_u64() < p.styles.list.len() { p.index.has_fixed = p.styles.list[f.style.to_u64()].position is .Fixed | .Sticky }
+    }
+    let rank = 0u32
+    let at = dom.DOCUMENT
+    while !at.is_none() {
+        p.index.rank[at.at()] = rank
+        rank += 1
+        at = p.doc.following(at, dom.DOCUMENT)
+    }
+}
+
+/// The fragments that show the text of a node.
+fn Page.lines_of(p: Page, node: dom.NodeId) -> Vec<u32> { p.index.lines.get_cloned(node.ix) ?? [] }
+
+/// The box of a node, as the first of its fragments has it.
+fn Page.box_of(p: Page, node: dom.NodeId) -> Option<base.Rect> {
+    let .Some(at) = p.index.first.get_cloned(node.ix) else { return .None }
+    .Some(p.tree.fragments[at.to_u64()].rect)
+}
+
+/// The style of a node. Nodes that came after the last styling have the first one.
+fn Page.style_of(p: Page, node: dom.NodeId) -> view css.Computed {
+    let at = if node.at() < p.styles.of.len() { p.styles.of[node.at()].to_u64() } else { 0 }
+    p.styles.list[if at < p.styles.list.len() { at } else { 0 }]
+}
+
+/// The boxes that can scroll keep their place when the page is laid out again.
+priv fn Page.scroll_inside(mut p: Page) {
+    p.scrolls.by_fragment.clear()
+    for at in 1..std.num.max(p.tree.fragments.len(), 1) {
+        let f = p.tree.fragments[at]
+        let .Some(size) = f.scroll else { continue }
+        let .Some(to) = p.inner.get_cloned(f.node.ix) else { continue }
+        let kept = clamped(to, size, inside(f))
+        if kept != (base.Point {}) { p.scrolls.by_fragment.insert(at.to_u32(), kept) }
+    }
+    p.scrolls.by_fragment.insert(0, p.scroll)
+}
+
+/// The size of a box without its border.
+priv fn inside(f: layout.Fragment) -> base.Size { base.Size { w: f.rect.w - f.border.left - f.border.right, h: f.rect.h - f.border.top - f.border.bottom } }
+
+/// A place to scroll to, inside what there is.
+priv fn clamped(to: base.Point, size: base.Size, view: base.Size) -> base.Point {
+    let x = if to.x.is_finite() { to.x } else { 0.0 }
+    let y = if to.y.is_finite() { to.y } else { 0.0 }
+    base.Point { x: std.f32.max(std.f32.min(x, size.w - view.w), 0.0), y: std.f32.max(std.f32.min(y, size.h - view.h), 0.0) }
+}
+
+/// Scrolls the page. It stops at whole device pixels, so that what is drawn already can be moved.
+fn Page.scroll_to(mut p: Page, to: base.Point) needs { Wire } {
+    let d = p.density()
+    let kept = clamped(to, p.tree.size, p.view())
+    p.scroll = base.Point { x: (kept.x * d).round() / d, y: (kept.y * d).round() / d }
+    p.scrolls.by_fragment.insert(0, p.scroll)
+    p.tell_scroll()
+}
+
+priv fn Page.tell_scroll(mut p: Page) needs { Wire } {
+    if p.told is .Some(t) && t.0 == p.scroll && t.1 == p.tree.size { return }
+    p.told = .Some((p.scroll, p.tree.size))
+    let whole = p.tree.size
+    if whole.w.is_finite() && whole.h.is_finite() { Wire.send(.Scrolled { x: p.scroll.x, y: p.scroll.y, width: whole.w, height: whole.h }) }
+}
+
+/// Scrolls to the element with this `id`, or to the `<a>` with this `name`. An empty name and `top` are the top (HTML, "scroll to the fragment").
+fn Page.scroll_to_name(mut p: Page, name: str) -> bool needs { Wire } {
+    if name.is_empty() { p.scroll_to(base.Point {}); return true }
+    let at = p.doc.following(dom.DOCUMENT, dom.DOCUMENT)
+    let anchor = dom.NONE
+    while !at.is_none() {
+        if p.doc.attr(at, "id") is .Some(id) && id == name { anchor = at; break }
+        if anchor.is_none() && p.doc.is(at, "a") && p.doc.attr(at, "name") is .Some(n) && n == name { anchor = at }
+        at = p.doc.following(at, dom.DOCUMENT)
+    }
+    if anchor.is_none() {
+        if std.text.eq_ignore_ascii_case(name, "top") { p.scroll_to(base.Point {}); return true }
+        return false
+    }
+    // An empty element often has no box. The next one that has shows where it is.
+    let shown = anchor
+    while !shown.is_none() && p.box_of(shown).is_none() { shown = p.doc.following(shown, dom.DOCUMENT) }
+    let .Some(place) = p.box_of(shown) else { return false }
+    p.scroll_to(base.Point { x: p.scroll.x, y: place.y })
+    true
+}
+
+/// Scrolls as little as shows this part of the page, with some room around it. Boxes that scroll by themselves come first.
+fn Page.show_part(mut p: Page, part: base.Rect, fragment: u32) needs { Wire } {
+    let r = part
+    let at = fragment
+    while at != 0 && at.to_u64() < p.index.parents.len() {
+        let f = p.tree.fragments[at.to_u64()]
+        if f.scroll is .Some(size) {
+            let view = inside(f)
+            let was = p.scrolls.by_fragment.get_cloned(at) ?? base.Point {}
+            let x = into_view(was.x, view.w, r.x - f.rect.x - f.border.left, r.w, 0.0)
+            let y = into_view(was.y, view.h, r.y - f.rect.y - f.border.top, r.h, 0.0)
+            let now = clamped(base.Point { x, y }, size, view)
+            if now != was {
+                p.inner.insert(f.node.ix, now)
+                p.scrolls.by_fragment.insert(at, now)
+                p.screen.spoil()
+            }
+            r = r.moved(-now.x, -now.y)
+        }
+        at = p.index.parents[at.to_u64()]
+    }
+    let v = p.view()
+    p.scroll_to(base.Point { x: into_view(p.scroll.x, v.w, r.x, r.w, 0.0), y: into_view(p.scroll.y, v.h, r.y, r.h, std.f32.min(v.h / 6.0, 80.0)) })
+}
+
+/// Where a window of `size` that is at `at` has to go to show `start` and `length`.
+priv fn into_view(at: f32, size: f32, start: f32, length: f32, room: f32) -> f32 {
+    if start >= at && start + length <= at + size { return at }
+    if start < at { return start - room }
+    std.f32.min(start + length + room - size, start - std.f32.min(room, size / 2.0))
+}
+
+/// What is at a point of the window, in CSS pixels.
+fn Page.hit(p: Page, x: f32, y: f32) -> Option<paint.Hit> needs { Engine } {
+    if p.tree.fragments.is_empty() { return .None }
+    let found = Engine.hit(p.list, p.tree, p.scrolls, base.Point { x: x + p.scroll.x, y: y + p.scroll.y })
+    if found is .Some(h) && (h.node.at() >= p.doc.nodes.len() || h.fragment.to_u64() >= p.tree.fragments.len()) { return .None }
+    found
+}
+
+/// The element that a node belongs to: itself, or the parent of a text.
+fn Page.element(p: Page, node: dom.NodeId) -> dom.NodeId {
+    let at = node
+    while !at.is_none() && p.doc.node(at).kind != .Element { at = p.doc.node(at).parent }
+    at
+}

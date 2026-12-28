@@ -1,0 +1,162 @@
+/// Selected text: how it is marked, and what is copied.
+namespace page
+
+/// A coloured rectangle over the page, in CSS pixels.
+@derive(Copy, Eq, Show) struct Mark { rect: base.Rect, color: base.Color }
+
+priv const SELECTED: base.Color = base.Color { r: 60, g: 130, b: 246, a: 90 }
+priv const FOUND: base.Color = base.Color { r: 255, g: 214, b: 10, a: 110 }
+priv const FOUND_NOW: base.Color = base.Color { r: 255, g: 140, b: 0, a: 150 }
+
+/// The selection with its beginning first, or `None` when nothing is selected.
+fn Page.selected(p: Page) -> Option<(Place, Place)> {
+    let .Some(s) = p.selection else { return .None }
+    if s.from == s.to { return .None }
+    let .Some(from) = p.sound(s.from) else { return .None }
+    let .Some(to) = p.sound(s.to) else { return .None }
+    if p.is_before(to, from) { .Some((to, from)) } else { .Some((from, to)) }
+}
+
+/// Everything that lies over this part of the page: the selection, what was found, and the caret.
+fn Page.marks(p: Page, part: base.Rect) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    if p.selected() is .Some((from, to)) { p.mark_range(from, to, SELECTED, part, mut out) }
+    p.mark_found(part, FOUND, FOUND_NOW, mut out)
+    p.mark_field(part, SELECTED, mut out)
+    out
+}
+
+/// Marks the text from one place to another, as far as it lies in `part`.
+fn Page.mark_range(p: Page, from: Place, to: Place, color: base.Color, part: base.Rect, mut out: Vec<Mark>) {
+    if from.node == to.node {
+        for at in p.lines_of(from.node) { p.mark_line(at.to_u64(), from.byte, to.byte, color, part, mut out) }
+        return
+    }
+    let (first, last) = (p.rank(from.node), p.rank(to.node))
+    for at in 0..p.tree.fragments.len() {
+        let f = p.tree.fragments[at]
+        if !p.is_page_text(f) { continue }
+        let rank = p.rank(f.node)
+        if rank < first || rank > last { continue }
+        p.mark_line(at, if rank == first { from.byte } else { 0 }, if rank == last { to.byte } else { 0xffffffff }, color, part, mut out)
+    }
+}
+
+/// Marks the bytes `from` up to `to` of one line, when they are in it.
+fn Page.mark_line(p: Page, at: u64, from: u32, to: u32, color: base.Color, part: base.Rect, mut out: Vec<Mark>) {
+    let f = p.tree.fragments[at]
+    let shift = p.shift(at)
+    let place = f.rect.moved(-shift.x, -shift.y)
+    if !touches(place, part) { return }
+    let content = f.content
+    let .Text { start, end, .. } = content else { return }
+    let (a, b) = (std.num.max(from, start), std.num.min(to, end))
+    if a >= b { return }
+    let (x0, x1) = (x_of(f, a), x_of(f, b))
+    let seen = p.clipped_by_boxes(at, base.Rect { x: place.x + std.f32.min(x0, x1), y: place.y, w: (x1 - x0).abs(), h: place.h })
+    if !seen.is_empty() { out.push(Mark { rect: seen, color }) }
+}
+
+/// What the boxes around a fragment let through of a rectangle in it: those that scroll or cut off what doesn't fit.
+fn Page.clipped_by_boxes(p: Page, fragment: u64, rect: base.Rect) -> base.Rect {
+    let r = rect
+    let at = p.index.parents[fragment]
+    while at != 0 {
+        let f = p.tree.fragments[at.to_u64()]
+        let style = p.styles.list[std.num.min(f.style.to_u64(), p.styles.list.len() - 1)]
+        if f.scroll.is_some() || !(style.overflow_y is .Visible) || !(style.overflow_x is .Visible) {
+            let s = p.shift(at.to_u64())
+            let (left, top) = (std.f32.max(r.x, f.rect.x + f.border.left - s.x), std.f32.max(r.y, f.rect.y + f.border.top - s.y))
+            let (right, bottom) = (std.f32.min(r.right(), f.rect.right() - f.border.right - s.x), std.f32.min(r.bottom(), f.rect.bottom() - f.border.bottom - s.y))
+            r = base.Rect { x: left, y: top, w: std.f32.max(right - left, 0.0), h: std.f32.max(bottom - top, 0.0) }
+        }
+        at = p.index.parents[at.to_u64()]
+    }
+    r
+}
+
+/// How far the boxes around a fragment have scrolled it away from its place.
+fn Page.shift(p: Page, fragment: u64) -> base.Point {
+    let sum = base.Point {}
+    // Most pages have no box that has scrolled.
+    if p.scrolls.by_fragment.len() <= 1 { return sum }
+    let at = p.index.parents[fragment]
+    while at != 0 {
+        if p.scrolls.by_fragment.get_cloned(at) is .Some(s) { sum = base.Point { x: sum.x + s.x, y: sum.y + s.y } }
+        at = p.index.parents[at.to_u64()]
+    }
+    sum
+}
+
+fn touches(a: base.Rect, b: base.Rect) -> bool { a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom() }
+
+/// The selected text as it is shown: spaces as the page has them, and a new line for each block.
+fn Page.copied(p: Page) -> str {
+    let .Some((from, to)) = p.selected() else { return "" }
+    let out = ""
+    let at = from.node
+    let end = p.rank(to.node)
+    let line_owed = false
+    while !at.is_none() && p.rank(at) <= end && out.len() < ipc.MAX_TEXT {
+        let n = p.doc.node(at)
+        if n.kind == .Text && p.index.first.contains(at.ix) {
+            let a = if at == from.node { from.byte.to_u64() } else { 0 }
+            let b = if at == to.node { to.byte.to_u64() } else { n.text.len() }
+            if a < b {
+                if line_owed && !out.is_empty() { out.push("\n") }
+                line_owed = false
+                push_shown(mut out, n.text[a..b], p.style_of(at).text.white_space)
+            }
+        } else if n.kind == .Element {
+            if p.doc.is(at, "br") { out.push("\n") } else if is_block(p.style_of(at).display) { line_owed = true }
+        }
+        // The end of a block is a new line too: what comes next lies in another one.
+        let next = p.doc.following(at, dom.DOCUMENT)
+        let up = at
+        while !up.is_none() && !next.is_none() && up != p.doc.node(next).parent && up != p.doc.node(next).prev {
+            up = p.doc.node(up).parent
+            if !up.is_none() && p.doc.node(up).kind == .Element && up != p.doc.node(next).parent && is_block(p.style_of(up).display) { line_owed = true }
+        }
+        at = next
+    }
+    out.trim()
+}
+
+fn is_block(d: css.Display) -> bool { !(d is .None | .Contents | .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable | .TableCell | .TableColumn | .TableColumnGroup) }
+
+/// Adds text as it is shown: with single spaces, unless the style keeps them.
+priv fn push_shown(mut out: str, content: view str, space: css.WhiteSpace) {
+    if space is .Pre | .PreWrap | .BreakSpaces { out.push(content); return }
+    for c in content.chars() {
+        let is_space = c == ' ' || c == '\t' || c == '\r' || c == '\n' && !(space is .PreLine)
+        if !is_space { out.push_char(c) } else if !out.is_empty() && !out.ends_with(" ") && !out.ends_with("\n") { out.push(" ") }
+    }
+}
+
+/// Selects the whole page.
+fn Page.select_all(mut p: Page) {
+    let first: Option<Place> = .None
+    let last: Option<Place> = .None
+    for f in p.tree.fragments {
+        if !p.is_page_text(f) { continue }
+        let content = f.content
+        let .Text { start, end, .. } = content else { continue }
+        let (a, b) = (Place { node: f.node, byte: start }, Place { node: f.node, byte: end })
+        if first is .Some(x) && !p.is_before(a, x) {} else { first = .Some(a) }
+        if last is .Some(x) && !p.is_before(x, b) {} else { last = .Some(b) }
+    }
+    if first is .Some(from) && last is .Some(to) { p.select(.Some(Selection { from, to })) }
+}
+
+/// Selects something else, or nothing, and has the difference drawn.
+fn Page.select(mut p: Page, to: Option<Selection>) {
+    if to == p.selection { return }
+    let part = p.visible_part()
+    let before: Vec<Mark> = []
+    if p.selected() is .Some((a, b)) { p.mark_range(a, b, SELECTED, part, mut before) }
+    p.selection = to
+    let after: Vec<Mark> = []
+    if p.selected() is .Some((a, b)) { p.mark_range(a, b, SELECTED, part, mut after) }
+    for m in before { if !after.contains(m) { p.screen.damage(m.rect) } }
+    for m in after { if !before.contains(m) { p.screen.damage(m.rect) } }
+}

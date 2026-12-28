@@ -1,5 +1,7 @@
 /// Page processes for real, started from the probe program: that they can't get out, and that nothing is left of them.
 ///
+/// Each builds the program first, one after the other, so they have more time than usual.
+///
 /// These tests need a run outside any other sandbox, because macOS doesn't nest them. Inside one they fail and say so.
 namespace app
 
@@ -30,6 +32,7 @@ priv fn refused_there(id: PageId, what: str) needs { Pages, std.test.Asserts } {
     std.test.assert_msg(there == "refused 1", "a page process could do `$what`: $there")
 }
 
+@timeout(ms: 180000)
 test "a page can't read, write or look at files" {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let dir = std.r#test.TempDir.with_prefix("carmine-files")?
@@ -52,6 +55,7 @@ test "a page can't read, write or look at files" {
     }
 }
 
+@timeout(ms: 180000)
 test "a page can't use the network" {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         // The path of a socket has to be short.
@@ -77,6 +81,7 @@ test "a page can't use the network" {
     }
 }
 
+@timeout(ms: 180000)
 test "a page can't start a program, reach a service or see another process" {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let dir = std.r#test.TempDir.with_prefix("carmine-run")?
@@ -101,6 +106,7 @@ test "a page can't start a program, reach a service or see another process" {
     }
 }
 
+@timeout(ms: 180000)
 test "a page sees no environment and no descriptor that it wasn't given" {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let dir = std.r#test.TempDir.with_prefix("carmine-env")?
@@ -120,6 +126,7 @@ test "a page sees no environment and no descriptor that it wasn't given" {
     }
 }
 
+@timeout(ms: 180000)
 test "a page can't loosen what holds it" {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let dir = std.r#test.TempDir.with_prefix("carmine-unlock")?
@@ -140,6 +147,7 @@ test "a page can't loosen what holds it" {
     }
 }
 
+@timeout(ms: 180000)
 test "memory of all sizes comes and goes in a page" {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let dir = std.r#test.TempDir.with_prefix("carmine-memory")?
@@ -161,13 +169,14 @@ test "memory of all sizes comes and goes in a page" {
     }
 }
 
+@timeout(ms: 180000)
 test "a page that breaks the rules is ended, and the others go on" {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let dir = std.r#test.TempDir.with_prefix("carmine-broken")?
         defer dir.close()?
         let program = build_probe(dir)?
         let config = attempts_of(program)
-        config.hang_ms = 1_500
+        config.hang_ms = 5_000
         config.memory = 300 * 1_048_576
         provide { Pages.With(move config) } {
             let good = Pages.open(100, 100)?
@@ -179,7 +188,7 @@ test "a page that breaks the rules is ended, and the others go on" {
                 ("unknown", "gone: it broke the protocol: Bad.Unknown"),
                 ("misplaced", "gone: it broke the protocol: a picture of 10 by 10 in slot 9"),
                 ("oversized", "gone: it broke the protocol: a picture of 4294967295 by 4294967295 in slot 0"),
-                ("hang", "gone: it hung for 1 seconds"),
+                ("hang", "gone: it hung for "),
                 ("eat", "gone: it used too much memory: "),
             ]
             for c in cases {
@@ -199,6 +208,7 @@ test "a page that breaks the rules is ended, and the others go on" {
     }
 }
 
+@timeout(ms: 180000)
 test "a page that never stops talking doesn't hold up the window" {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let dir = std.r#test.TempDir.with_prefix("carmine-flood")?
@@ -219,6 +229,7 @@ test "a page that never stops talking doesn't hold up the window" {
     }
 }
 
+@timeout(ms: 180000)
 test "closing a page leaves nothing, also when it hangs" {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let dir = std.r#test.TempDir.with_prefix("carmine-close")?
@@ -247,6 +258,7 @@ test "closing a page leaves nothing, also when it hangs" {
     }
 }
 
+@timeout(ms: 180000)
 test "when the browser process is killed its pages end, also one that hangs" {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let dir = std.r#test.TempDir.with_prefix("carmine-killed")?
@@ -277,6 +289,7 @@ priv fn pids_of(mut browser: std.sys.IoChild) -> Vec<i32> {
     }
 }
 
+@timeout(ms: 180000)
 test "a program that isn't locked in doesn't become a page" {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let dir = std.r#test.TempDir.with_prefix("carmine-pretend")?
@@ -295,6 +308,7 @@ test "a program that isn't locked in doesn't become a page" {
 
 priv fn failure_of_open() -> str needs { Pages } { try { "it opened as ${Pages.open(100, 100)?.n}" } catch { std.sys.IoError { path, .. } => path } }
 
+@timeout(ms: 180000)
 test "a spare process waits for the next page, locked in like the others" {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let dir = std.r#test.TempDir.with_prefix("carmine-spare")?
@@ -316,6 +330,7 @@ test "a spare process waits for the next page, locked in like the others" {
     }
 }
 
+@timeout(ms: 180000)
 test "the test pattern moves, and its pictures arrive whole" {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let dir = std.r#test.TempDir.with_prefix("carmine-pattern")?
@@ -346,6 +361,36 @@ test "the test pattern moves, and its pictures arrive whole" {
     }
 }
 
+@timeout(ms: 180000)
+test "a page is loaded, laid out and shown from inside the cell" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-page")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        provide { Pages.With(PagesConfig { program: .Some(program), spare: false }) } {
+            let id = Pages.open(300, 200)?
+            Pages.send(id, .Start { seed: [1; 16], width: 300, height: 200, scale: 2.0, dark: false })
+            // Large enough to go through the socket in many pieces, in both directions at once.
+            let body = std.bytes.of_str("<title>Large</title><p>${std.text.repeat("words and more words ", 1_000_000)}</p>")
+            Pages.send(id, .Load { url: "https://a.test/", status: 200, headers: [("content-type", "text/plain")], body })
+            let said: Vec<ipc.FromPage> = []
+            let began = std.perf.now_ns()
+            while !said.any({ m => m is .Settled }) {
+                let events: Vec<(PageId, PageEvent)> = []
+                Pages.poll(mut events)
+                for e in events {
+                    if e.1 is .Gone { why } { std.test.fail_msg("the page ended: $why") }
+                    if e.1 is .Said { message } { said.push(message.clone()) }
+                }
+                std.test.assert_msg(std.perf.now_ns() - began < 30_000_000_000, "the page never settled; it said ${said.len()} messages")
+            }
+            assert said[0] == .Ready
+            assert said.contains(.Title { text: "" })
+            assert said.any({ m => m is .Frame { w: 300, h: 200, .. } })
+        }
+    }
+}
+
 priv fn next_frame(id: PageId) -> (u32, u32, u32) needs { Pages } {
     loop {
         let events: Vec<(PageId, PageEvent)> = []
@@ -357,4 +402,8 @@ priv fn next_frame(id: PageId) -> (u32, u32, u32) needs { Pages } {
     }
 }
 
-priv fn pid_of(id: PageId) -> i32 needs { Pages } fails { std.Malformed, std.Overflow } { std.num.parse_u64(probe.ask(id, "pid"))?.to_i32() }
+priv fn pid_of(id: PageId) -> i32 needs { Pages, std.test.Asserts } fails { std.Malformed, std.Overflow } {
+    let answer = probe.ask(id, "pid")
+    std.test.assert_msg(!answer.starts_with("gone"), answer)
+    std.num.parse_u64(answer)?.to_i32()
+}

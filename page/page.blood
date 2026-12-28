@@ -1,0 +1,203 @@
+/// The state of a page, and the messages that change it.
+///
+/// A message only notes what has to be done again. `Page.turn` then does it once, however many messages there were, and sends a picture when there is something new to see and a slot for it.
+namespace page
+
+/// What is out of date. Each includes what comes after it.
+@derive(Copy, Eq, Ord, Show) enum Stale { Nothing, Layout, Style }
+
+/// The part of the window that shows the page.
+@derive(Copy)
+struct Window {
+    /// In device pixels.
+    w: u32 = 0
+    h: u32 = 0
+    /// Device pixels to a point of the window.
+    scale: f32 = 1.0
+    /// CSS pixels are as many times larger than points.
+    zoom: f32 = 1.0
+    dark: bool = false
+    visible: bool = true
+    /// Whether keys go to the page.
+    focused: bool = true
+}
+
+/// A place in a text of the document: before the byte `byte` of a text node.
+@derive(Copy, Eq, Show) struct Place { node: dom.NodeId, byte: u32 }
+
+/// What is selected, from where the mouse went down to where it is now, so `to` may come first.
+@derive(Copy, Eq, Show) struct Selection { from: Place, to: Place }
+
+pub struct Page {
+    key: std.crypto.SipKey
+    window: Window
+    has_started: bool = false
+    pattern: Option<Pattern> = .None
+
+    /// The address of the page and the one that its links are relative to, which differ when it has a `<base>`.
+    url: str = ""
+    base: str = ""
+    doc: dom.Document
+    /// The revision of `doc` that everything below knows.
+    seen: u64 = 0
+    fonts: text.Fonts
+    loading: Loading
+    styles: css.Styles
+    tree: layout.Tree
+    list: paint.List
+    index: Index
+    stale: Stale = Stale.Nothing
+    /// Sizes have changed, so even equal styles need a new layout.
+    needs_layout: bool = true
+
+    /// How far the page has scrolled, in CSS pixels, and the boxes in it, by node.
+    scroll: base.Point = base.Point {}
+    inner: Map<u32, base.Point>
+    scrolls: paint.Scrolls
+    /// The last `Scrolled`.
+    told: Option<(base.Point, base.Size)> = .None
+    /// The place in the address, until the page has it and a person hasn't scrolled.
+    goal: Option<str> = .None
+
+    at: css.Interaction = css.Interaction {}
+    mouse: Mouse = Mouse {}
+    selection: Option<Selection> = .None
+    field: Option<Field> = .None
+    /// The caret has moved and should be in sight.
+    follows_caret: bool = false
+    /// What controls said before a person changed them, for `<input type=reset>`: the value, or whether it was checked.
+    defaults: Map<u32, str>
+    find: Find
+    screen: Screen
+    /// When to go somewhere else by itself (`<meta http-equiv=refresh>`).
+    refresh: Option<(u64, str)> = .None
+    /// For the borders between the parts of a form.
+    forms_sent: u64 = 0
+}
+
+pub fn Page.new(key: std.crypto.SipKey) -> Page {
+    Page {
+        key, window: Window {}, doc: dom.Document.new(key), fonts: text.Fonts.new(), loading: Loading.new(key)
+        styles: css.Styles { list: [css.Computed {}], of: [0], before: Map.new<u32, u32>(), after: Map.new<u32, u32>(), marker: Map.new<u32, u32>() }
+        tree: layout.Tree { fragments: [], size: base.Size {} }
+        list: paint.List { count: 0, background: base.WHITE }
+        index: Index {}, inner: Map.new<u32, base.Point>(), defaults: Map.new<u32, str>(), scrolls: paint.Scrolls { by_fragment: Map.new<u32, base.Point>() }
+        find: Find {}, screen: Screen.new()
+    }
+}
+
+/// Device pixels to a CSS pixel.
+fn Page.density(p: Page) -> f32 { p.window.scale * p.window.zoom }
+
+/// The size of the window in CSS pixels.
+fn Page.view(p: Page) -> base.Size { base.Size { w: p.window.w.to_f32() / p.density(), h: p.window.h.to_f32() / p.density() } }
+
+/// The part of the page that the window shows.
+fn Page.visible_part(p: Page) -> base.Rect {
+    let v = p.view()
+    base.Rect { x: p.scroll.x, y: p.scroll.y, w: v.w, h: v.h }
+}
+
+fn Page.mark(mut p: Page, what: Stale) {
+    p.stale = std.num.max(p.stale, what)
+    p.needs_layout = true
+}
+
+/// The mouse or the focus is at another element, which only matters when a style depends on it.
+fn Page.moved(mut p: Page, at: css.Interaction) {
+    if at == p.at { return }
+    p.at = at
+    p.stale = .Style
+}
+
+/// The page itself has changed its document, for instance a field in it.
+fn Page.edited(mut p: Page) {
+    p.seen = p.doc.revision
+    p.mark(.Style)
+}
+
+/// Takes a message. Nothing in it can make the page trap.
+pub fn Page.take(mut p: Page, move message: ipc.ToPage) needs { Wire, Engine, Scripts } {
+    match move message {
+        .Start { seed, width, height, scale, dark } => {
+            if p.has_started { return }
+            p = Page.new(std.crypto.SipKey.from_bytes(seed))
+            p.has_started = true
+            p.window.dark = dark
+            p.resize(width, height, scale)
+            Wire.send(.Ready)
+        }
+        .Font { bytes, face } => {
+            // One that can't be read is missed by nobody: text looks for another.
+            let added = try p.fonts.add(move bytes, face)
+            if added.is_ok() { p.mark(.Layout) }
+        }
+        .Load { url, status: _, headers, body } => p.load(url, headers, move body)
+        .Fetched { id, reply } => p.fetched(id, move reply)
+        .Resize { width, height, scale } => p.resize(width, height, scale)
+        .Appearance { dark } => if dark != p.window.dark {
+            p.window.dark = dark
+            p.mark(.Style)
+        }
+        .Input { event } => p.input(event)
+        .Zoom { factor } => {
+            let zoom = std.f32.clamp(factor, 0.2, 5.0)
+            if zoom != p.window.zoom {
+                // What is at the top stays at the top.
+                let kept = p.scroll.y / std.f32.max(p.tree.size.h, 1.0)
+                p.window.zoom = zoom
+                p.mark(.Style)
+                p.update()
+                p.scroll_to(base.Point { x: p.scroll.x, y: kept * p.tree.size.h })
+            }
+        }
+        .Find { text, step } => p.search(text, step)
+        .FrameShown { slot } => p.screen.give_back(slot)
+        .Visible { on } => p.window.visible = on
+        .Evaluate { id, source } => {
+            let result = Scripts.evaluate(mut p.doc, source)
+            let failed = result.is_err()
+            Wire.send(.Evaluated { id, value: clipped(match result { .Ok(v) => v, .Err(v) => v }, ipc.MAX_TEXT), failed })
+        }
+        .Picture { slot } => p.picture(slot)
+    }
+}
+
+priv fn Page.resize(mut p: Page, w: u32, h: u32, scale: f32) {
+    // A window without a size shows nothing, and so does one that has no place in the frame memory.
+    p.window.w = w
+    p.window.h = h
+    p.window.scale = std.f32.clamp(scale, 0.25, 8.0)
+    if p.pattern.is_some() && ipc.place(0, w, h).is_some() { p.pattern = .Some(Pattern.new(w, h)) }
+    p.mark(.Style)
+}
+
+/// Does what has to be done, once.
+pub fn Page.turn(mut p: Page) needs { Wire, Engine, Scripts } {
+    let now = Wire.now_ms()
+    if p.refresh is .Some(r) && now >= r.0 {
+        let to = r.1.clone()
+        p.refresh = .None
+        p.go(to, false, false)
+    }
+    p.run_scripts(now)
+    p.update()
+    if p.follows_caret { p.show_caret() }
+    p.blink(now)
+    p.draw()
+    p.settle()
+}
+
+/// How long the page can sleep when no message comes: `None` is without end.
+pub fn Page.patience(p: Page, now: u64) -> Option<u64> needs { Scripts } {
+    if p.can_draw() && p.needs_drawing() { return .Some(0) }
+    let next: Option<u64> = .None
+    let first: Option<u64> = if p.loading.is_hidden() { .Some(p.loading.show_by) } else { .None }
+    for due in [first, Scripts.next_timer(), if p.refresh is .Some(r) { Option.Some(r.0) } else { .None }, p.next_blink()] {
+        if due is .Some(t) { next = .Some(if next is .Some(n) { std.num.min(n, t) } else { t }) }
+    }
+    if next is .Some(t) { .Some(t.saturating_sub(now)) } else { .None }
+}
+
+/// A text cut to a number of bytes, between two characters.
+priv fn clipped(text: str, limit: u64) -> str { if text.len() <= limit { text.clone() } else { text[0..text.floor_char_boundary(limit)].clone() } }

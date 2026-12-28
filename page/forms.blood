@@ -1,0 +1,208 @@
+/// Sending forms (HTML, "form submission algorithm").
+namespace page
+
+/// What one control adds to a form.
+@derive(Eq, Show) struct Entry { name: str, value: str, is_file: bool = false }
+
+/// The form that a control belongs to.
+priv fn form_of(doc: dom.Document, node: dom.NodeId) -> dom.NodeId {
+    if doc.attr(node, "form") is .Some(id) {
+        let at = doc.following(dom.DOCUMENT, dom.DOCUMENT)
+        while !at.is_none() {
+            if doc.is(at, "form") && doc.attr(at, "id") is .Some(i) && i == id { return at }
+            at = doc.following(at, dom.DOCUMENT)
+        }
+        return dom.NONE
+    }
+    let at = doc.node(node).parent
+    while !at.is_none() {
+        if doc.is(at, "form") { return at }
+        at = doc.node(at).parent
+    }
+    // In old tables a `<form>` closes before its fields, which the parser alone knows. The last form before the field that has none inside is that one.
+    let found = dom.NONE
+    let walk = doc.following(dom.DOCUMENT, dom.DOCUMENT)
+    while !walk.is_none() && walk != node {
+        if doc.is(walk, "form") { found = if doc.node(walk).first.is_none() { walk } else { dom.NONE } }
+        walk = doc.following(walk, dom.DOCUMENT)
+    }
+    found
+}
+
+/// The controls of a form, in the order of the document.
+fn controls_of(doc: dom.Document, form: dom.NodeId) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    let at = doc.following(dom.DOCUMENT, dom.DOCUMENT)
+    while !at.is_none() {
+        if (doc.is(at, "input") || doc.is(at, "button") || doc.is(at, "select") || doc.is(at, "textarea")) && form_of(doc, at) == form { out.push(at) }
+        at = doc.following(at, dom.DOCUMENT)
+    }
+    out
+}
+
+/// Whether a control or a `<fieldset>` around it is switched off.
+priv fn is_off(doc: dom.Document, node: dom.NodeId) -> bool {
+    if is_disabled(doc, node) { return true }
+    let at = doc.node(node).parent
+    while !at.is_none() {
+        if doc.is(at, "fieldset") && is_disabled(doc, at) { return true }
+        if doc.is(at, "datalist") { return true }
+        at = doc.node(at).parent
+    }
+    false
+}
+
+/// What the form sends (HTML, "constructing the entry list").
+priv fn entries_of(doc: dom.Document, form: dom.NodeId, submitter: dom.NodeId) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for c in controls_of(doc, form) {
+        if is_off(doc, c) { continue }
+        let kind = input_type(doc, c)
+        let name = attribute(doc, c, "name")
+        let is_button = doc.is(c, "button") || kind == "submit" || kind == "reset" || kind == "button" || kind == "image"
+        if is_button && c != submitter { continue }
+        if kind == "image" {
+            let before = if name.is_empty() { "" } else { "$name." }
+            out.push(Entry { name: "${before}x", value: "0" })
+            out.push(Entry { name: "${before}y", value: "0" })
+            continue
+        }
+        if name.is_empty() { continue }
+        if doc.is(c, "select") {
+            for o in options_of(doc, c) { if o.1 && !is_disabled(doc, o.0) { out.push(Entry { name: name.clone(), value: option_value(doc, o.0) }) } }
+            continue
+        }
+        match kind {
+            "checkbox" | "radio" => if doc.attr(c, "checked").is_some() { out.push(Entry { name, value: if doc.attr(c, "value").is_some() { attribute(doc, c, "value") } else { "on" } }) }
+            "file" => out.push(Entry { name, value: "", is_file: true })
+            "hidden" if std.text.eq_ignore_ascii_case(name, "_charset_") => out.push(Entry { name, value: "UTF-8" })
+            _ => out.push(Entry { name, value: value_of(doc, c) })
+        }
+    }
+    out
+}
+
+/// The options of a list and whether each is chosen. In a list for one choice the last chosen one counts, and the first when there is none.
+fn options_of(doc: dom.Document, select: dom.NodeId) -> Vec<(dom.NodeId, bool)> {
+    let out: Vec<(dom.NodeId, bool)> = []
+    let at = doc.following(select, select)
+    while !at.is_none() {
+        if doc.is(at, "option") { out.push((at, doc.attr(at, "selected").is_some())) }
+        at = doc.following(at, select)
+    }
+    if doc.attr(select, "multiple").is_some() || out.is_empty() { return out }
+    let chosen = out.find_index({ o => !is_disabled(doc, o.0) }) ?? 0
+    for n in 0..out.len() { if out[n].1 { chosen = n } }
+    for n in 0..out.len() { out[n] = (out[n].0, n == chosen) }
+    out
+}
+
+priv fn option_value(doc: dom.Document, option: dom.NodeId) -> str { if doc.attr(option, "value").is_some() { attribute(doc, option, "value") } else { one_line(text_in(doc, option)) } }
+
+/// `a=1&b=two+words`.
+priv fn urlencoded(entries: Vec<Entry>) -> str {
+    let out = ""
+    for e in entries {
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_form(mut out, with_crlf(e.name))
+        out.push("=")
+        std.url.encode_form(mut out, with_crlf(e.value))
+    }
+    out
+}
+
+priv fn with_crlf(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n") }
+
+/// `multipart/form-data` (RFC 7578, and HTML for how names are written).
+priv fn multipart(entries: Vec<Entry>, border: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for e in entries {
+        let name = with_crlf(e.name).replace("\r", "%0D").replace("\n", "%0A").replace("\"", "%22")
+        out.push_str("--$border\r\nContent-Disposition: form-data; name=\"$name\"")
+        if e.is_file { out.push_str("; filename=\"\"\r\nContent-Type: application/octet-stream") }
+        out.push_str("\r\n\r\n")
+        out.push_str(if e.is_file { "" } else { with_crlf(e.value) })
+        out.push_str("\r\n")
+    }
+    out.push_str("--$border--\r\n")
+    out.into_vec()
+}
+
+/// A border that no entry has in it. It comes from the key of the page, so that nobody can foresee it.
+priv fn Page.border(mut p: Page, entries: Vec<Entry>) -> str {
+    loop {
+        p.forms_sent += 1
+        let border = "----CarmineFormBoundary"
+        for part in 0..2u64 { border.push(std.text.show(p.key.hash24([p.forms_sent.to_u8(), (p.forms_sent / 256).to_u8(), part.to_u8()]))) }
+        if !entries.any({ e => e.value.contains(border) || e.name.contains(border) }) { return border }
+    }
+}
+
+/// Enter in a field sends its form with the first button that sends it, or without one when there is only this field.
+fn Page.submit_from(mut p: Page, field: dom.NodeId) needs { Wire, Engine, Scripts } {
+    let form = form_of(p.doc, field)
+    if form.is_none() { return }
+    let fields = 0u64
+    for c in controls_of(p.doc, form) {
+        if sends(p.doc, c) {
+            // A button that is switched off keeps the form from being sent.
+            if !is_off(p.doc, c) { p.click(c, ipc.Keys {}) }
+            return
+        }
+        if p.doc.is(c, "input") && is_text_field(p.doc, c) { fields += 1 }
+    }
+    if fields <= 1 { p.submit(form, dom.NONE, false) }
+}
+
+/// Whether a click on it sends the form.
+fn sends(doc: dom.Document, node: dom.NodeId) -> bool {
+    let kind = input_type(doc, node)
+    if doc.is(node, "button") { return !(std.text.eq_ignore_ascii_case(attribute(doc, node, "type"), "button") || std.text.eq_ignore_ascii_case(attribute(doc, node, "type"), "reset")) }
+    kind == "submit" || kind == "image"
+}
+
+/// Sends a form. `submitter` is the button that was clicked, whose own attributes come first.
+fn Page.submit(mut p: Page, form: dom.NodeId, submitter: dom.NodeId, new_tab: bool) needs { Wire, Scripts } {
+    if !Scripts.event(mut p.doc, form, "submit") { return }
+    let method = std.text.ascii_lower_str(p.form_attribute(form, submitter, "formmethod", "method")).trim()
+    if method == "dialog" { return }
+    let kind = std.text.ascii_lower_str(p.form_attribute(form, submitter, "formenctype", "enctype")).trim()
+    let action = p.form_attribute(form, submitter, "formaction", "action").trim()
+    let in_new = new_tab || std.text.eq_ignore_ascii_case(p.form_attribute(form, submitter, "formtarget", "target"), "_blank")
+    let .Some(url) = (if action.is_empty() { Option.Some(p.url.clone()) } else { join(p.base, action) }) else { return }
+    let entries = entries_of(p.doc, form, submitter)
+    if method != "post" {
+        let plain = without_fragment(url)
+        let rest = url[plain.len()..url.len()].clone()
+        let question = std.bytes.find_byte(plain, 0, plain.len(), '?')
+        let whole = "${plain[0..question].clone()}?${urlencoded(entries)}$rest"
+        if whole.len() <= ipc.MAX_URL { p.navigate(whole, "GET", [], "", in_new, true) }
+        return
+    }
+    let (body, content_type) = match kind {
+        "multipart/form-data" => {
+            let border = p.border(entries)
+            (multipart(entries, border), "multipart/form-data; boundary=$border")
+        }
+        "text/plain" => {
+            let lines = ""
+            for e in entries { lines.push("${with_crlf(e.name)}=${with_crlf(e.value)}\r\n") }
+            (std.bytes.of_str(lines), "text/plain")
+        }
+        _ => (std.bytes.of_str(urlencoded(entries)), "application/x-www-form-urlencoded"),
+    }
+    p.navigate(url, "POST", move body, content_type, in_new, true)
+}
+
+priv fn Page.form_attribute(p: Page, form: dom.NodeId, submitter: dom.NodeId, own: str, common: str) -> str {
+    if !submitter.is_none() && p.doc.attr(submitter, own).is_some() { attribute(p.doc, submitter, own) } else { attribute(p.doc, form, common) }
+}
+
+/// Goes to an address by itself or because a person asked for it.
+fn Page.go(mut p: Page, url: str, new_tab: bool, by_user: bool) needs { Wire } { p.navigate(url, "GET", [], "", new_tab, by_user) }
+
+priv fn Page.navigate(mut p: Page, url: str, method: str, move body: Vec<u8>, content_type: str, new_tab: bool, by_user: bool) needs { Wire } {
+    // An address of a script would need one that runs. The others are for the browser process to judge.
+    if url.is_empty() || url.starts_with("javascript:") { return }
+    Wire.send(.Navigate { url: url.clone(), method: method.clone(), body: move body, content_type: content_type.clone(), new_tab, replace: !by_user, by_user })
+}

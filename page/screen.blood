@@ -1,0 +1,228 @@
+/// From the boxes to the frame memory: only what changed is drawn, and only the rows that a slot doesn't have yet are copied to it.
+namespace page
+
+/// A part of the window, in device pixels.
+@derive(Copy, Eq, Show) struct Area { x: u32, y: u32, w: u32, h: u32 }
+
+/// Rows `from` up to `to`.
+@derive(Copy, Eq, Show) struct Rows { from: u32 = 0, to: u32 = 0 }
+
+fn Rows.with(r: Rows, other: Rows) -> Rows {
+    if r.from >= r.to { return other }
+    if other.from >= other.to { return r }
+    Rows { from: std.num.min(r.from, other.from), to: std.num.max(r.to, other.to) }
+}
+
+struct Screen {
+    /// What the window shows, or will when the next picture is sent.
+    canvas: paint.Surface
+    /// Nothing in `canvas` is right any more.
+    is_spoiled: bool
+    /// Parts of the page that have to be drawn again, in CSS pixels from the top of the page.
+    damage: Vec<base.Rect>
+    /// Where the page was when `canvas` was drawn.
+    at: base.Point
+    /// Which slots the window still has.
+    busy: [bool; 3]
+    /// The rows of each slot that aren't those of `canvas`.
+    missing: [Rows; 3]
+}
+
+fn Screen.new() -> Screen {
+    Screen { canvas: paint.Surface { w: 0, h: 0, pixels: [] }, is_spoiled: true, damage: [], at: base.Point {}, busy: [false; 3], missing: [Rows {}; 3] }
+}
+
+/// Everything has to be drawn again.
+fn Screen.spoil(mut s: Screen) {
+    s.is_spoiled = true
+    s.damage.clear()
+}
+
+/// This part of the page has to be drawn again.
+fn Screen.damage(mut s: Screen, part: base.Rect) {
+    if s.is_spoiled { return }
+    s.damage.push(part)
+    // Many small parts cost more than one large one.
+    if s.damage.len() > 16 { s.spoil() }
+}
+
+fn Screen.give_back(mut s: Screen, slot: u32) { if slot < ipc.SLOTS { s.busy[slot.to_u64()] = false } }
+
+/// A slot to draw on. One picture is on the screen and one on its way, and the page waits until the window has taken that. More would only show older things later.
+priv fn Screen.free_slot(s: Screen) -> Option<u64> {
+    let best: Option<u64> = .None
+    let busy = 0u64
+    for at in 0..3u64 {
+        if s.busy[at] { busy += 1; continue }
+        let rows = s.missing[at].to.saturating_sub(s.missing[at].from)
+        if best is .Some(b) && s.missing[b].to.saturating_sub(s.missing[b].from) <= rows { continue }
+        best = .Some(at)
+    }
+    if busy >= 2 { .None } else { best }
+}
+
+/// Whether a picture could be sent now.
+fn Page.can_draw(p: Page) -> bool {
+    p.has_started && p.window.visible && ipc.place(0, p.window.w, p.window.h).is_some() && (p.pattern.is_some() || !p.tree.fragments.is_empty()) && p.screen.free_slot().is_some()
+}
+
+/// Whether there is something new to see.
+fn Page.needs_drawing(p: Page) -> bool {
+    p.pattern.is_some() || p.screen.is_spoiled || !p.screen.damage.is_empty() || p.screen.at != p.scroll || p.screen.canvas.w != p.window.w || p.screen.canvas.h != p.window.h
+}
+
+/// Sends a picture when there is something new to see and a slot for it.
+fn Page.draw(mut p: Page) needs { Wire, Engine } {
+    if !p.can_draw() || !p.needs_drawing() { return }
+    let .Some(slot) = p.screen.free_slot() else { return }
+    let (w, h) = (p.window.w, p.window.h)
+    if p.pattern is .Some(pattern) {
+        if !Wire.put(slot.to_u32(), w, h, 0, pattern.at(Wire.now_ms())) { return }
+        p.screen.missing[slot] = Rows { from: 0, to: h }
+    } else {
+        p.paint_canvas()
+        let rows = p.screen.missing[slot]
+        let line = w.to_u64() * 4
+        if rows.from < rows.to && !Wire.put(slot.to_u32(), w, h, rows.from, p.screen.canvas.pixels.view_of()[rows.from.to_u64() * line..rows.to.to_u64() * line]) { return }
+        p.screen.missing[slot] = Rows {}
+    }
+    p.screen.busy[slot] = true
+    Wire.send(.Frame { slot: slot.to_u32(), w, h })
+}
+
+/// Brings `canvas` up to date.
+fn Page.paint_canvas(mut p: Page) needs { Engine } {
+    let (w, h) = (p.window.w, p.window.h)
+    let d = p.density()
+    if p.screen.canvas.w != w || p.screen.canvas.h != h {
+        p.screen.canvas = paint.Surface.new(w, h)
+        p.screen.spoil()
+        p.screen.missing = [Rows { from: 0, to: h }; 3]
+    }
+    let areas: Vec<Area> = []
+    if !p.screen.is_spoiled && p.screen.at != p.scroll {
+        let down = ((p.scroll.y - p.screen.at.y) * d).round().to_i64()
+        if p.index.has_fixed || p.scroll.x != p.screen.at.x || down.abs() >= h.to_i64() { p.screen.spoil() }
+        else if down != 0 {
+            // What stays in sight only moves. Marks on the page move with it.
+            let line = w.to_u64() * 4
+            let by = down.abs().to_u64()
+            let kept = h.to_u64() - by
+            if down > 0 {
+                p.screen.canvas.pixels.copy_within(0, by * line, kept * line)
+                areas.push(Area { x: 0, y: kept.to_u32(), w, h: by.to_u32() })
+            } else {
+                p.screen.canvas.pixels.copy_within(by * line, 0, kept * line)
+                areas.push(Area { x: 0, y: 0, w, h: by.to_u32() })
+            }
+            for slot in 0..3u64 { p.screen.missing[slot] = Rows { from: 0, to: h } }
+        }
+    }
+    p.screen.at = p.scroll
+    if p.screen.is_spoiled {
+        let whole = Area { x: 0, y: 0, w, h }
+        let canvas = std.mem.replace(mut p.screen.canvas, paint.Surface { w: 0, h: 0, pixels: [] })
+        p.paint_area(whole, mut canvas)
+        p.screen.canvas = move canvas
+        for slot in 0..3u64 { p.screen.missing[slot] = Rows { from: 0, to: h } }
+    } else {
+        for part in p.screen.damage { if area_of(part, p.scroll, d, w, h) is .Some(a) { areas.push(a) } }
+        for a in areas {
+            let out = paint.Surface.new(a.w, a.h)
+            p.paint_area(a, mut out)
+            p.screen.lay(a, out)
+        }
+    }
+    p.screen.is_spoiled = false
+    p.screen.damage.clear()
+}
+
+/// The device pixels that a part of the page touches, or `None` when it's out of sight.
+priv fn area_of(part: base.Rect, scroll: base.Point, d: f32, w: u32, h: u32) -> Option<Area> {
+    let left = std.f32.clamp(((part.x - scroll.x) * d).floor(), 0.0, w.to_f32()).to_u32()
+    let top = std.f32.clamp(((part.y - scroll.y) * d).floor(), 0.0, h.to_f32()).to_u32()
+    let right = std.f32.clamp(((part.right() - scroll.x) * d).ceil(), 0.0, w.to_f32()).to_u32()
+    let bottom = std.f32.clamp(((part.bottom() - scroll.y) * d).ceil(), 0.0, h.to_f32()).to_u32()
+    if right <= left || bottom <= top { .None } else { .Some(Area { x: left, y: top, w: right - left, h: bottom - top }) }
+}
+
+/// Draws a part of the window, with the marks that lie on it.
+priv fn Page.paint_area(mut p: Page, a: Area, mut out: paint.Surface) needs { Engine } {
+    let d = p.density()
+    let part = base.Rect { x: p.scroll.x + a.x.to_f32() / d, y: p.scroll.y + a.y.to_f32() / d, w: a.w.to_f32() / d, h: a.h.to_f32() / d }
+    p.paint_part(part, mut out)
+}
+
+/// Draws a part of the page, with the marks that lie on it.
+fn Page.paint_part(mut p: Page, part: base.Rect, mut out: paint.Surface) needs { Engine } {
+    let d = p.density()
+    Engine.draw(p.list, mut p.fonts, p.loading.pictures, p.scrolls, part, d, mut out)
+    // Edges are rounded from the corner of the page and not of the part, so that a mark looks the same whichever part is drawn.
+    let (left, top) = ((part.x * d).round(), (part.y * d).round())
+    for m in p.marks(part) {
+        let (x0, y0) = ((m.rect.x * d).round() - left, (m.rect.y * d).round() - top)
+        blend(mut out, base.Rect { x: x0, y: y0, w: (m.rect.right() * d).round() - left - x0, h: (m.rect.bottom() * d).round() - top - y0 }, m.color)
+    }
+}
+
+/// Puts a drawn part in its place.
+priv fn Screen.lay(mut s: Screen, a: Area, part: paint.Surface) {
+    if part.pixels.len() != a.w.to_u64() * a.h.to_u64() * 4 { return }
+    let line = s.canvas.w.to_u64() * 4
+    let row = a.w.to_u64() * 4
+    for y in 0..a.h.to_u64() { s.canvas.pixels.copy_from_slice((a.y.to_u64() + y) * line + a.x.to_u64() * 4, part.pixels, y * row, row) }
+    for slot in 0..3u64 { s.missing[slot] = s.missing[slot].with(Rows { from: a.y, to: a.y + a.h }) }
+}
+
+/// Lays a colour over a rectangle of whole device pixels, as far as it lies inside.
+fn blend(mut out: paint.Surface, r: base.Rect, c: base.Color) {
+    let (w, h) = (out.w.to_f32(), out.h.to_f32())
+    let left = std.f32.clamp(r.x, 0.0, w).to_u64()
+    let right = std.f32.clamp(r.right(), 0.0, w).to_u64()
+    let top = std.f32.clamp(r.y, 0.0, h).to_u64()
+    let bottom = std.f32.clamp(r.bottom(), 0.0, h).to_u64()
+    let a = c.a.to_u32()
+    for y in top..std.num.max(bottom, top) {
+        for x in left..std.num.max(right, left) {
+            let at = (y * out.w.to_u64() + x) * 4
+            let over: [u32; 4] = [c.b.to_u32(), c.g.to_u32(), c.r.to_u32(), 255]
+            for i in 0..4u64 { out.pixels[at + i] = ((over[i] * a + out.pixels[at + i].to_u32() * (255 - a) + 127) / 255).to_u8() }
+        }
+    }
+}
+
+/// How many rows of a tall picture are drawn at a time.
+priv const BAND: u32 = 1024
+
+/// Draws the whole page, as large as it is, for a picture. One that is too tall for the memory is cut.
+fn Page.picture(mut p: Page, slot: u32) needs { Wire, Engine, Scripts } {
+    // Better one without a style sheet than none.
+    p.loading.show_by = 0
+    p.update()
+    if p.tree.fragments.is_empty() { return }
+    let d = p.density()
+    let w = p.window.w
+    if w == 0 { return }
+    let room = if slot == ipc.PICTURE_SLOT { ipc.PICTURE_BYTES } else { ipc.FRAME_BYTES }
+    let most = std.num.min(room / (w.to_u64() * 4), 1_000_000).to_f32()
+    let h = std.f32.clamp((std.f32.max(p.tree.size.h, p.view().h) * d).ceil(), 1.0, most).to_u32()
+    if ipc.place(slot, w, h).is_none() { return }
+    let was = p.scroll
+    p.scrolls.by_fragment.insert(0, base.Point {})
+    let y = 0u32
+    let is_good = true
+    while y < h && is_good {
+        let rows = std.num.min(BAND, h - y)
+        let out = paint.Surface.new(w, rows)
+        p.paint_part(base.Rect { x: 0.0, y: y.to_f32() / d, w: w.to_f32() / d, h: rows.to_f32() / d }, mut out)
+        is_good = Wire.put(slot, w, h, y, out.pixels)
+        y += rows
+    }
+    p.scrolls.by_fragment.insert(0, was)
+    // A slot of the window has another picture now.
+    if slot < ipc.SLOTS {
+        p.screen.missing[slot.to_u64()] = Rows { from: 0, to: p.window.h }
+        p.screen.busy[slot.to_u64()] = true
+    }
+    if is_good { Wire.send(.Frame { slot, w, h }) }
+}

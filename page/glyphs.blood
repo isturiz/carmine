@@ -1,0 +1,128 @@
+/// Between points and characters: where a byte of a text stands, which one is at a point, and which words and lines there are.
+namespace page
+
+/// The text of a fragment: its runs and which bytes of the node it shows.
+priv fn text_of(f: layout.Fragment) -> Option<(view Vec<text.Run>, u32, u32)> {
+    if f.content is .Text { runs, start, end, .. } { .Some((runs, start, end)) } else { .None }
+}
+
+/// How far from the left edge of the fragment the place before `byte` is.
+fn x_of(f: layout.Fragment, byte: u32) -> f32 {
+    let .Some((runs, _, _)) = text_of(f) else { return 0.0 }
+    let x = 0.0
+    for run in runs {
+        let before = 0.0
+        for g in run.glyphs { if g.cluster < byte { before += g.advance } }
+        if byte >= run.start && byte < run.end || byte == run.end && run.end > run.start { return x + (if run.rtl { run.width - before } else { before }) }
+        x += run.width
+    }
+    // Before everything or after it.
+    if runs.is_empty() || byte <= runs[0].start { 0.0 } else { x }
+}
+
+/// The byte of the text that is nearest to `x`, from the left edge of the fragment.
+priv fn byte_at(f: layout.Fragment, x: f32) -> u32 {
+    let .Some((_, start, end)) = text_of(f) else { return 0 }
+    let best = start
+    let distance = (x_of(f, start) - x).abs()
+    let .Some((runs, _, _)) = text_of(f) else { return start }
+    for run in runs {
+        for g in run.glyphs {
+            if g.cluster < start || g.cluster > end { continue }
+            let d = (x_of_glyph(run, g.cluster) + left_of(runs, run.start) - x).abs()
+            if d < distance { best = g.cluster; distance = d }
+        }
+    }
+    if (x_of(f, end) - x).abs() < distance { end } else { best }
+}
+
+priv fn x_of_glyph(run: text.Run, byte: u32) -> f32 {
+    let before = 0.0
+    for g in run.glyphs { if g.cluster < byte { before += g.advance } }
+    if run.rtl { run.width - before } else { before }
+}
+
+priv fn left_of(runs: Vec<text.Run>, start: u32) -> f32 {
+    let x = 0.0
+    for run in runs { if run.start == start { break }; x += run.width }
+    x
+}
+
+/// The character of a text at a point of the window. Beside the text it's the nearest line, so that a selection follows the mouse everywhere.
+fn Page.place_at(p: Page, x: f32, y: f32) -> Option<Place> needs { Engine } {
+    if p.hit(x, y) is .Some(h) && p.doc.node(h.node).kind == .Text && h.byte is .Some(b) { return p.sound(Place { node: h.node, byte: b }) }
+    let px = x + p.scroll.x
+    let py = y + p.scroll.y
+    let best: Option<u64> = .None
+    let least = std.f32.INFINITY
+    for at in 0..p.tree.fragments.len() {
+        let f = p.tree.fragments[at]
+        if !p.is_page_text(f) { continue }
+        let dy = outside(py, f.rect.y, f.rect.bottom())
+        let dx = outside(px, f.rect.x, f.rect.right())
+        // The line matters more than the column.
+        let d = dy * 1_000.0 + dx
+        if d < least { least = d; best = .Some(at) }
+    }
+    let .Some(at) = best else { return .None }
+    let f = p.tree.fragments[at]
+    let byte = if py < f.rect.y { byte_at(f, 0.0) } else if py > f.rect.bottom() { byte_at(f, f.rect.w) } else { byte_at(f, px - f.rect.x) }
+    p.sound(Place { node: f.node, byte })
+}
+
+priv fn outside(v: f32, from: f32, to: f32) -> f32 { if v < from { from - v } else if v > to { v - to } else { 0.0 } }
+
+/// Text of the document itself, and not of a control or a counter.
+fn Page.is_page_text(p: Page, f: layout.Fragment) -> bool { f.content is .Text { .. } && f.part == .Itself && f.node.at() < p.doc.nodes.len() && p.doc.node(f.node).kind == .Text }
+
+/// The place moved to where a character starts, in a text that is still there.
+fn Page.sound(p: Page, at: Place) -> Option<Place> {
+    if at.node.at() >= p.doc.nodes.len() { return .None }
+    let content = p.doc.node(at.node).text
+    .Some(Place { node: at.node, byte: content.floor_char_boundary(std.num.min(at.byte.to_u64(), content.len())).to_u32() })
+}
+
+/// Whether `a` stands before `b` in the document.
+fn Page.is_before(p: Page, a: Place, b: Place) -> bool {
+    if a.node == b.node { a.byte < b.byte } else { p.rank(a.node) < p.rank(b.node) }
+}
+
+fn Page.rank(p: Page, node: dom.NodeId) -> u32 { if node.at() < p.index.rank.len() { p.index.rank[node.at()] } else { 0xffffffff } }
+
+/// The word around a byte: letters and digits, or else the one character.
+fn word_around(content: str, byte: u64) -> (u64, u64) {
+    let from = byte
+    let to = byte
+    while from > 0 {
+        let before = content.floor_char_boundary(from - 1)
+        if !is_letter(std.text.decode_char(content, before).c) { break }
+        from = before
+    }
+    while to < content.len() {
+        let c = std.text.decode_char(content, to)
+        if !is_letter(c.c) { break }
+        to += c.len
+    }
+    if from == to && to < content.len() { to += std.text.decode_char(content, to).len }
+    (from, to)
+}
+
+/// Good enough to find words: letters, digits, and everything beyond Latin punctuation.
+priv fn is_letter(c: u32) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c >= 0xc0 && c != 0xd7 && c != 0xf7 && !(c >= 0x2000 && c <= 0x206f) && !(c >= 0x3000 && c <= 0x303f)
+}
+
+/// The beginning of the next word, or the end of the one before.
+fn next_word(content: str, byte: u64) -> u64 {
+    let at = byte
+    while at < content.len() && !is_letter(std.text.decode_char(content, at).c) { at += std.text.decode_char(content, at).len }
+    while at < content.len() && is_letter(std.text.decode_char(content, at).c) { at += std.text.decode_char(content, at).len }
+    at
+}
+
+fn previous_word(content: str, byte: u64) -> u64 {
+    let at = byte
+    while at > 0 && !is_letter(std.text.decode_char(content, content.floor_char_boundary(at - 1)).c) { at = content.floor_char_boundary(at - 1) }
+    while at > 0 && is_letter(std.text.decode_char(content, content.floor_char_boundary(at - 1)).c) { at = content.floor_char_boundary(at - 1) }
+    at
+}

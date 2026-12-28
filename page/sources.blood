@@ -1,0 +1,196 @@
+/// Reading what the attributes and texts of a document say: which picture, which words, and the addresses in a style sheet.
+namespace page
+
+/// An attribute, or an empty text.
+priv fn attribute(doc: dom.Document, node: dom.NodeId, name: str) -> str { if doc.attr(node, name) is .Some(v) { v.to_owned() } else { "" } }
+
+/// All text inside an element.
+priv fn text_in(doc: dom.Document, node: dom.NodeId) -> str {
+    let out = ""
+    let at = doc.following(node, node)
+    while !at.is_none() {
+        if doc.node(at).kind == .Text { out.push(doc.node(at).text) }
+        at = doc.following(at, node)
+    }
+    out
+}
+
+/// Without line breaks, and with single spaces.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    for word in std.text.split_views(text.replace("\n", " ").replace("\t", " ").replace("\r", " "), " ") {
+        if word.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    out
+}
+
+/// Whether a list of words, as in `rel`, has this one.
+priv fn has_word(list: str, word: str) -> bool { one_line(list).split(" ").any({ w => std.text.eq_ignore_ascii_case(w, word) }) }
+
+/// The best address of a picture for this screen, and how many of its pixels make a CSS pixel (HTML, "selecting an image source").
+priv fn picture_source(doc: dom.Document, node: dom.NodeId, from: str, density: f32, view_width: f32) -> Option<(str, f32)> {
+    let set = attribute(doc, node, "srcset")
+    let sizes = attribute(doc, node, "sizes")
+    let parent = doc.node(node).parent
+    if !parent.is_none() && doc.is(parent, "picture") {
+        // The first `<source>` that applies. Its media query would need the style engine, so one that has a query is left out.
+        let at = doc.node(parent).first
+        while !at.is_none() && at != node {
+            let kind = std.text.lower(attribute(doc, at, "type"))
+            let known = kind.is_empty() || kind == "image/webp" || kind == "image/png" || kind == "image/jpeg" || kind == "image/gif"
+            if doc.is(at, "source") && known && attribute(doc, at, "media").trim().is_empty() && !attribute(doc, at, "srcset").is_empty() {
+                set = attribute(doc, at, "srcset")
+                sizes = attribute(doc, at, "sizes")
+                break
+            }
+            at = doc.node(at).next
+        }
+    }
+    let best: Option<(str, f32)> = .None
+    let src = attribute(doc, node, "src")
+    for c in candidates(set, width_of(sizes, view_width)) {
+        // The smallest that is sharp enough, else the largest.
+        let is_better = if best is .Some(b) { if b.1 >= density { c.1 >= density && c.1 < b.1 } else { c.1 > b.1 } } else { true }
+        if is_better { best = .Some(c.clone()) }
+    }
+    if best.is_none() && !src.trim().is_empty() { best = .Some((src, 1.0)) }
+    let .Some((address, x)) = best else { return .None }
+    let .Some(url) = join(from, address) else { return .None }
+    .Some((url, x))
+}
+
+/// The candidates of a `srcset` with their density.
+priv fn candidates(set: str, width: f32) -> Vec<(str, f32)> {
+    let out: Vec<(str, f32)> = []
+    let words = one_line(set).split(" ")
+    let at = 0u64
+    while at < words.len() && out.len() < 64 {
+        let address = words[at].clone()
+        at += 1
+        if address.is_empty() || address == "," { continue }
+        let density = 1.0
+        if address.ends_with(",") {
+            // No descriptor. The address itself may have commas in it, but doesn't end with one.
+            address = address[0..address.len() - 1].clone()
+        } else if at < words.len() {
+            let d = words[at].replace(",", "")
+            at += 1
+            if d.len() > 1 {
+                let n = (std.num.parse_f64(d[0..d.floor_char_boundary(d.len() - 1)]) ?? 0.0).to_f32()
+                if n > 0.0 && n.is_finite() {
+                    if d.ends_with("x") { density = n }
+                    if d.ends_with("w") { density = n / std.f32.max(width, 1.0) }
+                }
+            }
+        }
+        if density > 0.001 && density < 1_000.0 { out.push((address, density)) }
+    }
+    out
+}
+
+/// The width that `sizes` promises, in CSS pixels. Only the last entry, which has no media condition, is read; without one it's the whole window.
+priv fn width_of(sizes: str, view_width: f32) -> f32 {
+    let parts = sizes.split(",")
+    let last = parts[parts.len() - 1].trim()
+    let word = last[(std.bytes.rfind_byte(last, ' ') ?? 0)..last.len()].trim()
+    if word.len() < 3 { return view_width }
+    let n = (std.num.parse_f64(word[0..word.floor_char_boundary(word.len() - 2)]) ?? 0.0).to_f32()
+    if !(n > 0.0) || !n.is_finite() { return view_width }
+    if word.ends_with("vw") { n / 100.0 * view_width } else if word.ends_with("px") { n } else { view_width }
+}
+
+/// Writes every address in a style sheet out in full, because the sheet's own is what they are relative to and the parser doesn't get it. Only `url(..)` and the texts of `@import` hold addresses (CSS Values 4, 4.5).
+priv fn absolute_css(source: str, from: str) -> str {
+    let s: [u8] = source
+    let out = std.bytes.Bytes.with_capacity(s.len + 64)
+    let at = 0u64
+    let copied = 0u64
+    let after_import = false
+    while at < s.len {
+        let c = s[at]
+        if c == '/' && at + 1 < s.len && s[at + 1] == '*' {
+            let end = std.bytes.find(s, at + 2, s.len, "*/")
+            at = std.num.min(end + 2, s.len)
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let end = string_end(s, at)
+            if after_import {
+                out.push_bytes(s[copied..at])
+                push_address(mut out, unescaped(s[at + 1..end]), from)
+                copied = std.num.min(end + 1, s.len)
+                after_import = false
+            }
+            at = std.num.min(end + 1, s.len)
+            continue
+        }
+        if (c == 'u' || c == 'U') && at + 4 <= s.len && is_word(s[at..at + 4], "url(") && (at == 0 || !is_name(s[at - 1])) {
+            let start = at + 4
+            while start < s.len && std.text.is_ascii_space(s[start]) { start += 1 }
+            let end = start
+            let (first, last) = if start < s.len && (s[start] == '"' || s[start] == '\'') {
+                end = string_end(s, start)
+                (start + 1, end)
+            } else {
+                while end < s.len && s[end] != ')' { end += if s[end] == '\\' { 2 } else { 1 } }
+                end = std.num.min(end, s.len)
+                (start, end)
+            }
+            let close = std.bytes.find_byte(s, std.num.min(end, s.len), s.len, ')')
+            out.push_bytes(s[copied..at])
+            out.push_str("url(")
+            push_address(mut out, unescaped(s[std.num.min(first, last)..last]).trim(), from)
+            out.push_byte(')')
+            at = std.num.min(close + 1, s.len)
+            copied = at
+            after_import = false
+            continue
+        }
+        if c == '@' { after_import = at + 7 <= s.len && is_word(s[at..at + 7], "@import") }
+        if c == ';' || c == '{' { after_import = false }
+        at += 1
+    }
+    out.push_bytes(s[copied..s.len])
+    out.into_str_lossy()
+}
+
+/// The end of a string that starts at `at`: its closing mark, or the end of the line when it has none.
+priv fn string_end(s: [u8], at: u64) -> u64 {
+    let end = at + 1
+    while end < s.len && s[end] != s[at] && s[end] != '\n' { end += if s[end] == '\\' { 2 } else { 1 } }
+    std.num.min(end, s.len)
+}
+
+/// Without the escapes of CSS that addresses use: a backslash before the character itself.
+priv fn unescaped(s: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len)
+    let at = 0u64
+    while at < s.len {
+        if s[at] == '\\' && at + 1 < s.len { at += 1 }
+        out.push_byte(s[at])
+        at += 1
+    }
+    out.into_str_lossy()
+}
+
+/// A whole address between quotation marks. One that is none, or that only names a part of the page, stays as it is.
+priv fn push_address(mut out: std.bytes.Bytes, address: str, from: str) {
+    let whole = if address.is_empty() || address.starts_with("#") || address.starts_with("data:") { address.clone() } else { join(from, address) ?? address.clone() }
+    out.push_byte('"')
+    for b in std.bytes.of_str(whole) {
+        if b == '"' || b == '\\' { out.push_byte('\\') }
+        out.push_byte(if b == '\n' { ' ' } else { b })
+    }
+    out.push_byte('"')
+}
+
+priv fn is_name(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c >= 128 }
+
+/// Whether the bytes are this word, in letters of any size.
+priv fn is_word(s: [u8], word: str) -> bool {
+    if s.len != word.len() { return false }
+    for at in 0..s.len { if std.text.ascii_lower(s[at]) != word.byte(at) { return false } }
+    true
+}

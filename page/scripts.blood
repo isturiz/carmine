@@ -1,0 +1,29 @@
+/// The one place where scripts come in. The page calls this at each `<script>`, for events and for timers, and has no other knowledge of them.
+///
+/// A script may change the document. The page notices by `Document.revision` and brings styles, layout, pictures and resources up to date afterwards.
+namespace page
+
+pub service Scripts {
+    /// Whether scripts run at all. It decides how `<noscript>` is parsed, and whether files of scripts are asked for.
+    fn on() -> bool
+    /// The script of the element `node`, whose text comes from `address`. Called in the order of the document.
+    fn run(mut doc: dom.Document, node: dom.NodeId, source: str, address: str)
+    /// Something happened at `target`, before the page does what it does by itself. `false` says that a listener called `preventDefault`.
+    fn event(mut doc: dom.Document, target: dom.NodeId, name: str) -> bool
+    /// The time at which the next timer is due, on the clock of `Wire.now_ms`.
+    fn next_timer() -> Option<u64>
+    /// Runs the timers that are due.
+    fn timers(mut doc: dom.Document, now_ms: u64)
+    /// Runs a script for the command line and the tests. The error is its message.
+    fn evaluate(mut doc: dom.Document, source: str) -> std.Result<str, str>
+}
+
+/// A page without scripts.
+pub layer Scripts.None: Scripts {
+    fn on() -> bool { false }
+    fn run(mut _doc: dom.Document, _node: dom.NodeId, _source: str, _address: str) {}
+    fn event(mut _doc: dom.Document, _target: dom.NodeId, _name: str) -> bool { true }
+    fn next_timer() -> Option<u64> { .None }
+    fn timers(mut _doc: dom.Document, _now_ms: u64) {}
+    fn evaluate(mut _doc: dom.Document, _source: str) -> std.Result<str, str> { .Err("scripts don't run yet") }
+}

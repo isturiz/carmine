@@ -1,0 +1,338 @@
+/// A tiny engine and a wire that remembers, for the tests of the loop.
+///
+/// Every element of the toy's pages starts a new line, a character is 10 by 20 CSS pixels, and a line has as many as fit in the window. A box is painted in a colour that depends on its node, a character in one that depends on itself, so that a picture shows what stands where.
+namespace page
+
+struct Bench { log: Vec<str>, sheets: Vec<str>, tree: layout.Tree, parents: Vec<u32>, draws: Vec<base.Rect> }
+
+/// What the toy was asked to do.
+service Toy {
+    /// The calls since the last time: `style`, `lay out`, `draw`.
+    fn calls() -> Vec<str>
+    /// The text of every style sheet, also of empty ones.
+    fn sheets() -> Vec<str>
+    /// The parts of the page that were drawn since the last time.
+    fn drawn() -> Vec<base.Rect>
+}
+
+layer Engine.Toy: Engine, Toy {
+    let bench: std.sync.Mutex<Bench> = std.sync.Mutex.new<Bench>(new_bench())
+    fn parse(bytes: [u8], _options: markup.Options, key: std.crypto.SipKey) -> dom.Document { toy_parse(std.text.from_utf8_lossy(bytes), key) }
+    fn sheet(source: str, origin: css.Origin, mut names: base.Names) -> css.Sheet {
+        bench.with { mut b => b.sheets.push(source.clone()) }
+        let s = css.parse_sheet("", origin, mut names)
+        s.imports = toy_imports(source)
+        s
+    }
+    fn style(doc: dom.Document, sheets: Vec<css.Sheet>, _media: css.Media, at: css.Interaction) -> css.Styles {
+        bench.with { mut b => b.log.push("style") }
+        let _ = sheets.len()
+        toy_styles(doc, at)
+    }
+    fn lay_out(doc: dom.Document, _styles: css.Styles, mut _fonts: text.Fonts, images: layout.Images, view: base.Size) -> layout.Tree {
+        let tree = toy_layout(doc, images, view)
+        bench.with { mut b =>
+            b.log.push("lay out")
+            b.tree = layout.Tree { fragments: tree.fragments.clone(), size: tree.size }
+            b.parents = Vec.filled<u32>(tree.fragments.len(), 0)
+            for at in 0..tree.fragments.len() { for c in tree.fragments[at].children { b.parents[c.to_u64()] = at.to_u32() } }
+        }
+        tree
+    }
+    fn list(doc: dom.Document, styles: css.Styles, tree: layout.Tree) -> paint.List { paint.list(doc, styles, tree) }
+    fn draw(_l: paint.List, mut _fonts: text.Fonts, pictures: paint.Pictures, scrolls: paint.Scrolls, area: base.Rect, scale: f32, mut out: paint.Surface) {
+        bench.with { mut b =>
+            b.log.push("draw")
+            b.draws.push(area)
+            toy_draw(b, pictures, scrolls, area, scale, mut out)
+        }
+    }
+    fn hit(_l: paint.List, tree: layout.Tree, scrolls: paint.Scrolls, at: base.Point) -> Option<paint.Hit> { bench.with { mut b => toy_hit(tree, b.parents, scrolls, at) } }
+    /// `PIC 30 20` is a picture of 30 by 20.
+    fn picture(bytes: [u8]) -> Option<image.Image> {
+        let words = std.text.from_utf8_lossy(bytes).split(" ")
+        if words.len() != 3 || words[0] != "PIC" { return .None }
+        let (w, h) = ((std.num.parse_u64(words[1]) ?? 0).to_u32(), (std.num.parse_u64(words[2]) ?? 0).to_u32())
+        .Some(image.Image { w, h, pixels: Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 9) })
+    }
+    fn calls() -> Vec<str> { bench.with { mut b => std.mem.take(mut b.log) } }
+    fn sheets() -> Vec<str> { bench.with { mut b => b.sheets.clone() } }
+    fn drawn() -> Vec<base.Rect> { bench.with { mut b => std.mem.take(mut b.draws) } }
+}
+
+priv fn new_bench() -> Bench { Bench { log: [], sheets: [], tree: layout.Tree { fragments: [], size: base.Size {} }, parents: [], draws: [] } }
+
+priv fn toy_imports(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in source.split("@import \"") { if part != source.split("@import \"")[0] { out.push(part.split("\"")[0].clone()) } }
+    out
+}
+
+priv fn is_void(tag: str) -> bool { match tag { "img" | "input" | "br" | "link" | "meta" | "base" | "source" => true, _ => false } }
+
+/// Tags with attributes in double quotes or none, and texts. Enough for tests, and nothing it can't read makes it trap.
+priv fn toy_parse(source: str, key: std.crypto.SipKey) -> dom.Document {
+    let doc = dom.Document.new(key)
+    let open: Vec<dom.NodeId> = [dom.DOCUMENT]
+    let s: [u8] = source
+    let at = 0u64
+    while at < s.len {
+        let parent = open[open.len() - 1]
+        let lt = std.bytes.find_byte(s, at, s.len, '<')
+        if lt > at {
+            let node = doc.create_text(std.text.from_utf8_lossy(s[at..lt]))
+            doc.insert(parent, node)
+            at = lt
+            continue
+        }
+        let end = std.bytes.find_byte(s, at, s.len, '>')
+        let inner = std.text.from_utf8_lossy(s[at + 1..std.num.max(end, at + 1)])
+        at = std.num.min(end + 1, s.len)
+        if inner.starts_with("/") {
+            if open.len() > 1 { let _ = open.try_pop() }
+            continue
+        }
+        let name_end = std.bytes.find_byte(inner, 0, inner.len(), ' ')
+        let node = doc.create_element(inner[0..name_end].clone())
+        let rest = inner[name_end..inner.len()].clone()
+        while !rest.trim().is_empty() {
+            rest = rest.trim().clone()
+            let eq = std.bytes.find_byte(rest, 0, rest.len(), '=')
+            let space = std.bytes.find_byte(rest, 0, rest.len(), ' ')
+            if space <= eq {
+                doc.set_attr(node, rest[0..space].clone(), "")
+                rest = rest[space..rest.len()].clone()
+                continue
+            }
+            let name = rest[0..eq].clone()
+            let first = rest.floor_char_boundary(std.num.min(eq + 2, rest.len()))
+            let close = std.bytes.find_byte(rest, first, rest.len(), '"')
+            doc.set_attr(node, name, rest[first..close].clone())
+            rest = rest[std.num.min(close + 1, rest.len())..rest.len()].clone()
+        }
+        doc.insert(parent, node)
+        if !is_void(inner[0..name_end].clone()) { open.push(node) }
+    }
+    doc
+}
+
+/// Style 0 is an inline, 1 a block, and each element with `fixed`, `background` or the mouse on a `hot` one has a style of its own.
+priv fn toy_styles(doc: dom.Document, at: css.Interaction) -> css.Styles {
+    let list = [css.Computed {}, css.Computed { display: .Block }]
+    let of: Vec<u32> = []
+    let own: Vec<css.Computed> = []
+    for n in 0..doc.nodes.len() {
+        let id = dom.NodeId { ix: n.to_u32() }
+        let is_block = doc.is(id, "div") || doc.is(id, "p") || doc.is(id, "h1") || doc.is(id, "form")
+        let c = css.Computed { display: if is_block { .Block } else { .Inline } }
+        let is_own = false
+        if doc.node(id).kind == .Element {
+            if doc.attr(id, "fixed").is_some() { c.position = .Fixed; is_own = true }
+            if doc.attr(id, "background") is .Some(url) { c.backgrounds = [css.Background { image: .Url(url.to_owned()) }]; is_own = true }
+            if doc.attr(id, "hot").is_some() && at.hover == id { c.opacity = 0.5; is_own = true }
+        }
+        if is_own { of.push((2 + own.len()).to_u32()); own.push(c) } else { of.push(if is_block { 1 } else { 0 }) }
+    }
+    let all: Vec<css.Computed> = []
+    for c in list { all.push(c.clone()) }
+    all.append_move(own)
+    css.Styles { list: all, of, before: Map.new<u32, u32>(), after: Map.new<u32, u32>(), marker: Map.new<u32, u32>() }
+}
+
+/// What a control shows, as the real layout has it.
+priv fn toy_shown(doc: dom.Document, node: dom.NodeId) -> str {
+    let value = value_of(doc, node)
+    if value.is_empty() { return attribute(doc, node, "placeholder") }
+    if input_type(doc, node) != "password" { return value }
+    let dots = ""
+    for _ in value.chars() { dots.push("\u{2022}") }
+    dots
+}
+
+priv fn toy_layout(doc: dom.Document, images: layout.Images, view: base.Size) -> layout.Tree {
+    let out: Vec<layout.Fragment> = [layout.Fragment { node: dom.DOCUMENT, style: 0, rect: base.Rect {} }]
+    let y = 0.0
+    toy_children(doc, dom.DOCUMENT, 0, images, view, mut y, mut out)
+    out[0].rect = base.Rect { w: view.w, h: view.h }
+    layout.Tree { fragments: out, size: base.Size { w: view.w, h: std.f32.max(y, view.h) } }
+}
+
+priv fn toy_children(doc: dom.Document, node: dom.NodeId, into: u64, images: layout.Images, view: base.Size, mut y: f32, mut out: Vec<layout.Fragment>) {
+    let at = doc.node(node).first
+    while !at.is_none() {
+        let n = doc.node(at)
+        let next = n.next
+        if n.kind == .Text {
+            if !n.text.trim().is_empty() { toy_lines(at, n.text, into, view, mut y, mut out) }
+        } else if !["head", "title", "style", "script", "option"].any({ t => doc.is(at, t) }) && !is_void_hidden(doc, at) {
+            let ix = out.len()
+            let top = y
+            out.push(layout.Fragment { node: at, style: 0, rect: base.Rect {} })
+            out[into].children.push(ix.to_u32())
+            if doc.is(at, "img") {
+                let size = images.sizes.get_cloned(at.ix) ?? base.Size { w: 10.0, h: 10.0 }
+                out[ix].content = .Replaced { rect: base.Rect { y: top, w: size.w, h: size.h } }
+                y = top + size.h
+                out[ix].rect = base.Rect { y: top, w: size.w, h: size.h }
+            } else {
+                if doc.is(at, "input") || doc.is(at, "textarea") || doc.is(at, "select") {
+                    let shown = toy_shown(doc, at)
+                    if !shown.is_empty() { toy_lines(at, shown, ix, view, mut y, mut out) }
+                    y = std.f32.max(y, top + 20.0)
+                } else {
+                    toy_children(doc, at, ix, images, view, mut y, mut out)
+                    if doc.is(at, "button") { y = std.f32.max(y, top + 20.0) }
+                }
+                let own = std.num.parse_u64(attribute(doc, at, "scroll")) ?? 0
+                if own > 0 {
+                    // A window of that height on what is inside.
+                    let h = std.num.min(own, 100_000).to_f32()
+                    out[ix].scroll = .Some(base.Size { w: view.w, h: y - top })
+                    y = top + h
+                }
+                out[ix].rect = base.Rect { y: top, w: view.w, h: y - top }
+            }
+        }
+        at = next
+    }
+}
+
+priv fn is_void_hidden(doc: dom.Document, at: dom.NodeId) -> bool { doc.is(at, "link") || doc.is(at, "meta") || doc.is(at, "base") || doc.is(at, "br") || input_type(doc, at) == "hidden" }
+
+/// One fragment a line, broken between any two characters.
+priv fn toy_lines(node: dom.NodeId, content: str, into: u64, view: base.Size, mut y: f32, mut out: Vec<layout.Fragment>) {
+    let fit = std.num.max((view.w / 10.0).to_u64(), 1)
+    let at = 0u64
+    while at < content.len() {
+        let start = at
+        let glyphs: Vec<text.Glyph> = []
+        while at < content.len() && glyphs.len() < fit {
+            let c = std.text.decode_char(content, at)
+            at += c.len
+            if c.c == '\n' { break }
+            glyphs.push(text.Glyph { id: c.c, cluster: (at - c.len).to_u32(), advance: 10.0 })
+        }
+        let w = glyphs.len().to_f32() * 10.0
+        let run = text.Run { face: text.Face { ix: 0 }, size: 16.0, rtl: false, glyphs, width: w, start: start.to_u32(), end: at.to_u32() }
+        out[into].children.push(out.len().to_u32())
+        out.push(layout.Fragment { node, style: 0, rect: base.Rect { y, w, h: 20.0 }, content: .Text { runs: [run], baseline: 15.0, start: start.to_u32(), end: at.to_u32() } })
+        y += 20.0
+    }
+}
+
+priv fn toy_shift(parents: Vec<u32>, scrolls: paint.Scrolls, fragment: u64) -> base.Point {
+    let sum = base.Point {}
+    let at = parents[fragment]
+    while at != 0 {
+        let s = scrolls.by_fragment.get_cloned(at) ?? base.Point {}
+        sum = base.Point { x: sum.x + s.x, y: sum.y + s.y }
+        at = parents[at.to_u64()]
+    }
+    sum
+}
+
+/// What the scrolling boxes around a fragment let through.
+priv fn toy_clip(tree: layout.Tree, parents: Vec<u32>, scrolls: paint.Scrolls, fragment: u64, rect: base.Rect) -> base.Rect {
+    let r = rect
+    let at = parents[fragment]
+    while at != 0 {
+        let f = tree.fragments[at.to_u64()]
+        if f.scroll.is_some() {
+            let s = toy_shift(parents, scrolls, at.to_u64())
+            let box = f.rect.moved(-s.x, -s.y)
+            let (top, bottom) = (std.f32.max(r.y, box.y), std.f32.min(r.bottom(), box.bottom()))
+            r = base.Rect { x: r.x, y: top, w: r.w, h: std.f32.max(bottom - top, 0.0) }
+        }
+        at = parents[at.to_u64()]
+    }
+    r
+}
+
+priv fn toy_draw(b: Bench, pictures: paint.Pictures, scrolls: paint.Scrolls, area: base.Rect, scale: f32, mut out: paint.Surface) {
+    for at in 0..out.pixels.len() { out.pixels[at] = 255 }
+    let (left, top) = ((area.x * scale).round(), (area.y * scale).round())
+    for n in 1..std.num.max(b.tree.fragments.len(), 1) {
+        let f = b.tree.fragments[n]
+        let s = toy_shift(b.parents, scrolls, n)
+        let r = f.rect.moved(-s.x, -s.y)
+        let seen = pictures.by_node.contains(f.node.ix)
+        let ink = base.Color { r: (f.node.ix * 37 % 200).to_u8(), g: if seen { 255 } else { 30 }, b: 90, a: 255 }
+        let content = f.content
+        if content is .Text { runs, .. } {
+            for run in runs { for g in 0..run.glyphs.len() {
+                let c = base.Color { r: (run.glyphs[g].id * 7 % 256).to_u8(), g: (run.glyphs[g].id * 3 % 256).to_u8(), b: 0, a: 255 }
+                toy_fill(mut out, toy_clip(b.tree, b.parents, scrolls, n, base.Rect { x: r.x + g.to_f32() * 10.0, y: r.y, w: 10.0, h: 20.0 }), left, top, scale, c)
+            } }
+        } else { toy_fill(mut out, toy_clip(b.tree, b.parents, scrolls, n, r), left, top, scale, ink) }
+    }
+}
+
+priv fn toy_fill(mut out: paint.Surface, r: base.Rect, left: f32, top: f32, scale: f32, c: base.Color) {
+    let x0 = std.f32.clamp((r.x * scale).round() - left, 0.0, out.w.to_f32()).to_u64()
+    let x1 = std.f32.clamp((r.right() * scale).round() - left, 0.0, out.w.to_f32()).to_u64()
+    let y0 = std.f32.clamp((r.y * scale).round() - top, 0.0, out.h.to_f32()).to_u64()
+    let y1 = std.f32.clamp((r.bottom() * scale).round() - top, 0.0, out.h.to_f32()).to_u64()
+    for y in y0..std.num.max(y1, y0) { for x in x0..std.num.max(x1, x0) {
+        let at = (y * out.w.to_u64() + x) * 4
+        out.pixels[at] = c.b
+        out.pixels[at + 1] = c.g
+        out.pixels[at + 2] = c.r
+    } }
+}
+
+priv fn toy_hit(tree: layout.Tree, parents: Vec<u32>, scrolls: paint.Scrolls, at: base.Point) -> Option<paint.Hit> {
+    let found: Option<paint.Hit> = .None
+    for n in 1..std.num.max(tree.fragments.len(), 1) {
+        let f = tree.fragments[n]
+        let s = toy_shift(parents, scrolls, n)
+        if !toy_clip(tree, parents, scrolls, n, f.rect.moved(-s.x, -s.y)).contains(at) { continue }
+        let content = f.content
+        let byte: Option<u32> = if content is .Text { runs, .. } { .Some(runs[0].glyphs[std.num.min((std.f32.max(at.x, 0.0) / 10.0).to_u64(), runs[0].glyphs.len().saturating_sub(1))].cluster) } else { .None }
+        found = .Some(paint.Hit { node: f.node, fragment: n.to_u32(), byte })
+    }
+    found
+}
+
+struct Tape { now: u64, sent: Vec<ipc.FromPage>, coming: Vec<ipc.ToPage>, slots: Vec<Vec<u8>>, puts: Vec<(u32, u32, u32)> }
+
+/// What the page has sent, and the time, which only moves when a test says so.
+service Desk {
+    /// The messages since the last time.
+    fn sent() -> Vec<ipc.FromPage>
+    fn pass(ms: u64)
+    fn queue(move messages: Vec<ipc.ToPage>)
+    /// The picture in a slot.
+    fn slot(at: u32) -> Vec<u8>
+    /// Slot, first row and number of rows of each copy since the last time.
+    fn puts() -> Vec<(u32, u32, u32)>
+}
+
+layer Wire.Taped: Wire, Desk {
+    let tape: std.sync.Mutex<Tape> = std.sync.Mutex.new<Tape>(new_tape())
+    fn receive(wait_ms: Option<u64>) -> Arrival {
+        tape.with { mut t =>
+            if !t.coming.is_empty() { return if t.coming.try_remove(0) is .Some(m) { .Message(m.clone()) } else { .Closed } }
+            // Nothing will ever come any more, so a wait without end is the end.
+            if wait_ms is .Some(ms) { t.now += ms; .Nothing } else { .Closed }
+        }
+    }
+    fn send(move what: ipc.FromPage) { tape.with { mut t => t.sent.push(what.clone()) } }
+    fn put(slot: u32, w: u32, h: u32, top: u32, rows: [u8]) -> bool {
+        if ipc.place(slot, w, h).is_none() { return false }
+        tape.with { mut t =>
+            let line = w.to_u64() * 4
+            t.slots[slot.to_u64()].resize_u8(line * h.to_u64(), 0)
+            t.slots[slot.to_u64()].copy_from_slice(top.to_u64() * line, rows, 0, rows.len)
+            t.puts.push((slot, top, (rows.len / line).to_u32()))
+        }
+        true
+    }
+    fn now_ms() -> u64 { tape.with { mut t => t.now } }
+    fn sent() -> Vec<ipc.FromPage> { tape.with { mut t => std.mem.take(mut t.sent) } }
+    fn pass(ms: u64) { tape.with { mut t => t.now += ms } }
+    fn queue(move messages: Vec<ipc.ToPage>) { tape.with { mut t => for m in messages { t.coming.push(m.clone()) } } }
+    fn slot(at: u32) -> Vec<u8> { tape.with { mut t => t.slots[at.to_u64()].clone() } }
+    fn puts() -> Vec<(u32, u32, u32)> { tape.with { mut t => std.mem.take(mut t.puts) } }
+}
+
+priv fn new_tape() -> Tape { Tape { now: 1_000, sent: [], coming: [], slots: [[] for _ in 0..4], puts: [] } }

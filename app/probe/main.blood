@@ -17,9 +17,10 @@ pub const EXERCISE: str = "--exercise"
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let argument = std.sys.Env.arg(0) ?? ""
-        if argument == app.PAGE_ARGUMENT || argument == ATTEMPTS {
+        if argument == app.PAGE_ARGUMENT { return app.page_main() }
+        if argument == ATTEMPTS {
             let .Some(cell) = app.enter_cell() else { return 3 }
-            provide { app.Socket(cell) } { if argument == ATTEMPTS { obey() } else { page.run() } }
+            provide { app.Socket(cell) } { obey() }
             cell.leave()
             return 0
         }

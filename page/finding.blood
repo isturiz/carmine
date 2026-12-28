@@ -1,0 +1,110 @@
+/// Finding text in the page.
+namespace page
+
+/// More places than this aren't counted.
+priv const MAX_FOUND: u64 = 10_000
+
+struct Find {
+    text: str = ""
+    found: Vec<(Place, Place)> = []
+    now: u64 = 0
+    /// The last `Found`.
+    told: Option<(u32, u32)> = .None
+}
+
+/// Looks for a text, or goes to the next or previous place where it is.
+fn Page.search(mut p: Page, wanted: str, step: i32) needs { Wire, Engine, Scripts } {
+    p.update()
+    if wanted != p.find.text {
+        p.find.text = wanted.clone()
+        p.find.found = p.places_of(wanted)
+        // The first one from where the reader is.
+        let top = p.scroll.y
+        p.find.now = p.find.found.find_index({ f => p.line_of(f.0) is .Some(r) && r.1.y >= top }) ?? 0
+        p.screen.spoil()
+    } else if !p.find.found.is_empty() && step != 0 {
+        let count = p.find.found.len()
+        p.find.now = if step > 0 { (p.find.now + 1) % count } else { (p.find.now + count - 1) % count }
+        p.screen.spoil()
+    }
+    p.find.told = .None
+    p.tell_found()
+    if p.find.now < p.find.found.len() && p.line_of(p.find.found[p.find.now].0) is .Some((fragment, line)) { p.show_part(line, fragment) }
+}
+
+/// The page was laid out again, and may have another text.
+fn Page.find_again(mut p: Page) needs { Wire } {
+    if p.find.text.is_empty() { return }
+    let wanted = p.find.text.clone()
+    p.find.found = p.places_of(wanted)
+    p.find.now = std.num.min(p.find.now, p.find.found.len().saturating_sub(1))
+    p.tell_found()
+}
+
+priv fn Page.tell_found(mut p: Page) needs { Wire } {
+    let of = p.find.found.len().to_u32()
+    let now = (if of == 0 { 0 } else { p.find.now.to_u32() + 1 }, of)
+    if p.find.told is .Some(t) && t == now { return }
+    p.find.told = .Some(now)
+    Wire.send(.Found { at: now.0, of })
+}
+
+/// The fragment that a place is in, and its box in the page.
+priv fn Page.line_of(p: Page, at: Place) -> Option<(u32, base.Rect)> {
+    for n in p.lines_of(at.node) {
+        let f = p.tree.fragments[n.to_u64()]
+        let content = f.content
+        if content is .Text { start, end, .. } && at.byte >= start && at.byte < end { return .Some((n, f.rect)) }
+    }
+    .None
+}
+
+/// All places where a text is shown, whatever the size of its letters. It may go through several elements but not from one block to another.
+priv fn Page.places_of(p: Page, wanted: str) -> Vec<(Place, Place)> {
+    let needle = std.text.lower(one_line(wanted))
+    let out: Vec<(Place, Place)> = []
+    if needle.is_empty() { return out }
+    // The text of the page in small letters, and for each of its bytes the place of its character.
+    let hay = std.bytes.Bytes.new()
+    let places: Vec<Place> = []
+    let at = p.doc.following(dom.DOCUMENT, dom.DOCUMENT)
+    while !at.is_none() {
+        let n = p.doc.node(at)
+        if n.kind == .Element && (p.doc.is(at, "br") || is_block(p.style_of(at).display)) { hay.push_byte('\n'); places.push(Place { node: at, byte: 0 }) }
+        if n.kind == .Text && p.index.first.contains(at.ix) {
+            let byte = 0u64
+            while byte < n.text.len() {
+                let c = std.text.decode_char(n.text, byte)
+                let is_space = c.c == ' ' || c.c == '\n' || c.c == '\t' || c.c == '\r' || c.c == 0xa0
+                if is_space {
+                    if hay.len() > 0 && hay.byte(hay.len() - 1) != ' ' && hay.byte(hay.len() - 1) != '\n' { hay.push_byte(' '); places.push(Place { node: at, byte: byte.to_u32() }) }
+                } else {
+                    let one = ""
+                    one.push_char(c.c)
+                    for b in std.bytes.of_str(std.text.lower(one)) { hay.push_byte(b); places.push(Place { node: at, byte: byte.to_u32() }) }
+                }
+                byte += c.len
+            }
+        }
+        at = p.doc.following(at, dom.DOCUMENT)
+    }
+    let from = 0u64
+    while out.len() < MAX_FOUND {
+        let found = std.bytes.find(hay, from, hay.len(), needle)
+        if found >= hay.len() { break }
+        let last = places[found + needle.len() - 1]
+        let content = p.doc.node(last.node).text
+        let end = Place { node: last.node, byte: (last.byte.to_u64() + (if last.byte.to_u64() < content.len() { std.text.decode_char(content, last.byte.to_u64()).len } else { 0 })).to_u32() }
+        out.push((places[found], end))
+        from = found + needle.len()
+    }
+    out
+}
+
+/// Marks what was found, the present one in another colour.
+fn Page.mark_found(p: Page, part: base.Rect, color: base.Color, now: base.Color, mut out: Vec<Mark>) {
+    for at in 0..p.find.found.len() {
+        let (from, to) = p.find.found[at]
+        p.mark_range(from, to, if at == p.find.now { now } else { color }, part, mut out)
+    }
+}
