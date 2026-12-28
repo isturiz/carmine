@@ -37,14 +37,20 @@ struct Flow {
     clamp: u32 = NIL
     left: u32 = 0
     cut: Option<Cutoff> = .None
+    /// The margins above the first thing that got a fixed place, those in front of the last box that margins collapsed through, and the highest place so far: for a block that is laid out on its own.
+    lead: Option<Strut> = .None
+    through: Strut = Strut {}
+    least: f32 = FAR
 }
 
 /// Fixes the place of the next thing: margins collapse up to here. Returns it.
 fn Flow.settle(mut f: Flow) -> f32 {
+    if f.lead.is_none() { f.lead = .Some(f.strut) }
     f.y = (f.y + f.strut.sum()).max(f.clear_to)
     f.strut = Strut {}
     f.clear_to = NOWHERE
     f.sealed = false
+    f.least = f.least.min(f.y)
     f.release(f.y)
     f.y
 }

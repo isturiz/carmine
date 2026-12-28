@@ -94,6 +94,9 @@ struct Out {
     last: Vec<u32>
     kept: Vec<Kept> = []
     ranges: Vec<Option<Measured>>
+    /// The same for blocks that share a formatting context.
+    flows: Vec<u32>
+    flowed: Vec<Flowed> = []
     /// While widths are measured: the height of the containing block, the height that the parent has decided for the box, and whether something asked for the first of them.
     base_h: Option<f32> = .None
     set_h: Option<f32> = .None
@@ -124,7 +127,7 @@ struct Measured { range: Range, asks: bool, inner_h: Option<f32> }
 struct TableRule { frag: u32, rect: base.Rect, vertical: bool, border: css.Border }
 
 fn Out.new(boxes: u64) -> Out {
-    Out { last: Vec.filled<u32>(boxes, NIL), ranges: Vec.filled<Option<Measured>>(boxes, .None), limit: boxes * 40 + 10000 }
+    Out { last: Vec.filled<u32>(boxes, NIL), flows: Vec.filled<u32>(boxes, NIL), ranges: Vec.filled<Option<Measured>>(boxes, .None), limit: boxes * 40 + 10000 }
 }
 
 fn Out.frag(o: Out, f: u32) -> Frag { o.frags[f.to_u64()] }

@@ -126,7 +126,7 @@ priv fn box_for(st: css.Computed, node: dom.NodeId, part: Part, style: u32) -> B
     }
     let clips = !(st.overflow_x is .Visible | .Clip) || !(st.overflow_y is .Visible | .Clip)
     let scrolls = clips && !(kind is .Inline | .Row | .RowGroup | .Column | .ColumnGroup | .Table)
-    let alone = out || !(float is .None) || scrolls || kind is .Flex | .Grid | .Table | .Cell | .Caption || st.display is .InlineBlock | .FlowRoot || st.line_clamp.is_some()
+    let alone = out || !(float is .None) || scrolls || kind is .Flex | .Grid | .Table | .Cell | .Caption || st.display is .InlineBlock | .FlowRoot || (kind == .Block && !inline_level && st.line_clamp.is_some())
     Box { kind, node, part, style, shown: style, inline_level, alone, scrolls, float, place: st.position }
 }
 
@@ -297,6 +297,19 @@ priv fn generate(doc: dom.Document, styles: css.Styles, images: Images) -> Gen {
         stack.push(below)
     }
     g
+}
+
+/// Finds the boxes that floats tie to what is around them.
+fn Gen.tangle(mut g: Gen, styles: css.Styles) {
+    for i in 0..g.boxes.len() {
+        if !g.boxes[i].is_floating() && g.style(styles, i.to_u32()).clear == .None { continue }
+        let up = g.boxes[i].parent
+        while up != NIL && !g.boxes[up.to_u64()].tangled {
+            g.boxes[up.to_u64()].tangled = true
+            if g.boxes[up.to_u64()].alone && g.boxes[up.to_u64()].kind != .Inline { break }
+            up = g.boxes[up.to_u64()].parent
+        }
+    }
 }
 
 /// Whether a picture gets no size from its style.

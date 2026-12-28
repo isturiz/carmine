@@ -99,6 +99,7 @@ priv fn flow_children(e: Env, mut o: Out, mut f: Flow, b: u32, cb: Cb, mut top: 
 priv fn flow_child(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut top: Option<f32>, mut lines: Baselines) {
     let x = e.box(c)
     if x.is_out() {
+        f.least = f.least.min(f.y + f.strut.sum())
         o.stack.push(absent_link(e, f, b, c, cb, if top.is_some() { .Some(f.y + f.strut.sum()) } else { .None }, false))
         return
     }
@@ -161,8 +162,81 @@ priv fn block_x(st: css.Computed, rtl: bool, pull: css.TextAlign, left: f32, rig
     if rtl { right - m.right - w } else { left + m.left }
 }
 
-/// A block that shares its parent's formatting context.
+/// A block that shares its parent's formatting context. Without floats around, nothing inside depends on where it is, so it's laid out once for each width and put in place.
 priv fn flow_block(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut above: Option<f32>, mut lines: Baselines) {
+    if e.box(c).tangled || f.clamp != NIL || !f.waiting.is_empty() || f.clear_to != NOWHERE {
+        flow_inside(e, mut o, mut f, b, c, cb, mut above, mut lines)
+        return
+    }
+    let r = flowed(e, mut o, b, c, cb)
+    let strut = f.strut.joined(r.lead)
+    let y = f.y + strut.sum()
+    if !f.floats.is_empty() && f.floats[f.floats.len() - 1].reach > y + r.least {
+        flow_inside(e, mut o, mut f, b, c, cb, mut above, mut lines)
+        return
+    }
+    let x = cb.x + r.x
+    f.least = f.least.min(y + r.least)
+    if r.through {
+        o.stack.push(Link { frag: r.frag, x, y: if above.is_some() { y } else { SAME } })
+        f.through = strut
+        f.strut = f.strut.joined(r.tail)
+        return
+    }
+    f.strut = strut
+    let _ = f.settle()
+    if above.is_none() { above = .Some(y) }
+    let g = o.frag(r.frag)
+    lines.join(g, y)
+    o.stack.push(Link { frag: r.frag, x, y })
+    f.y = y + g.h
+    f.strut = r.tail
+}
+
+/// A block that was laid out on its own, for a containing block of `w` by `h` whose text is aligned like this.
+@derive(Copy)
+struct Flowed {
+    w: f32, h: Option<f32>, rtl: bool, pull: css.TextAlign
+    frag: u32
+    /// Its left edge in the containing block.
+    x: f32
+    /// Margins collapse through it. `lead` are then those above it with those inside, else the ones above its first content. `tail` are those that go on below it.
+    through: bool, lead: Strut, tail: Strut
+    /// The highest place inside, from its top.
+    least: f32
+    /// Something inside asked for the height of the containing block.
+    leaned: bool
+    next: u32
+}
+
+priv fn flowed(e: Env, mut o: Out, b: u32, c: u32, cb: Cb) -> Flowed {
+    let (rtl, pull) = (e.style(b).text.direction == .Rtl, pull_of(e.style(b)))
+    let at = o.flows[c.to_u64()]
+    while at != NIL {
+        let r = o.flowed[at.to_u64()]
+        if r.w == cb.w && r.h == cb.h && r.rtl == rtl && r.pull == pull {
+            if r.leaned { o.leaned = true }
+            return r
+        }
+        at = r.next
+    }
+    let leaned = o.leaned
+    o.leaned = false
+    let f = Flow {}
+    let top: Option<f32> = .None
+    let lines = Baselines {}
+    flow_inside(e, mut o, mut f, b, c, Cb { x: 0.0, ..cb }, mut top, mut lines)
+    let l = o.stack.try_pop() ?? Link { frag: 0, x: 0.0, y: 0.0 }
+    let through = top.is_none()
+    let r = Flowed { w: cb.w, h: cb.h, rtl, pull, frag: l.frag, x: l.x, through, lead: if through { f.through } else { f.lead ?? Strut {} }, tail: f.strut, least: (if f.least < FAR { f.least } else { 0.0 }) - (if through { f.through.sum() } else { top ?? 0.0 }), leaned: o.leaned, next: o.flows[c.to_u64()] }
+    o.leaned = leaned || r.leaned
+    o.flows[c.to_u64()] = o.flowed.len().to_u32()
+    o.flowed.push(r)
+    r
+}
+
+/// Lays out a block with its parent's formatting context at hand.
+priv fn flow_inside(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut above: Option<f32>, mut lines: Baselines) {
     o.work += 1
     let st = e.style(c)
     let x = e.box(c)
@@ -201,6 +275,7 @@ priv fn flow_block(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut 
                 f.sealed = true
             }
             f.clear_to = NOWHERE
+            f.through = f.strut
             f.strut.add(m.bottom)
             return
         }
