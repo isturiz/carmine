@@ -1,0 +1,216 @@
+/// Draws the window in many states without opening one, for looking at and for the documentation.
+/// `blood run app.gallery.main FOLDER [PART OF A NAME]`
+namespace app.gallery
+
+/// Sunday, 27 December 2026, 19:41.
+priv const NOW: u64 = 1_798_400_460
+
+@derive(Copy)
+priv enum Setup {
+    Page, NewTab, MainMenu, SiteCard, PlainSiteCard, TabMenu, LinkMenu, Suggestions, Bookmarks, History, Find, Prompt, Certificate, NoSuchHost, Ended, Settings, Private, Loading, TabList
+}
+
+/// What one picture shows.
+priv struct Shot { name: str, style: str = "classic", dark: bool = false, w: f32 = 1280.0, h: f32 = 800.0, tabs: u64 = 4, bar: bool = false, lang: look.Lang = .Es, setup: Setup = .Page }
+
+priv fn shots() -> Vec<Shot> {
+    let out: Vec<Shot> = []
+    for style in ["classic", "side"] {
+        for dark in [false, true] {
+            let tone = if dark { "dark" } else { "light" }
+            out.push(Shot { name: "$style-$tone-page", style: style.clone(), dark, bar: true })
+            out.push(Shot { name: "$style-$tone-new-tab", style: style.clone(), dark, setup: .NewTab })
+            out.push(Shot { name: "$style-$tone-one-tab", style: style.clone(), dark, tabs: 1 })
+            out.push(Shot { name: "$style-$tone-8-tabs-narrow", style: style.clone(), dark, tabs: 8, w: 760.0, h: 560.0 })
+            out.push(Shot { name: "$style-$tone-40-tabs", style: style.clone(), dark, tabs: 40 })
+            out.push(Shot { name: "$style-$tone-menu", style: style.clone(), dark, setup: .MainMenu })
+            out.push(Shot { name: "$style-$tone-site", style: style.clone(), dark, setup: .SiteCard })
+            out.push(Shot { name: "$style-$tone-suggestions", style: style.clone(), dark, setup: .Suggestions })
+            out.push(Shot { name: "$style-$tone-settings", style: style.clone(), dark, setup: .Settings, h: 980.0 })
+            out.push(Shot { name: "$style-$tone-find", style: style.clone(), dark, setup: .Find })
+            out.push(Shot { name: "$style-$tone-certificate", style: style.clone(), dark, setup: .Certificate })
+        }
+        out.push(Shot { name: "$style-wide", style: style.clone(), w: 1920.0, h: 1080.0, tabs: 8, bar: true })
+        out.push(Shot { name: "$style-40-tabs-narrow", style: style.clone(), tabs: 40, w: 760.0, h: 560.0 })
+        out.push(Shot { name: "$style-tab-list", style: style.clone(), tabs: 40, w: 760.0, h: 560.0, setup: .TabList })
+        out.push(Shot { name: "$style-private", style: style.clone(), setup: .Private })
+        out.push(Shot { name: "$style-bookmarks", style: style.clone(), setup: .Bookmarks })
+        out.push(Shot { name: "$style-history", style: style.clone(), dark: true, setup: .History })
+        out.push(Shot { name: "$style-plain-site", style: style.clone(), setup: .PlainSiteCard })
+        out.push(Shot { name: "$style-tab-menu", style: style.clone(), setup: .TabMenu })
+        out.push(Shot { name: "$style-link-menu", style: style.clone(), dark: true, setup: .LinkMenu })
+        out.push(Shot { name: "$style-prompt", style: style.clone(), setup: .Prompt })
+        out.push(Shot { name: "$style-no-such-host", style: style.clone(), dark: true, setup: .NoSuchHost })
+        out.push(Shot { name: "$style-ended", style: style.clone(), setup: .Ended })
+        out.push(Shot { name: "$style-loading", style: style.clone(), setup: .Loading })
+        out.push(Shot { name: "$style-english-menu", style: style.clone(), lang: .En, setup: .MainMenu })
+    }
+    out
+}
+
+priv const SITES: [(str, str); 8] = [
+    ("https://example.com/", "Example Domain")
+    ("https://en.wikipedia.org/wiki/Carmine", "Carmine - Wikipedia")
+    ("https://news.ycombinator.com/", "Hacker News")
+    ("https://developer.mozilla.org/en-US/docs/Web/CSS", "CSS: Cascading Style Sheets | MDN")
+    ("https://github.com/web-platform-tests/wpt", "web-platform-tests/wpt: Test suites for Web platform specs")
+    ("https://www.bbc.com/news", "BBC News - Home")
+    ("https://duckduckgo.com/?q=red+pigment", "red pigment at DuckDuckGo")
+    ("https://html.spec.whatwg.org/multipage/", "HTML Standard")
+]
+
+priv struct Stage { s: shell.State, shown: look.Shown, dark: bool, lang: look.Lang }
+
+priv fn Stage.look(t: Stage) -> look.Look { look.Look.of(look.style(t.s.settings.style), t.s.windows[0], t.dark, t.lang) }
+priv fn draw(t: Stage, mut v: ui.View<look.Msg>) { look.draw(mut v, t.look(), t.s, t.s.windows[0], t.shown) }
+
+/// Lets the page in front arrive.
+priv fn arrive(mut s: shell.State, title: str, what: shell.Arrival) {
+    let out: Vec<shell.Effect> = []
+    let tab = s.windows[0].tab().to_owned()
+    let .Some(g) = tab.going else { return }
+    let _ = s.arrived(tab.id, g.load, what, mut out)
+    s.said(tab.id, .Title { text: title.clone() }, mut out)
+    s.said(tab.id, .Settled, mut out)
+}
+
+priv fn stage(shot: Shot) -> Stage {
+    let s = shell.State.fresh()
+    if shot.setup is .Private { let _ = s.windows.try_pop(); let _ = s.open_window(true) }
+    s.now = NOW
+    s.settings.style = shot.style.clone()
+    s.settings.bookmarks_bar = shot.bar
+    for (url, title) in [SITES[2], SITES[1], SITES[4], SITES[5]] { s.bookmarks.push(shell.Bookmark { url: url.clone(), title: title.clone() }) }
+    let id = s.windows[0].id
+    let out: Vec<shell.Effect> = []
+    for i in 0..shot.tabs {
+        if i > 0 { s.run(id, .NewTab, mut out) }
+        let (url, title) = SITES[i % SITES.len()]
+        s.now = NOW - (shot.tabs - i) * 4000
+        s.run(id, .Open { url: url.clone() }, mut out)
+        arrive(mut s, title, .Page { url: url.clone(), connection: .Secure })
+    }
+    s.now = NOW
+    if shot.tabs > 1 { s.run(id, .PickTabAt { place: 2 }, mut out) }
+    let shown = look.Shown.new()
+    let front = s.windows[0].active
+    match shot.setup {
+        .Page | .Private => ()
+        .NewTab => s.run(id, .NewTab, mut out)
+        .MainMenu => s.run(id, .OpenMenu { menu: .Main }, mut out)
+        .SiteCard => s.run(id, .OpenMenu { menu: .Site }, mut out)
+        .PlainSiteCard => {
+            s.run(id, .Open { url: "http://neverssl.com/online" }, mut out)
+            arrive(mut s, "NeverSSL", .Page { url: "http://neverssl.com/online", connection: .Plain })
+            s.run(id, .OpenMenu { menu: .Site }, mut out)
+        }
+        .TabMenu => { shown.menu_x = 330.0; shown.menu_y = 30.0; s.run(id, .OpenMenu { menu: .Tab { tab: front } }, mut out) }
+        .LinkMenu => {
+            shown.menu_x = 520.0
+            shown.menu_y = 380.0
+            s.said(front, .Hover { url: "https://en.wikipedia.org/wiki/Cochineal" }, mut out)
+            s.run(id, .OpenMenu { menu: .Page { link: "https://en.wikipedia.org/wiki/Cochineal" } }, mut out)
+        }
+        .Suggestions => {
+            s.run(id, .FocusAddress, mut out)
+            s.run(id, .TypeAddress { text: "wi" }, mut out)
+        }
+        .Bookmarks => s.run(id, .TogglePanel { panel: .Bookmarks }, mut out)
+        .History => s.run(id, .TogglePanel { panel: .History }, mut out)
+        .Find => {
+            s.run(id, .OpenFind, mut out)
+            s.run(id, .TypeFind { text: "cochineal" }, mut out)
+            s.said(front, .Found { at: 3, of: 12 }, mut out)
+        }
+        .Prompt => s.said(front, .Navigate { url: "mailto:info@example.com?subject=Carmine", method: "GET", body: [], content_type: "", new_tab: false, replace: false, by_user: true }, mut out)
+        .Certificate => {
+            s.run(id, .Open { url: "https://expired.badssl.com/" }, mut out)
+            arrive(mut s, "", .Failed { why: .BadCertificate { why: .Expired } })
+        }
+        .NoSuchHost => {
+            s.run(id, .Open { url: "https://no-such-site.example/" }, mut out)
+            arrive(mut s, "", .Failed { why: .NoSuchHost })
+        }
+        .Ended => s.ended(front)
+        .Settings => s.run(id, .OpenSettings, mut out)
+        .Loading => s.run(id, .Open { url: "https://developer.mozilla.org/en-US/docs/Web/HTML" }, mut out)
+        .TabList => s.run(id, .OpenMenu { menu: .Tabs }, mut out)
+    }
+    Stage { s, shown, dark: shot.dark, lang: shot.lang }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, image.Error } {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        if args.is_empty() { std.sys.Stdio.eprintln("a folder for the pictures is missing"); return 2 }
+        let part = if args.len() > 1 { args[1].clone() } else { "" }
+        std.sys.Fs.make_dir_all(args[0])?
+        for shot in shots() {
+            if !shot.name.contains(part) { continue }
+            if !take(shot, "${args[0]}/${shot.name}.png")? { std.sys.Stdio.eprintln("no GPU to draw with"); return 3 }
+        }
+    }
+    0
+}
+
+/// Draws one picture as a window would, and puts the three buttons of the system into its corner, which `ui` leaves to macOS.
+priv fn take(shot: Shot, path: str) -> bool needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let t = stage(shot)
+    let l = t.look()
+    let sh = ui.Window.open(shot.w, shot.h, shot.name, l.theme(), .Headless {})
+    if !sh.is_open() { return false }
+    let vp = ui.Size { w: shot.w, h: shot.h }
+    let page = l.places(t.s, t.s.windows[0], vp).page
+    let (pw, ph) = ((page.w * 2.0).to_u32(), (page.h * 2.0).to_u32())
+    let slot = ui.ExternalSlot { raw: 1 }
+    if t.s.windows[0].tab().content is .Site {
+        let pixels = app.draw_test_page(t.s.windows[0].tab().url, pw, ph, 2.0, 0.0, l.dark)
+        if sh.upload_external(slot, pixels, pw.to_u64(), ph.to_u64(), .Bgra8) {
+            t.shown.pictures.page = ui.ImageId.external(slot)
+            t.shown.pictures.page_size = ui.Size { w: page.w, h: page.h }
+        }
+    }
+    let scenery = look.paint_scenery(l.ink, page.w.to_u32(), page.h.to_u32())
+    t.shown.pictures.scenery = sh.upload_image(scenery, page.w.to_u64(), page.h.to_u64())
+    t.shown.pictures.scenery_size = ui.Size { w: page.w, h: page.h }
+    let focus = t.shown.follow(l, t.s.windows[0])
+    let scene = ui.Scene.open<look.Msg>(2048, shot.w, shot.h)
+    for round in 0..3u64 {
+        scene.invalidate()
+        let kind = scene.step_host_with(t, mut sh, draw)
+        let _ = sh.present_offscreen(mut scene, kind, true)
+        if round == 0 && focus is .Some(id) { scene.input_with(mut t, .Focus { id }, draw, { mut _t, move _m, move cmds => cmds }) }
+    }
+    let px = sh.pixel_size()
+    let raw: Vec<u8> = Vec.zeroed_u8(px.byte_len())
+    let got = { let into: [u8] = raw.view_of_mut(); sh.read_pixels(mut into) }
+    sh.close()
+    if got != raw.len() { return false }
+    let img = image.Image { w: px.w, h: px.h, pixels: swapped(raw) }
+    let y = (if l.plan.tabs is .Top { l.size.strip } else { l.size.bar }) / 2.0
+    for (i, rgb) in [(0u64, 0xFF5F57u32), (1, 0xFEBC2E), (2, 0x28C840)] { disc(mut img, (20.0 + i.to_f32() * 20.0) * 2.0, y * 2.0, 12.0, rgb) }
+    std.sys.Fs.write(path, image.png_encode(img)?)?
+    true
+}
+
+/// BGRA to RGBA.
+priv fn swapped(raw: Vec<u8>) -> Vec<u8> {
+    let out = raw.clone()
+    let at: u64 = 0
+    while at + 3 < out.len() { out[at] = raw[at + 2]; out[at + 2] = raw[at]; out[at + 3] = 255; at += 4 }
+    out
+}
+
+priv fn disc(mut img: image.Image, cx: f32, cy: f32, r: f32, rgb: u32) {
+    for y in (cy - r - 1.0).to_u32()..(cy + r + 2.0).to_u32() {
+        for x in (cx - r - 1.0).to_u32()..(cx + r + 2.0).to_u32() {
+            let (dx, dy) = (x.to_f32() + 0.5 - cx, y.to_f32() + 0.5 - cy)
+            let cover = std.num.clamp(r - std.f32.sqrt(dx * dx + dy * dy) + 0.5, 0.0, 1.0)
+            let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+            for i in 0..3u64 {
+                let to = ((rgb >> (16 - i.to_u32() * 8)) & 255).to_f32()
+                img.pixels[at + i] = (img.pixels[at + i].to_f32() * (1.0 - cover) + to * cover).to_u8()
+            }
+        }
+    }
+}

@@ -1,0 +1,65 @@
+/// Pages that nobody loaded, drawn from numbers: what the window shows until the engine is joined to it, in tests, and in the pictures of the documentation.
+namespace app
+
+/// A picture in premultiplied BGRA with simple shapes, in CSS pixels.
+priv struct Sheet { w: u32, h: u32, scale: f32, scroll: f32, pixels: Vec<u8> }
+
+@derive(Copy) priv struct Tint { r: u8, g: u8, b: u8 }
+
+priv fn Sheet.fill(mut s: Sheet, x: f32, y: f32, w: f32, h: f32, c: Tint) {
+    let x0 = std.num.clamp(x * s.scale, 0.0, s.w.to_f32()).to_u64()
+    let x1 = std.num.clamp((x + w) * s.scale, 0.0, s.w.to_f32()).to_u64()
+    let y0 = std.num.clamp((y - s.scroll) * s.scale, 0.0, s.h.to_f32()).to_u64()
+    let y1 = std.num.clamp((y + h - s.scroll) * s.scale, 0.0, s.h.to_f32()).to_u64()
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let at = (py * s.w.to_u64() + px) * 4
+            s.pixels[at] = c.b
+            s.pixels[at + 1] = c.g
+            s.pixels[at + 2] = c.r
+        }
+    }
+}
+
+/// How high the drawn page is, in CSS pixels.
+pub const TEST_PAGE_HEIGHT: f32 = 3200.0
+
+/// Draws the test page for `url`: a heading, lines as long as words are, and a few blocks. `scroll` is in CSS pixels.
+pub fn draw_test_page(url: str, w: u32, h: u32, scale: f32, scroll: f32, dark: bool) -> Vec<u8> {
+    let paper = if dark { Tint { r: 32, g: 29, b: 35 } } else { Tint { r: 255, g: 255, b: 255 } }
+    let ink = if dark { Tint { r: 226, g: 221, b: 230 } } else { Tint { r: 38, g: 34, b: 42 } }
+    let weak = if dark { Tint { r: 92, g: 86, b: 98 } } else { Tint { r: 196, g: 191, b: 200 } }
+    let link = if dark { Tint { r: 128, g: 170, b: 255 } } else { Tint { r: 40, g: 84, b: 190 } }
+    let s = Sheet { w, h, scale, scroll, pixels: Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 255u8) }
+    let wide = w.to_f32() / scale
+    s.fill(0.0, scroll, wide, h.to_f32() / scale + 1.0, paper)
+    let seed: u64 = 7
+    for b in std.bytes.of_str(url) { seed = (seed * 31 + b.to_u64()) % 1000003 }
+    let column = std.num.min(wide - 64.0, 720.0)
+    let left = (wide - column) / 2.0
+    s.fill(left, 48.0, column * 0.62, 30.0, ink)
+    s.fill(left, 94.0, column * 0.3, 10.0, weak)
+    let y: f32 = 136.0
+    let block: u64 = 0
+    while y < TEST_PAGE_HEIGHT - 120.0 {
+        if block % 3 == 1 {
+            let tone = (seed + block * 47) % 120
+            s.fill(left, y, column, 180.0, Tint { r: (90 + tone).to_u8(), g: (70 + tone / 2).to_u8(), b: (110 + tone / 3).to_u8() })
+            y += 204.0
+        }
+        for line in 0..5u64 {
+            let x = left
+            let end = left + column * (if line == 4 { 0.55 } else { 0.98 })
+            while x < end - 12.0 {
+                seed = (seed * 48271 + 11) % 2147483647
+                let word = std.num.min(16.0 + (seed % 58).to_f32(), end - x)
+                s.fill(x, y, word, 8.0, if seed % 23 == 0 { link } else { weak })
+                x += word + 7.0
+            }
+            y += 22.0
+        }
+        y += 20.0
+        block += 1
+    }
+    s.pixels
+}

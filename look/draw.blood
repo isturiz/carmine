@@ -1,0 +1,30 @@
+/// The window as a whole.
+namespace look
+
+/// Draws a window. Everything it needs is in the state and in `shown`, so the same call draws tests and pictures.
+pub fn draw(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown) {
+    let vp = v.vp()
+    let places = l.places(s, w, vp)
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(l.ink.frame.color()) }) }) { mut v =>
+        if w.menu is .None { shortcut_keys(mut v, l) }
+        if l.plan.tabs is .Top {
+            v.col("main", ui.Box { h: .Fill }) { mut v =>
+                tab_strip(mut v, l, w, shown, places)
+                rest(mut v, l, s, w, shown, places)
+            }
+        } else {
+            v.row("main", ui.Box { h: .Fill }) { mut v =>
+                tab_column(mut v, l, w, shown)
+                v.col("rest", ui.Box { h: .Fill }) { mut v => rest(mut v, l, s, w, shown, places) }
+            }
+        }
+        menus(mut v, l, s, w, shown, places)
+    }
+}
+
+priv fn rest(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown, places: Places) {
+    toolbar(mut v, l, s, w, shown, places)
+    if l.shows_bookmarks(s) { bookmarks_bar(mut v, l, s, shown) }
+    if l.plan.page is .Flush { v.rect("under", ui.Box { h: .Fixed(l.size.edge), style: v.style(ui.Style { bg: .Some(l.ink.line.color()) }) }) }
+    body(mut v, l, s, w, shown)
+}

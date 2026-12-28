@@ -1,0 +1,71 @@
+/// Mouse and keyboard over a page, in the words of `ipc`.
+namespace look
+
+/// What the window does with an event over the page: its own shortcuts and menus come first, the rest is the page's.
+/// Coordinates are points from the top left corner of the page's view.
+fn page_input(window: shell.WindowId, link: str, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let keys = ipc.Keys { shift: e.mods.shift, control: e.mods.ctrl, option: e.mods.opt, command: e.mods.cmd }
+    let (x, y) = (e.x, e.y)
+    let event: ipc.Input = match e.kind {
+        .Move => .Move { x, y }
+        // The right button opens the window's menu, as Ctrl with a click does on a Mac.
+        .Down { button, .. } if button is .Right || (button is .Left && keys.control) => return .Send(.MenuAt { window, x: e.rect.x + x, y: e.rect.y + y, menu: .Page { link: link.clone() } })
+        .Down { button, clicks } => .Down { x, y, button: button_number(button), clicks: std.num.min(clicks, 255).to_u8(), keys }
+        .Up { button } => .Up { x, y, button: button_number(button), keys }
+        .Leave | .Cancel => .Leave
+        .Wheel { dx, dy, .. } => .Wheel { x, y, dx, dy, keys }
+        .Key { key, repeat } => {
+            if key is .Hotkey { .. } { return .Pass }
+            let chord = shell.Chord { key: key_of(key), keys }
+            if shell.shortcut(chord) is .Some(_) { return .Pass }
+            if keys.command && !keys.control && !keys.option && !keys.shift && key is .Char { ch } {
+                // These have a command each, because the clipboard is the window's.
+                if ch == 'c' { return .Send(.Do { window, command: .Copy }) }
+                if ch == 'x' { return .Send(.Do { window, command: .Cut }) }
+                if ch == 'v' { return .Send(.Do { window, command: .Paste }) }
+            }
+            .KeyDown { key: key_name(key, keys.shift), text: key_text(key, keys), keys, repeat }
+        }
+        .KeyUp { key } => .KeyUp { key: key_name(key, keys.shift), keys }
+        // One character is a key that types it. More at once come from an input method.
+        .Text { text } => if one_character(text) { .KeyDown { key: text.clone(), text: text.clone(), keys, repeat: false } } else { .Insert { text: text.clone() } }
+        .Focus => .Focus { on: true }
+        .Blur => .Focus { on: false }
+        _ => return .Pass
+    }
+    .Send(.Page { window, event })
+}
+
+priv fn button_number(b: ui.Button) -> u8 { match b { .Left => 0, .Middle => 1, .Right => 2 } }
+
+priv fn one_character(text: str) -> bool {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1; if n > 1 { return false } }
+    n == 1
+}
+
+fn key_of(k: ui.KeyIn) -> shell.Key {
+    match k {
+        .Char { ch } => .Char { ch }, .Tab => .Tab, .Enter => .Enter, .Escape => .Escape
+        .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down, .PageUp => .PageUp, .PageDown => .PageDown
+        _ => .Other
+    }
+}
+
+/// The key's name in UI Events KeyboardEvent key Values.
+priv fn key_name(k: ui.KeyIn, shift: bool) -> str {
+    match k {
+        .Tab => "Tab", .Enter => "Enter", .Escape => "Escape", .Backspace => "Backspace", .Space => " ", .Insert => "Insert", .Delete => "Delete"
+        .Home => "Home", .End => "End", .PageUp => "PageUp", .PageDown => "PageDown"
+        .Left => "ArrowLeft", .Right => "ArrowRight", .Up => "ArrowUp", .Down => "ArrowDown"
+        .F { n } => "F$n"
+        .Char { ch } => std.text.from_scalar(if shift && ch >= 'a' && ch <= 'z' { ch - 32 } else { ch })
+        .Hotkey { .. } => ""
+    }
+}
+
+/// What a named key types. Letters come as text, not as keys.
+priv fn key_text(k: ui.KeyIn, keys: ipc.Keys) -> str {
+    if keys.command || keys.control { return "" }
+    match k { .Space => " ", .Enter => "\n", _ => "" }
+}

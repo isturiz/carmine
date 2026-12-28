@@ -1,0 +1,197 @@
+/// The measurable half of a style: colours, sizes, type and motion, as plain data.
+namespace look
+
+/// A colour as it is written down: `0xRRGGBB`, and how much of what lies below it covers.
+@derive(Copy, Eq, Show)
+pub struct Ink { pub rgb: u32, pub a: f32 = 1.0 }
+
+pub fn Ink.color(i: Ink) -> ui.Color { ui.Color.from_rgb(i.rgb, i.a) }
+pub fn Ink.faded(i: Ink, by: f32) -> Ink { Ink { rgb: i.rgb, a: i.a * by } }
+
+pub const CLEAR: Ink = Ink { rgb: 0, a: 0.0 }
+
+/// The colours of one appearance. The names say what a colour is for, never what it looks like.
+@derive(Eq, Show)
+pub struct Palette {
+    /// Behind the tabs, and the text on it.
+    pub frame: Ink
+    pub frame_text: Ink
+    /// The tab in front, and one under the mouse.
+    pub tab: Ink
+    pub tab_text: Ink
+    pub tab_hover: Ink
+    /// The toolbar and what joins it: bookmarks bar, side panel.
+    pub bar: Ink
+    pub text: Ink
+    pub dim: Ink
+    /// For marks and lines that carry no meaning of their own.
+    pub faint: Ink
+    pub line: Ink
+    /// Laid over what is under the mouse, or pressed.
+    pub hover: Ink
+    pub press: Ink
+    /// The address bar at rest and while someone types in it.
+    pub field: Ink
+    pub field_open: Ink
+    /// Menus, panels over the page, and their edge.
+    pub raised: Ink
+    pub raised_line: Ink
+    pub accent: Ink
+    pub on_accent: Ink
+    /// Behind a chosen line.
+    pub chosen: Ink
+    pub danger: Ink
+    pub warning: Ink
+    pub good: Ink
+    /// Behind a page that hasn't drawn yet, and behind the window's own pages.
+    pub paper: Ink
+    /// Sky and ground of the new tab page, from top to bottom, and the text on them.
+    pub scene: [Ink; 6]
+    pub scene_text: Ink
+    /// What the tiles of the new tab page are made of.
+    pub scene_tile: Ink
+}
+
+/// Lengths in points.
+@derive(Eq, Show)
+pub struct Sizes {
+    /// The strip that holds the tabs when they are on top, and the room at its left for the window's own buttons.
+    pub strip: f32
+    pub window_buttons: f32
+    pub tab: f32
+    pub tab_most: f32
+    pub tab_least: f32
+    /// Below this width a tab shows no title, and only the one in front its close button.
+    pub tab_bare: f32
+    pub tab_gap: f32
+    pub tab_pad: f32
+    /// The column that holds the tabs when they are at the side.
+    pub side: f32
+    pub bar: f32
+    pub bar_pad: f32
+    pub bar_gap: f32
+    pub button: f32
+    pub icon: f32
+    pub icon_small: f32
+    /// The width of an icon's strokes.
+    pub stroke: f32
+    pub site_icon: f32
+    pub close: f32
+    pub address: f32
+    pub address_most: f32
+    pub address_pad: f32
+    /// The sign of a private window.
+    pub private_mark: f32
+    /// Lines of menus, suggestions, panels.
+    pub row: f32
+    pub row_tall: f32
+    pub menu: f32
+    pub menu_pad: f32
+    pub panel: f32
+    pub card: f32
+    pub card_pad: f32
+    pub find: f32
+    pub find_width: f32
+    pub hint: f32
+    pub bookmarks: f32
+    pub bookmark_most: f32
+    pub tile: f32
+    pub tile_gap: f32
+    pub tile_mark: f32
+    /// Widest text column of the window's own pages.
+    pub column: f32
+    pub gap_small: f32
+    pub gap: f32
+    pub gap_large: f32
+    pub gap_huge: f32
+    /// Between the page and the window's edge, for styles that set the page into a frame.
+    pub inset: f32
+    pub edge: f32
+    /// The ring around a field that someone types in.
+    pub ring: f32
+    /// How strongly a button shows that can't be used now.
+    pub off: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Radii { pub tab: f32, pub button: f32, pub address: f32, pub row: f32, pub menu: f32, pub card: f32, pub tile: f32, pub page: f32, pub mark: f32 }
+
+/// Type sizes in points.
+@derive(Copy, Eq, Show)
+pub struct Type { pub small: f32, pub body: f32, pub address: f32, pub title: f32, pub heading: f32, pub clock: f32, pub mark: f32, pub tile_mark: f32 }
+
+@derive(Copy, Eq, Show)
+pub struct Shadow { pub blur: f32, pub drop: f32, pub alpha: f32 }
+
+@derive(Eq, Show)
+pub struct Tokens {
+    pub light: Palette
+    pub dark: Palette
+    /// Private windows, light or dark alike, so that nobody takes them for others.
+    pub private: Palette
+    pub size: Sizes
+    pub radius: Radii
+    pub letters: Type
+    pub raised: Shadow
+    pub lifted: Shadow
+    /// Behind the letters that stand for sites without an icon, and the letters.
+    pub tints: [Ink; 8]
+    pub on_tint: Ink
+    /// Whether tabs glide to their new places.
+    pub glide: bool
+}
+
+/// How readable `text` is on `ground`: WCAG 2.2, 1.4.3. 4.5 is enough for text.
+pub fn contrast(text: Ink, ground: Ink) -> f64 {
+    let a = luminance(over(text, ground))
+    let b = luminance(ground)
+    if a > b { (a + 0.05) / (b + 0.05) } else { (b + 0.05) / (a + 0.05) }
+}
+
+/// `top` laid over an opaque `ground`.
+pub fn over(top: Ink, ground: Ink) -> Ink {
+    let out: u32 = 0
+    for shift in [0u32, 8, 16] {
+        let t = ((top.rgb >> shift) & 255).to_f32()
+        let g = ((ground.rgb >> shift) & 255).to_f32()
+        out = out | ((t * top.a + g * (1.0 - top.a) + 0.5).to_u32() << shift)
+    }
+    Ink { rgb: out }
+}
+
+priv fn luminance(i: Ink) -> f64 {
+    0.2126 * linear(i.rgb >> 16) + 0.7152 * linear(i.rgb >> 8) + 0.0722 * linear(i.rgb)
+}
+
+/// The lowest byte of `rgb` as light.
+priv fn linear(rgb: u32) -> f64 {
+    let c = (rgb & 255).to_f64() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+/// The colour behind a site's letter, always the same one for a name.
+fn tint_for(tints: [Ink; 8], name: str) -> Ink {
+    let sum: u64 = 0
+    for b in std.bytes.of_str(name) { sum = (sum * 31 + b.to_u64()) % 65521 }
+    tints[sum % tints.len()]
+}
+
+/// The height of the box that holds one line, for each point of type size. Below 2.2, `ui` keeps the text on one line.
+pub const LINE: f32 = 1.4
+
+/// The height of a text field without a frame, and so of its cursor, for each point of type size.
+pub const FIELD: f32 = 1.6
+
+/// How much of the circle the arc of a loading tab covers, and how fast it goes round, in radians.
+pub const SPIN_ARC: f32 = 4.3
+pub const SPIN_SPEED: f32 = 5.5
+
+/// Counts that keep lists and lines within reason, the same in every style.
+pub const HISTORY_LINES: u64 = 200
+pub const FAVOURITES_ACROSS: f32 = 6.0
+/// How many characters of an address, and of a site's name in a card, are laid out at all.
+pub const MAX_REST: u64 = 400
+pub const NAME_MOST: u64 = 34
+/// How many wide letters of a host fit into a point of width, for a type of one point.
+pub const HOST_SHARE: f32 = 1.1
+pub const HOST_LEAST: u64 = 12

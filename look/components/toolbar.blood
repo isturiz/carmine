@@ -1,0 +1,237 @@
+/// The toolbar, the address bar in it and the bookmarks bar below it.
+namespace look
+
+fn toolbar(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown, places: Places) {
+    let z = l.size
+    let st = ui.Style { bg: .Some(l.ink.bar.color()), pad: ui.Insets.xy(z.bar_pad, 0.0) }
+    v.row("bar", ui.Box { h: .Fixed(z.bar), align: .Center, gap: z.bar_gap, style: v.style(st) }) { mut v =>
+        for item in l.plan.toolbar { bar_item(mut v, l, s, w, shown, places, item) }
+    }
+}
+
+priv fn bar_item(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown, places: Places, item: Item) {
+    let t = w.tab()
+    match item {
+        .Nothing => ()
+        .Back => icon_button(mut v, l, "back", .Back, l.say(.Back), l.ink.bar, ready(t.can_go_back()), l.run(.Back))
+        .Forward => icon_button(mut v, l, "forward", .Forward, l.say(.Forward), l.ink.bar, ready(t.can_go_forward()), l.run(.Forward))
+        .Reload => {
+            if t.is_loading() { icon_button(mut v, l, "reload", .Close, l.say(.Stop), l.ink.bar, .Ready, l.run(.Stop)) }
+            else { icon_button(mut v, l, "reload", .Reload, l.say(.Reload), l.ink.bar, ready(has_address(t)), l.run(.Reload)) }
+        }
+        .Bookmark => {
+            let saved = s.is_bookmarked(t.url)
+            icon_button(mut v, l, "bookmark", if saved { .Bookmarked } else { .Bookmark }, l.say(if saved { .Unbookmark } else { .Bookmark }), l.ink.bar, if saved { .On } else { ready(has_address(t)) }, l.run(.ToggleBookmark))
+        }
+        .Protection => icon_button(mut v, l, "protection", .Shield, l.say(.SiteInfo), l.ink.bar, if w.menu is .Site { .On } else { ready(t.content is .Site) }, l.run(.OpenMenu { menu: .Site }))
+        .NewTab => icon_button(mut v, l, "new", .Plus, l.say(.NewTab), l.ink.bar, .Ready, l.run(.NewTab))
+        .SidePanel => icon_button(mut v, l, "panel", .Panel, l.say(.SidePanel), l.ink.bar, on(!(w.panel is .None)), l.run(.TogglePanel { panel: if w.panel is .None { .Bookmarks } else { w.panel } }))
+        .Menu => icon_button(mut v, l, "menu", .Menu, l.say(.Menu), l.ink.bar, on(w.menu is .Main), l.run(.OpenMenu { menu: .Main }))
+        .Address => {
+            address_bar(mut v, l, s, w, shown, places)
+            if w.private { private_mark(mut v, l) }
+        }
+    }
+}
+
+/// Says in words that the window is private. Its colours say it too, but not to everyone.
+priv fn private_mark(mut v: ui.View<Msg>, l: Look) {
+    let z = l.size
+    let st = ui.Style { bg: .Some(over(l.ink.chosen, l.ink.bar).color()), radius: l.radius.button }
+    v.row("private", ui.Box { w: .Fixed(z.private_mark), h: .Fixed(z.button), align: .Center, justify: .Center, gap: z.gap_small + z.ring, style: v.style(st) }) { mut v =>
+        icon(mut v, "icon", .Mask, z.site_icon, z.stroke, l.ink.accent)
+        line_of(mut v, "text", l.say(.Private), l.letters.body, ui.FACE_MEDIUM, l.ink.accent, .Hug)
+    }
+}
+
+/// Whether the tab is at an address of the Web, as opposed to a page of the window's own.
+fn has_address(t: shell.Tab) -> bool { !(t.content is .NewTab | .Settings) }
+
+/// The address bar. At rest it names the site; pressed, it becomes a field with the whole address.
+priv fn address_bar(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown, places: Places) {
+    let z = l.size
+    let most: f32 = if l.plan.address is .Middle { z.address_most } else { 0.0 }
+    v.row("around", ui.Box { w: .Fill, h: .Fixed(z.address), justify: .Center }) { mut v =>
+        v.stack("address", ui.Box { w: .Fill, max_w: most, h: .Fill }) { mut v =>
+            if w.focus is .Address { open_address(mut v, l, s, w, shown, places) } else { closed_address(mut v, l, w, places) }
+        }
+    }
+}
+
+/// Which site the page is from and how it came. The components from here to `site_name` are the same in every style, since people trust what they say.
+priv fn closed_address(mut v: ui.View<Msg>, l: Look, w: shell.Window, places: Places) {
+    let z = l.size
+    let t = w.tab()
+    let url = t.address()
+    let st = touch_field(l)
+    v.row("rest", ui.Box { h: .Fill, align: .Center, gap: z.gap_small, style: v.style(ui.Style { pad: ui.Insets { left: z.address_pad, top: 0.0, right: z.gap_small, bottom: 0.0 }, clip_children: true, ..st }) }) { mut v =>
+        connection_mark(mut v, l, w, t)
+        site_name(mut v, l, url, places.address.w)
+        if t.is_zoomed() { v.button_styled("zoom", "${t.zoom} %", v.style(chip(l)), l.run(.ZoomReset)) }
+        for item in l.plan.address_end { if item is .Protection { shield(mut v, l, w, t) } }
+    }
+    v.on_click(l.run(.FocusAddress))
+    v.describe_click_label(if url.is_empty() { l.say(.AddressHint) } else { url })
+}
+
+priv fn touch_field(l: Look) -> ui.Style {
+    ui.Style { bg: .Some(l.ink.field.color()), hover_bg: .Some(over(l.ink.hover, l.ink.field).color()), pressed_bg: .Some(over(l.ink.hover, l.ink.field).color()), radius: l.radius.address }
+}
+
+priv fn chip(l: Look) -> ui.Style {
+    ui.Style { bg: .Some(over(l.ink.chosen, l.ink.field).color()), hover_bg: .Some(over(l.ink.press, l.ink.field).color()), color: .Some(l.ink.text.color()), radius: l.radius.row, pad: ui.Insets.xy(l.size.gap, l.size.gap_small), font: ui.Font.sized(l.letters.small, ui.FACE_MEDIUM) }
+}
+
+/// The lock, or the warning in words when nothing is encrypted. It opens what there is to say about the connection.
+fn connection_mark(mut v: ui.View<Msg>, l: Look, w: shell.Window, t: shell.Tab) {
+    let z = l.size
+    let bad = t.content is .Failed { why: .BadCertificate { .. } }
+    let plain = t.shown_connection() is .Plain
+    let (which, ink): (Icon, Ink) = if bad { (.Warning, l.ink.danger) } else {
+        match t.shown_connection() {
+            .Secure => (.Lock, l.ink.dim)
+            .Plain => (.Warning, l.ink.warning)
+            .Local => (.House, l.ink.dim)
+            .None => (if has_address(t) { .Globe } else { .Search }, l.ink.dim)
+        }
+    }
+    let st = touch(l, ui.Style { radius: l.radius.button, pad: ui.Insets.xy(z.gap_small, 0.0) }, l.ink.field)
+    v.row("connection", ui.Box { w: .Hug, h: .Fixed(z.address - z.gap), min_w: z.address - z.gap, align: .Center, justify: .Center, gap: z.gap_small, style: v.style(st) }) { mut v =>
+        icon(mut v, "icon", which, z.icon_small + z.ring, z.stroke, ink)
+        if bad || plain { line_of(mut v, "words", l.say(.NotSecure), l.letters.body, ui.FACE_MEDIUM, ink, .Hug) }
+    }
+    if t.content is .Site { v.on_click(l.run(.OpenMenu { menu: if w.menu is .Site { .None } else { .Site } })) } else { v.on_click(l.run(.FocusAddress)) }
+    v.describe_click_label(l.say(.SiteInfo))
+}
+
+/// The host in strong text and the rest of the address in weak text. A host that is too long loses its beginning, never its end, where the site's real name is.
+fn site_name(mut v: ui.View<Msg>, l: Look, url: str, width: f32) {
+    if url.is_empty() { line_of(mut v, "hint", l.say(.AddressHint), l.letters.address, ui.FACE_REGULAR, l.ink.dim, .Fill); return }
+    if url == shell.SETTINGS { line_of(mut v, "host", l.say(.Settings), l.letters.address, ui.FACE_REGULAR, l.ink.text, .Fill); return }
+    let (host, rest) = match shell.Address.parse(url) {
+        .Some(a) if !a.host.is_empty() => (a.site(), if a.rest == "/" { "" } else { shell.clean(a.rest, MAX_REST) })
+        _ => (shell.clean(url, MAX_REST), "")
+    }
+    let most = std.num.max((width / l.letters.address * HOST_SHARE).to_u64(), HOST_LEAST)
+    v.row("name", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        line_of(mut v, "host", end_of(host, most), l.letters.address, ui.FACE_MEDIUM, l.ink.text, .Hug)
+        line_of(mut v, "rest", rest, l.letters.address, ui.FACE_REGULAR, l.ink.dim, .Fill)
+    }
+}
+
+/// The last `most` characters, with a mark where the others were.
+fn end_of(text: str, most: u64) -> str {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    if n <= most { return text.clone() }
+    let out = "…"
+    let i: u64 = 0
+    for c in text.chars() { if i + most > n { out.push(std.text.from_scalar(c)) }; i += 1 }
+    out
+}
+
+priv fn shield(mut v: ui.View<Msg>, l: Look, w: shell.Window, t: shell.Tab) {
+    if !(t.content is .Site) { return }
+    let z = l.size
+    let side = z.address - z.gap
+    let open = w.menu is .Site
+    let st = ui.Style { radius: l.radius.button }
+    v.row("shield", ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: v.style(if open { chosen(l, st, l.ink.field) } else { touch(l, st, l.ink.field) }) }) { mut v =>
+        icon(mut v, "icon", .Shield, z.site_icon, z.stroke, if open { l.ink.accent } else { l.ink.dim })
+    }
+    v.on_click(l.run(.OpenMenu { menu: .Site }))
+    v.describe_click_label(l.say(.SiteInfo))
+}
+
+/// The field, and below it what fits the typed text.
+priv fn open_address(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown, places: Places) {
+    let z = l.size
+    let window = w.id
+    let st = ui.Style {
+        bg: .Some(l.ink.field_open.color()), border: .Some(l.ink.accent.color()), border_w: z.ring, radius: l.radius.address
+        pad: ui.Insets { left: z.address_pad + z.gap_small, top: 0.0, right: z.gap_small, bottom: 0.0 }
+    }
+    v.row("open", ui.Box { h: .Fill, align: .Center, gap: z.gap_small, style: v.style(st) }) { mut v =>
+        icon(mut v, "icon", .Search, z.site_icon, z.stroke, l.ink.dim)
+        field(mut v, l, "text", l.say(.AddressHint), shown.address, l.letters.address) { move change => .Address { window, change } }
+        v.on_key(.Enter, ui.Mods {}, l.run(.Enter { new_tab: false }))
+        v.on_key(.Enter, ui.Mods { cmd: true }, l.run(.Enter { new_tab: true }))
+        v.on_key(.Escape, ui.Mods {}, l.run(.LeaveAddress))
+        v.on_key(.Down, ui.Mods {}, l.run(.NextSuggestion))
+        v.on_key(.Up, ui.Mods {}, l.run(.PreviousSuggestion))
+    }
+    if !w.suggestions.is_empty() { suggestions(mut v, l, s, w, shown, places) }
+}
+
+/// A text field without a frame of its own.
+fn field(mut v: ui.View<Msg>, l: Look, key: str, hint: str, f: ui.TextField, letters: f32, send: |move ui.FieldChange| -> Msg) {
+    // An empty field shows its hint in the field's own colour.
+    let ink = if f.value.is_empty() { l.ink.dim } else { l.ink.text }
+    let st = v.style(ui.Style { color: .Some(ink.color()), caret_ink: .Some(l.ink.accent.color()), font: ui.Font.sized(letters, ui.FACE_REGULAR), pad: ui.Insets.xy(l.size.gap_small, 0.0), bg: .Some(CLEAR.color()), border: .Some(CLEAR.color()) })
+    v.text_field(key, hint, f, ui.FieldSpec { w: .Fill, h: .Fixed(letters * FIELD), style: st }, send)
+}
+
+priv fn suggestions(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown, places: Places) {
+    let z = l.size
+    v.col("below", ui.Box { w: .Fixed(places.address.w), h: .Hug, gap: z.gap_small }) { mut v =>
+        v.spacer("top", .Fill, .Fixed(z.address))
+        v.col("lines", ui.Box { h: .Hug, style: v.style(ui.Style { blocks_input: false, pad: ui.Insets.all(z.menu_pad), ..raised(l, l.radius.menu) }) }) { mut v =>
+            for i in 0..w.suggestions.len() { suggestion(mut v, l, s, w.suggestions[i], i, i == w.picked.unwrap_or(0), shown) }
+        }
+    }
+}
+
+priv fn suggestion(mut v: ui.View<Msg>, l: Look, s: shell.State, line: shell.Suggestion, i: u64, picked: bool, shown: Shown) {
+    let z = l.size
+    let engine = s.settings.engine.name()
+    let (title, note) = match line.from {
+        .Search => (line.title.clone(), l.lang.fill(.SearchWith, engine))
+        .Address => (shell.clean(line.url, MAX_REST), "")
+        .Tab { .. } => (if line.title.is_empty() { shell.short_site(line.url) } else { line.title.clone() }, l.say(.OpenTab))
+        .Bookmark => (line.title.clone(), shell.short_site(line.url))
+        .History => (if line.title.is_empty() { shell.clean(line.url, MAX_REST) } else { line.title.clone() }, shell.short_site(line.url))
+    }
+    v.row_ix(i, ui.Box { h: .Fixed(z.row), gap: z.gap, align: .Center, style: v.style(row_style(l, picked, l.ink.raised)) }) { mut v =>
+        match line.from {
+            .Search => icon(mut v, "icon", .Search, z.site_icon, z.stroke, l.ink.dim)
+            .Address => icon(mut v, "icon", .Globe, z.site_icon, z.stroke, l.ink.dim)
+            .Bookmark => icon(mut v, "icon", .Bookmark, z.site_icon, z.stroke, l.ink.dim)
+            .Tab { .. } | .History => site_mark(mut v, l, "icon", line.url, "", shown.pictures, z.site_icon, l.radius.mark, l.letters.mark)
+        }
+        line_of(mut v, "title", title, l.letters.body, ui.FACE_REGULAR, l.ink.text, .Hug)
+        line_of(mut v, "note", if note.is_empty() { "" } else { "— $note" }, l.letters.body, ui.FACE_REGULAR, l.ink.dim, .Fill)
+    }
+    v.on_click(l.run(.TakeSuggestion { at: i }))
+    v.describe_click_label(title)
+}
+
+/// A line of a list that answers the mouse.
+fn row_style(l: Look, on: bool, ground: Ink) -> ui.Style {
+    let base = ui.Style { radius: l.radius.row, pad: ui.Insets.xy(l.size.gap, 0.0), clip_children: true }
+    if on { chosen(l, base, ground) } else { touch(l, base, ground) }
+}
+
+/// What lies over the page: an edge, a shadow, and the layer above everything else.
+fn raised(l: Look, radius: f32) -> ui.Style {
+    ui.Style {
+        overlay: true, bg: .Some(l.ink.raised.color()), border: .Some(l.ink.raised_line.color()), border_w: l.size.edge, radius
+        shadow_blur: l.raised.blur, shadow_dy: l.raised.drop, shadow_alpha: l.raised.alpha
+    }
+}
+
+fn bookmarks_bar(mut v: ui.View<Msg>, l: Look, s: shell.State, shown: Shown) {
+    let z = l.size
+    let st = ui.Style { bg: .Some(l.ink.bar.color()), pad: ui.Insets { left: z.bar_pad, top: 0.0, right: z.bar_pad, bottom: z.gap_small }, clip_children: true }
+    v.row("bookmarks", ui.Box { h: .Fixed(z.bookmarks), align: .Center, gap: z.gap_small, style: v.style(st) }) { mut v =>
+        if s.bookmarks.is_empty() { line_of(mut v, "none", l.say(.NoBookmarks), l.letters.small, ui.FACE_REGULAR, l.ink.dim, .Fill) }
+        for i in 0..s.bookmarks.len() {
+            let b = s.bookmarks[i]
+            v.row_ix(i, ui.Box { w: .Hug, max_w: z.bookmark_most, h: .Fixed(z.row - z.gap_small), gap: z.gap, align: .Center, style: v.style(row_style(l, false, l.ink.bar)) }) { mut v =>
+                site_mark(mut v, l, "icon", b.url, "", shown.pictures, z.icon_small, l.radius.mark, l.letters.mark - z.edge)
+                line_of(mut v, "title", b.title, l.letters.body - z.edge, ui.FACE_REGULAR, l.ink.text, .Hug)
+            }
+            v.on_click(l.run(.Open { url: b.url.clone() }))
+            v.describe_click_label(b.title)
+        }
+    }
+}

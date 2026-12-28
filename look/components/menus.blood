@@ -1,0 +1,175 @@
+/// Menus: the main one, those that open with the right button, the list of tabs, and what there is to say about a site.
+namespace look
+
+/// A line of a menu.
+pub enum Entry {
+    Do { which: Icon, name: str, command: shell.Command, checked: bool = false }
+    Line
+    /// The page's size, between a button for less and one for more.
+    Zoom { percent: u32 }
+}
+
+priv fn entry(l: Look, which: Icon, w: Word, move command: shell.Command) -> Entry { .Do { which, name: l.say(w), command } }
+
+/// What the menu that is open offers. Empty for the site's panel, which isn't a list.
+pub fn entries(l: Look, s: shell.State, w: shell.Window) -> Vec<Entry> {
+    match w.menu {
+        .None | .Site => []
+        .Main => [
+            entry(l, .Plus, .NewTab, .NewTab), entry(l, .Window, .NewWindow, .NewWindow), entry(l, .Mask, .NewPrivateWindow, .NewPrivateWindow)
+            .Line
+            .Zoom { percent: w.tab().zoom }
+            .Line
+            entry(l, .Bookmark, .Bookmarks, .TogglePanel { panel: .Bookmarks }), entry(l, .History, .History, .TogglePanel { panel: .History })
+            .Do { which: .Panel, name: l.say(.ShowBookmarksBar), command: .ToggleBookmarksBar, checked: s.settings.bookmarks_bar }
+            entry(l, .Search, .Find, .OpenFind), entry(l, .Fullscreen, .Fullscreen, .Fullscreen)
+            .Line
+            entry(l, .Gear, .Settings, .OpenSettings), entry(l, .Exit, .Quit, .Quit)
+        ]
+        .Tab { tab } => [
+            entry(l, .Reload, .Reload, .ReloadTab { tab }), entry(l, .Copy, .Duplicate, .DuplicateTab { tab })
+            .Line
+            entry(l, .Close, .CloseTab, .CloseTab { tab }), entry(l, .Minus, .CloseOthers, .CloseOtherTabs { tab }), entry(l, .Forward, .CloseAfter, .CloseTabsAfter { tab })
+            .Line
+            entry(l, .History, .ReopenTab, .ReopenTab)
+        ]
+        .Page { link } => {
+            let out: Vec<Entry> = []
+            if !link.is_empty() {
+                out.push(entry(l, .Plus, .OpenLinkInTab, .OpenInTab { url: link.clone(), behind: true }))
+                out.push(entry(l, .Mask, .OpenLinkInPrivate, .OpenInWindow { url: link.clone(), private: true }))
+                out.push(entry(l, .Link, .CopyLink, .CopyText { text: link.clone() }))
+                out.push(.Line)
+            }
+            out.push(entry(l, .Back, .Back, .Back))
+            out.push(entry(l, .Forward, .Forward, .Forward))
+            out.push(entry(l, .Reload, .Reload, .Reload))
+            out.push(.Line)
+            out.push(entry(l, .Copy, .Copy, .Copy))
+            out.push(entry(l, .Paste, .Paste, .Paste))
+            out.push(entry(l, .All, .SelectAll, .SelectAll))
+            out
+        }
+        .Tabs => [Entry.Do { which: if t.id == w.active { .Check } else { .Window }, name: tab_name(l, t), command: .PickTab { tab: t.id } } for t in w.tabs]
+    }
+}
+
+/// How high a menu with these lines is.
+priv fn height(l: Look, list: Vec<Entry>) -> f32 {
+    let h = l.size.menu_pad * 2.0
+    for e in list { h += if e is .Line { l.size.gap + l.size.edge } else { l.size.row } }
+    h
+}
+
+/// The open menu over everything, with a sheet behind it that closes it.
+fn menus(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown, places: Places) {
+    if w.menu is .None { return }
+    let z = l.size
+    let vp = v.vp()
+    let list = entries(l, s, w)
+    let below = places.address.y + z.address + z.gap
+    let tall = if w.menu is .Site { 0.0 } else { std.num.min(height(l, list), room(vp.h - below - z.gap)) }
+    let wide = if w.menu is .Site { z.card } else { z.menu }
+    let right = room(vp.w - wide - z.gap)
+    let (x, y) = match w.menu {
+        .Main => (right, below)
+        .Site => (if l.plan.address_end[0] is .Protection { room(places.address.right() - wide) } else { std.num.min(right, room(places.address.right() - wide / 2.0)) }, below)
+        .Tabs => (std.num.min(right, z.window_buttons), z.strip)
+        _ => (std.num.min(shown.menu_x, right), std.num.min(shown.menu_y, room(vp.h - tall - z.gap)))
+    }
+    v.stack("menus", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, l.run(.CloseMenu))
+        v.key(.Down, ui.Mods {}, .Mark { window: w.id, by: 1 })
+        v.key(.Up, ui.Mods {}, .Mark { window: w.id, by: -1 })
+        v.key(.Enter, ui.Mods {}, .PickMarked { window: w.id })
+        shortcut_keys(mut v, l)
+        v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(CLEAR.color()), pad: ui.Insets.zero() }) })
+        v.on_click(l.run(.CloseMenu))
+        v.decorative()
+        v.col("place", ui.Box { w: .Fixed(x + wide), h: .Hug, align: .End, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            if w.menu is .Site { site_card(mut v, l, w) } else { menu_list(mut v, l, list, shown, tall) }
+        }
+    }
+}
+
+priv fn menu_list(mut v: ui.View<Msg>, l: Look, list: Vec<Entry>, shown: Shown, tall: f32) {
+    let z = l.size
+    v.col("menu", ui.Box { h: .Fixed(tall), style: v.style(ui.Style { clip_children: true, ..raised(l, l.radius.menu) }) }) { mut v =>
+        v.scroll("lines", ui.Box { h: .Fill, pad: ui.Insets.all(z.menu_pad - z.edge) }) { mut v =>
+            for i in 0..list.len() {
+                match list[i] {
+                    .Line => v.col_ix(i, ui.Box { h: .Fixed(z.gap + z.edge), pad: ui.Insets.xy(z.gap, z.gap_small) }) { mut v => v.rect("line", ui.Box { h: .Fixed(z.edge), style: v.style(ui.Style { bg: .Some(l.ink.raised_line.color()) }) }) }
+                    .Zoom { percent } => zoom_line(mut v, l, i, percent)
+                    .Do { which, name, command, checked } => {
+                        let keys = shell.shortcut_text(command)
+                        v.row_ix(i, ui.Box { h: .Fixed(z.row), gap: z.gap + z.gap_small, align: .Center, style: v.style(row_style(l, shown.marked == .Some(i), l.ink.raised)) }) { mut v =>
+                            icon(mut v, "icon", which, z.site_icon, z.stroke, l.ink.dim)
+                            body_text(mut v, l, "name", name)
+                            if checked { icon(mut v, "check", .Check, z.site_icon, z.stroke, l.ink.accent) }
+                            line_of(mut v, "keys", keys, l.letters.body, ui.FACE_REGULAR, l.ink.dim, .Hug)
+                        }
+                        v.on_click(l.run(command.clone()))
+                        v.describe_click_label(name)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn zoom_line(mut v: ui.View<Msg>, l: Look, i: u64, percent: u32) {
+    let z = l.size
+    v.row_ix(i, ui.Box { h: .Fixed(z.row), gap: z.gap_small, align: .Center, pad: ui.Insets { left: z.gap, top: 0.0, right: z.gap_small, bottom: 0.0 } }) { mut v =>
+        icon(mut v, "icon", .Search, z.site_icon, z.stroke, l.ink.dim)
+        v.spacer("room", .Fixed(z.gap_small), .Fill)
+        body_text(mut v, l, "name", l.say(.Zoom))
+        small_button(mut v, l, "less", .Minus, l.say(.ZoomOut), l.ink.text, l.ink.raised, l.run(.ZoomOut))
+        v.row("percent", ui.Box { w: .Fixed(z.row_tall + z.gap), h: .Hug }) { mut v => centred(mut v, "text", "$percent %", l.letters.body, ui.FACE_REGULAR, l.ink.text) }
+        small_button(mut v, l, "more", .Plus, l.say(.ZoomIn), l.ink.text, l.ink.raised, l.run(.ZoomIn))
+    }
+}
+
+/// What there is to say about the site in front: how it is connected, and plainly what Carmine doesn't do yet.
+priv fn site_card(mut v: ui.View<Msg>, l: Look, w: shell.Window) {
+    let z = l.size
+    let t = w.tab()
+    let (which, ink, title, text): (Icon, Ink, Word, Word) = match t.connection {
+        .Secure => (.Lock, l.ink.good, .SecureTitle, .SecureText)
+        .Local => (.House, l.ink.dim, .LocalTitle, .LocalText)
+        .Plain | .None => (.Warning, l.ink.danger, .PlainTitle, .PlainText)
+    }
+    v.col("site", ui.Box { h: .Hug, gap: z.gap_large, style: v.style(ui.Style { pad: ui.Insets.all(z.card_pad), ..raised(l, l.radius.card) }) }) { mut v =>
+        line_of(mut v, "name", end_of(shell.short_site(t.url), NAME_MOST), l.letters.title, ui.FACE_SEMIBOLD, l.ink.text, .Fill)
+        fact(mut v, l, "connection", which, ink, title, text)
+        v.rect("line", ui.Box { h: .Fixed(z.edge), style: v.style(ui.Style { bg: .Some(l.ink.raised_line.color()) }) })
+        fact(mut v, l, "blocker", .Shield, l.ink.warning, .NotBlocked, .NotBlockedText)
+        fact(mut v, l, "private", .Mask, l.ink.dim, .IsolatedTitle, .IsolatedText)
+    }
+}
+
+priv fn fact(mut v: ui.View<Msg>, l: Look, key: str, which: Icon, ink: Ink, title: Word, text: Word) {
+    let z = l.size
+    v.row(key, ui.Box { gap: z.gap + z.gap_small }) { mut v =>
+        icon(mut v, "icon", which, z.icon, z.stroke, ink)
+        v.col("text", ui.Box { gap: z.gap_small }) { mut v =>
+            paragraph(mut v, l, "title", l.say(title), l.letters.body, l.ink.text, ui.FACE_MEDIUM)
+            paragraph(mut v, l, "body", l.say(text), l.letters.small + z.edge, l.ink.dim)
+        }
+    }
+}
+
+/// The key map as bindings of the window.
+fn shortcut_keys(mut v: ui.View<Msg>, l: Look) {
+    for s in shell.shortcuts() {
+        let k = s.chord.keys
+        if key_in(s.chord.key) is .Some(key) { v.key(key, ui.Mods { cmd: k.command, shift: k.shift, opt: k.option, ctrl: k.control }, l.run(s.command.clone())) }
+    }
+}
+
+priv fn key_in(k: shell.Key) -> Option<ui.KeyIn> {
+    match k {
+        .Char { ch } => .Some(.Char { ch }), .Tab => .Some(.Tab), .Enter => .Some(.Enter), .Escape => .Some(.Escape)
+        .Left => .Some(.Left), .Right => .Some(.Right), .Up => .Some(.Up), .Down => .Some(.Down)
+        .PageUp => .Some(.PageUp), .PageDown => .Some(.PageDown), .Other => .None
+    }
+}

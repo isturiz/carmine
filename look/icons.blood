@@ -1,0 +1,88 @@
+/// The icons, drawn for Carmine as strokes on a grid of 24 by 24. An icon is a line of text:
+/// `M x y` starts, `L x y` draws a line, `Q cx cy x y` and `C ax ay bx by x y` draw curves, `O cx cy r` a circle,
+/// `A cx cy r from to` part of one in degrees clockwise from the right, `D cx cy r` a dot, `F x y x y x y` a filled triangle.
+namespace look
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Icon {
+    Back, Forward, Up, Down, Reload, Close, Plus, Minus, Menu, Search, Bookmark, Bookmarked, Panel, Shield, Lock, Unlocked, House
+    Globe, History, Gear, Mask, Window, Link, Copy, Paste, All, Trash, Check, Warning, Broken, Bolt, Sun, Moon, Halves, Fullscreen, Exit
+}
+
+/// All icons. `Exit` has to stay the last one.
+fn Icon.all() -> Vec<Icon> { [std.arena.Ordinal.of(i) for i in 0..Icon.Exit.index() + 1] }
+
+priv fn Icon.shape(i: Icon) -> str {
+    match i {
+        .Back => "M19 12 L5.5 12 M11.5 5.5 L5 12 L11.5 18.5"
+        .Forward => "M5 12 L18.5 12 M12.5 5.5 L19 12 L12.5 18.5"
+        .Up => "M6 15 L12 9 L18 15"
+        .Down => "M6 9 L12 15 L18 9"
+        .Reload => "A12 12 7 -300 25 M18.7 4.6 L18.7 9.4 L13.9 9.4"
+        .Close => "M6 6 L18 18 M18 6 L6 18"
+        .Plus => "M12 5 L12 19 M5 12 L19 12"
+        .Minus => "M5 12 L19 12"
+        .Menu => "M4.5 7 L19.5 7 M4.5 12 L19.5 12 M4.5 17 L19.5 17"
+        .Search => "O10.5 10.5 5.75 M14.8 14.8 L19.5 19.5"
+        .Bookmark => "M12 4 L14.5 9.2 L20.2 10 L16 13.9 L17.1 19.6 L12 16.8 L6.9 19.6 L8 13.9 L3.8 10 L9.5 9.2 L12 4"
+        .Bookmarked => "M12 4 L14.5 9.2 L20.2 10 L16 13.9 L17.1 19.6 L12 16.8 L6.9 19.6 L8 13.9 L3.8 10 L9.5 9.2 L12 4 F12 4 14.5 9.2 9.5 9.2 F20.2 10 16 13.9 14.5 9.2 F17.1 19.6 12 16.8 16 13.9 F6.9 19.6 8 13.9 12 16.8 F3.8 10 9.5 9.2 8 13.9 F9.5 9.2 14.5 9.2 16 13.9 F9.5 9.2 16 13.9 12 16.8 F9.5 9.2 12 16.8 8 13.9"
+        .Panel => "M6.5 4.5 L17.5 4.5 Q20 4.5 20 7 L20 17 Q20 19.5 17.5 19.5 L6.5 19.5 Q4 19.5 4 17 L4 7 Q4 4.5 6.5 4.5 M14.5 4.5 L14.5 19.5"
+        .Shield => "M12 3.5 L19 6 L19 11.5 C19 16 16 19 12 20.8 C8 19 5 16 5 11.5 L5 6 L12 3.5"
+        .Lock => "M7.5 10.5 L16.5 10.5 Q18.5 10.5 18.5 12.5 L18.5 17.5 Q18.5 19.5 16.5 19.5 L7.5 19.5 Q5.5 19.5 5.5 17.5 L5.5 12.5 Q5.5 10.5 7.5 10.5 M8.5 10.5 L8.5 8 A12 8 3.5 180 360 M15.5 8 L15.5 10.5"
+        .Unlocked => "M7.5 10.5 L16.5 10.5 Q18.5 10.5 18.5 12.5 L18.5 17.5 Q18.5 19.5 16.5 19.5 L7.5 19.5 Q5.5 19.5 5.5 17.5 L5.5 12.5 Q5.5 10.5 7.5 10.5 M8.5 10.5 L8.5 7 A12 7 3.5 180 340"
+        .House => "M4 11 L12 4.5 L20 11 M6.5 9.5 L6.5 19 L17.5 19 L17.5 9.5"
+        .Globe => "O12 12 8 M4 12 L20 12 M12 4 C7.5 8.5 7.5 15.5 12 20 M12 4 C16.5 8.5 16.5 15.5 12 20"
+        .History => "O12 12 8 M12 7.5 L12 12 L15.2 14"
+        .Gear => "O12 12 3 O12 12 6.4 M12 5.6 L12 3.2 M12 18.4 L12 20.8 M5.6 12 L3.2 12 M18.4 12 L20.8 12 M7.5 7.5 L5.8 5.8 M16.5 16.5 L18.2 18.2 M7.5 16.5 L5.8 18.2 M16.5 7.5 L18.2 5.8"
+        .Mask => "M3.5 8 C7 6.8 9.5 8.4 12 8.4 C14.5 8.4 17 6.8 20.5 8 C21 13 19 16.8 16 16.8 C13.8 16.8 13.4 14.2 12 14.2 C10.6 14.2 10.2 16.8 8 16.8 C5 16.8 3 13 3.5 8 D8.2 11.8 1.3 D15.8 11.8 1.3"
+        .Window => "M6.5 5 L17.5 5 Q20 5 20 7.5 L20 16.5 Q20 19 17.5 19 L6.5 19 Q4 19 4 16.5 L4 7.5 Q4 5 6.5 5 M4 9.5 L20 9.5"
+        .Link => "M10 14 L14 10 M11 7.8 L13.2 5.6 C15.4 3.4 18.6 3.4 20 5.4 C21.2 7.2 20.6 9.2 19 10.8 L16.2 13.2 M13 16.2 L10.8 18.4 C8.6 20.6 5.4 20.6 4 18.6 C2.8 16.8 3.4 14.8 5 13.2 L7.8 10.8"
+        .Copy => "M10.5 8.5 L17.5 8.5 Q19.5 8.5 19.5 10.5 L19.5 17.5 Q19.5 19.5 17.5 19.5 L10.5 19.5 Q8.5 19.5 8.5 17.5 L8.5 10.5 Q8.5 8.5 10.5 8.5 M5.5 15.5 Q4.5 15 4.5 13.5 L4.5 6.5 Q4.5 4.5 6.5 4.5 L13.5 4.5 Q15 4.5 15.5 5.5"
+        .Paste => "M8.5 6 L7 6 Q5 6 5 8 L5 18 Q5 20 7 20 L17 20 Q19 20 19 18 L19 8 Q19 6 17 6 L15.5 6 M10 4 L14 4 Q15.5 4 15.5 5.5 L15.5 8 L8.5 8 L8.5 5.5 Q8.5 4 10 4 M9 12.5 L15 12.5 M9 16 L13 16"
+        .All => "M4.5 8 L4.5 6.5 Q4.5 4.5 6.5 4.5 L8 4.5 M16 4.5 L17.5 4.5 Q19.5 4.5 19.5 6.5 L19.5 8 M19.5 16 L19.5 17.5 Q19.5 19.5 17.5 19.5 L16 19.5 M8 19.5 L6.5 19.5 Q4.5 19.5 4.5 17.5 L4.5 16 M8.5 9.5 L15.5 9.5 M8.5 14.5 L15.5 14.5"
+        .Trash => "M4.5 7 L19.5 7 M9 7 L9 4.5 L15 4.5 L15 7 M6.5 7 L7.4 19.5 L16.6 19.5 L17.5 7 M10.3 10.5 L10.6 16 M13.7 10.5 L13.4 16"
+        .Check => "M5.5 12.5 L10 17 L18.5 7.5"
+        .Warning => "M12 4.5 L20.5 19 L3.5 19 L12 4.5 M12 10 L12 14 D12 16.6 0.9"
+        .Broken => "O12 12 8 M12 7.5 L12 12.8 D12 16.2 1"
+        .Bolt => "M13 3.5 L6 13.5 L11.5 13.5 L10.5 20.5 L18 10.2 L12.4 10.2 L13 3.5"
+        .Sun => "O12 12 3.8 M12 3.5 L12 5.2 M12 18.8 L12 20.5 M3.5 12 L5.2 12 M18.8 12 L20.5 12 M6 6 L7.2 7.2 M16.8 16.8 L18 18 M6 18 L7.2 16.8 M16.8 7.2 L18 6"
+        .Moon => "M19.5 14.5 C14 17 7.5 12.5 9.8 4.5 C5.6 6 3.4 10.4 4.9 14.6 C6.5 19 11.4 21.2 15.6 19.6 C17.6 18.8 19 17.4 19.5 14.5"
+        .Halves => "O12 12 7.6 M12 4.4 L12 19.6 M14.2 5.6 L14.2 18.4 M16.4 7.2 L16.4 16.8 M18.4 10 L18.4 14"
+        .Fullscreen => "M14.5 5 L19 5 L19 9.5 M19 5 L13.8 10.2 M9.5 19 L5 19 L5 14.5 M5 19 L10.2 13.8"
+        .Exit => "M12 4.5 L12 12 A12 13 7 -52 232"
+    }
+}
+
+/// Draws the icon into a square of `side` points.
+pub fn Icon.draw(i: Icon, mut c: ui.canvas.Ctx, side: f32, stroke: f32, ink: ui.Color) {
+    let k = side / 24.0
+    let st = ui.canvas.StrokeStyle { width: stroke, ink, caps: ui.CAP_ROUND }
+    let shape = i.shape()
+    let at: u64 = 0
+    let pen = ui.canvas.Pt.new(0.0, 0.0)
+    while at < shape.len() {
+        let op = shape.byte(at)
+        at += 1
+        let n = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let have: u64 = 0
+        while at < shape.len() && !std.text.is_ascii_alpha(shape.byte(at)) {
+            let start = std.text.skip_bytes(shape, at) { b => b == ' ' }
+            let end = std.text.skip_bytes(shape, start) { b => b == '-' || b == '.' || std.text.is_ascii_digit(b) }
+            if end == start { at = std.num.max(end, at + 1); break }
+            if have < 6 { n[have] = (std.num.parse_f64(shape[start..end]) ?? 0.0).to_f32(); have += 1 }
+            at = end
+        }
+        let (a, b, d) = (ui.canvas.Pt.new(n[0] * k, n[1] * k), ui.canvas.Pt.new(n[2] * k, n[3] * k), ui.canvas.Pt.new(n[4] * k, n[5] * k))
+        match op {
+            'M' => pen = a
+            'L' => { c.line(pen, a, st); pen = a }
+            'Q' => { c.quad_bezier(pen, a, b, st); pen = b }
+            'C' => { c.cubic_bezier(pen, a, b, d, st); pen = d }
+            'O' => c.arc(a, n[2] * k, 0.0, 6.2831855, st)
+            'A' => c.arc(a, n[2] * k, n[3] * 0.017453292, n[4] * 0.017453292, st)
+            'D' => c.line(a, ui.canvas.Pt.new(n[0] * k + 0.01, n[1] * k), ui.canvas.StrokeStyle { width: n[2] * 2.0 * k, ..st })
+            'F' => c.tri_solid(a, b, d, ink, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA)
+            _ => ()
+        }
+    }
+}

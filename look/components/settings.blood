@@ -1,0 +1,141 @@
+/// The settings, as a page of the window.
+namespace look
+
+fn settings_page(mut v: ui.View<Msg>, l: Look, s: shell.State) {
+    let z = l.size
+    v.scroll("settings", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.all(z.gap_huge) }) { mut v =>
+        v.row("center", ui.Box { h: .Hug, justify: .Center }) { mut v =>
+            v.col("column", ui.Box { max_w: z.column, h: .Hug, gap: z.gap_huge }) { mut v =>
+                line_of(mut v, "title", l.say(.Settings), l.letters.heading, ui.FACE_SEMIBOLD, l.ink.text, .Fill)
+                section(mut v, l, "look", .Look) { mut v =>
+                    v.row("styles", ui.Box { gap: z.gap_large }) { mut v =>
+                        for st in styles() { style_card(mut v, l, st, style(s.settings.style).name == st.name) }
+                    }
+                    choices(mut v, l, "appearance", .Appearance) { mut v =>
+                        for a in shell.APPEARANCES {
+                            let (name, which): (Word, Icon) = match a { .System => (.System, .Halves), .Light => (.Light, .Sun), .Dark => (.Dark, .Moon) }
+                            pill(mut v, l, l.say(name), .Some(which), a == s.settings.appearance, l.run(.SetAppearance { to: a }))
+                        }
+                    }
+                    switch_line(mut v, l, "bar", .ShowBookmarksBar, s.settings.bookmarks_bar, l.run(.ToggleBookmarksBar))
+                }
+                section(mut v, l, "search", .SearchEngine) { mut v =>
+                    paragraph(mut v, l, "text", l.say(.SearchEngineText), l.letters.body, l.ink.dim)
+                    wrap(mut v, l, "engines") { mut v => for e in shell.ENGINES { pill(mut v, l, e.name(), .None, e == s.settings.engine, l.run(.SetEngine { to: e })) } }
+                }
+                section(mut v, l, "start", .OnStart) { mut v =>
+                    wrap(mut v, l, "starts") { mut v =>
+                        for a in shell.STARTS { pill(mut v, l, l.say(if a is .NewTab { .StartNewTab } else { .StartLastTabs }), .None, a == s.settings.start, l.run(.SetStart { to: a })) }
+                    }
+                }
+                section(mut v, l, "data", .Data) { mut v =>
+                    v.row("forget", ui.Box { gap: z.gap_large, align: .Center }) { mut v =>
+                        v.col("text", ui.Box { gap: z.gap_small }) { mut v =>
+                            body_text(mut v, l, "title", l.say(.ForgetAll))
+                            paragraph(mut v, l, "body", l.say(.ForgetAllText), l.letters.body, l.ink.dim)
+                        }
+                        word_button(mut v, l, "button", l.say(.Forget), .Danger, l.ink.paper, l.run(.ForgetAll))
+                    }
+                }
+                section(mut v, l, "about", .About) { mut v => paragraph(mut v, l, "text", l.say(.AboutText), l.letters.body, l.ink.dim) }
+            }
+        }
+    }
+}
+
+/// A titled card with settings that belong together.
+priv fn section(mut v: ui.View<Msg>, l: Look, key: str, title: Word, body: |mut ui.View<Msg>| -> ()) {
+    let z = l.size
+    v.col(key, ui.Box { h: .Hug, gap: z.gap + z.gap_small }) { mut v =>
+        line_of(mut v, "title", l.say(title), l.letters.title - z.ring, ui.FACE_SEMIBOLD, l.ink.text, .Fill)
+        v.col("card", ui.Box { h: .Hug, gap: z.gap_large, style: v.style(ui.Style { pad: ui.Insets.all(z.card_pad), border: .Some(l.ink.line.color()), border_w: z.edge, radius: l.radius.card }) }) { mut v => body(mut v) }
+    }
+}
+
+priv fn choices(mut v: ui.View<Msg>, l: Look, key: str, title: Word, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: l.size.gap }) { mut v =>
+        body_text(mut v, l, "title", l.say(title))
+        body(mut v)
+    }
+}
+
+priv fn wrap(mut v: ui.View<Msg>, l: Look, key: str, body: |mut ui.View<Msg>| -> ()) { v.row(key, ui.Box { h: .Hug, gap: l.size.gap }) { mut v => body(mut v) } }
+
+priv fn pill(mut v: ui.View<Msg>, l: Look, text: str, which: Option<Icon>, on: bool, move msg: Msg) {
+    let z = l.size
+    let base = ui.Style { radius: l.radius.button, pad: ui.Insets.xy(z.gap + z.gap_small, 0.0), border_w: z.edge, border: .Some(if on { l.ink.accent } else { l.ink.line }.color()) }
+    let st = if on { chosen(l, base, l.ink.paper) } else { touch(l, base, l.ink.paper) }
+    let ink = if on { l.ink.accent } else { l.ink.text }
+    v.row(text, ui.Box { w: .Hug, h: .Fixed(z.address), align: .Center, gap: z.gap, style: v.style(st) }) { mut v =>
+        if which is .Some(i) { icon(mut v, "icon", i, z.site_icon, z.stroke, ink) }
+        line_of(mut v, "text", text, l.letters.body, ui.FACE_MEDIUM, ink, .Hug)
+    }
+    v.on_click(msg)
+    v.describe_radio(on)
+}
+
+priv fn switch_line(mut v: ui.View<Msg>, l: Look, key: str, title: Word, on: bool, move msg: Msg) {
+    let z = l.size
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: z.gap }) { mut v =>
+        body_text(mut v, l, "title", l.say(title))
+        let st = ui.Style { bg: .Some(if on { l.ink.accent } else { l.ink.faint }.color()), corners: .Capsule, pad: ui.Insets.all(z.ring) }
+        v.row("switch", ui.Box { w: .Fixed(z.close * 2.0), h: .Fixed(z.close + z.ring), justify: if on { .End } else { .Start }, style: v.style(st) }) { mut v =>
+            v.rect("knob", ui.Box { w: .Fixed(z.close - z.ring), h: .Fixed(z.close - z.ring), style: v.style(ui.Style { bg: .Some(l.ink.paper.color()), corners: .Circle, animate: l.glide }) })
+        }
+        v.on_click(msg)
+        v.describe_switch(on)
+        v.describe_click_label(l.say(title))
+    }
+}
+
+/// A style to choose, with a small drawing of its arrangement in its own colours. It is made from the style's data, so a new style brings its own.
+priv fn style_card(mut v: ui.View<Msg>, l: Look, st: Style, on: bool) {
+    let z = l.size
+    let (name, text): (str, str) = if st.name == CLASSIC.name { (l.say(.Classic), l.say(.ClassicText)) } else if st.name == SIDE.name { (l.say(.Side), l.say(.SideText)) } else { (st.name.clone(), "") }
+    let base = ui.Style { radius: l.radius.button, border: .Some(if on { l.ink.accent } else { l.ink.line }.color()), border_w: if on { z.ring } else { z.edge }, pad: ui.Insets.all(z.gap + z.gap_small) }
+    v.col(st.name, ui.Box { h: .Fill, gap: z.gap, style: v.style(touch(l, base, l.ink.paper)) }) { mut v =>
+        miniature(mut v, l, st)
+        line_of(mut v, "name", name, l.letters.body, ui.FACE_SEMIBOLD, l.ink.text, .Fill)
+        paragraph(mut v, l, "text", text, l.letters.small + z.edge, l.ink.dim)
+    }
+    v.on_click(l.run(.SetStyle { name: st.name.clone() }))
+    v.describe_radio(on)
+    v.describe_click_label(name)
+}
+
+priv fn miniature(mut v: ui.View<Msg>, l: Look, st: Style) {
+    let z = l.size
+    let p = if l.dark { st.tokens.dark } else { st.tokens.light }
+    let small = z.gap_small
+    let frame = v.style(ui.Style { bg: .Some(p.frame.color()), radius: l.radius.row, clip_children: true, border: .Some(l.ink.line.color()), border_w: z.edge })
+    let front = v.style(ui.Style { bg: .Some(p.tab.color()), radius: small })
+    let other = v.style(ui.Style { bg: .Some(p.tab_hover.color()), radius: small })
+    let field = v.style(ui.Style { bg: .Some(p.field.color()), corners: .Capsule })
+    let paper = v.style(ui.Style { gradient: .Some(ui.Gradient { r#from: p.scene[1].color(), to: p.scene[p.scene.len() - 2].color(), vertical: true, rim_alpha: 0.0 }), radius: if st.arrangement.page is .Sheet { small } else { 0.0 } })
+    let bar = v.style(ui.Style { bg: .Some(p.bar.color()) })
+    let line = z.gap
+    if st.arrangement.tabs is .Top {
+        v.col("small", ui.Box { h: .Fixed(z.tile + z.gap_large), style: frame }) { mut v =>
+            v.row("tabs", ui.Box { h: .Fixed(line * 2.0), gap: small, align: .Center, pad: ui.Insets.xy(small * 2.0, 0.0) }) { mut v =>
+                v.spacer("lights", .Fixed(line * 2.0), .Fixed(line))
+                v.rect("a", ui.Box { w: .Fixed(z.row_tall), h: .Fixed(line), style: front })
+                v.rect("b", ui.Box { w: .Fixed(z.row_tall), h: .Fixed(line), style: other })
+            }
+            v.row("bar", ui.Box { h: .Fixed(line * 2.0), align: .Center, justify: .Center, style: bar }) { mut v => v.rect("field", ui.Box { w: .Fixed(z.row_tall * 3.0), h: .Fixed(line), style: field }) }
+            v.rect("paper", ui.Box { h: .Fill, style: paper })
+        }
+    } else {
+        v.row("small", ui.Box { h: .Fixed(z.tile + z.gap_large), style: frame, gap: small, pad: ui.Insets.all(small) }) { mut v =>
+            v.col("tabs", ui.Box { w: .Fixed(z.row_tall + z.gap), h: .Fill, gap: small, pad: ui.Insets { left: 0.0, top: line * 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.rect("a", ui.Box { h: .Fixed(line), style: front })
+                v.rect("b", ui.Box { h: .Fixed(line), style: other })
+                v.rect("c", ui.Box { h: .Fixed(line), style: other })
+            }
+            v.col("rest", ui.Box { h: .Fill, gap: small }) { mut v =>
+                v.row("bar", ui.Box { h: .Fixed(line + small), align: .Center, justify: .Center }) { mut v => v.rect("field", ui.Box { w: .Fixed(z.row_tall * 2.0), h: .Fixed(line), style: field }) }
+                v.rect("paper", ui.Box { h: .Fill, style: paper })
+            }
+        }
+    }
+    v.decorative()
+}

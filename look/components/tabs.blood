@@ -1,0 +1,132 @@
+/// The tabs, in a strip on top or in a column at the side.
+namespace look
+
+/// The strip that shares the title bar with the window's own buttons. What it leaves empty moves the window.
+fn tab_strip(mut v: ui.View<Msg>, l: Look, w: shell.Window, shown: Shown, places: Places) {
+    let z = l.size
+    let st = ui.Style { bg: .Some(l.ink.frame.color()), pad: ui.Insets { left: z.window_buttons, top: 0.0, right: z.bar_pad, bottom: 0.0 }, clip_children: true }
+    v.row("strip", ui.Box { h: .Fixed(z.strip), align: .Center, style: v.style(st) }) { mut v =>
+        let from = first_tab(w, places.tabs)
+        let to = std.num.min(from + places.tabs, w.tabs.len())
+        for i in from..to {
+            let after = i + 1 < to && w.tabs[i].id != w.active && w.tabs[i + 1].id != w.active
+            tab(mut v, l, w, i, shown, places.tab)
+            divider(mut v, l, i, after)
+        }
+        icon_button(mut v, l, "new", .Plus, l.say(.NewTab), l.ink.frame, .Ready, l.run(.NewTab))
+        if to - from < w.tabs.len() { icon_button(mut v, l, "all", .Down, l.say(.Menu), l.ink.frame, on(w.menu is .Tabs), l.run(.OpenMenu { menu: .Tabs })) }
+    }
+}
+
+/// The room between two tabs, with a line in it when neither is in front.
+priv fn divider(mut v: ui.View<Msg>, l: Look, i: u64, line: bool) {
+    let z = l.size
+    v.row_at("gap", i, ui.Box { w: .Fixed(z.tab_gap), h: .Fixed(z.site_icon), justify: .Center }) { mut v =>
+        if line { v.rect("line", ui.Box { w: .Fixed(z.edge), h: .Fill, style: v.style(ui.Style { bg: .Some(l.ink.faint.faded(z.off).color()) }) }) }
+    }
+}
+
+/// The column of tabs. It scrolls when they are many.
+fn tab_column(mut v: ui.View<Msg>, l: Look, w: shell.Window, shown: Shown) {
+    let z = l.size
+    v.col("side", ui.Box { w: .Fixed(z.side), h: .Fill, style: v.style(ui.Style { bg: .Some(l.ink.frame.color()), clip_children: true }) }) { mut v =>
+        // The window's own buttons stand here.
+        v.row("head", ui.Box { h: .Fixed(z.bar), align: .Center, justify: .End, pad: ui.Insets.xy(z.gap, 0.0) }) { mut v =>
+            icon_button(mut v, l, "new", .Plus, l.say(.NewTab), l.ink.frame, .Ready, l.run(.NewTab))
+        }
+        v.scroll("tabs", ui.Box { h: .Fill, gap: z.tab_gap, pad: ui.Insets { left: z.gap, top: 0.0, right: z.gap, bottom: z.gap } }) { mut v =>
+            for i in 0..w.tabs.len() { tab(mut v, l, w, i, shown, z.side - z.gap * 2.0) }
+        }
+    }
+}
+
+/// One tab: icon, title, and a button to close it that comes with the mouse.
+priv fn tab(mut v: ui.View<Msg>, l: Look, w: shell.Window, i: u64, shown: Shown, width: f32) {
+    let z = l.size
+    let t = w.tabs[i]
+    let front = t.id == w.active
+    let bare = width < z.tab_bare
+    let name = tab_name(l, t)
+    let ink = if front { l.ink.tab_text } else { l.ink.frame_text }
+    let pad = if bare { 0.0 } else { z.tab_pad }
+    let base = ui.Style { radius: l.radius.tab, pad: ui.Insets { left: pad, top: 0.0, right: if bare { 0.0 } else { z.gap }, bottom: 0.0 }, clip_children: true, animate: l.glide && shown.held is .Some(_) }
+    let st = if front {
+        ui.Style { bg: .Some(l.ink.tab.color()), shadow_blur: l.lifted.blur, shadow_dy: l.lifted.drop, shadow_alpha: l.lifted.alpha, ..base }
+    } else { ui.Style { bg: .Some(CLEAR.color()), hover_bg: .Some(l.ink.tab_hover.color()), pressed_bg: .Some(l.ink.tab_hover.color()), ..base } }
+    let across: ui.Sizing = if l.plan.tabs is .Top { .Fixed(width) } else { .Fill }
+    let (window, id) = (w.id, t.id)
+    v.row_at("tab", id.n, ui.Box { w: across, h: .Fixed(z.tab), gap: z.gap, align: .Center, justify: if bare { .Center } else { .Start }, style: v.style(st) }) { mut v =>
+        if t.is_loading() { spinner(mut v, l, "busy", z.site_icon, l.ink.accent) }
+        else { tab_icon(mut v, l, t, shown.pictures, ink) }
+        if !bare {
+            line_of(mut v, "title", name, l.letters.body, ui.FACE_REGULAR, ink, .Fill)
+            v.row("end", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { opacity: if front { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true }) }) { mut v =>
+                small_button(mut v, l, "close", .Close, l.say(.CloseTab), ink, if front { l.ink.tab } else { l.ink.tab_hover }, l.run(.CloseTab { tab: id }))
+            }
+        }
+    }
+    v.on_click(l.run(.PickTab { tab: id }))
+    v.describe_click_label(name)
+    if front { v.describe(ui.SELECTED, "") }
+    let column = l.plan.tabs is .Side
+    let step = if column { z.tab + z.tab_gap } else { width + z.tab_gap }
+    v.on_drag { e => match e.kind {
+        .Start => .Some(.Hold { window, tab: id, index: i })
+        .Move | .End => {
+            let far = (if column { e.y - e.start_y } else { e.x - e.start_x }) / step
+            .Some(.Drag { window, tab: id, by: (far + (if far < 0.0 { -0.5 } else { 0.5 })).to_i64() })
+        }
+        .Cancel => .None
+    } }
+    v.on_input { move e => match e.kind {
+        .Down { button: .Middle, .. } => .Send(.Do { window, command: .CloseTab { tab: id } })
+        .Down { button: .Right, .. } => .Send(.MenuAt { window, x: e.rect.x + e.x, y: e.rect.y + e.y, menu: .Tab { tab: id } })
+        _ => .Pass
+    } }
+}
+
+/// What a tab is called: its title, or its address until it has one.
+fn tab_name(l: Look, t: shell.Tab) -> str {
+    match t.content {
+        .NewTab if !(t.going is .Some(_)) => l.say(.NewTab)
+        .Settings => l.say(.Settings)
+        _ => if !t.title.is_empty() { t.title.clone() } else if t.going is .Some(g) && t.url.is_empty() { shell.short_site(g.url) } else { shell.short_site(t.url) }
+    }
+}
+
+priv fn tab_icon(mut v: ui.View<Msg>, l: Look, t: shell.Tab, pictures: Pictures, ink: Ink) {
+    let z = l.size
+    match t.content {
+        .NewTab => icon(mut v, "icon", .Plus, z.site_icon, z.stroke, ink)
+        .Settings => icon(mut v, "icon", .Gear, z.site_icon, z.stroke, ink)
+        .Ended | .Failed { .. } => icon(mut v, "icon", .Broken, z.site_icon, z.stroke, ink)
+        .Site => site_mark(mut v, l, "icon", t.url, t.icon, pictures, z.site_icon, l.radius.mark, l.letters.mark)
+    }
+}
+
+/// A site's icon, or the first letter of its name on a colour that is always the same for it.
+fn site_mark(mut v: ui.View<Msg>, l: Look, key: str, url: str, icon_url: str, pictures: Pictures, side: f32, radius: f32, letter: f32) {
+    if pictures.icons.get_view(icon_url) is .Some(image) {
+        v.image_styled(key, ui.Size { w: side, h: side }, image.to_owned(), v.style(ui.Style { radius, clip_children: true }))
+        v.decorative()
+        return
+    }
+    let site = shell.site_word(url)
+    let first = if site.is_empty() { "" } else { std.text.upper(site[0..1]) }
+    let st = ui.Style {
+        bg: .Some(tint_for(l.tints, site).color()), color: .Some(l.on_tint.color()), radius, pad: ui.Insets.zero()
+        font: ui.Font { size_pt: letter, face: ui.FACE_SEMIBOLD, align: .Center }, text_trim: .Cap
+    }
+    v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side), style: v.style(ui.Style { bg: st.bg, radius }) }) { mut v => v.text_box("letter", first, .Fill, .Fill, v.style(ui.Style { bg: .None, ..st })) }
+    v.decorative()
+}
+
+/// An arc that goes round while something loads.
+fn spinner(mut v: ui.View<Msg>, l: Look, key: str, side: f32, ink: Ink) {
+    let stroke = l.size.stroke
+    v.canvas(key, ui.Size { w: side, h: side }) { mut c, _ =>
+        let middle = ui.canvas.Pt.new(side / 2.0, side / 2.0)
+        c.arc(middle, side / 2.0 - stroke, 0.0, SPIN_ARC, ui.canvas.StrokeStyle { width: stroke, ink: ink.color(), caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: SPIN_SPEED } })
+    }
+    v.decorative()
+}

@@ -1,0 +1,70 @@
+/// How messages of the window become commands, and how its text fields follow the state.
+namespace look
+
+pub fn Msg.window(m: Msg) -> shell.WindowId {
+    match m {
+        .Do { window, .. } | .Address { window, .. } | .Find { window, .. } | .Page { window, .. } | .MenuAt { window, .. } | .Hold { window, .. } | .Drag { window, .. } | .Mark { window, .. } | .PickMarked { window } => window
+    }
+}
+
+/// Takes in a message and says which command it amounts to, if any. Input for a page isn't one: it's the caller's to pass on.
+pub fn Shown.hear(mut shown: Shown, l: Look, s: shell.State, w: shell.Window, msg: Msg) -> Option<shell.Command> {
+    match msg {
+        .Do { command, .. } => .Some(command.clone())
+        .Address { change, .. } => {
+            let before = shown.address.value.clone()
+            let _ = shown.address.apply_change(change)
+            if shown.address.value == before { .None } else { .Some(.TypeAddress { text: shown.address.value.clone() }) }
+        }
+        .Find { change, .. } => {
+            let before = shown.find.value.clone()
+            let _ = shown.find.apply_change(change)
+            if shown.find.value == before { .None } else { .Some(.TypeFind { text: shown.find.value.clone() }) }
+        }
+        .Page { event, .. } => if event is .Down { .. } && !(w.focus is .Page) { .Some(.FocusPage) } else { .None }
+        .MenuAt { x, y, menu, .. } => {
+            shown.menu_x = x
+            shown.menu_y = y
+            .Some(.OpenMenu { menu: menu.clone() })
+        }
+        .Hold { tab, index, .. } => { shown.held = .Some((tab, index)); .Some(.PickTab { tab }) }
+        .Drag { tab, by, .. } => {
+            let .Some((held, from)) = shown.held else { return .None }
+            if held != tab || by == 0 && w.tabs.find_index({ t => t.id == tab }) == .Some(from) { return .None }
+            .Some(.MoveTab { tab, to: std.num.clamp(from.to_i64() + by, 0, w.tabs.len().to_i64() - 1).to_u64() })
+        }
+        .Mark { by, .. } => { shown.step_mark(entries(l, s, w), by); .None }
+        .PickMarked { .. } => {
+            let list = entries(l, s, w)
+            if shown.marked is .Some(i) && i < list.len() && list[i] is .Do { command, .. } { .Some(command.clone()) } else { .None }
+        }
+    }
+}
+
+/// Moves the mark to the next line that does something, around the ends.
+priv fn Shown.step_mark(mut shown: Shown, list: Vec<Entry>, by: i64) {
+    let n = list.len().to_i64()
+    if n == 0 { return }
+    let at: i64 = if shown.marked is .Some(m) { m.to_i64() } else if by > 0 { -1 } else { n }
+    for _ in 0..n {
+        at = (at + by + n) % n
+        if list[at.to_u64()] is .Do { .. } { shown.marked = .Some(at.to_u64()); return }
+    }
+}
+
+/// Lets the fields follow the state after a command, and says where the focus has to go if it has to move.
+pub fn Shown.follow(mut shown: Shown, l: Look, w: shell.Window) -> Option<ui.Id> {
+    let t = w.tab()
+    if w.menu is .None { shown.marked = .None }
+    let text = if w.picked is .Some(p) && p < w.suggestions.len() { shell.clean(w.suggestions[p].url, shell.MAX_ADDRESS) } else { t.text() }
+    if shown.address.value != text { shown.address.set(text) }
+    let find = if t.find is .Some(f) { f.text.clone() } else { "" }
+    if shown.find.value != find { shown.find.set(find) }
+    if shown.focus_turn == w.focus_turn { return .None }
+    shown.focus_turn = w.focus_turn
+    match w.focus {
+        .Address => { shown.address.select_all(); .Some(l.address_id()) }
+        .Find => { shown.find.select_all(); .Some(l.find_id()) }
+        .Page => .Some(if t.content is .Site { l.page_id() } else { ui.Id.none() })
+    }
+}

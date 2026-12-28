@@ -99,6 +99,8 @@ pub enum Menu {
     /// Over a page, for the link under the mouse if there is one.
     Page { link: str }
     Tab { tab: TabId }
+    /// All tabs of the window, when there are too many to see.
+    Tabs
 }
 
 @derive(Copy, Eq, Show) pub enum Panel { None, Bookmarks, History }
@@ -218,6 +220,8 @@ pub fn State.is_bookmarked(s: State, url: str) -> bool { s.bookmarks.any { b => 
 pub fn Window.front(w: Window) -> u64 { w.tabs.find_index { t => t.id == w.active }.unwrap_or(0) }
 pub fn Window.tab(w: Window) -> view Tab { w.tabs[w.front()] }
 
+/// Whether the page is shown larger or smaller than it is made.
+pub fn Tab.is_zoomed(t: Tab) -> bool { t.zoom != 100 }
 pub fn Tab.is_loading(t: Tab) -> bool { t.going is .Some(_) || t.busy }
 pub fn Tab.can_go_back(t: Tab) -> bool { t.at > 0 }
 pub fn Tab.can_go_forward(t: Tab) -> bool { t.at + 1 < t.stops.len() }

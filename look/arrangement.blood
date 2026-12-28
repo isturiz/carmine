@@ -1,0 +1,38 @@
+/// The other half of a style: what is where.
+namespace look
+
+@derive(Copy, Eq, Show) pub enum TabsAt { Top, Side }
+
+/// What a toolbar can hold. `Nothing` fills the list up.
+@derive(Copy, Eq, Show)
+pub enum Item { Nothing, Back, Forward, Reload, Bookmark, Address, Protection, NewTab, SidePanel, Menu }
+
+/// Whether the address bar takes all the room it finds, or keeps to its widest and stays in the middle.
+@derive(Copy, Eq, Show) pub enum Width { All, Middle }
+
+/// Whether the page meets the window's edges or lies in the frame like a sheet.
+@derive(Copy, Eq, Show) pub enum Page { Flush, Sheet }
+
+@derive(Copy, Eq, Show) pub enum Side { Left, Right }
+
+/// What the new tab page is made of. How many trackers were blocked joins these when something blocks them.
+@derive(Copy, Eq, Show) pub enum Block { Nothing, Scenery, Clock, Date, Favourites }
+
+/// Whether `Protection` is a button of its own at the end of the address bar, or only behind the lock.
+@derive(Copy, Eq, Show)
+pub struct Arrangement {
+    pub tabs: TabsAt
+    pub toolbar: [Item; 9]
+    pub address: Width
+    /// Buttons inside the address bar, at its end.
+    pub address_end: [Item; 2]
+    pub page: Page
+    pub panel: Side
+    /// Whether the bookmarks bar can be shown.
+    pub bookmarks_bar: bool
+    pub new_tab: [Block; 4]
+}
+
+/// An interface as data. Names are for people and for the settings; nothing decides by them.
+@derive(Eq, Show)
+pub struct Style { pub name: str, pub tokens: Tokens, pub arrangement: Arrangement }

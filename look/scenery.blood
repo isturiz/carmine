@@ -1,0 +1,65 @@
+/// The picture behind the new tab page: a sky that changes colour towards the horizon, a low light in it, and three
+/// lines of dunes. It is calculated from the six colours of a palette, so every style and appearance has its own.
+namespace look
+
+/// Where the sky ends, and where the light stands, as shares of the picture.
+priv const HORIZON: f32 = 0.66
+priv const LIGHT_X: f32 = 0.71
+priv const LIGHT_Y: f32 = 0.6
+priv const LIGHT_SIZE: f32 = 0.42
+
+/// A line of dunes: how high it stands, how much it swings, and how its waves are placed.
+@derive(Copy) priv struct Dune { base: f32, swing: f32, waves: f32, shift: f32, from: u64 }
+
+priv const DUNES: [Dune; 3] = [
+    Dune { base: 0.66, swing: 0.035, waves: 1.35, shift: 0.4, from: 3 }
+    Dune { base: 0.76, swing: 0.055, waves: 0.95, shift: 2.3, from: 4 }
+    Dune { base: 0.88, swing: 0.06, waves: 0.8, shift: 4.6, from: 5 }
+]
+
+/// The picture in straight RGBA, `w` by `h`.
+pub fn paint_scenery(ink: Palette, w: u32, h: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+    let c = [parts(ink.scene[0]), parts(ink.scene[1]), parts(ink.scene[2]), parts(ink.scene[3]), parts(ink.scene[4]), parts(ink.scene[5])]
+    let (fw, fh) = (w.to_f32(), h.to_f32())
+    // The top edge of each line of dunes, for each column.
+    let tops: Vec<f32> = []
+    for d in DUNES {
+        for x in 0..w {
+            let at = x.to_f32() / fw * d.waves * 6.2831855 + d.shift
+            tops.push((d.base + d.swing * (std.f32.sin(at) * 0.7 + std.f32.sin(at * 2.17 + 1.3) * 0.3)) * fh)
+        }
+    }
+    for y in 0..h {
+        let fy = y.to_f32() / fh
+        let s = std.num.min(fy / HORIZON, 1.0) * 3.0
+        let part = std.num.min(s.to_u64(), 2)
+        let sky = mixed(c[part], c[part + 1], ease(s - part.to_f32()))
+        for x in 0..w {
+            let dx = (x.to_f32() / fw - LIGHT_X) * fw / fh
+            let dy = fy - LIGHT_Y
+            let near = 1.0 - std.num.min(std.f32.sqrt(dx * dx + dy * dy) / LIGHT_SIZE, 1.0)
+            let p = mixed(sky, c[2], ease(near) * 0.55)
+            for i in 0..DUNES.len() {
+                let top = tops[i * w.to_u64() + x.to_u64()]
+                let cover = std.num.clamp(y.to_f32() - top + 0.5, 0.0, 1.0)
+                if cover > 0.0 {
+                    // Lighter along the crest, then into the colour of the next line.
+                    let deep = std.num.min((y.to_f32() - top) / (fh * 0.2), 1.0)
+                    let to = DUNES[i].from
+                    p = mixed(p, mixed(mixed(c[to - 1], c[to], 0.55), c[to], ease(deep)), cover)
+                }
+            }
+            // Less than one step of colour, spread by place, so that no bands show.
+            let grain = ((x * 7 + y * 13 + (x * y) % 17) % 16).to_f32() / 16.0
+            let at = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            for i in 0..3u64 { out[at + i] = std.num.clamp(p[i] + grain, 0.0, 255.0).to_u8() }
+            out[at + 3] = 255
+        }
+    }
+    out
+}
+
+priv fn parts(i: Ink) -> [f32; 3] { [(i.rgb >> 16 & 255).to_f32(), (i.rgb >> 8 & 255).to_f32(), (i.rgb & 255).to_f32()] }
+priv fn mixed(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t] }
+priv fn ease(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }

@@ -1,0 +1,151 @@
+namespace look
+
+/// The numbers in a line of code, without comments and text.
+priv fn numbers(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let quoted = false
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '"' { quoted = !quoted; i += 1; continue }
+        if quoted { i += 1; continue }
+        if b == '/' && i + 1 < line.len() && line.byte(i + 1) == '/' { break }
+        let starts = std.text.is_ascii_digit(b) && (i == 0 || !(std.text.is_ascii_alnum(line.byte(i - 1)) || line.byte(i - 1) == '_' || line.byte(i - 1) == '.' && i > 1 && std.text.is_ascii_digit(line.byte(i - 2))))
+        if !starts { i += 1; continue }
+        let end = std.text.skip_bytes(line, i) { c => std.text.is_ascii_alnum(c) || c == '_' }
+        // A range such as `0..n` has two dots, a fraction one.
+        if end + 1 < line.len() && line.byte(end) == '.' && std.text.is_ascii_digit(line.byte(end + 1)) { end = std.text.skip_bytes(line, end + 1) { c => std.text.is_ascii_alnum(c) || c == '_' } }
+        out.push(line[i..end].clone())
+        i = end
+    }
+    out
+}
+
+/// What a component may count with: nothing, one, two and a half don't measure anything by themselves.
+priv const PLAIN: [str; 8] = ["0", "1", "2", "0.0", "1.0", "2.0", "0.5", "3.0"]
+
+priv fn offences(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in source.lines() {
+        for n in numbers(line) { if !PLAIN.any({ p => p == n }) { out.push("$n in: ${line.trim()}") } }
+        for word in ["Color.srgb", "Color.from_rgb", "Ink {", "0x", "ui.Theme", "ui.kit"] { if line.contains(word) { out.push("$word in: ${line.trim()}") } }
+        // A component may ask how things are arranged, never which style it is.
+        if line.contains("\"classic\"") || line.contains("\"side\"") && line.contains("name") { out.push("a style's name in: ${line.trim()}") }
+    }
+    out
+}
+
+test "no component has a colour or a size of its own" {
+    provide { std.sys.SystemFs } {
+        let seen: u64 = 0
+        for e in std.sys.Fs.list("look/components")? {
+            let found = offences(std.sys.Fs.read_text("look/components/${e.name}")?)
+            for f in found { let _ = dbg("${e.name}: $f") }
+            assert found.is_empty()
+            seen += 1
+        }
+        assert seen >= 8
+    }
+}
+
+test "the check for literals sees them" {
+    assert offences("let a = ui.Insets.all(12.0)").len() == 1
+    assert offences("let a = l.size.gap * 2.0 // 12.0").is_empty()
+    assert offences("let a = \"12.0\"").is_empty()
+    assert offences("for i in 0..14u64 {}").len() == 1
+    assert offences("bg: .Some(ui.Color.srgb(1, 2, 0, 1.0))").len() == 1
+}
+
+/// Text and what is behind it, for everything that people have to be able to trust: the site's name, warnings, questions.
+priv fn trusted(p: Palette) -> Vec<(str, Ink, Ink)> {
+    let field_hover = over(p.hover, p.field)
+    [
+        ("site", p.text, p.field), ("site under the mouse", p.text, field_hover), ("address", p.dim, p.field), ("address under the mouse", p.dim, field_hover)
+        ("typed address", p.text, p.field_open), ("hint", p.dim, p.field_open), ("not secure", p.warning, p.field), ("bad certificate", p.danger, p.field)
+        ("warning on a page", p.danger, p.paper), ("failure", p.text, p.paper), ("failure text", p.dim, p.paper), ("button", p.on_accent, p.accent), ("button under the mouse", p.on_accent, over(p.hover, p.accent))
+        ("card", p.text, p.raised), ("card text", p.dim, p.raised), ("card warning", p.warning, p.raised), ("card danger", p.danger, p.raised), ("card good", p.good, p.raised)
+        ("private sign", p.accent, over(p.chosen, p.bar)), ("tab", p.tab_text, p.tab), ("other tab", p.frame_text, p.frame), ("tab under the mouse", p.frame_text, p.tab_hover)
+        ("toolbar", p.text, p.bar), ("toolbar dim", p.dim, p.bar), ("chosen line", p.text, over(p.chosen, p.raised)), ("chosen line dim", p.dim, over(p.chosen, p.raised)), ("line under the mouse", p.dim, over(p.hover, p.raised))
+        ("chosen setting", p.accent, over(p.chosen, p.paper)), ("found nothing", p.danger, p.raised)
+    ]
+}
+
+test "text that people have to trust is readable in every style" {
+    for st in styles() {
+        for p in [st.tokens.light, st.tokens.dark, st.tokens.private] {
+            for (what, text, ground) in trusted(p) {
+                let c = contrast(text, ground)
+                if c < 4.5 { let _ = dbg("${st.name}: $what has contrast $c") }
+                assert c >= 4.5
+            }
+        }
+        for t in st.tokens.tints { assert contrast(st.tokens.on_tint, t) >= 4.5 }
+    }
+}
+
+test "contrast is what WCAG calculates" {
+    assert contrast(Ink { rgb: 0 }, Ink { rgb: 0xFFFFFF }) > 20.99
+    let grey = contrast(Ink { rgb: 0x767676 }, Ink { rgb: 0xFFFFFF })
+    assert grey > 4.53 && grey < 4.55
+}
+
+test "the text of the new tab page is readable on its picture" {
+    for st in styles() {
+        for p in [st.tokens.light, st.tokens.dark, st.tokens.private] {
+            let (w, h) = (160u32, 100u32)
+            let px = paint_scenery(p, w, h)
+            // The middle of the picture, down to where the last names stand.
+            for y in 20u64..66 { for x in 30u64..130 {
+                let at = (y * w.to_u64() + x) * 4
+                let ground = Ink { rgb: (px[at].to_u32() << 16) | (px[at + 1].to_u32() << 8) | px[at + 2].to_u32() }
+                if contrast(p.scene_text, ground) < 4.5 { let _ = dbg("${st.name} $x $y ${contrast(p.scene_text, ground)}") }
+                assert contrast(p.scene_text, ground) >= 4.5
+            } }
+        }
+    }
+}
+
+test "both arrangements show what a style may not leave out" {
+    for st in styles() {
+        assert st.arrangement.toolbar.any({ i => i is .Address })
+        assert st.arrangement.toolbar.any({ i => i is .Menu })
+    }
+    assert style("side").name == "side" && style("from the future").name == "classic"
+}
+
+test "every text is there in both languages and has the same places to fill" {
+    let count: u64 = 0
+    for w in Word.all() {
+        let (es, en) = both(w)
+        assert !es.is_empty() && !en.is_empty()
+        for place in ["{1}", "{2}"] { assert es.contains(place) == en.contains(place) }
+        assert std.text.count(es, "{") == std.text.count(en, "{")
+        count += 1
+    }
+    assert count > 100
+    assert Lang.Es.fill(.OfResults, "3", "12") == "3 de 12"
+    assert Lang.En.fill(.AskOpenText, "{2}{1}").starts_with("{2}{1} wants")
+    assert Lang.of("es-CO") is .Es && Lang.of("en-US") is .En && Lang.of("est") is .En
+}
+
+test "dates and days are right" {
+    assert Lang.Es.date_text(1_798_400_460) == "domingo, 27 de diciembre" && clock_text(1_798_400_460) == "19:41"
+    assert Lang.En.date_text(0) == "Thursday, January 1"
+    assert Lang.En.date_text(951_782_400) == "Tuesday, February 29"
+    assert day_word(86_400 * 3 + 5, 86_400 * 3) is .Today && day_word(86_400 * 3 + 5, 86_400 * 3 - 1) is .Yesterday && day_word(86_400 * 3, 5) is .Earlier
+    assert day_word(5, 86_400 * 9) is .Today
+}
+
+test "every icon draws something and nothing is lost" {
+    for i in Icon.all() {
+        let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 24.0, 24.0), 0)
+        i.draw(mut c, 24.0, 1.6, ui.Color.srgb(255, 255, 255, 1.0))
+        assert c.len() + c.tri_len() > 0 && c.dropped() == 0
+    }
+}
+
+test "a long host keeps its end" {
+    assert end_of("example.com", 40) == "example.com"
+    let shown = end_of("bank.com.secure-login.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.evil.com", 20)
+    assert shown.ends_with("evil.com") && shown.starts_with("…") && !shown.contains("bank")
+}

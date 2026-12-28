@@ -1,0 +1,66 @@
+/// Where things are in a window of a given size, for what has to know before or apart from the layout: menus that open
+/// under a button, and pages that are told how large they are. `places_tests` holds it against the real layout.
+namespace look
+
+@derive(Copy)
+pub struct Places {
+    /// Where the page's picture goes.
+    pub page: ui.Rect
+    pub address: ui.Rect
+    /// How many tabs the strip can show.
+    pub tabs: u64
+    /// The width of one of them.
+    pub tab: f32
+}
+
+fn Look.shows_bookmarks(l: Look, s: shell.State) -> bool { l.plan.bookmarks_bar && s.settings.bookmarks_bar }
+
+pub fn Look.places(l: Look, s: shell.State, w: shell.Window, vp: ui.Size) -> Places {
+    let z = l.size
+    let top = l.plan.tabs is .Top
+    let left: f32 = if top { 0.0 } else { z.side }
+    let y = (if top { z.strip } else { 0.0 }) + z.bar
+    let below = y + (if l.shows_bookmarks(s) { z.bookmarks } else { 0.0 }) + (if l.plan.page is .Flush { z.edge } else { 0.0 })
+    let panel: f32 = if w.panel is .None { 0.0 } else { z.panel }
+    let x = left + (if l.plan.panel is .Left { panel } else { 0.0 })
+    // A sheet touches the bar above it and keeps its distance to the other edges.
+    let page = ui.Rect.new(x + (if top { z.inset } else { 0.0 }), below, room(vp.w - left - panel - (if top { z.inset * 2.0 } else { z.inset })), room(vp.h - below - z.inset))
+
+    let count: f32 = 0.0
+    for item in l.plan.toolbar { if !(item is .Nothing | .Address) { count += 1.0 } }
+    let before: f32 = 0.0
+    for item in l.plan.toolbar { if item is .Address { break } else { before += 1.0 } }
+    let step = z.button + z.bar_gap
+    let mark: f32 = if w.private { z.private_mark + z.bar_gap } else { 0.0 }
+    let free = room(vp.w - left - z.bar_pad * 2.0 - count * step - mark)
+    let wide = if l.plan.address is .Middle { std.num.min(free, z.address_most) } else { free }
+    let address = ui.Rect.new(left + z.bar_pad + before * step + (free - wide) / 2.0, y - z.bar + (z.bar - z.address) / 2.0, wide, z.address)
+
+    let n = std.num.max(w.tabs.len(), 1)
+    if !top { return Places { page, address, tabs: n, tab: z.side } }
+    // The button for a new tab, and as much again to hold the window by.
+    let strip = room(vp.w - z.window_buttons - z.bar_pad - z.button * 2.0)
+    let fit = std.num.max((strip / (z.tab_least + z.tab_gap)).to_u64(), 1)
+    // One place goes to the button that lists the others.
+    let tabs = if n <= fit { n } else { std.num.max(fit, 2) - 1 }
+    let tab = std.num.min(room(strip / tabs.to_f32() - z.tab_gap), z.tab_most)
+    Places { page, address, tabs, tab }
+}
+
+fn room(v: f32) -> f32 { if v > 0.0 { v } else { 0.0 } }
+
+/// The first tab that the strip shows, so that the one in front is always among them.
+fn first_tab(w: shell.Window, shown: u64) -> u64 {
+    let n = w.tabs.len()
+    if n <= shown { return 0 }
+    let front = w.front()
+    let half = shown / 2
+    std.num.min(if front > half { front - half } else { 0 }, n - shown)
+}
+
+/// The identities of the parts that can have the keyboard's focus. They are the paths of keys that `draw` gives them.
+fn Look.rest(l: Look) -> ui.Id { let main = ui.key("root").child("main"); if l.plan.tabs is .Top { main } else { main.child("rest") } }
+pub fn Look.page_id(l: Look) -> ui.Id { l.rest().child("body").child("sheet").child("page") }
+pub fn Look.address_id(l: Look) -> ui.Id { l.address_box().child("open").child("text") }
+fn Look.address_box(l: Look) -> ui.Id { l.rest().child("bar").child("around").child("address") }
+pub fn Look.find_id(l: Look) -> ui.Id { l.rest().child("body").child("sheet").child("find").child("card").child("text") }

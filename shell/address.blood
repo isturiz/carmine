@@ -72,6 +72,18 @@ pub fn short_site(url: str) -> str {
     if site.starts_with("www.") { site[4..site.len()].clone() } else { site }
 }
 
+/// The word that people know a site by: `wikipedia` for `en.wikipedia.org`, `bbc` for `www.bbc.co.uk`. A guess without the public suffix list, good enough for a letter in a coloured square.
+pub fn site_word(url: str) -> str {
+    let .Some(a) = Address.parse(url) else { return "" }
+    let labels = a.host.split(".")
+    let n = labels.len()
+    if n < 3 || is_number_address(a.host) { return if labels[0].starts_with("%") { "" } else { labels[0].clone() } }
+    let second = labels[n - 2]
+    let suffix = labels[n - 1].len() == 2 && second.len() <= 3
+    let word = if suffix { labels[n - 3].clone() } else { second.clone() }
+    if word.starts_with("%") { "" } else { word }
+}
+
 /// Whether two addresses belong to one site, so that a process may show both. Compares scheme, host and port: stricter than the Web's idea of a site, which needs the public suffix list.
 pub fn same_site(a: str, b: str) -> bool {
     let .Some(x) = Address.parse(a) else { return false }

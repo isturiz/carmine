@@ -1,0 +1,55 @@
+/// The new tab page.
+namespace look
+
+fn new_tab_page(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown) {
+    let z = l.size
+    for block in l.plan.new_tab { if block is .Scenery { scenery(mut v, l, shown) } }
+    v.col("blocks", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: z.gap_huge, top: 0.0, right: z.gap_huge, bottom: z.gap_huge * 2.0 }, gap: z.gap }) { mut v =>
+        for i in 0..l.plan.new_tab.len() {
+            match l.plan.new_tab[i] {
+                .Nothing | .Scenery => ()
+                .Clock => centred(mut v, "clock", clock_text(s.now), l.letters.clock, ui.FACE_LIGHT, l.ink.scene_text)
+                .Date => centred(mut v, "date", if w.private { l.say(.PrivateText) } else { l.lang.date_text(s.now) }, l.letters.title, ui.FACE_REGULAR, l.ink.scene_text)
+                .Favourites => favourites(mut v, l, s, w, shown)
+            }
+        }
+    }
+}
+
+/// The picture behind it, or its colours alone until it is painted.
+priv fn scenery(mut v: ui.View<Msg>, l: Look, shown: Shown) {
+    let last = l.ink.scene.len() - 1
+    let sky = ui.Gradient { r#from: l.ink.scene[0].color(), to: l.ink.scene[last].color(), vertical: true, rim_alpha: 0.0 }
+    v.stack("scenery", ui.Box { h: .Fill, style: v.style(ui.Style { gradient: .Some(sky), clip_children: true, radius: l.radius.page }) }) { mut v =>
+        if !shown.pictures.scenery.is_none() { v.image("picture", shown.pictures.scenery_size, shown.pictures.scenery) }
+    }
+    v.decorative()
+}
+
+/// Bookmarks and often visited sites, as many as fit into two rows.
+priv fn favourites(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown) {
+    let z = l.size
+    let step = z.tile + z.tile_gap
+    let across = std.num.clamp((v.vp().w - z.side - z.gap_huge * 2.0 + z.tile_gap) / step, 1.0, FAVOURITES_ACROSS).to_u64()
+    let sites = shell.favourites(s, across * 2)
+    v.col("favourites", ui.Box { w: .Hug, h: .Hug, gap: z.gap_large, pad: ui.Insets { left: 0.0, top: z.gap_huge, right: 0.0, bottom: z.gap_huge } }) { mut v =>
+        for r in 0..(sites.len() + across - 1) / across {
+            v.row_ix(r, ui.Box { w: .Hug, h: .Hug, gap: z.tile_gap }) { mut v =>
+                for i in r * across..std.num.min((r + 1) * across, sites.len()) { tile(mut v, l, i, sites[i], shown) }
+            }
+        }
+    }
+}
+
+priv fn tile(mut v: ui.View<Msg>, l: Look, i: u64, b: shell.Bookmark, shown: Shown) {
+    let z = l.size
+    let name = if b.title.is_empty() { shell.short_site(b.url) } else { b.title.clone() }
+    v.col_ix(i, ui.Box { w: .Fixed(z.tile), h: .Hug, align: .Center, gap: z.gap, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, z.gap), radius: l.radius.tile, bg: .Some(CLEAR.color()), hover_bg: .Some(l.ink.scene_tile.faded(z.off).color()) }) }) { mut v =>
+        v.row("mark", ui.Box { w: .Fixed(z.tile_mark), h: .Fixed(z.tile_mark), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(l.ink.scene_tile.color()), radius: l.radius.tile }) }) { mut v =>
+            site_mark(mut v, l, "icon", b.url, "", shown.pictures, z.row + z.gap_small, l.radius.button, l.letters.title)
+        }
+        centred(mut v, "name", name, l.letters.body - z.edge, ui.FACE_MEDIUM, l.ink.scene_text)
+    }
+    v.on_click(l.run(.Open { url: b.url.clone() }))
+    v.describe_click_label(name)
+}

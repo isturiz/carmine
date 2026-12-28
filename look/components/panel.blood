@@ -1,0 +1,82 @@
+/// The side panel with bookmarks and history.
+namespace look
+
+fn side_panel(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown) {
+    let z = l.size
+    let st = ui.Style { bg: .Some(l.ink.bar.color()), clip_children: true }
+    v.row("panel", ui.Box { w: .Fixed(z.panel), h: .Fill, style: v.style(st) }) { mut v =>
+        if l.plan.page is .Flush && l.plan.panel is .Right { edge_line(mut v, l) }
+        v.col("inside", ui.Box { h: .Fill }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(z.bar), align: .Center, gap: z.gap_small, pad: ui.Insets { left: z.gap, top: 0.0, right: z.gap, bottom: 0.0 } }) { mut v =>
+                choice(mut v, l, "bookmarks", l.say(.Bookmarks), w.panel is .Bookmarks, l.run(.TogglePanel { panel: .Bookmarks }))
+                choice(mut v, l, "history", l.say(.History), w.panel is .History, l.run(.TogglePanel { panel: .History }))
+                v.space()
+                small_button(mut v, l, "close", .Close, l.say(.Close), l.ink.dim, l.ink.bar, l.run(.TogglePanel { panel: w.panel }))
+            }
+            v.scroll("list", ui.Box { h: .Fill, gap: z.edge, pad: ui.Insets { left: z.gap, top: 0.0, right: z.gap, bottom: z.gap } }) { mut v =>
+                if w.panel is .Bookmarks { bookmark_lines(mut v, l, s, shown) } else { history_lines(mut v, l, s, shown) }
+            }
+        }
+        if l.plan.page is .Flush && l.plan.panel is .Left { edge_line(mut v, l) }
+    }
+}
+
+priv fn edge_line(mut v: ui.View<Msg>, l: Look) { v.rect("edge", ui.Box { w: .Fixed(l.size.edge), h: .Fill, style: v.style(ui.Style { bg: .Some(l.ink.line.color()) }) }) }
+
+/// One of several things of which one is on. Pressing the one that is on does nothing, so that it can't vanish under the mouse.
+priv fn choice(mut v: ui.View<Msg>, l: Look, key: str, text: str, on: bool, move msg: Msg) {
+    let base = ui.Style { radius: l.radius.button, pad: ui.Insets.xy(l.size.gap + l.size.gap_small, 0.0) }
+    let st = if on { chosen(l, base, l.ink.bar) } else { touch(l, base, l.ink.bar) }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(l.size.button), align: .Center, style: v.style(st) }) { mut v =>
+        line_of(mut v, "text", text, l.letters.body, ui.FACE_MEDIUM, if on { l.ink.text } else { l.ink.dim }, .Hug)
+    }
+    if on { v.describe(ui.SELECTED, "") } else { v.on_click(msg) }
+}
+
+priv fn bookmark_lines(mut v: ui.View<Msg>, l: Look, s: shell.State, shown: Shown) {
+    if s.bookmarks.is_empty() { empty_text(mut v, l, .NoBookmarks) }
+    for i in 0..s.bookmarks.len() {
+        let b = s.bookmarks[i]
+        site_line(mut v, l, i, b.url, b.title, shown, l.run(.RemoveBookmark { url: b.url.clone() }))
+    }
+}
+
+priv fn history_lines(mut v: ui.View<Msg>, l: Look, s: shell.State, shown: Shown) {
+    if s.visited.is_empty() { empty_text(mut v, l, .NoHistory) }
+    let order = [i for i in 0..s.visited.len()]
+    order.sort_by { a, b => s.visited[b].last.cmp(s.visited[a].last) }
+    let before: Option<Word> = .None
+    for at in 0..std.num.min(order.len(), HISTORY_LINES) {
+        let e = s.visited[order[at]]
+        let when = day_word(s.now, e.last)
+        if before != .Some(when) {
+            v.row_at("day", at, ui.Box { h: .Fixed(l.size.row), align: .End, pad: ui.Insets { left: l.size.gap, top: 0.0, right: 0.0, bottom: l.size.gap_small } }) { mut v =>
+                line_of(mut v, "text", l.say(when), l.letters.small, ui.FACE_SEMIBOLD, l.ink.dim, .Fill)
+            }
+            before = .Some(when)
+        }
+        site_line(mut v, l, at, e.url, e.title, shown, l.run(.RemoveVisited { url: e.url.clone() }))
+    }
+}
+
+priv fn empty_text(mut v: ui.View<Msg>, l: Look, w: Word) {
+    v.col("none", ui.Box { pad: ui.Insets.all(l.size.gap) }) { mut v => paragraph(mut v, l, "text", l.say(w), l.letters.body, l.ink.dim) }
+}
+
+/// A site with its name and address, and a button to take it off the list that comes with the mouse.
+priv fn site_line(mut v: ui.View<Msg>, l: Look, i: u64, url: str, title: str, shown: Shown, move remove: Msg) {
+    let z = l.size
+    let site = shell.short_site(url)
+    v.row_ix(i, ui.Box { h: .Fixed(z.row_tall), gap: z.gap + z.gap_small, align: .Center, style: v.style(row_style(l, false, l.ink.bar)) }) { mut v =>
+        site_mark(mut v, l, "icon", url, "", shown.pictures, z.icon + z.ring, l.radius.row, l.letters.small)
+        v.col("text", ui.Box { gap: z.edge }) { mut v =>
+            body_text(mut v, l, "title", if title.is_empty() { site } else { title })
+            dim_text(mut v, l, "site", site)
+        }
+        v.row("end", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true }) }) { mut v =>
+            small_button(mut v, l, "remove", .Close, l.say(.Remove), l.ink.dim, over(l.ink.hover, l.ink.bar), remove)
+        }
+    }
+    v.on_click(l.run(.Open { url: url.clone() }))
+    v.describe_click_label(if title.is_empty() { site } else { title })
+}

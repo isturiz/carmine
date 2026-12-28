@@ -1,0 +1,139 @@
+/// What is below the toolbar: the page's picture, and what the window lays over it.
+namespace look
+
+/// The body: the page, with the side panel next to it when it is open.
+fn body(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown) {
+    let z = l.size
+    let sheet = l.plan.page is .Sheet
+    let pad = if sheet { ui.Insets { left: if l.plan.tabs is .Top { z.inset } else { 0.0 }, top: 0.0, right: z.inset, bottom: z.inset } } else { ui.Insets.zero() }
+    v.row("body", ui.Box { h: .Fill, pad }) { mut v =>
+        if l.plan.panel is .Left && !(w.panel is .None) { side_panel(mut v, l, s, w, shown) }
+        let st = ui.Style { bg: .Some(l.ink.paper.color()), clip_children: true, radius: l.radius.page }
+        v.stack("sheet", ui.Box { w: .Fill, h: .Fill, style: v.style(st) }) { mut v => content(mut v, l, s, w, shown) }
+        if l.plan.panel is .Right && !(w.panel is .None) { side_panel(mut v, l, s, w, shown) }
+    }
+}
+
+priv fn content(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown) {
+    let t = w.tab()
+    match t.content {
+        .NewTab => new_tab_page(mut v, l, s, w, shown)
+        .Settings => settings_page(mut v, l, s)
+        .Site => site(mut v, l, w, t, shown)
+        .Failed { why } => failure(mut v, l, t, why)
+        .Ended => message(mut v, l, .Broken, l.ink.dim, l.say(.Ended), l.say(.EndedText), "", t)
+    }
+}
+
+/// The picture of the page at its own size, pixel for pixel. When the window has just grown, the rest is paper until the page has drawn itself again.
+priv fn site(mut v: ui.View<Msg>, l: Look, w: shell.Window, t: shell.Tab, shown: Shown) {
+    let window = w.id
+    let link = t.hover.clone()
+    v.stack("page", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        if !shown.pictures.page.is_none() { v.image("picture", shown.pictures.page_size, shown.pictures.page) }
+    }
+    v.on_input { move e => page_input(window, link, move e) }
+    hint(mut v, l, t)
+    if t.find is .Some(f) { find_bar(mut v, l, w, f, shown) }
+    if t.prompt is .Some(p) { prompt(mut v, l, p) }
+}
+
+/// The address of the link under the mouse.
+priv fn hint(mut v: ui.View<Msg>, l: Look, t: shell.Tab) {
+    if t.hover.is_empty() { return }
+    let z = l.size
+    let st = ui.Style { bg: .Some(l.ink.raised.color()), border: .Some(l.ink.raised_line.color()), border_w: z.edge, radius: l.radius.row, pad: ui.Insets.xy(z.gap, 0.0) }
+    v.col("hint", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.all(z.gap_small) }) { mut v =>
+        v.row("card", ui.Box { w: .Hug, max_w: z.column, h: .Fixed(z.hint), align: .Center, style: v.style(st) }) { mut v =>
+            line_of(mut v, "url", t.hover, l.letters.small, ui.FACE_REGULAR, l.ink.dim, .Hug)
+        }
+    }
+    v.decorative()
+}
+
+priv fn card_style(l: Look) -> ui.Style {
+    ui.Style {
+        bg: .Some(l.ink.raised.color()), border: .Some(l.ink.raised_line.color()), border_w: l.size.edge, radius: l.radius.menu
+        shadow_blur: l.raised.blur, shadow_dy: l.raised.drop, shadow_alpha: l.raised.alpha
+    }
+}
+
+priv fn find_bar(mut v: ui.View<Msg>, l: Look, w: shell.Window, f: shell.Find, shown: Shown) {
+    let z = l.size
+    let window = w.id
+    v.row("find", ui.Box { h: .Hug, justify: .End, pad: ui.Insets { left: z.gap_large, top: z.gap, right: z.gap_large, bottom: 0.0 } }) { mut v =>
+        let st = ui.Style { pad: ui.Insets { left: z.gap + z.gap_small, top: 0.0, right: z.gap, bottom: 0.0 }, ..card_style(l) }
+        v.row("card", ui.Box { w: .Fixed(z.find_width), h: .Fixed(z.find), align: .Center, gap: z.gap_small, style: v.style(st) }) { mut v =>
+            icon(mut v, "icon", .Search, z.site_icon, z.stroke, l.ink.dim)
+            field(mut v, l, "text", l.say(.FindHint), shown.find, l.letters.body) { move change => .Find { window, change } }
+            v.on_key(.Enter, ui.Mods {}, l.run(.FindNext))
+            v.on_key(.Enter, ui.Mods { shift: true }, l.run(.FindPrevious))
+            v.on_key(.Escape, ui.Mods {}, l.run(.CloseFind))
+            if !f.text.is_empty() {
+                let none = f.of == 0
+                line_of(mut v, "count", if none { l.say(.NoResults) } else { l.lang.fill(.OfResults, "${f.at}", "${f.of}") }, l.letters.small, ui.FACE_REGULAR, if none { l.ink.danger } else { l.ink.dim }, .Hug)
+            }
+            v.spacer("room", .Fixed(z.gap_small), .Fill)
+            small_button(mut v, l, "previous", .Up, l.say(.FindPrevious), l.ink.text, l.ink.raised, l.run(.FindPrevious))
+            small_button(mut v, l, "next", .Down, l.say(.FindNext), l.ink.text, l.ink.raised, l.run(.FindNext))
+            small_button(mut v, l, "close", .Close, l.say(.Close), l.ink.text, l.ink.raised, l.run(.CloseFind))
+        }
+    }
+}
+
+/// What a page asks for and only a person can allow. The site that asks is named first, and doing nothing means no.
+priv fn prompt(mut v: ui.View<Msg>, l: Look, p: shell.Prompt) {
+    let z = l.size
+    match p {
+        .OpenElsewhere { site, url } => v.row("prompt", ui.Box { h: .Hug, pad: ui.Insets.all(z.gap_large) }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed(z.card), h: .Hug, gap: z.gap + z.gap_small, style: v.style(ui.Style { pad: ui.Insets.all(z.card_pad), ..card_style(l) }) }) { mut v =>
+                v.row("head", ui.Box { gap: z.gap, align: .Center }) { mut v =>
+                    icon(mut v, "icon", .Window, z.icon, z.stroke, l.ink.accent)
+                    line_of(mut v, "title", l.say(.AskOpen), l.letters.body, ui.FACE_SEMIBOLD, l.ink.text, .Fill)
+                }
+                paragraph(mut v, l, "text", l.lang.fill(.AskOpenText, end_of(site, NAME_MOST)), l.letters.body, l.ink.text)
+                line_of(mut v, "url", shell.clean(url, MAX_REST), l.letters.small, ui.FACE_MONO, l.ink.dim, .Fill)
+                v.row("answers", ui.Box { gap: z.gap, justify: .End }) { mut v =>
+                    word_button(mut v, l, "no", l.say(.DontAllow), .Outlined, l.ink.raised, l.run(.Answer { yes: false }))
+                    word_button(mut v, l, "yes", l.say(.Allow), .Filled, l.ink.raised, l.run(.Answer { yes: true }))
+                }
+            }
+        }
+    }
+}
+
+/// Why a page isn't there. For a bad certificate there is no way around it, and the text says what was wrong.
+priv fn failure(mut v: ui.View<Msg>, l: Look, t: shell.Tab, why: shell.Failure) {
+    let site = end_of(shell.short_site(t.url), NAME_MOST)
+    let (which, title, text): (Icon, Word, Word) = match why {
+        .NoSuchHost => (.Search, .NoSuchHost, .NoSuchHostText)
+        .Refused => (.Bolt, .Refused, .RefusedText)
+        .TimedOut => (.History, .TimedOut, .TimedOutText)
+        .Offline => (.Globe, .Offline, .OfflineText)
+        .TooManyRedirects => (.Reload, .Redirects, .RedirectsText)
+        .BadAnswer => (.Broken, .BadAnswer, .BadAnswerText)
+        .Unsupported => (.Broken, .Unsupported, .UnsupportedText)
+        .BadCertificate { why: fault } => {
+            let reason: Word = match fault { .Expired => .Expired, .WrongHost => .WrongHost, .SelfSigned => .SelfSigned, .UnknownIssuer => .UnknownIssuer, .Invalid => .InvalidCertificate }
+            message(mut v, l, .Warning, l.ink.danger, l.say(.BadCertificate), l.lang.fill(reason, site), l.say(.BadCertificateText), t)
+            return
+        }
+    }
+    message(mut v, l, which, l.ink.dim, l.say(title), l.lang.fill(text, site), "", t)
+}
+
+priv fn message(mut v: ui.View<Msg>, l: Look, which: Icon, ink: Ink, title: str, text: str, more: str, t: shell.Tab) {
+    let z = l.size
+    v.col("message", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(z.gap_huge) }) { mut v =>
+        v.col("column", ui.Box { max_w: z.column - z.gap_huge * 2.0, h: .Hug, gap: z.gap_large }) { mut v =>
+            icon(mut v, "icon", which, z.tile_mark, z.stroke * 2.0, ink)
+            paragraph(mut v, l, "title", title, l.letters.heading, l.ink.text, ui.FACE_SEMIBOLD)
+            paragraph(mut v, l, "text", text, l.letters.title - z.ring, l.ink.dim)
+            if !more.is_empty() { paragraph(mut v, l, "more", more, l.letters.title - z.ring, l.ink.dim) }
+            v.row("buttons", ui.Box { gap: z.gap, pad: ui.Insets { left: 0.0, top: z.gap, right: 0.0, bottom: 0.0 } }) { mut v =>
+                word_button(mut v, l, "again", l.say(.TryAgain), .Filled, l.ink.paper, l.run(.Reload))
+                if t.can_go_back() { word_button(mut v, l, "back", l.say(.GoBack), .Outlined, l.ink.paper, l.run(.Back)) }
+            }
+        }
+    }
+}

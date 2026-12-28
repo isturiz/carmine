@@ -1,5 +1,82 @@
-/// Styles, and the components that draw shell with ui.
+/// What the components draw with and what they send. A component takes colours, lengths and places from `Look` and
+/// facts from `shell`; it has none of its own, which `lint_tests` checks.
 namespace look
 
-/// Marks the package until it has code of its own.
-pub const EMPTY: bool = true
+/// What the window sends when someone does something in it. Every message names its window, because an update isn't told which one it comes from.
+pub enum Msg {
+    Do { window: shell.WindowId, command: shell.Command }
+    /// Changes of the text fields.
+    Address { window: shell.WindowId, change: ui.FieldChange }
+    Find { window: shell.WindowId, change: ui.FieldChange }
+    /// For the page in front.
+    Page { window: shell.WindowId, event: ipc.Input }
+    /// A menu at the place of the mouse.
+    MenuAt { window: shell.WindowId, x: f32, y: f32, menu: shell.Menu }
+    /// A tab is held (`by` 0) or dragged so many places from where it was.
+    Hold { window: shell.WindowId, tab: shell.TabId, index: u64 }
+    Drag { window: shell.WindowId, tab: shell.TabId, by: i64 }
+    /// Moves the mark in an open menu, or picks what is marked.
+    Mark { window: shell.WindowId, by: i64 }
+    PickMarked { window: shell.WindowId }
+}
+
+/// A style ready to draw with: its colours for the appearance in use, and whom the messages come from.
+pub struct Look {
+    pub window: shell.WindowId
+    pub ink: Palette
+    pub size: Sizes
+    pub radius: Radii
+    pub letters: Type
+    pub raised: Shadow
+    pub lifted: Shadow
+    pub tints: [Ink; 8]
+    pub on_tint: Ink
+    pub glide: bool
+    pub plan: Arrangement
+    pub lang: Lang
+    pub dark: bool
+}
+
+pub fn Look.of(style: Style, window: shell.Window, dark: bool, lang: Lang) -> Look {
+    let t = style.tokens
+    let ink = if window.private { t.private.clone() } else if dark { t.dark.clone() } else { t.light.clone() }
+    Look {
+        window: window.id, ink, size: t.size.clone(), radius: t.radius, letters: t.letters, raised: t.raised, lifted: t.lifted
+        tints: t.tints, on_tint: t.on_tint, glide: t.glide, plan: style.arrangement, lang, dark: dark || window.private
+    }
+}
+
+pub fn Look.run(l: Look, move command: shell.Command) -> Msg { .Do { window: l.window, command } }
+pub fn Look.say(l: Look, w: Word) -> str { l.lang.say(w) }
+
+/// Whether the window's native parts are light or dark.
+pub fn Look.theme(l: Look) -> ui.tokens.Theme { if l.dark { .Dark } else { .Light } }
+
+/// Pictures that the window has uploaded.
+pub struct Pictures {
+    /// Icons of sites by their address.
+    pub icons: Map<str, ui.ImageId>
+    pub scenery: ui.ImageId = ui.ImageId.none()
+    pub scenery_size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+    /// The page in front, and its size in points.
+    pub page: ui.ImageId = ui.ImageId.none()
+    pub page_size: ui.Size = ui.Size { w: 0.0, h: 0.0 }
+}
+
+/// What a window shows that isn't worth remembering: half-made text edits, a drag, the mark in a menu.
+pub struct Shown {
+    pub address: ui.TextField = ui.TextField {}
+    pub find: ui.TextField = ui.TextField {}
+    pub pictures: Pictures
+    /// Where the menu over the page or a tab opens.
+    pub menu_x: f32 = 0.0
+    pub menu_y: f32 = 0.0
+    pub marked: Option<u64> = .None
+    /// The tab under a pressed mouse and where it was when that began.
+    pub held: Option<(shell.TabId, u64)> = .None
+    /// The last `focus_turn` that was carried out.
+    pub focus_turn: u64 = 0
+    pub focused: bool = true
+}
+
+pub fn Shown.new() -> Shown { Shown { pictures: Pictures { icons: Map.new() } } }

@@ -1,0 +1,86 @@
+/// The small parts that the others are made of.
+namespace look
+
+/// Text on one line, cut with an ellipsis where the room ends.
+fn line_of(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: Ink, w: ui.Sizing) {
+    v.text_box(key, text, w, .Fixed(size * LINE), v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink.color()) }))
+}
+
+fn body_text(mut v: ui.View<Msg>, l: Look, key: str, text: str) { line_of(mut v, key, text, l.letters.body, ui.FACE_REGULAR, l.ink.text, .Fill) }
+fn dim_text(mut v: ui.View<Msg>, l: Look, key: str, text: str) { line_of(mut v, key, text, l.letters.small, ui.FACE_REGULAR, l.ink.dim, .Fill) }
+
+/// The same in the middle of its room.
+fn centred(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: Ink) {
+    v.text_box(key, text, .Fill, .Fixed(size * LINE), v.style(ui.Style { font: ui.Font { size_pt: size, face, align: .Center }, color: .Some(ink.color()) }))
+}
+
+/// Text over as many lines as it needs.
+fn paragraph(mut v: ui.View<Msg>, l: Look, key: str, text: str, size: f32, ink: Ink, face: u8 = ui.FACE_REGULAR) {
+    let font = ui.Font.sized(size, face)
+    v.text_box(key, text, .Fill, .Hug, v.style(ui.Style { font, color: .Some(ink.color()) }))
+}
+
+fn icon(mut v: ui.View<Msg>, key: str, which: Icon, side: f32, stroke: f32, ink: Ink) {
+    v.canvas_static(key, ui.Size { w: side, h: side }) { mut c => which.draw(mut c, side, stroke, ink.color()) }
+    v.decorative()
+}
+
+/// How a button looks at rest.
+@derive(Copy, Eq) enum Tone { Filled, Outlined, Danger }
+
+/// The colours that answer the mouse on something without a fill. They are worked out over the `ground` behind it, because
+/// the GPU mixes light, not the numbers that people see, and a weak fill would come out strong on a dark ground.
+fn touch(l: Look, base: ui.Style, ground: Ink) -> ui.Style {
+    ui.Style { bg: .Some(CLEAR.color()), hover_bg: .Some(over(l.ink.hover, ground).color()), pressed_bg: .Some(over(l.ink.press, ground).color()), ..base }
+}
+
+/// The same for something that is chosen.
+fn chosen(l: Look, base: ui.Style, ground: Ink) -> ui.Style {
+    let on = over(l.ink.chosen, ground)
+    ui.Style { bg: .Some(on.color()), hover_bg: .Some(over(l.ink.hover, on).color()), pressed_bg: .Some(over(l.ink.press, on).color()), ..base }
+}
+
+/// Whether a button can be used, and whether what it opens is open.
+@derive(Copy, Eq) enum Use { Off, Ready, On }
+
+fn ready(yes: bool) -> Use { if yes { .Ready } else { .Off } }
+fn on(yes: bool) -> Use { if yes { .On } else { .Ready } }
+
+/// A square button with an icon. `name` is what a screen reader says.
+fn icon_button(mut v: ui.View<Msg>, l: Look, key: str, which: Icon, name: str, ground: Ink, state: Use, move msg: Msg) {
+    let side = l.size.button
+    let base = ui.Style { radius: l.radius.button, pad: ui.Insets.zero() }
+    let st = match state { .Off => base, .On => chosen(l, base, ground), .Ready => touch(l, base, ground) }
+    let ink = match state { .Off => l.ink.faint.faded(l.size.off), .On => l.ink.accent, .Ready => l.ink.dim }
+    v.row(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: v.style(st) }) { mut v =>
+        icon(mut v, "icon", which, l.size.icon, l.size.stroke, ink)
+    }
+    if state is .Off { v.describe(ui.DISABLED, "") } else { v.on_click(msg) }
+    v.describe_click_label(name)
+}
+
+/// A smaller one, for places inside other things.
+fn small_button(mut v: ui.View<Msg>, l: Look, key: str, which: Icon, name: str, ink: Ink, ground: Ink, move msg: Msg) {
+    let side = l.size.close
+    v.row(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: v.style(touch(l, ui.Style { corners: .Circle }, ground)) }) { mut v =>
+        icon(mut v, "icon", which, l.size.icon_small, l.size.stroke, ink)
+    }
+    v.on_click(msg)
+    v.describe_click_label(name)
+}
+
+/// A button with words.
+fn word_button(mut v: ui.View<Msg>, l: Look, key: str, text: str, tone: Tone, ground: Ink, move msg: Msg) {
+    let (bg, ink, line) = match tone {
+        .Filled => (l.ink.accent, l.ink.on_accent, l.ink.accent)
+        .Danger => (ground, l.ink.danger, l.ink.line)
+        .Outlined => (ground, l.ink.text, l.ink.line)
+    }
+    let st = ui.Style {
+        bg: .Some(bg.color()), hover_bg: .Some(over(l.ink.hover, bg).color()), pressed_bg: .Some(over(l.ink.press, bg).color())
+        border: .Some(line.color()), border_w: l.size.edge, radius: l.radius.button, pad: ui.Insets.xy(l.size.card_pad, 0.0)
+    }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(l.size.address), align: .Center, style: v.style(st) }) { mut v => line_of(mut v, "text", text, l.letters.body, ui.FACE_MEDIUM, ink, .Hug) }
+    v.on_click(msg)
+    v.describe_click_label(text)
+}

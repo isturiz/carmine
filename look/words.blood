@@ -1,0 +1,214 @@
+/// Everything the window says to people, in Spanish and English, in one table.
+namespace look
+
+@derive(Copy, Eq, Show) pub enum Lang { Es, En }
+
+/// The language for a system set to `tag`, such as `es-CO`. English for the ones without a table.
+pub fn Lang.of(tag: str) -> Lang { if tag == "es" || tag.starts_with("es-") || tag.starts_with("es_") { .Es } else { .En } }
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Word {
+    NewTab, NewWindow, NewPrivateWindow, Private, CloseTab, CloseWindow, CloseOthers, CloseAfter, ReopenTab, Duplicate
+    Back, Forward, Reload, Stop, Bookmark, Unbookmark, SidePanel, Menu, SiteInfo
+    AddressHint, SearchWith, OpenTab, FromBookmarks, FromHistory
+    Bookmarks, History, NoBookmarks, NoHistory, ShowBookmarksBar, Remove, Close
+    Find, FindHint, FindPrevious, FindNext, NoResults, OfResults
+    Zoom, ZoomIn, ZoomOut, Fullscreen, Settings, Quit
+    Copy, Cut, Paste, SelectAll, OpenLinkInTab, OpenLinkInPrivate, CopyLink
+    SecureTitle, SecureText, PlainTitle, PlainText, LocalTitle, LocalText, NotSecure
+    NotBlocked, NotBlockedText, IsolatedTitle, IsolatedText
+    AskOpen, AskOpenText, Allow, DontAllow
+    NoSuchHost, NoSuchHostText, Refused, RefusedText, TimedOut, TimedOutText, Offline, OfflineText
+    BadCertificate, Expired, WrongHost, SelfSigned, UnknownIssuer, InvalidCertificate, BadCertificateText
+    Redirects, RedirectsText, BadAnswer, BadAnswerText, Unsupported, UnsupportedText, Ended, EndedText, TryAgain, GoBack
+    Look, Classic, ClassicText, Side, SideText, Appearance, System, Light, Dark
+    SearchEngine, SearchEngineText, OnStart, StartNewTab, StartLastTabs, Data, ForgetAll, ForgetAllText, Forget
+    About, AboutText, PrivateText, Today, Yesterday, Earlier
+}
+
+/// All words. `Earlier` has to stay the last one.
+fn Word.all() -> Vec<Word> { [std.arena.Ordinal.of(i) for i in 0..Word.Earlier.index() + 1] }
+
+/// The Spanish text and the English one. `{1}` and `{2}` are filled in by `Lang.fill`.
+priv fn both(w: Word) -> (str, str) {
+    match w {
+        .NewTab => ("Nueva pestaña", "New tab")
+        .NewWindow => ("Nueva ventana", "New window")
+        .NewPrivateWindow => ("Nueva ventana privada", "New private window")
+        .Private => ("Privada", "Private")
+        .CloseTab => ("Cerrar pestaña", "Close tab")
+        .CloseWindow => ("Cerrar ventana", "Close window")
+        .CloseOthers => ("Cerrar las demás pestañas", "Close other tabs")
+        .CloseAfter => ("Cerrar las pestañas siguientes", "Close tabs after this one")
+        .ReopenTab => ("Reabrir pestaña cerrada", "Reopen closed tab")
+        .Duplicate => ("Duplicar pestaña", "Duplicate tab")
+        .Back => ("Atrás", "Back")
+        .Forward => ("Adelante", "Forward")
+        .Reload => ("Recargar", "Reload")
+        .Stop => ("Detener", "Stop")
+        .Bookmark => ("Guardar en favoritos", "Add bookmark")
+        .Unbookmark => ("Quitar de favoritos", "Remove bookmark")
+        .SidePanel => ("Panel lateral", "Side panel")
+        .Menu => ("Menú", "Menu")
+        .SiteInfo => ("Conexión y protección", "Connection and protection")
+        .AddressHint => ("Busca o escribe una dirección", "Search or enter an address")
+        .SearchWith => ("Buscar con {1}", "Search with {1}")
+        .OpenTab => ("Pestaña abierta", "Open tab")
+        .FromBookmarks => ("Favorito", "Bookmark")
+        .FromHistory => ("Historial", "History")
+        .Bookmarks => ("Favoritos", "Bookmarks")
+        .History => ("Historial", "History")
+        .NoBookmarks => ("Aún no hay favoritos. Guarda una página con la estrella o con ⌘D.", "No bookmarks yet. Save a page with the star or with ⌘D.")
+        .NoHistory => ("Aquí verás las páginas que visites.", "The pages you visit will be here.")
+        .ShowBookmarksBar => ("Barra de favoritos", "Bookmarks bar")
+        .Remove => ("Quitar", "Remove")
+        .Close => ("Cerrar", "Close")
+        .Find => ("Buscar en la página", "Find in page")
+        .FindHint => ("Buscar en la página", "Find in page")
+        .FindPrevious => ("Anterior", "Previous")
+        .FindNext => ("Siguiente", "Next")
+        .NoResults => ("Sin resultados", "No results")
+        .OfResults => ("{1} de {2}", "{1} of {2}")
+        .Zoom => ("Zoom", "Zoom")
+        .ZoomIn => ("Acercar", "Zoom in")
+        .ZoomOut => ("Alejar", "Zoom out")
+        .Fullscreen => ("Pantalla completa", "Full screen")
+        .Settings => ("Ajustes", "Settings")
+        .Quit => ("Salir de Carmine", "Quit Carmine")
+        .Copy => ("Copiar", "Copy")
+        .Cut => ("Cortar", "Cut")
+        .Paste => ("Pegar", "Paste")
+        .SelectAll => ("Seleccionar todo", "Select all")
+        .OpenLinkInTab => ("Abrir enlace en una pestaña nueva", "Open link in new tab")
+        .OpenLinkInPrivate => ("Abrir enlace en una ventana privada", "Open link in private window")
+        .CopyLink => ("Copiar dirección del enlace", "Copy link address")
+        .SecureTitle => ("Conexión cifrada", "Encrypted connection")
+        .SecureText => ("Lo que envías a este sitio y lo que recibes va cifrado, y su certificado es válido. Carmine todavía no comprueba si un certificado fue revocado.", "What you send to this site and receive from it is encrypted, and its certificate is valid. Carmine doesn't yet check whether a certificate was revoked.")
+        .PlainTitle => ("Conexión sin cifrar", "Connection not encrypted")
+        .PlainText => ("Cualquiera en la misma red puede leer y cambiar esta página. No escribas aquí contraseñas ni datos de tarjetas.", "Anyone on the same network can read and change this page. Don't enter passwords or card details here.")
+        .LocalTitle => ("Página de este Mac", "Page on this Mac")
+        .LocalText => ("Esta página no viene de Internet.", "This page doesn't come from the Internet.")
+        .NotSecure => ("No es seguro", "Not secure")
+        .NotBlocked => ("Los anuncios y rastreadores no se bloquean", "Ads and trackers aren't blocked")
+        .NotBlockedText => ("Carmine todavía no tiene un bloqueador. Los sitios cargan todo lo que piden.", "Carmine has no blocker yet. Sites load everything they ask for.")
+        .IsolatedTitle => ("Cookies separadas en ventanas privadas", "Separate cookies in private windows")
+        .IsolatedText => ("Una ventana privada empieza sin cookies y las borra al cerrarse.", "A private window starts without cookies and deletes its own when it closes.")
+        .AskOpen => ("¿Abrir otra aplicación?", "Open another app?")
+        .AskOpenText => ("{1} quiere abrir este enlace fuera de Carmine:", "{1} wants to open this link outside Carmine:")
+        .Allow => ("Abrir", "Open")
+        .DontAllow => ("No abrir", "Don't open")
+        .NoSuchHost => ("No se encuentra este sitio", "This site can't be found")
+        .NoSuchHostText => ("No existe ningún servidor llamado {1}. Revisa si hay un error en la dirección.", "There is no server called {1}. Check the address for a typing error.")
+        .Refused => ("El sitio rechazó la conexión", "The site refused to connect")
+        .RefusedText => ("{1} existe, pero no aceptó la conexión. Puede estar fuera de servicio.", "{1} exists, but didn't accept the connection. It may be down.")
+        .TimedOut => ("El sitio tarda demasiado en responder", "The site takes too long to answer")
+        .TimedOutText => ("{1} no respondió a tiempo. Puede estar muy ocupado o fuera de servicio.", "{1} didn't answer in time. It may be busy or down.")
+        .Offline => ("No hay conexión a Internet", "No Internet connection")
+        .OfflineText => ("Revisa la red Wi-Fi o el cable y vuelve a intentarlo.", "Check the Wi-Fi or the cable and try again.")
+        .BadCertificate => ("Carmine no abrió este sitio porque la conexión no es segura", "Carmine didn't open this site because the connection isn't secure")
+        .Expired => ("El certificado de {1} está vencido.", "The certificate of {1} has expired.")
+        .WrongHost => ("El certificado que envió el servidor pertenece a otro sitio, no a {1}.", "The certificate that the server sent belongs to another site, not to {1}.")
+        .SelfSigned => ("El certificado de {1} está firmado por el propio sitio, así que nadie responde por él.", "The certificate of {1} is signed by the site itself, so nobody vouches for it.")
+        .UnknownIssuer => ("El certificado de {1} viene de una entidad en la que este Mac no confía.", "The certificate of {1} comes from an authority that this Mac doesn't trust.")
+        .InvalidCertificate => ("El certificado de {1} no es válido.", "The certificate of {1} isn't valid.")
+        .BadCertificateText => ("Alguien podría estar haciéndose pasar por el sitio para leer lo que escribes. No se envió nada.", "Someone could be posing as the site to read what you type. Nothing was sent.")
+        .Redirects => ("La página lleva en círculos", "The page leads in circles")
+        .RedirectsText => ("{1} envió a otra dirección demasiadas veces.", "{1} sent on to another address too many times.")
+        .BadAnswer => ("No se entiende la respuesta del sitio", "The site's answer makes no sense")
+        .BadAnswerText => ("{1} respondió algo que no es una página, o la respuesta llegó cortada.", "{1} answered with something that isn't a page, or the answer was cut off.")
+        .Unsupported => ("Carmine no puede mostrar esto", "Carmine can't show this")
+        .UnsupportedText => ("Este tipo de dirección o de archivo todavía no funciona en Carmine.", "This kind of address or file doesn't work in Carmine yet.")
+        .Ended => ("Esta página se cerró por un error", "This page stopped because of an error")
+        .EndedText => ("Las demás pestañas siguen funcionando. Puedes volver a cargarla.", "The other tabs keep working. You can load it again.")
+        .TryAgain => ("Recargar", "Reload")
+        .GoBack => ("Ir atrás", "Go back")
+        .Look => ("Interfaz", "Interface")
+        .Classic => ("Clásica", "Classic")
+        .ClassicText => ("Pestañas arriba y barra de herramientas completa", "Tabs on top and a full toolbar")
+        .Side => ("Lateral", "Side")
+        .SideText => ("Pestañas a la izquierda y barra compacta", "Tabs at the left and a compact toolbar")
+        .Appearance => ("Apariencia", "Appearance")
+        .System => ("Automática", "Automatic")
+        .Light => ("Clara", "Light")
+        .Dark => ("Oscura", "Dark")
+        .SearchEngine => ("Buscador", "Search engine")
+        .SearchEngineText => ("Recibe lo que escribes en la barra cuando no es una dirección.", "Gets what you enter in the address bar when it isn't an address.")
+        .OnStart => ("Al abrir Carmine", "When Carmine opens")
+        .StartNewTab => ("Una pestaña nueva", "A new tab")
+        .StartLastTabs => ("Las pestañas de la última vez", "The tabs from last time")
+        .Data => ("Datos de navegación", "Browsing data")
+        .ForgetAll => ("Borrar historial y datos de sitios", "Delete history and site data")
+        .ForgetAllText => ("Borra la lista de páginas visitadas, las cookies y la caché. Los favoritos se quedan.", "Deletes the list of visited pages, the cookies and the cache. Bookmarks stay.")
+        .Forget => ("Borrar", "Delete")
+        .About => ("Acerca de Carmine", "About Carmine")
+        .AboutText => ("Carmine es un navegador en pruebas con un motor propio. No lo uses todavía con cuentas, contraseñas ni pagos.", "Carmine is a browser under test with an engine of its own. Don't use it yet with accounts, passwords or payments.")
+        .PrivateText => ("Esta ventana no guarda historial. Sus cookies se borran al cerrarla.", "This window keeps no history. Its cookies are deleted when it closes.")
+        .Today => ("Hoy", "Today")
+        .Yesterday => ("Ayer", "Yesterday")
+        .Earlier => ("Antes", "Earlier")
+    }
+}
+
+pub fn Lang.say(l: Lang, w: Word) -> str {
+    let (es, en) = both(w)
+    if l is .Es { es } else { en }
+}
+
+/// `w` with `one` and `two` in the places it leaves for them. What is filled in isn't searched again, so that a site's name can't bring places of its own.
+pub fn Lang.fill(l: Lang, w: Word, one: str, two: str = "") -> str {
+    let out = ""
+    let rest = l.say(w)
+    while true {
+        let at = std.text.find(rest, "{") ?? { break }
+        out.push(rest[0..at])
+        out.push(if std.text.matches_at(rest, at, "{1}") { one } else { two })
+        rest = rest[at + 3..rest.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+priv const WEEKDAYS: [(str, str); 7] = [
+    ("domingo", "Sunday"), ("lunes", "Monday"), ("martes", "Tuesday"), ("miércoles", "Wednesday"), ("jueves", "Thursday"), ("viernes", "Friday"), ("sábado", "Saturday")
+]
+priv const MONTHS: [(str, str); 12] = [
+    ("enero", "January"), ("febrero", "February"), ("marzo", "March"), ("abril", "April"), ("mayo", "May"), ("junio", "June")
+    ("julio", "July"), ("agosto", "August"), ("septiembre", "September"), ("octubre", "October"), ("noviembre", "November"), ("diciembre", "December")
+]
+
+priv const DAY: u64 = 86400
+
+/// The time of day in 24 hours, from local seconds since 1970.
+pub fn clock_text(now: u64) -> str {
+    let (hour, minute) = (now % DAY / 3600, now % 3600 / 60)
+    "${two(hour)}:${two(minute)}"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `domingo, 27 de diciembre` or `Sunday, December 27`.
+pub fn Lang.date_text(l: Lang, now: u64) -> str {
+    let days = now / DAY
+    let (_, month, day) = civil(days)
+    let (es_day, en_day) = WEEKDAYS[(days + 4) % 7]
+    let (es_month, en_month) = MONTHS[month - 1]
+    if l is .Es { "$es_day, $day de $es_month" } else { "$en_day, $en_month $day" }
+}
+
+/// Year, month and day of a number of days since 1970, in the Gregorian calendar.
+priv fn civil(days: u64) -> (u64, u64, u64) {
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if month <= 2 { 1u64 } else { 0u64 }), month, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// Under which day of the history something from `then` stands.
+fn day_word(now: u64, then: u64) -> Word {
+    let days = now / DAY - std.num.min(then / DAY, now / DAY)
+    if days == 0 { .Today } else if days == 1 { .Yesterday } else { .Earlier }
+}
