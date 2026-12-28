@@ -311,8 +311,8 @@ priv fn Page.sheet_came(mut p: Page, serial: u64, source: str) needs { Wire, Eng
 }
 
 /// An element that shows a picture: asks for it, unless it is far away and the page says that it can wait.
-priv fn Page.want_picture(mut p: Page, node: dom.NodeId) needs { Wire, Engine } {
-    let .Some((address, density)) = picture_source(p.doc, node, p.base, p.density(), p.view().w) else { return }
+priv fn Page.want_picture(mut p: Page, node: dom.NodeId) needs { Wire, Engine, Scripts } {
+    let .Some((address, density)) = picture_source(p.doc, node, p.base, p.media(Scripts.on())) else { return }
     // The same file under two names is one file. Data may have a `#` that belongs to it.
     let url = if address.starts_with("data:") { address } else { without_fragment(address) }
     if std.text.eq_ignore_ascii_case(attribute(p.doc, node, "loading"), "lazy") {

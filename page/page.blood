@@ -96,6 +96,12 @@ fn Page.density(p: Page) -> f32 { p.window.scale * p.window.zoom }
 /// The size of the window in CSS pixels.
 fn Page.view(p: Page) -> base.Size { base.Size { w: p.window.w.to_f32() / p.density(), h: p.window.h.to_f32() / p.density() } }
 
+/// What media queries ask about.
+fn Page.media(p: Page, scripts: bool) -> css.Media {
+    let v = p.view()
+    css.Media { width: v.w, height: v.h, scale: p.density(), dark: p.window.dark, scripts }
+}
+
 /// The part of the page that the window shows.
 fn Page.visible_part(p: Page) -> base.Rect {
     let v = p.view()

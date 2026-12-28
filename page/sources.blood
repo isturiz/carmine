@@ -30,17 +30,18 @@ priv fn one_line(text: str) -> str {
 priv fn has_word(list: str, word: str) -> bool { one_line(list).split(" ").any({ w => std.text.eq_ignore_ascii_case(w, word) }) }
 
 /// The best address of a picture for this screen, and how many of its pixels make a CSS pixel (HTML, "selecting an image source").
-priv fn picture_source(doc: dom.Document, node: dom.NodeId, from: str, density: f32, view_width: f32) -> Option<(str, f32)> {
+priv fn picture_source(doc: dom.Document, node: dom.NodeId, from: str, media: css.Media) -> Option<(str, f32)> {
     let set = attribute(doc, node, "srcset")
     let sizes = attribute(doc, node, "sizes")
     let parent = doc.node(node).parent
     if !parent.is_none() && doc.is(parent, "picture") {
-        // The first `<source>` that applies. Its media query would need the style engine, so one that has a query is left out.
+        // The first `<source>` that applies.
         let at = doc.node(parent).first
         while !at.is_none() && at != node {
-            let kind = std.text.lower(attribute(doc, at, "type"))
+            let kind = std.text.ascii_lower_str(attribute(doc, at, "type")).trim()
             let known = kind.is_empty() || kind == "image/webp" || kind == "image/png" || kind == "image/jpeg" || kind == "image/gif"
-            if doc.is(at, "source") && known && attribute(doc, at, "media").trim().is_empty() && !attribute(doc, at, "srcset").is_empty() {
+            let query = attribute(doc, at, "media")
+            if doc.is(at, "source") && known && (query.trim().is_empty() || css.media_matches(query, media)) && !attribute(doc, at, "srcset").trim().is_empty() {
                 set = attribute(doc, at, "srcset")
                 sizes = attribute(doc, at, "sizes")
                 break
@@ -49,56 +50,101 @@ priv fn picture_source(doc: dom.Document, node: dom.NodeId, from: str, density: 
         }
     }
     let best: Option<(str, f32)> = .None
-    let src = attribute(doc, node, "src")
-    for c in candidates(set, width_of(sizes, view_width)) {
+    for c in candidates(set, width_of(sizes, media)) {
         // The smallest that is sharp enough, else the largest.
-        let is_better = if best is .Some(b) { if b.1 >= density { c.1 >= density && c.1 < b.1 } else { c.1 > b.1 } } else { true }
+        let is_better = if best is .Some(b) { if b.1 >= media.scale { c.1 >= media.scale && c.1 < b.1 } else { c.1 > b.1 } } else { true }
         if is_better { best = .Some(c.clone()) }
     }
+    let src = attribute(doc, node, "src")
     if best.is_none() && !src.trim().is_empty() { best = .Some((src, 1.0)) }
     let .Some((address, x)) = best else { return .None }
     let .Some(url) = join(from, address) else { return .None }
     .Some((url, x))
 }
 
-/// The candidates of a `srcset` with their density.
+/// The candidates of a `srcset` with their density (HTML, "parse a srcset attribute"). An address goes up to the next space, so it may have commas inside, and nothing has to stand between a comma and the next address.
 priv fn candidates(set: str, width: f32) -> Vec<(str, f32)> {
+    let s: [u8] = set
     let out: Vec<(str, f32)> = []
-    let words = one_line(set).split(" ")
     let at = 0u64
-    while at < words.len() && out.len() < 64 {
-        let address = words[at].clone()
-        at += 1
-        if address.is_empty() || address == "," { continue }
-        let density = 1.0
-        if address.ends_with(",") {
-            // No descriptor. The address itself may have commas in it, but doesn't end with one.
-            address = address[0..address.len() - 1].clone()
-        } else if at < words.len() {
-            let d = words[at].replace(",", "")
-            at += 1
-            if d.len() > 1 {
-                let n = (std.num.parse_f64(d[0..d.floor_char_boundary(d.len() - 1)]) ?? 0.0).to_f32()
-                if n > 0.0 && n.is_finite() {
-                    if d.ends_with("x") { density = n }
-                    if d.ends_with("w") { density = n / std.f32.max(width, 1.0) }
-                }
+    while out.len() < 64 {
+        while at < s.len && (std.text.is_ascii_space(s[at]) || s[at] == ',') { at += 1 }
+        if at >= s.len { break }
+        let start = at
+        while at < s.len && !std.text.is_ascii_space(s[at]) { at += 1 }
+        let end = at
+        while end > start && s[end - 1] == ',' { end -= 1 }
+        let address = std.text.from_utf8_lossy(s[start..end])
+        let density: Option<f32> = .Some(1.0)
+        if end == at {
+            // The descriptors go up to a comma that isn't in parentheses.
+            let from = at
+            let depth = 0u64
+            while at < s.len && (s[at] != ',' || depth > 0) {
+                if s[at] == '(' { depth += 1 }
+                if s[at] == ')' && depth > 0 { depth -= 1 }
+                at += 1
             }
+            density = density_of(one_line(std.text.from_utf8_lossy(s[from..at])), width)
         }
-        if density > 0.001 && density < 1_000.0 { out.push((address, density)) }
+        if density is .Some(d) && d > 0.001 && d < 1_000.0 { out.push((address, d)) }
     }
     out
 }
 
-/// The width that `sizes` promises, in CSS pixels. Only the last entry, which has no media condition, is read; without one it's the whole window.
-priv fn width_of(sizes: str, view_width: f32) -> f32 {
-    let parts = sizes.split(",")
-    let last = parts[parts.len() - 1].trim()
-    let word = last[(std.bytes.rfind_byte(last, ' ') ?? 0)..last.len()].trim()
-    if word.len() < 3 { return view_width }
-    let n = (std.num.parse_f64(word[0..word.floor_char_boundary(word.len() - 2)]) ?? 0.0).to_f32()
-    if !(n > 0.0) || !n.is_finite() { return view_width }
-    if word.ends_with("vw") { n / 100.0 * view_width } else if word.ends_with("px") { n } else { view_width }
+/// `2x`, or `640w` for a picture that is shown `width` wide. `None` for what is neither.
+priv fn density_of(descriptor: str, width: f32) -> Option<f32> {
+    if descriptor.is_empty() { return .Some(1.0) }
+    // `640w 480h` is allowed, and only the width counts.
+    let word = descriptor.split(" ")[0].clone()
+    let n = (std.num.parse_f64(word[0..word.floor_char_boundary(word.len() - 1)]) ?? -1.0).to_f32()
+    if !(n > 0.0) || !n.is_finite() { return .None }
+    if word.ends_with("x") { .Some(n) } else if word.ends_with("w") { .Some(n / std.f32.max(width, 1.0)) } else { .None }
+}
+
+/// The width that `sizes` promises, in CSS pixels: that of the first entry whose condition holds, or the whole window (HTML, "parse a sizes attribute").
+priv fn width_of(sizes: str, media: css.Media) -> f32 {
+    let s: [u8] = sizes
+    let at = 0u64
+    while at < s.len {
+        let start = at
+        let depth = 0u64
+        while at < s.len && (s[at] != ',' || depth > 0) {
+            if s[at] == '(' { depth += 1 }
+            if s[at] == ')' && depth > 0 { depth -= 1 }
+            at += 1
+        }
+        let entry = one_line(std.text.from_utf8_lossy(s[start..at]))
+        at += 1
+        // The length is what follows the last space, unless it's a function.
+        let cut = if entry.ends_with(")") { std.bytes.find(entry, 0, entry.len(), "calc(") } else { (std.bytes.rfind_byte(entry, ' ') ?? 0) }
+        let cut = std.num.min(cut, entry.len())
+        let condition = entry[0..cut].trim()
+        if !condition.is_empty() && !css.media_matches(condition, media) { continue }
+        if length_of(entry[cut..entry.len()].trim(), media) is .Some(w) { return w }
+    }
+    media.width
+}
+
+/// A length, or a sum of them such as `calc(100vw - 32px)`. A sum inside a sum is left out.
+priv fn length_of(text: str, media: css.Media) -> Option<f32> {
+    if !text.starts_with("calc(") || !text.ends_with(")") { return plain_length(text, media) }
+    let sum: f32 = 0.0
+    let sign: f32 = 1.0
+    for word in text[5..text.len() - 1].clone().split(" ") {
+        if word == "+" { sign = 1.0 } else if word == "-" { sign = -1.0 } else if plain_length(word, media) is .Some(x) { sum += sign * x } else { return .None }
+    }
+    if sum > 0.0 { .Some(sum) } else { .None }
+}
+
+/// A length in the units that `sizes` is written in.
+priv fn plain_length(text: str, media: css.Media) -> Option<f32> {
+    for unit in [("vw", media.width / 100.0), ("vh", media.height / 100.0), ("px", 1.0), ("rem", 16.0), ("em", 16.0)] {
+        if !text.ends_with(unit.0) { continue }
+        let n = (std.num.parse_f64(text[0..text.len() - unit.0.len()]) ?? -1.0).to_f32()
+        return if n > 0.0 && n.is_finite() { .Some(n * unit.1) } else { .None }
+    }
+    .None
 }
 
 /// Writes every address in a style sheet out in full, because the sheet's own is what they are relative to and the parser doesn't get it. Only `url(..)` and the texts of `@import` hold addresses (CSS Values 4, 4.5).

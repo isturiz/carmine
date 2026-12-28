@@ -28,7 +28,7 @@ fn Page.update(mut p: Page) needs { Wire, Engine, Scripts } {
     if p.stale == .Nothing { return }
     let view = p.view()
     if p.stale == .Style {
-        let media = css.Media { width: view.w, height: view.h, scale: p.density(), dark: p.window.dark, scripts: Scripts.on() }
+        let media = p.media(Scripts.on())
         let styles = Engine.style(p.doc, p.loading.parsed, media, p.at)
         // Most moves of the mouse change no style at all.
         let same = !p.tree.fragments.is_empty() && !p.loading.is_new && styles.of == p.styles.of && styles.list == p.styles.list && styles.before == p.styles.before && styles.after == p.styles.after && styles.marker == p.styles.marker

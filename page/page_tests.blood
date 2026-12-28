@@ -200,13 +200,13 @@ test "data needs no answer from outside" {
 }
 
 test "the sharpest picture that the screen needs is taken" {
-    let doc = toy_parse("<picture><source type=\"image/avif\" srcset=\"a.avif\"><source type=\"image/webp\" srcset=\"s.webp 400w, m.webp 800w, l.webp 1600w\" sizes=\"(min-width: 9px) 10px, 50vw\"><img src=\"x.jpg\"></picture><img src=\"y.jpg\" srcset=\"y1.jpg, y2.jpg 2x\"><img srcset=\"\" src=\" \">", base.fixed_key())
+    let doc = toy_parse("<picture><source type=\"image/avif\" srcset=\"a.avif\"><source type=\"image/webp\" srcset=\"s.webp 400w, m.webp 800w, l.webp 1600w\" sizes=\"(max-width: 9px) 10px, 50vw\"><img src=\"x.jpg\"></picture><img src=\"y.jpg\" srcset=\"y1.jpg, y2.jpg 2x\"><img srcset=\"\" src=\" \">", base.fixed_key())
     let images = [dom.NodeId { ix: n.to_u32() } for n in 0..doc.nodes.len() if doc.is(dom.NodeId { ix: n.to_u32() }, "img")]
-    assert picture_source(doc, images[0], "https://a.test/", 2.0, 800.0) == .Some(("https://a.test/m.webp", 2.0))
-    assert picture_source(doc, images[0], "https://a.test/", 9.0, 800.0) == .Some(("https://a.test/l.webp", 4.0))
-    assert picture_source(doc, images[1], "https://a.test/", 1.0, 800.0) == .Some(("https://a.test/y1.jpg", 1.0))
-    assert picture_source(doc, images[1], "https://a.test/", 1.5, 800.0) == .Some(("https://a.test/y2.jpg", 2.0))
-    assert picture_source(doc, images[2], "https://a.test/", 1.0, 800.0).is_none()
+    assert picture_source(doc, images[0], "https://a.test/", screen(2.0)) == .Some(("https://a.test/m.webp", 2.0))
+    assert picture_source(doc, images[0], "https://a.test/", screen(9.0)) == .Some(("https://a.test/l.webp", 4.0))
+    assert picture_source(doc, images[1], "https://a.test/", screen(1.0)) == .Some(("https://a.test/y1.jpg", 1.0))
+    assert picture_source(doc, images[1], "https://a.test/", screen(1.5)) == .Some(("https://a.test/y2.jpg", 2.0))
+    assert picture_source(doc, images[2], "https://a.test/", screen(1.0)).is_none()
 }
 
 test "only the fonts that the page has text for are asked for, and another source when one fails" {
@@ -234,6 +234,18 @@ test "the nearest weight of a family is taken" {
     assert weight_distance(600.0, [900.0, 900.0]) < weight_distance(600.0, [500.0, 500.0])
     assert weight_distance(300.0, [100.0, 100.0]) < weight_distance(300.0, [400.0, 400.0])
     assert weight_distance(650.0, [100.0, 900.0]) == 0.0
+}
+
+priv fn screen(scale: f32) -> css.Media { css.Media { width: 800.0, height: 600.0, scale } }
+
+test "candidates are read as the standard says" {
+    assert candidates("a.webp 240w,https://b.test/i,j.webp 480w ,c", 240.0) == [("a.webp", 1.0), ("https://b.test/i,j.webp", 2.0), ("c", 1.0)]
+    assert candidates("a,, b 2x, c 3q, d (1,2) , e 1.5x", 100.0) == [("a", 1.0), ("b", 2.0), ("e", 1.5)]
+    assert candidates(" , ", 100.0).is_empty()
+    assert width_of("(max-width: 500px) 10px, (min-width: 768px) 50vw, 100vw", screen(1.0)) == 400.0
+    assert width_of("calc(100vw - 2rem)", screen(1.0)) == 768.0
+    assert width_of("(min-width: 1px) calc(50vw + 10px)", screen(1.0)) == 410.0
+    assert width_of("", screen(1.0)) == 800.0 && width_of("nonsense,,(", screen(1.0)) == 800.0
 }
 
 test "pictures that can wait are asked for when they come near" {
