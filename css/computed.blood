@@ -64,6 +64,10 @@ pub enum Display { None, Contents, Block, Inline, InlineBlock, FlowRoot, ListIte
 /// `FlexEnd` follow the flex container, which may be reversed; `Left` and `Right` are only in `justify-*`.
 @derive(Copy, Eq, Show) pub enum Align { Auto, Normal, Stretch, Start, End, Center, Baseline, SpaceBetween, SpaceAround, SpaceEvenly, FlexStart, FlexEnd, Left, Right, LastBaseline }
 
+/// `container-type`: in which directions `@container` may ask for the size of an element. There its content has no say in its size, and layout
+/// takes it for empty when it works out how large the element would like to be (css-conditional-5, 5.1; css-contain-3, 3.1).
+@derive(Copy, Eq, Show) pub enum Containment { None, InlineSize, Size }
+
 /// One side of a `minmax()`.
 @derive(Copy, Eq, Show) pub enum Breadth { Auto, Set { to: Length }, Fr { of: f32 }, MinContent, MaxContent }
 /// The size of a grid track. `MinMax` is every `minmax()` that `Between` can't say.
@@ -329,6 +333,7 @@ pub struct Computed {
     pub isolate: bool = false
     /// `will-change` or `contain` make this the containing block of fixed descendants. `Computed.holds_fixed` counts every reason.
     pub contain_fixed: bool = false
+    pub container: Containment = Containment.None
     /// The element looks like the system's own control (`appearance: auto`).
     pub native: bool = false
     pub resize: Resize = Resize.None
