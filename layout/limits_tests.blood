@@ -22,8 +22,8 @@ fn nested(depth: u64, open: str, close: str, inside: str) -> str {
 
 test "deep nesting ends in a defined result" {
     for depth in [100u64, 590, 1000, 5000] {
-        for open in ["<div>", "<span>", "<div style='float:left'>", "<div style='display:inline-block'>", "<div style='overflow:hidden'>", "<li>", "<div style='position:absolute'>", "<div style='display:table-cell'>"] {
-            let p = page(nested(depth, open, if open.starts_with("<s") { "</span>" } else { "</div>" }, "deep"))
+        for open in ["<div>", "<span>", "<div style='float:left'>", "<div style='display:inline-block'>", "<div style='overflow:hidden'>", "<li>", "<div style='position:absolute'>", "<div style='display:table-cell'>", "<div style='display:flex'>", "<div style='display:flex;flex-direction:column'>", "<div style='display:grid'>", "<table><tr><td>"] {
+            let p = page(nested(depth, open, if open.starts_with("<s") { "</span>" } else if open.starts_with("<t") { "</td></tr></table>" } else { "</div>" }, "deep"))
             let found = p.tree.fragments.find_index({ f => f.content is .Text { .. } && p.shown(f) == "deep" })
             assert found.is_some()
         }
@@ -41,7 +41,7 @@ fn work_for(html: str) -> (u64, u64) {
 test "the work grows with the page, not with the square or exponent of its depth" {
     let (work, nodes) = work_for(many(10000))
     assert nodes > 10000 && work < nodes
-    for (open, close) in [("<div style='display:flex'><div>x</div>", "</div>"), ("<div style='display:flex;flex-direction:column'><p>x</p>", "</div>"), ("<div style='display:inline-block'>x", "</div>"), ("<div style='float:left'>x", "</div>"), ("<div style='overflow:hidden'><p style='float:left'>x</p>", "</div>")] {
+    for (open, close) in [("<div style='display:flex'><div>x</div>", "</div>"), ("<div style='display:flex;flex-direction:column'><p>x</p>", "</div>"), ("<div style='display:inline-block'>x", "</div>"), ("<div style='float:left'>x", "</div>"), ("<div style='overflow:hidden'><p style='float:left'>x</p>", "</div>"), ("<div style='display:grid;height:50%'><p>x</p>", "</div>"), ("<div style='display:grid;grid-template-columns:auto 1fr'><p>x</p>", "</div>"), ("<table style='height:50%'><tr><td>x</td><td style='height:100%'>", "</td></tr></table>")] {
         let (small, _) = work_for(nested(20, open, close, "x"))
         let (large, _) = work_for(nested(160, open, close, "x"))
         assert large <= small * 80
