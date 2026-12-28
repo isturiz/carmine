@@ -150,6 +150,13 @@ fn Builder.element(mut b: Builder, inside: str) {
     let own = b.styles.list.len().to_u32()
     b.styles.list.push(st.clone())
     b.styles.of.push(own)
+    if b.doc.attr(id, "placeholder-style") is .Some(s) {
+        let ps = css.Computed { text: st.text.clone() }
+        declare(mut ps, s)
+        b.styles.placeholder.insert(id.ix, b.styles.list.len().to_u32())
+        b.styles.list.push(move ps)
+    }
+    if b.doc.attr(id, "number") is .Some(n) { b.styles.numbers.insert(id.ix, number_from(n).to_i32()) }
     for (which, attr) in [("before", "before"), ("after", "after")] {
         if b.doc.attr(id, attr) is .Some(content) {
             let ps = css.Computed { text: st.text.clone(), content: .Some(content.to_owned()) }
@@ -347,6 +354,8 @@ fn declare(mut st: css.Computed, css_text: str) {
             "direction" => st.text.direction = if v == "rtl" { css.Direction.Rtl } else { css.Direction.Ltr }
             "list-style" => st.text.marker = match v { "none" => css.Marker.None, "decimal" => css.Marker.Decimal, _ => css.Marker.Disc }
             "list-style-position" => st.text.marker_inside = v == "inside"
+            "tab-size" => st.text.tab_size = if v.ends_with("px") { css.TabSize.Px { to: length(v).px } } else { css.TabSize.Spaces { count: number_from(v) } }
+            "marker-text" => st.text.marker_text = .Some(v.clone())
             "text-transform" => st.text.text_transform = match v { "uppercase" => css.TextTransform.Uppercase, "lowercase" => css.TextTransform.Lowercase, "capitalize" => css.TextTransform.Capitalize, _ => css.TextTransform.None }
             "text-overflow" => st.ellipsis = v == "ellipsis"
             "transform" => st.transform = .Some(css.Transform {})

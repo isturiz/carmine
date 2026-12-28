@@ -184,6 +184,11 @@ test "list items" {
     assert marks == [("1.\u{a0}", "40", "0"), ("9.\u{a0}", "40", "20"), ("10.\u{a0}", "40", "40"), ("11.\u{a0}", "80", "60"), ("\u{2022}\u{a0}", "40", "80")]
 }
 
+test "markers of a string, and numbers that the cascade has counted" {
+    let p = page("<ol><li style='marker-text:* *'>x</li><li number=42>x</li></ol>")
+    assert [p.shown(f) for f in p.tree.fragments if f.part == .Marker && f.content is .Text { .. }] == ["*\u{a0}*", "42.\u{a0}"]
+}
+
 test "markers count in letters and roman numbers" {
     assert marker_text(.LowerAlpha, 1) == "a. "
     assert marker_text(.UpperAlpha, 27) == "AA. "

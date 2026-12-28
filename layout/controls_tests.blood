@@ -91,6 +91,15 @@ test "lists show the chosen option, checkboxes and bars have their usual size" {
     assert p.at("d") == ""
 }
 
+test "a placeholder has a style of its own as long as the field is empty" {
+    let p = page("<div><input id=a placeholder=name placeholder-style='font-size:10px'></div><div><input id=b value=x placeholder=name placeholder-style='font-size:10px'></div>")
+    // On the baseline of the field: 16 - 8.
+    assert p.words("a") == "name@0,8"
+    assert p.words("b") == "x@0,20"
+    let own = p.styles.placeholder.get_cloned(p.node("a").ix) ?? 0
+    assert [f.style for f in p.tree.fragments if f.content is .Text { .. } && f.node == p.node("a")] == [own]
+}
+
 test "what controls show" {
     let p = page("<input id=a type=password value=abc><input id=b placeholder='your name'><input id=c type=reset><input id=d type=file><select id=e><option label=short>long</option></select>")
     assert shown_text(p.doc, p.node("a")) == "\u{2022}\u{2022}\u{2022}"

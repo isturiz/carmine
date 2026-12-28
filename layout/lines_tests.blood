@@ -40,6 +40,13 @@ test "tabs reach the next multiple of eight spaces" {
     assert p.words("a") == "a@0,0 | b@80,0 | c@240,0"
 }
 
+test "tab-size" {
+    let p = page("<pre id=a style='tab-size:4'>a\tb</pre><pre id=b style='tab-size:25px'>a\tb\tc</pre><pre id=c style='tab-size:0'>a\tb</pre>")
+    assert p.words("a") == "a@0,0 | b@40,0"
+    assert p.words("b") == "a@0,20 | b@25,20 | c@50,20"
+    assert p.words("c") == "a@0,40 | b@10,40"
+}
+
 test "line breaks and break opportunities" {
     let p = page("<div id=a>one<br>two<br><br>three<br></div><div id=b style='width:50px'>aaaa<wbr>bbbb</div><div id=c style='width:50px'>aaa&shy;bbb</div>")
     assert p.words("a") == "one@0,0 | two@0,20 | three@0,60"

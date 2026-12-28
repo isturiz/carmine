@@ -284,6 +284,7 @@ priv fn generate(doc: dom.Document, styles: css.Styles, images: Images) -> Gen {
             let shown = shown_text(doc, node)
             if !shown.is_empty() {
                 let like = g.boxes[id.to_u64()]
+                if shows_placeholder(doc, node) && styles.placeholder.get_cloned(node.ix) is .Some(p) { like.style = p; like.shown = p }
                 let text = g.string(move shown, like)
                 g.attach(id, text)
             }
@@ -335,9 +336,9 @@ fn Gen.mark(mut g: Gen, doc: dom.Document, styles: css.Styles, node: dom.NodeId,
     let own = g.boxes[item.to_u64()].style
     let s = styles.marker.get_cloned(node.ix) ?? own
     let st = styles.list[s.to_u64()]
-    let n = g.ordinal(doc, node, list)
+    let n = styles.numbers.get_cloned(node.ix) ?? g.ordinal(doc, node, list)
     let inside = styles.list[own.to_u64()].text.marker_inside
-    let words = if st.content is .Some(c) { c.clone() } else { marker_text(styles.list[own.to_u64()].text.marker, n) }
+    let words = if st.content is .Some(c) { c.clone() } else if styles.list[own.to_u64()].text.marker_text is .Some(m) { m.clone() } else { marker_text(styles.list[own.to_u64()].text.marker, n) }
     if words.is_empty() { return }
     // The space between marker and text isn't dropped at the end of the marker's line.
     words = words.replace(" ", "\u{a0}")

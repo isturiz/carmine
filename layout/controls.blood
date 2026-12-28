@@ -64,6 +64,12 @@ priv fn attr_text(doc: dom.Document, node: dom.NodeId, name: str) -> str {
     ""
 }
 
+/// Whether a field shows its placeholder, because it's empty.
+priv fn shows_placeholder(doc: dom.Document, node: dom.NodeId) -> bool {
+    if doc.is(node, "textarea") { return inner_text(doc, node).is_empty() }
+    doc.is(node, "input") && attr_text(doc, node, "value").is_empty() && !attr_text(doc, node, "placeholder").is_empty()
+}
+
 priv fn option_text(doc: dom.Document, option: dom.NodeId) -> str {
     if doc.attr(option, "label") is .Some(l) && !(l.is_empty()) { return l.to_owned() }
     let raw = inner_text(doc, option)
