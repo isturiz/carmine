@@ -1,0 +1,73 @@
+/// What a control says apart from its attributes: "value", "checkedness" and their "dirty" flags, HTML section 4.10.18.1. An entry is made when a script or a person changes something; until then the attributes hold.
+namespace web
+
+struct Control { value: Option<str>, checked: Option<bool>, is_mixed: bool }
+
+fn World.is_checked(w: World, n: dom.NodeId) -> bool { if w.controls.get_view(n.ix) is .Some(c) && c.checked is .Some(b) { b } else { w.doc.attr(n, "checked").is_some() } }
+fn World.is_mixed(w: World, n: dom.NodeId) -> bool { if w.controls.get_view(n.ix) is .Some(c) { c.is_mixed } else { false } }
+
+fn World.change_control(mut w: World, n: dom.NodeId, f: |mut Control| -> ()) {
+    let c = w.controls.remove(n.ix) ?? Control { value: .None, checked: .None, is_mixed: false }
+    f(mut c)
+    w.controls.insert(n.ix, move c)
+    w.doc.revision += 1
+}
+
+/// Sets checkedness. A radio button that is set unsets the others of its group.
+fn World.set_checked(mut w: World, n: dom.NodeId, to: bool) {
+    if to && w.input_type(n) == "radio" {
+        let old = w.checked_in_group(n)
+        if !old.is_none() && old != n { w.change_control(old) { c => c.checked = .Some(false) } }
+    }
+    w.change_control(n) { c => c.checked = .Some(to) }
+}
+
+fn World.set_mixed(mut w: World, n: dom.NodeId, to: bool) { if w.is_mixed(n) != to { w.change_control(n) { c => c.is_mixed = to } } }
+
+/// The radio button of the same group that is set: "radio button group", 4.10.5.1.16.
+fn World.checked_in_group(w: World, n: dom.NodeId) -> dom.NodeId {
+    let .Some(name) = w.doc.attr(n, "name") else { return if w.is_checked(n) { n } else { dom.NONE } }
+    if name.is_empty() { return if w.is_checked(n) { n } else { dom.NONE } }
+    let form = w.form_of(n)
+    let root = w.doc.tree_root(n)
+    let at = root
+    while !at.is_none() {
+        if w.input_type(at) == "radio" && w.doc.attr(at, "name") is .Some(m) && m == name && w.form_of(at) == form && w.is_checked(at) { return at }
+        at = w.doc.following(at, root)
+    }
+    dom.NONE
+}
+
+fn impl_controls(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let id = node_in(me)
+    match op {
+        HTML_ELEMENT_CLICK => { click(mut vm, id, false)?; js.UNDEFINED }
+        HTML_INPUT_ELEMENT_CHECKED => js.Value.bool(world(vm) { w => w.is_checked(id) }),
+        SET_HTML_INPUT_ELEMENT_CHECKED => { let to = vm.arg(a, 0) == js.TRUE; world(vm) { w => w.set_checked(id, to) }; js.UNDEFINED }
+        HTML_INPUT_ELEMENT_INDETERMINATE => js.Value.bool(world(vm) { w => w.is_mixed(id) }),
+        SET_HTML_INPUT_ELEMENT_INDETERMINATE => { let to = vm.arg(a, 0) == js.TRUE; world(vm) { w => w.set_mixed(id, to) }; js.UNDEFINED }
+        HTML_INPUT_ELEMENT_FORM | HTML_BUTTON_ELEMENT_FORM | HTML_SELECT_ELEMENT_FORM | HTML_TEXT_AREA_ELEMENT_FORM | HTML_FIELD_SET_ELEMENT_FORM | HTML_OUTPUT_ELEMENT_FORM | HTML_OBJECT_ELEMENT_FORM => {
+            let n = world(vm) { w => w.form_of(id) }
+            wrap(mut vm, n)
+        }
+        HTML_LABEL_ELEMENT_CONTROL => { let n = world(vm) { w => w.labeled(id) }; wrap(mut vm, n) }
+        HTML_LABEL_ELEMENT_FORM => { let n = world(vm) { w => let c = w.labeled(id); if c.is_none() { c } else { w.form_of(c) } }; wrap(mut vm, n) }
+        HTML_FORM_ELEMENT_SUBMIT => {
+            let (page, ok) = world(vm) { w => (w.page, w.doc.is_connected(id)) }
+            if ok { Page.submit(page, id, dom.NONE) }
+            js.UNDEFINED
+        }
+        HTML_FORM_ELEMENT_REQUEST_SUBMIT => {
+            let b = node_of(vm, vm.arg(a, 0))
+            if !b.is_none() {
+                let (is_button, owner) = world(vm) { w => let t = w.input_type(b); (t == "submit" || t == "image" || w.doc.is(b, "button") && (if w.doc.attr(b, "type") is .Some(v) { !std.text.eq_ignore_ascii_case(v, "button") && !std.text.eq_ignore_ascii_case(v, "reset") } else { true }), w.form_of(b)) }
+                if !is_button { fail vm.type_error("Failed to execute 'requestSubmit' on 'HTMLFormElement': the specified element is not a submit button") }
+                if owner != id { fail dom_error(mut vm, "NotFoundError", "The specified element is not owned by this form element") }
+            }
+            request_submit(mut vm, id, b)?
+            js.UNDEFINED
+        }
+        HTML_FORM_ELEMENT_RESET => { reset_form(mut vm, id)?; js.UNDEFINED }
+        _ => js.UNDEFINED,
+    }
+}

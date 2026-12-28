@@ -13,6 +13,10 @@ pub service Page {
     fn is_overdue(page: u64) -> bool
     /// A line for the console: `level` is `log`, `warn`, `error` and so on.
     fn console(page: u64, level: str, text: str)
+    /// Goes where a link leads that was clicked, once the script is over.
+    fn follow(page: u64, link: dom.NodeId)
+    /// Sends a form, once the script is over. The button that asked for it is `dom.NONE` for `form.submit()`.
+    fn submit(page: u64, form: dom.NodeId, button: dom.NodeId)
 }
 
 pub struct World {
@@ -51,6 +55,25 @@ pub struct World {
     /// An observer has records, and a job to hand them out waits.
     has_news: bool
     will_notify: bool
+    events: js.Slab<Event>
+    /// The event that `window.event` shows.
+    event_now: js.Value
+    /// Who listens, by `key_of` the target.
+    listeners: Map<u64, Vec<Listener>>
+    last_listener: u64
+    /// Numbers for objects that only are targets of events.
+    last_target: u64
+    /// What a page wants to say before it is left.
+    unload_text: str
+    signals: js.Slab<Signal>
+    controls: Map<u32, Control>
+    /// Checkboxes that are being clicked, the innermost last.
+    undo: Vec<Undo>
+    /// Elements in `click()`, and forms whose `submit` event runs.
+    clicking: Vec<dom.NodeId>
+    submitting: Vec<dom.NodeId>
+    /// When the document got its scripts, in milliseconds since 1970.
+    pub start: f64
     /// The selectors that scripts asked for last.
     queries: Vec<(str, css.Query)>
 }
@@ -63,6 +86,8 @@ const NB_KEPT: u8 = 2
 const NB_WATCHED: u8 = 4
 /// The node has objects for attributes in `World.attr_objects`.
 const NB_ATTRS: u8 = 8
+/// The node has an entry in `World.listeners`.
+const NB_LISTENERS: u8 = 16
 
 @derive(std.Default)
 struct DomError { name: str, message: str }
@@ -71,7 +96,7 @@ fn World.new(move doc: dom.Document, page: u64, url: str) -> World {
     World {
         doc: move doc, page, url: url.clone(), charset: "UTF-8", objects: [], bits: [], marks: [], round: 0, kept: Map.new<u64, u32>(), protos: [], makers: [], tag_faces: []
         errors: std.Default.default<js.Slab<DomError>>(), spaces: Map.new<u32, str>(), lists: std.Default.default<js.Slab<List>>(), attrs: std.Default.default<js.Slab<AttrNode>>(), attr_objects: Map.new<u64, u64>()
-        observers: std.Default.default<js.Slab<Observer>>(), watches: Map.new<u32, Vec<Watch>>(), records: std.Default.default<js.Slab<Record>>(), record_lists: Map.new<u64, u32>(), has_news: false, will_notify: false, queries: []
+        observers: std.Default.default<js.Slab<Observer>>(), watches: Map.new<u32, Vec<Watch>>(), records: std.Default.default<js.Slab<Record>>(), record_lists: Map.new<u64, u32>(), has_news: false, will_notify: false, events: std.Default.default<js.Slab<Event>>(), event_now: js.UNDEFINED, listeners: Map.new<u64, Vec<Listener>>(), last_listener: 0, last_target: 0, unload_text: "", signals: std.Default.default<js.Slab<Signal>>(), start: 0.0, controls: Map.new<u32, Control>(), undo: [], clicking: [], submitting: [], queries: []
     }
 }
 

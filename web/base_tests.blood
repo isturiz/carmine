@@ -3,18 +3,22 @@ namespace web
 /// What the page of the tests keeps: the lines of the console, and whether time is up.
 struct TestPage { lines: Vec<str>, is_late: bool }
 
+fn note(page: u64, line: str) { std.hot.with_box_mut<TestPage, ()>(page) { p => p.lines.push(line.clone()) } }
+
 layer Page.Test: Page {
     fn now(_page: u64) -> f64 { 1798329600000.0 }
     fn utc_offset(_page: u64, _at: f64) -> f64 { 0.0 }
     fn is_overdue(page: u64) -> bool { std.hot.with_box<TestPage, bool>(page) { p => p.is_late } }
-    fn console(page: u64, level: str, text: str) { std.hot.with_box_mut<TestPage, ()>(page) { p => p.lines.push("$level: $text") } }
+    fn console(page: u64, level: str, text: str) { note(page, "$level: $text") }
+    fn follow(page: u64, link: dom.NodeId) { note(page, "follow ${link.ix}") }
+    fn submit(page: u64, form: dom.NodeId, button: dom.NodeId) { note(page, "submit ${form.ix}${if button.is_none() { "" } else { " with ${button.ix}" }}") }
 }
 
 /// A document from HTML, with scripts.
 fn page_of_html(html: str) -> Scripts {
     let doc = markup.parse(html, markup.Options { scripting: true }, base.fixed_key())
     let page = std.hot.box_new<TestPage>(TestPage { lines: [], is_late: false })
-    open(move doc, page, "https://example.com/dir/page.html", base.fixed_key(), 1)
+    provide { Page.Test } { open(move doc, page, "https://example.com/dir/page.html", base.fixed_key(), 1) }
 }
 
 /// What an expression gives, as text; "!" and the message for an exception.
@@ -49,7 +53,7 @@ test "members check the object they are called on" {
 
 test "what isn't there yet doesn't pretend to be" {
     let s = page_of_html(SMALL)
-    assert eval(mut s, "'onclick' in document.body || 'IntersectionObserver' in window || 'ontouchstart' in window") == "false"
+    assert eval(mut s, "'getContext' in document.body || 'IntersectionObserver' in window || 'ontouchstart' in window") == "false"
 }
 
 test "attributes that reflect" {
