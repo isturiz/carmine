@@ -27,6 +27,7 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 
 ## Done
 
+- `text`: font files (TrueType, OpenType, WOFF, WOFF2, variable, colour), matching, shaping, line breaking, bidi, glyph pictures.
 - `shell`, `look` and `app`: the window in both styles, light, dark and private, with drawn test pages. `Pages.Drawn`, `Loader.Drawn` and `Store.Memory` in `app/main.blood` wait for layers over the real packages. `blood run app.bundle.main` builds `build/Carmine.app`.
 
 - `markup` and `base`: HTML parsing, URLs and encodings, fed in pieces and stopping at scripts. Measured with `blood run --release html5lib.main -- THIRD_PARTY tests/expected`.
@@ -42,6 +43,8 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 | WPT tree construction, scripts on and off | 66e15b9a | 3,890 / 3,898 | 2026-12-27 |
 | WPT tree construction, `scripted_*` | 66e15b9a | 0 / 6 | 2026-12-27 |
 | WPT URL data | 66e15b9a | 3,851 / 4,051 | 2026-12-27 |
+| Unicode LineBreakTest | 18.0.0 | 19,346 / 19,346 | 2026-12-27 |
+| Unicode BidiCharacterTest | 18.0.0 | 91,707 / 91,707 | 2026-12-27 |
 | WPT and html5lib encodings | 66e15b9a, c5495c5 | 493 / 499 | 2026-12-27 |
 
 The suites are in `third_party/`, which isn't in Git: `html5lib-tests` c5495c5 (tokenizer; its tree construction tests moved to WPT, `html/syntax/parsing/resources`), `test262` 3bdf15a6, `wpt` 66e15b9a (a sparse checkout: `css`, `dom`, `html/syntax`, `html/dom`, `url`, `encoding`). A Blood program that fetches them at these revisions is still to be written.
@@ -51,6 +54,9 @@ The suites are in `third_party/`, which isn't in Git: `html5lib-tests` c5495c5 (
 Nothing yet.
 
 ## Notes for the next session
+
+- `text`: give each page the `at_start` files of `text.system_fonts()`. After layout, `Fonts.take_wanted()` names files it misses: fetch them, `add_all`, lay out again. The browser process looks each path up in `system_fonts()` and never trusts the page. Pass the emoji font through `slim_emoji(file, 48)`: the original has 192 MB.
+- Missing in `text`: reordering for Indic scripts, breaks inside Thai, Lao, Khmer and Burmese, COLR version 1, `font-stretch` and `font-feature-settings`. Light text on dark is thinner than on macOS.
 
 - The operations of `Pages`, `Loader` and `Store` are called on the window's thread and must not wait. `app/services.blood` says what each has to do. `Loader` keeps the cookies of private windows apart and forgets them.
 - Open in the window: dragging a tab in `classic` probably moves the window too, until `mac` can set `movable`; mouse and keyboard haven't been tried in a real window; the page reflows only at the end of a resize; the system's menus stay in English.
