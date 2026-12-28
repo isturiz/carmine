@@ -1,0 +1,30 @@
+diff --git a/pkg/css/animate.blood b/pkg/css/animate.blood
+index 4c2999f..d0b9b88 100644
+--- a/pkg/css/animate.blood
++++ b/pkg/css/animate.blood
+@@ -47,6 +47,8 @@ pub fn Engine.restyle_nodes(mut e: Engine, mut doc: dom.Document, mut st: Styles
+         if n.is_none() || seen.contains(n.ix) { continue }
+         // The document is the same: no other rule matches anywhere.
+         if n == x { alone.push(n); continue }
++        // In a shadow tree neither, once they are known: its host can hold the whole page.
++        if st.base_prints.contains(x.ix) && st.under[x.ix] == family_of(st,style_parent(doc,st,x)) { alone.push(x); continue }
+         seen.insert(n.ix)
+         tops.push(n)
+     }
+diff --git a/pkg/css/walk.blood b/pkg/css/walk.blood
+index 18bb1a6..66ff8e7 100644
+--- a/pkg/css/walk.blood
++++ b/pkg/css/walk.blood
+@@ -893,7 +893,11 @@ priv fn walk(mut e:Engine, mut doc:dom.Document, mut styles:Styles, mut plan:Pla
+     for item in order {
+         let n = item.1
+         let more = style_tree(e,mut doc,mut styles,mut plan,n,0,false,true)
+-        if more != NOTHING { let _ = style_tree(e,mut doc,mut styles,mut plan,n,0,more == REMS) }
++        if more == NOTHING || doc.at(n).first.is_none() && doc.at(n).shadow.is_none() { continue }
++        // What is below it has rules of its own to be asked, and those of a shadow tree are only found from its host.
++        let host = outer_host(doc,n)
++        if host.is_some() && host != n { plan.deep.insert(host.ix); let _ = style_tree(e,mut doc,mut styles,mut plan,host,0,false); continue }
++        let _ = style_tree(e,mut doc,mut styles,mut plan,n,0,more == REMS)
+     }
+ }
+ 

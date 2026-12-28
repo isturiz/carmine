@@ -23,6 +23,8 @@ Drop it when Blood Browser compiles with our version of Blood by itself.
 
 They could use it too, for `screencast` and for a window of their own.
 
+`shadow-animation.patch` styles an animated element in a shadow tree by itself, as one in the document. Without it each step of an animation styled all of its outermost host again, which on reddit.com is the whole page: two spinners took 800 ms for each picture. Send it to them.
+
 ## When a new version doesn't fit
 
 `vendor` stops and names the patch. Fetch the version, take out of the patch what they have fixed, repair the rest in `blood-browser/`, and write it again with `git -C engine/blood-browser diff > engine/patches/NAME.patch`. If they have a newer Blood than `engine/workspace.blood`, raise the `toolchain` there first: the root can stay where it is as long as `ipc` and `mac` compile with both.

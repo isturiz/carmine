@@ -155,3 +155,32 @@ test "glass that comes in over the edge looks as it does inside" {
         d.leave()
     }
 }
+
+/// How many elements have been matched with all rules since the last call.
+priv fn Desk.matched(mut d: Desk) -> u64 {
+    let n = 0u64
+    for i in 0..d.p.host.view.styles.tally.len() { n += d.p.host.view.styles.tally[i]; d.p.host.view.styles.tally[i] = 0 }
+    n
+}
+
+test "an animation in a shadow tree costs as much as any other" {
+    provide { Wire.Kept } {
+        // The host holds a thousand elements, as when an application is one large component.
+        let inside = "<style>@keyframes go { to { transform: translateX(200px) } } @keyframes warm { to { color: rgb(250, 0, 0) } } .busy { width: 50px; height: 50px; background: red } .go .busy { animation: go 1s linear infinite alternate } .warm { font-size: 30px } .go .warm { animation: warm 1s linear infinite alternate } .warm b { font-weight: 400 }</style><section><KIND><b>Text</b></KIND></section>${"<i>one</i>".repeat(1_000)}"
+        for (kind, is_inherited) in [("div class=busy", false), ("p class=warm", true)] {
+            let tag = kind.split(" ")[0]
+            let html = inside.replace("</KIND>", "</$tag>").replace("<KIND>", "<$kind>")
+            let d = sit_down("<!doctype html><body style='margin:0'><div id=app></div><script>const root = document.getElementById('app').attachShadow({ mode: 'open' }); root.innerHTML = `$html`; root.querySelector('section').className = 'go'</script>")?
+            d.p.host.view.css.explaining = true
+            d.pass(100)
+            let _ = d.matched()
+            let before = Heard.picture().2
+            d.pass(200)
+            // What inherits from it is still right, and that is all that has to be looked at.
+            assert Heard.picture().2 != before && d.faults().n == 0
+            let n = d.matched()
+            if !is_inherited && n > 20 { std.test.fail_msg("$n elements were matched for ${kind}") }
+            d.leave()
+        }
+    }
+}
