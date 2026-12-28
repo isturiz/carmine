@@ -27,6 +27,7 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 
 ## Done
 
+- `paint`: painting order, borders, gradients, shadows, images, SVG files, text, opacity, transforms, clips, scrolling without a new list, hit testing, caret and selection, and what differs between two lists.
 - `css`: parsing, selectors, cascade, custom properties, `calc()`, colours, media queries, masks, restyling of what changed (`Styler.restyle`), and `Query` for scripts. 5,000 elements against 5,000 rules in about 3 ms (`blood bench -k bench_ css/speed_tests.blood`).
 - `layout`: blocks, floats, lines, flexbox, grid, tables, positioned boxes, replaced elements and form controls, scroll sizes, and a dump of the fragments.
 - `text`: font files (TrueType, OpenType, WOFF, WOFF2, variable, colour), matching, shaping, line breaking, bidi, glyph pictures.
