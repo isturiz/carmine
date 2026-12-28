@@ -107,4 +107,12 @@ fn Env.style_at(e: Env, s: u32) -> view css.Computed {
 
 fn Env.font(e: Env, b: u32) -> Font { e.fonts[e.boxes[b.to_u64()].style.to_u64()] }
 
+/// The text of a text box, as it is in the document or as it was generated.
+fn Env.raw_text(e: Env, b: u32) -> view str {
+    let string = e.boxes[b.to_u64()].string
+    if string != NIL { return e.strings[string.to_u64()] }
+    let node = e.boxes[b.to_u64()].node
+    e.doc.nodes[node.at()].text
+}
+
 fn Env.quirky(e: Env) -> bool { e.doc.quirks == .Yes }

@@ -150,7 +150,7 @@ priv fn content_of(e: Env, g: Frag, x: f32, y: f32) -> Content {
         .Text { paragraph, item, start, end, spread } => {
             let p = e.paragraphs[paragraph.to_u64()]
             let it = p.items[item.to_u64()]
-            Content.Text { runs: p.cut_runs(it, start, end, spread), baseline: e.font(g.box).ascent, start: p.origin(start), end: p.origin(end - 1) + 1 }
+            Content.Text { runs: p.cut_runs(it, e.raw_text(g.box), start, end, spread), baseline: e.font(g.box).ascent, start: p.origin(start), end: p.origin_end(e.raw_text(g.box), end) }
         }
         .Hyphen { paragraph, item } => {
             let p = e.paragraphs[paragraph.to_u64()]
@@ -164,7 +164,7 @@ priv fn content_of(e: Env, g: Frag, x: f32, y: f32) -> Content {
 }
 
 /// The glyphs of the bytes `start` to `end` of an item, with `spread` more behind each space.
-fn Paragraph.cut_runs(p: Paragraph, it: Item, start: u32, end: u32, spread: f32) -> Vec<text.Run> {
+fn Paragraph.cut_runs(p: Paragraph, it: Item, raw: str, start: u32, end: u32, spread: f32) -> Vec<text.Run> {
     let out: Vec<text.Run> = []
     if it.runs == NIL { return out }
     let bytes: [u8] = p.text
@@ -187,7 +187,7 @@ fn Paragraph.cut_runs(p: Paragraph, it: Item, start: u32, end: u32, spread: f32)
         }
         let length = it.end - it.start
         let (lo, hi) = (std.num.max(start, it.start + std.num.min(r.start, length)), std.num.min(end, it.start + std.num.min(r.end, length)))
-        out.push(text.Run { face: r.face, size: r.size, rtl: r.rtl, glyphs: move glyphs, width, start: p.origin(lo), end: if hi > lo { p.origin(hi - 1) + 1 } else { p.origin(lo) } })
+        out.push(text.Run { face: r.face, size: r.size, rtl: r.rtl, glyphs: move glyphs, width, start: p.origin(lo), end: if hi > lo { p.origin_end(raw, hi) } else { p.origin(lo) } })
     }
     out
 }

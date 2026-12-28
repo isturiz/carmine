@@ -85,6 +85,13 @@ fn Paragraph.origin(p: Paragraph, at: u32) -> u32 {
     o.from + (at - o.at)
 }
 
+/// The byte of the node's text `raw` behind the character that ends at `end`. That character may be longer or shorter here than in the document.
+fn Paragraph.origin_end(p: Paragraph, raw: str, end: u32) -> u32 {
+    if end == 0 { return 0 }
+    let at = p.origin(std.text.char_start_before(p.text, end.to_u64()).to_u32())
+    if at.to_u64() < raw.len() { at + std.text.decode_char(raw, at.to_u64()).len.to_u32() } else { at }
+}
+
 /// Collapsing white space needs to know what came before, across the boundaries of inline boxes.
 struct Collector {
     text: str = ""
@@ -171,8 +178,52 @@ fn Collector.edge(mut c: Collector, t: css.Inherited, kind: ItemKind, b: u32, tu
     c.items.push(item_for(t, kind, b, here, c.text.len()))
 }
 
-/// Adds the text of one box.
+/// Adds the text of one box, in the case that `text-transform` asks for (CSS Text 3, 2.1).
 fn Collector.add(mut c: Collector, raw: str, t: css.Inherited, b: u32) {
+    if t.text_transform == .None { c.add_plain(raw, t, b); return }
+    let words = ""
+    // For each byte of `words`, the byte of `raw` that it stands for.
+    let from: Vec<u32> = []
+    // `capitalize` changes the first letter of a word, which may have begun in the box before.
+    let inside = !c.bare && !c.text.is_empty() && !ends_with_space(c.text)
+    let at: u64 = 0
+    while at < raw.len() {
+        let d = std.text.decode_char(raw, at)
+        let low = std.text.lower_char(d.c)
+        let high = std.text.upper_char(d.c)
+        let is_letter = low != high || d.c >= 128 || (d.c >= 48 && d.c <= 57)
+        let to = match t.text_transform { .Uppercase => high, .Lowercase => low, .Capitalize => if inside { d.c } else { high }, .None => d.c }
+        // An apostrophe doesn't end a word.
+        inside = is_letter && d.c != 0xa0 || (inside && (d.c == 39 || d.c == 0x2019))
+        std.text.push_char(mut words, to)
+        while from.len() < words.len() { from.push(at.to_u32()) }
+        at += d.len
+    }
+    let first = c.origins.len()
+    let start = c.text.len()
+    c.add_plain(words, t, b)
+    if words.len() == raw.len() { return }
+    // Characters that changed their length move all bytes behind them.
+    let old = c.origins[first..c.origins.len()].to_vec()
+    c.origins.truncate(first)
+    let k: u64 = 0
+    let last: u32 = NIL
+    for at in start.to_u32()..c.text.len().to_u32() {
+        while k + 1 < old.len() && old[k + 1].at <= at { k += 1 }
+        if k >= old.len() { break }
+        let own = from[std.num.min((old[k].from + (at - old[k].at)).to_u64(), from.len() - 1)]
+        if last == NIL || own != last + 1 { c.origins.push(Origin { at, from: own }) }
+        last = own
+    }
+}
+
+priv fn ends_with_space(s: str) -> bool {
+    let b: [u8] = s
+    let c = b[b.len() - 1]
+    c == 32 || c == 10 || c == 9
+}
+
+fn Collector.add_plain(mut c: Collector, raw: str, t: css.Inherited, b: u32) {
     let ws = t.white_space
     let keeps_spaces = ws is .Pre | .PreWrap | .BreakSpaces
     let keeps_lines = keeps_spaces || ws == .PreLine

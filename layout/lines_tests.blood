@@ -166,6 +166,27 @@ test "generated content" {
     assert all == [("« ", Part.Before, "0"), ("hi", Part.Itself, "20"), ("!", Part.After, "40")]
 }
 
+test "text-transform" {
+    let p = page("<p id=a style='text-transform:uppercase'>stra\u{df}e \u{e9}a</p><p id=b style='text-transform:capitalize'>it's o<b>n</b>e  \u{e9}a day</p><p id=c style='text-transform:lowercase'>ABc</p>")
+    assert p.words("a") == "STRA\u{df}E \u{c9}A@0,0"
+    // A word goes on through an inline box, and behind an apostrophe.
+    assert p.words("b") == "It's O@0,20 | n@60,20 | e \u{c9}a Day@70,20"
+    assert p.words("c") == "abc@0,40"
+}
+
+test "bytes survive letters that change their length" {
+    // U+0250 has two bytes in UTF-8 and its capital, U+2C6F, has three.
+    let p = page("<p id=a style='text-transform:uppercase'>a\u{250}  b</p>")
+    let found: Vec<(u32, u32, Vec<u32>)> = []
+    for f in p.tree.fragments { if f.content is .Text { runs, start, end, .. } { found.push((start, end, [g.cluster for g in runs[0].glyphs])) } }
+    assert p.words("a") == "A\u{2c6f} B@0,0"
+    assert found == [(0, 6, [0, 1, 3, 5])]
+    // Also at the end of the text.
+    let q = page("<p style='text-transform:uppercase'>a\u{250}</p>")
+    for f in q.tree.fragments { if f.content is .Text { end, .. } { found.push((0, end, [])) } }
+    assert found[1].1 == 3
+}
+
 test "letter and word spacing" {
     let p = page("<span id=a style='letter-spacing:2px'>abc</span><span id=b style='word-spacing:5px'>a b</span>")
     assert p.at("a") == "0 0 36 20"
