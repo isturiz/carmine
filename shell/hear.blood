@@ -21,7 +21,10 @@ pub fn State.arrived(mut s: State, tab: TabId, load: u64, what: Arrival, mut out
     match what {
         .Page { url, connection } => {
             let returns_to = s.left_at(w, t, url, going.place)
+            let was_there = s.windows[w].tabs[t].content is .Site
             s.arrive(w, t, url, going.place)
+            // The focus may have gone to the page before there was one.
+            if !was_there && s.windows[w].active == tab && s.windows[w].focus is .Page { s.focus(w, .Page) }
             let at = s.windows[w].tabs[t].at
             s.windows[w].tabs[t].stops[at].y = returns_to ?? 0.0
             s.windows[w].tabs[t].stops[at].document = load

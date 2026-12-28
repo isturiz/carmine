@@ -160,3 +160,21 @@ test "links open behind in their order, and closing one leads to the next and th
         assert s.windows[0].tab().address() == next
     }
 }
+
+test "the page that arrives gets the keys, unless someone is typing an address" {
+    let s = State.fresh()
+    let out: Vec<Effect> = []
+    let window = s.windows[0].id
+    s.run(window, .Open { url: "https://a.test/" }, mut out)
+    let before = s.windows[0].focus_turn
+    let id = s.windows[0].active
+    let _ = arrive_at(mut s, id)
+    assert s.windows[0].focus is .Page && s.windows[0].focus_turn > before
+    s.run(window, .NewTab, mut out)
+    s.run(window, .Open { url: "https://b.test/" }, mut out)
+    s.run(window, .FocusAddress, mut out)
+    let typing = s.windows[0].focus_turn
+    let other = s.windows[0].active
+    let _ = arrive_at(mut s, other)
+    assert s.windows[0].focus is .Address && s.windows[0].focus_turn == typing
+}
