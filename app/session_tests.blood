@@ -1,0 +1,199 @@
+/// What someone does in the first quarter of an hour, against real page processes, the real loader and the real store.
+namespace app
+
+priv fn network_of(site: Site) -> net.Config { net.Config { system_roots: false, hosts: [("site.test", "127.0.0.1")] } }
+
+/// The tab in front shows the page with this title, and all of it.
+priv fn shows(b: Browser, title: str) -> bool { !b.state.windows.is_empty() && b.state.windows[0].tab().title == title && !b.state.windows[0].tab().is_loading() }
+
+@timeout(ms: 180000)
+test "a link, the wheel and keys move through pages, and back finds the place again" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, ui.WindowHost, Desk.Session } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-session")?
+        defer dir.close_quiet()
+        let program = build_probe(dir)?
+        let site = open_site()?
+        defer close_site(move site)
+        let start = "http://site.test:${site.port}/"
+        provide { Store.InFolder(dir.join("profile")?), Pages.With(PagesConfig { program: .Some(program) }), Loader.Net(network_of(site)) } {
+            let p = sit_down()
+            p.go_to(start)
+            p.until("the start page is there", { b => shows(b, "Start") })
+            p.click_page(150.0, 120.0)
+            p.until("the link leads to the long page", { b => shows(b, "Long") })
+            let most = p.tab().scroll.height - p.page_height()
+            assert p.tab().scroll.height == 4000.0
+            p.wheel(500.0)
+            p.until("the wheel scrolls", { b => b.state.windows[0].tab().scroll.y == 500.0 })
+            p.press(ui.engine.HOST_KEY_DOWN)
+            p.until("an arrow scrolls a line", { b => b.state.windows[0].tab().scroll.y == 540.0 })
+            p.press(ui.engine.HOST_KEY_END)
+            p.until("End goes to the end", { b => b.state.windows[0].tab().scroll.y == most })
+            p.press(ui.engine.HOST_KEY_HOME)
+            p.until("Home goes to the start", { b => b.state.windows[0].tab().scroll.y == 0.0 })
+            p.write(" ")
+            p.until("the space bar goes on by a window", { b => b.state.windows[0].tab().scroll.y > 500.0 })
+            let place = p.tab().scroll.y
+            // Every tenth line is a link, and one of them is in sight.
+            let to_link = 369.0 - place % 400.0
+            p.click_page(100.0, if to_link < 20.0 { to_link + 400.0 } else { to_link })
+            p.until("a link in the page leads to its end", { b => b.state.windows[0].tab().scroll.y == most && b.state.windows[0].tab().url.ends_with("/long#end") })
+            p.command('[')
+            p.until("back leads up again, in the same page", { b => b.state.windows[0].tab().scroll.y == place && !b.state.windows[0].tab().url.contains("#") })
+            p.command('[')
+            p.until("back leads to the start page", { b => shows(b, "Start") })
+            assert p.tab().can_go_forward()
+            p.command(']')
+            p.until("forward leads to the long page, where it was left", { b => shows(b, "Long") && b.state.windows[0].tab().scroll.y == place })
+        }
+    }
+}
+
+@timeout(ms: 180000)
+test "words search, wrong addresses say so, and a missing page is still a page" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, ui.WindowHost, Desk.Session } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-session")?
+        defer dir.close_quiet()
+        let program = build_probe(dir)?
+        let site = open_site()?
+        defer close_site(move site)
+        let start = "http://site.test:${site.port}/"
+        provide { Store.InFolder(dir.join("profile")?), Pages.With(PagesConfig { program: .Some(program) }), Loader.Net(network_of(site)) } {
+            let p = sit_down()
+            p.go_to("carmine browser")
+            p.until("the search has been tried", { b => b.state.windows[0].tab().content is .Failed { .. } })
+            assert p.tab().url == "https://duckduckgo.com/?q=carmine+browser"
+            p.go_to("${start}nowhere")
+            p.until("the server's own page is shown", { b => shows(b, "Nothing here") })
+            p.go_to("http://other.test/")
+            p.until("a name that doesn't exist", { b => b.state.windows[0].tab().content is .Failed { .. } })
+            p.command('[')
+            p.until("back from the failure", { b => shows(b, "Nothing here") })
+        }
+    }
+}
+
+@timeout(ms: 180000)
+test "links open behind with Command, and tabs close and come back" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, ui.WindowHost, Desk.Session } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-session")?
+        defer dir.close_quiet()
+        let program = build_probe(dir)?
+        let site = open_site()?
+        defer close_site(move site)
+        let start = "http://site.test:${site.port}/"
+        provide { Store.InFolder(dir.join("profile")?), Pages.With(PagesConfig { program: .Some(program) }), Loader.Net(network_of(site)) } {
+            let p = sit_down()
+            p.go_to(start)
+            p.until("the start page is there", { b => shows(b, "Start") })
+            p.click_page(150.0, 120.0, COMMAND)
+            p.until("the link has a tab of its own", { b => b.state.windows[0].tabs.len() == 2 && b.state.windows[0].tabs[1].title == "Long" })
+            assert p.tab().title == "Start"
+            p.command('2')
+            p.until("the second tab is in front", { b => shows(b, "Long") })
+            p.command('w')
+            p.until("it is closed", { b => b.state.windows[0].tabs.len() == 1 })
+            p.command('t', SHIFT)
+            p.until("it is back", { b => b.state.windows[0].tabs.len() == 2 && shows(b, "Long") })
+            p.command('t')
+            p.write(start)
+            p.press(ui.engine.HOST_KEY_ENTER)
+            p.until("a third tab", { b => b.state.windows[0].tabs.len() == 3 && shows(b, "Start") })
+        }
+    }
+}
+
+@timeout(ms: 180000)
+test "find, zoom and another size of the window" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, ui.WindowHost, Desk.Session } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-session")?
+        defer dir.close_quiet()
+        let program = build_probe(dir)?
+        let site = open_site()?
+        defer close_site(move site)
+        let start = "http://site.test:${site.port}/"
+        provide { Store.InFolder(dir.join("profile")?), Pages.With(PagesConfig { program: .Some(program) }), Loader.Net(network_of(site)) } {
+            let p = sit_down()
+            p.go_to("${start}long")
+            p.until("the long page is there", { b => shows(b, "Long") })
+            p.command('f')
+            p.write("needle")
+            p.until("all places are counted", { b => b.state.windows[0].tab().find is .Some(f) && f.of == 3 && f.at == 1 })
+            p.press(ui.engine.HOST_KEY_ENTER)
+            p.until("Enter goes to the next one, which comes into sight", { b => b.state.windows[0].tab().find is .Some(f) && f.at == 2 && b.state.windows[0].tab().scroll.y > 900.0 && b.state.windows[0].tab().scroll.y < 1600.0 })
+            p.press(ui.engine.HOST_KEY_ESCAPE)
+            p.until("Escape ends it", { b => b.state.windows[0].tab().find is .None })
+            p.command('+')
+            p.until("a larger page", { b => b.state.windows[0].tab().zoom == 110 })
+            p.command('0')
+            p.until("the usual size", { b => b.state.windows[0].tab().zoom == 100 && b.state.windows[0].tab().scroll.height == 4000.0 })
+            p.resize(700.0, 500.0)
+            p.until("the page has the new size", { b => b.page_size(0).0 == 1400 && b.state.windows[0].tab().scroll.width == 700.0 })
+        }
+    }
+}
+
+@timeout(ms: 180000)
+test "a form takes text and sends it" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, ui.WindowHost, Desk.Session } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-session")?
+        defer dir.close_quiet()
+        let program = build_probe(dir)?
+        let site = open_site()?
+        defer close_site(move site)
+        let start = "http://site.test:${site.port}/"
+        provide { Store.InFolder(dir.join("profile")?), Pages.With(PagesConfig { program: .Some(program) }), Loader.Net(network_of(site)) } {
+            let p = sit_down()
+            p.go_to("${start}form")
+            p.until("the form is there", { b => shows(b, "Form") })
+            p.click_page(150.0, 120.0)
+            p.write("ab")
+            p.press(ui.engine.HOST_KEY_BACKSPACE)
+            p.write("c d")
+            p.press(ui.engine.HOST_KEY_ENTER)
+            p.until("the server has got it", { b => shows(b, "Found ac+d") })
+        }
+    }
+}
+
+@timeout(ms: 180000)
+test "what was done is there after quitting and starting again" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, ui.WindowHost, Desk.Session } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-session")?
+        defer dir.close_quiet()
+        let program = build_probe(dir)?
+        let site = open_site()?
+        defer close_site(move site)
+        let start = "http://site.test:${site.port}/"
+        let folder = dir.join("profile")?
+        provide { Store.InFolder(folder), Pages.With(PagesConfig { program: .Some(program.clone()) }), Loader.Net(network_of(site)) } {
+            let p = sit_down()
+            p.go_to(start)
+            p.until("the start page is there", { b => shows(b, "Start") })
+            p.command('d')
+            p.until("it has a star", { b => b.state.bookmarks.len() == 1 })
+            p.command('t')
+            p.go_to("${start}long")
+            p.until("the long page is there", { b => shows(b, "Long") })
+            p.wheel(800.0)
+            p.until("it's scrolled", { b => b.state.windows[0].tab().scroll.y == 800.0 })
+            p.do_it(.SetStyle { name: "side" })
+            p.do_it(.SetStart { to: .LastTabs })
+            p.until("the page has its new place", { b => shows(b, "Long") && b.page_size(0).0 != 2560 })
+            p.command('q')
+            p.turn()
+            assert p.b.quitting || p.b.state.windows.is_empty()
+            p.b.finish()
+        }
+        provide { Store.InFolder(folder), Pages.With(PagesConfig { program: .Some(program) }), Loader.Net(network_of(site)) } {
+            let p = sit_down()
+            p.until("the tab in front is loaded again, where it was left", { b => shows(b, "Long") && b.state.windows[0].tab().scroll.y == 800.0 })
+            let s = p.b.state
+            assert s.settings.style == "side" && s.windows[0].tabs.len() == 2 && s.windows[0].tabs[0].title == "Start"
+            assert [m.title.clone() for m in s.bookmarks] == ["Start"]
+            assert s.visited.len() == 2 && !s.visited.any({ v => v.title.is_empty() })
+            p.command('1')
+            p.until("the other tab loads when it is wanted", { b => shows(b, "Start") })
+        }
+    }
+}
