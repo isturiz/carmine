@@ -1,0 +1,341 @@
+/// Computed values that can stand between two others (css-values-4, 3; css-transforms-1, 11), taken out of a style and put back.
+namespace css
+
+/// One transform function with its lengths worked out.
+@derive(Copy, Eq, Show) enum Step { Matrix { m: [f32; 6] }, Shift { x: Length, y: Length }, Scale { x: f32, y: f32 }, Turn { degrees: f32 }, Skew { x: f32, y: f32 } }
+
+/// The functions of the four properties that move a box. `None` is the keyword `none`.
+struct Moved { pub shift: Option<Vec<Step>> = .None, pub turn: Option<Vec<Step>> = .None, pub scale: Option<Vec<Step>> = .None, pub list: Option<Vec<Step>> = .None }
+
+pub fn Moved.part(m: Moved, p: Prop) -> Option<Vec<Step>> { match p { .Translate => m.shift.clone(), .Rotate => m.turn.clone(), .Scale => m.scale.clone(), _ => m.list.clone() } }
+
+pub fn Moved.put(mut m: Moved, p: Prop, move v: Option<Vec<Step>>) { match p { .Translate => { m.shift = v }, .Rotate => { m.turn = v }, .Scale => { m.scale = v }, _ => { m.list = v } } }
+
+/// All of it as one matrix (css-transforms-2, 5), or `None` when nothing moves the box.
+pub fn Moved.whole(m: Moved, guess: f32) -> Option<Transform> {
+    if m.shift.is_none() && m.turn.is_none() && m.scale.is_none() && m.list.is_none() { return .None }
+    let t = Transform {}
+    for p in [Prop.Translate, .Rotate, .Scale, .Transform] { if m.part(p) is .Some(of) { t = joined(t, steps_matrix(of, guess), guess) } }
+    .Some(t)
+}
+
+/// Transform functions from left to right as one matrix.
+priv fn steps_matrix(of: Vec<Step>, guess: f32) -> Transform {
+    let t = Transform {}
+    for s in of {
+        let n: Transform = match s {
+            .Matrix { m: v } => Transform { a: v[0], b: v[1], c: v[2], d: v[3], e: Length { px: v[4] }, f: Length { px: v[5] } }
+            .Shift { x, y } => Transform { e: x, f: y }, .Scale { x, y } => Transform { a: x, d: y }
+            .Turn { degrees } => { let (sin, cos) = std.f32.sin_cos(degrees * std.f32.PI / 180.0); Transform { a: cos, b: sin, c: -sin, d: cos } }
+            .Skew { x, y } => { let (s1, c1) = std.f32.sin_cos(x * std.f32.PI / 180.0); let (s2, c2) = std.f32.sin_cos(y * std.f32.PI / 180.0); Transform { b: s2 / c2, c: s1 / c1 } }
+        }
+        t = joined(t, n, guess)
+    }
+    t
+}
+
+/// A value of some property, by how it's mixed with another.
+enum Amount {
+    Num { v: f32 }
+    Int { v: i32 }
+    Len { l: Length }
+    /// `None` is a keyword such as `auto`, which mixes with nothing.
+    Maybe { l: Option<Length> }
+    Size { of: Extent }
+    Tone { c: base.Color }
+    MaybeTone { c: Option<base.Color> }
+    Two { a: Length, b: Length }
+    Lens { of: Vec<Length> }
+    Sizes { of: Vec<BackgroundSize> }
+    Tracks { of: Vec<Track> }
+    Shadows { of: Vec<Shadow> }
+    Filters { of: Vec<Filter> }
+    Cut { of: Clip }
+    Seen { v: Visibility }
+    Moves { of: Option<Vec<Step>> }
+    /// Changes at once, in the middle.
+    Else
+}
+
+/// The properties that `all` means in a transition: those with an `Amount`.
+priv const SMOOTH: [Prop; 80] = [
+    .Color, .FontSize, .FontWeight, .FontStretch, .LineHeight, .LetterSpacing, .WordSpacing, .TextIndent, .Visibility, .BorderSpacing, .TextShadow, .CaretColor, .AccentColor, .Fill, .Stroke, .StrokeWidth, .TextFill
+    .Width, .Height, .MinWidth, .MinHeight, .MaxWidth, .MaxHeight, .MarginTop, .MarginRight, .MarginBottom, .MarginLeft, .PaddingTop, .PaddingRight, .PaddingBottom, .PaddingLeft, .BorderTopWidth, .BorderRightWidth, .BorderBottomWidth, .BorderLeftWidth
+    .BorderTopColor, .BorderRightColor, .BorderBottomColor, .BorderLeftColor, .BorderTopLeftRadius, .BorderTopRightRadius, .BorderBottomRightRadius, .BorderBottomLeftRadius, .Top, .Right, .Bottom, .Left, .ZIndex, .BackgroundColor
+    .BackgroundPositionX, .BackgroundPositionY, .BackgroundSize, .MaskPosition, .MaskSize, .BoxShadow, .OutlineWidth, .OutlineColor, .OutlineOffset, .Opacity, .Transform, .TransformOrigin, .Translate, .Rotate, .Scale
+    .TextDecorationColor, .TextDecorationThickness, .TextUnderlineOffset, .FlexGrow, .FlexShrink, .FlexBasis, .Order, .RowGap, .ColumnGap, .GridTemplateColumns, .GridTemplateRows, .ObjectPosition, .ClipPath, .Filter, .BackdropFilter, .ColumnRuleColor
+]
+
+/// Takes a value out of a style. `m` are its transform functions, when it has any.
+priv fn amount_of(c: Computed, m: Option<view Moved>, p: Prop) -> Amount {
+    let t = c.text
+    let i = p.index()
+    match p {
+        .Color => .Tone { c: t.color }, .FontSize => .Num { v: t.font_size }, .FontWeight => .Num { v: t.font_weight.to_f32() }, .FontStretch => .Num { v: t.font_stretch }
+        .LineHeight => if t.line_height is .Px { to } { .Num { v: to } } else { .Else }, .LetterSpacing => .Num { v: t.letter_spacing }, .WordSpacing => .Num { v: t.word_spacing }, .TextIndent => .Len { l: t.text_indent }
+        .Visibility => .Seen { v: t.visibility }, .BorderSpacing => .Two { a: Length { px: t.border_spacing.w }, b: Length { px: t.border_spacing.h } }, .TextShadow => .Shadows { of: t.text_shadows.clone() }
+        .CaretColor => .MaybeTone { c: t.caret_color }, .AccentColor => .MaybeTone { c: t.accent_color }, .Fill => .MaybeTone { c: t.fill }, .Stroke => .MaybeTone { c: t.stroke }, .StrokeWidth => .Len { l: t.stroke_width }, .TextFill => .Tone { c: t.text_fill ?? t.color }
+        .Width => .Size { of: c.width }, .Height => .Size { of: c.height }, .MinWidth => .Size { of: c.min_width }, .MinHeight => .Size { of: c.min_height }, .MaxWidth => .Size { of: c.max_width }, .MaxHeight => .Size { of: c.max_height }, .FlexBasis => .Size { of: c.basis }
+        .MarginTop | .MarginRight | .MarginBottom | .MarginLeft => .Maybe { l: c.margin[i - Prop.MarginTop.index()] }, .Top => .Maybe { l: c.inset[0] }, .Right => .Maybe { l: c.inset[1] }, .Bottom => .Maybe { l: c.inset[2] }, .Left => .Maybe { l: c.inset[3] }
+        .PaddingTop | .PaddingRight | .PaddingBottom | .PaddingLeft => .Len { l: c.padding[i - Prop.PaddingTop.index()] }
+        .BorderTopWidth | .BorderRightWidth | .BorderBottomWidth | .BorderLeftWidth => .Num { v: c.border[i - Prop.BorderTopWidth.index()].width }
+        .BorderTopColor | .BorderRightColor | .BorderBottomColor | .BorderLeftColor => .Tone { c: c.border[i - Prop.BorderTopColor.index()].color }
+        .BorderTopLeftRadius | .BorderTopRightRadius | .BorderBottomRightRadius | .BorderBottomLeftRadius => { let n = i - Prop.BorderTopLeftRadius.index(); .Two { a: c.radius[n], b: if c.radius_y is .Some(y) { y.of[n] } else { c.radius[n] } } }
+        .ZIndex => if c.z_index is .Some(v) { .Int { v } } else { .Else }, .Order => .Int { v: c.order }, .BackgroundColor => .Tone { c: c.background_color }
+        .BackgroundPositionX => .Lens { of: [b.x for b in c.backgrounds] }, .BackgroundPositionY => .Lens { of: [b.y for b in c.backgrounds] }, .BackgroundSize => .Sizes { of: [b.size for b in c.backgrounds] }
+        .MaskPosition => { let of: Vec<Length> = []; for b in c.masks { of.push(b.x); of.push(b.y) }; .Lens { of } }, .MaskSize => .Sizes { of: [b.size for b in c.masks] }
+        .BoxShadow => .Shadows { of: c.shadows.clone() }, .OutlineWidth => .Num { v: c.outline.width }, .OutlineColor => .Tone { c: c.outline.color }, .OutlineOffset => .Num { v: c.outline_offset }, .Opacity => .Num { v: c.opacity }
+        .Transform | .Translate | .Rotate | .Scale => .Moves { of: if m is .Some(x) { x.part(p) } else { Option<Vec<Step>>.None } }, .TransformOrigin => .Two { a: c.origin_x, b: c.origin_y }, .ObjectPosition => .Two { a: c.object_x, b: c.object_y }
+        .TextDecorationColor => .Tone { c: c.decoration_color ?? t.color }, .TextDecorationThickness => .Maybe { l: c.decoration_thickness.map { move v => Length { px: v } } }, .TextUnderlineOffset => .Maybe { l: c.underline_offset.map { move v => Length { px: v } } }
+        .FlexGrow => .Num { v: c.grow }, .FlexShrink => .Num { v: c.shrink }, .RowGap => .Len { l: c.row_gap }, .ColumnGap => .Len { l: c.column_gap }, .ColumnRuleColor => .Tone { c: c.column_rule.color }
+        .GridTemplateColumns => if c.column_repeat.is_some() || c.subgrid_columns { .Else } else { .Tracks { of: c.columns.clone() } }, .GridTemplateRows => if c.row_repeat.is_some() || c.subgrid_rows { .Else } else { .Tracks { of: c.rows.clone() } }
+        .ClipPath => .Cut { of: c.clip }, .Filter => .Filters { of: c.filters.clone() }, .BackdropFilter => .Filters { of: c.backdrop_filters.clone() }
+        _ => .Else
+    }
+}
+
+priv fn above_zero(v: f32) -> f32 { std.f32.max(v, 0.0) }
+
+/// Puts a value into a style, moved into the range of its property: a curve may go past its ends. The transform functions go to `m`.
+priv fn put_amount(mut c: Computed, mut m: Moved, p: Prop, v: Amount) {
+    let i = p.index()
+    match v {
+        .Num { v: n } => match p {
+            .FontSize => { c.text.font_size = above_zero(n) }, .FontWeight => { c.text.font_weight = std.f32.clamp(n.round(), 1.0, 1000.0).to_u16() }, .FontStretch => { c.text.font_stretch = above_zero(n) }, .LineHeight => { c.text.line_height = .Px { to: above_zero(n) } }
+            .LetterSpacing => { c.text.letter_spacing = n }, .WordSpacing => { c.text.word_spacing = n }, .OutlineWidth => { c.outline.width = above_zero(n) }, .OutlineOffset => { c.outline_offset = n }, .Opacity => { c.opacity = std.f32.clamp(n, 0.0, 1.0) }
+            .FlexGrow => { c.grow = above_zero(n) }, .FlexShrink => { c.shrink = above_zero(n) }
+            .BorderTopWidth | .BorderRightWidth | .BorderBottomWidth | .BorderLeftWidth => { c.border[i - Prop.BorderTopWidth.index()].width = above_zero(n) }
+            _ => ()
+        }
+        .Int { v: n } => { if p == .ZIndex { c.z_index = .Some(n) } else { c.order = n } }
+        .Len { l } => match p {
+            .TextIndent => { c.text.text_indent = l }, .StrokeWidth => { c.text.stroke_width = not_negative(l) }, .RowGap => { c.row_gap = not_negative(l) }, .ColumnGap => { c.column_gap = not_negative(l) }
+            .PaddingTop | .PaddingRight | .PaddingBottom | .PaddingLeft => { c.padding[i - Prop.PaddingTop.index()] = not_negative(l) }, _ => ()
+        }
+        .Maybe { l } => match p {
+            .MarginTop | .MarginRight | .MarginBottom | .MarginLeft => { c.margin[i - Prop.MarginTop.index()] = l }, .Top => { c.inset[0] = l }, .Right => { c.inset[1] = l }, .Bottom => { c.inset[2] = l }, .Left => { c.inset[3] = l }
+            .TextDecorationThickness => { c.decoration_thickness = l.map { move x => x.px } }, .TextUnderlineOffset => { c.underline_offset = l.map { move x => x.px } }, _ => ()
+        }
+        .Size { of } => {
+            let e: Extent = if of is .Set { to } { .Set { to: not_negative(to) } } else { of }
+            match p { .Width => { c.width = e }, .Height => { c.height = e }, .MinWidth => { c.min_width = e }, .MinHeight => { c.min_height = e }, .MaxWidth => { c.max_width = e }, .MaxHeight => { c.max_height = e }, _ => { c.basis = e } }
+        }
+        .Tone { c: v } => match p {
+            .Color => { c.text.color = v }, .TextFill => { c.text.text_fill = .Some(v) }, .BackgroundColor => { c.background_color = v }, .OutlineColor => { c.outline.color = v }, .TextDecorationColor => { c.decoration_color = .Some(v) }, .ColumnRuleColor => { c.column_rule.color = v }
+            .BorderTopColor | .BorderRightColor | .BorderBottomColor | .BorderLeftColor => { c.border[i - Prop.BorderTopColor.index()].color = v }, _ => ()
+        }
+        .MaybeTone { c: v } => match p { .CaretColor => { c.text.caret_color = v }, .AccentColor => { c.text.accent_color = v }, .Fill => { c.text.fill = v }, _ => { c.text.stroke = v } }
+        .Two { a, b } => match p {
+            .BorderSpacing => { c.text.border_spacing = base.Size { w: above_zero(a.px), h: above_zero(b.px) } }, .TransformOrigin => { c.origin_x = a; c.origin_y = b }, .ObjectPosition => { c.object_x = a; c.object_y = b }
+            _ => {
+                let n = i - Prop.BorderTopLeftRadius.index()
+                if a != b && c.radius_y.is_none() { c.radius_y = .Some(Corners { of: c.radius }) }
+                c.radius[n] = not_negative(a)
+                if c.radius_y is .Some(y) { let of = y.of; of[n] = not_negative(b); c.radius_y = .Some(Corners { of }) }
+            }
+        }
+        .Lens { of } => match p {
+            .BackgroundPositionX => { for n in 0..c.backgrounds.len() { if n < of.len() { c.backgrounds[n].x = of[n] } } }, .BackgroundPositionY => { for n in 0..c.backgrounds.len() { if n < of.len() { c.backgrounds[n].y = of[n] } } }
+            _ => { for n in 0..c.masks.len() { if n * 2 + 1 < of.len() { c.masks[n].x = of[n * 2]; c.masks[n].y = of[n * 2 + 1] } } }
+        }
+        .Sizes { of } => { if p == .BackgroundSize { for n in 0..c.backgrounds.len() { if n < of.len() { c.backgrounds[n].size = of[n] } } } else { for n in 0..c.masks.len() { if n < of.len() { c.masks[n].size = of[n] } } } }
+        .Tracks { of } => { if p == .GridTemplateColumns { c.columns = of.clone() } else { c.rows = of.clone() } }
+        .Shadows { of } => { if p == .BoxShadow { c.shadows = of.clone() } else { c.text.text_shadows = of.clone() } }
+        .Filters { of } => { if p == .Filter { c.filters = of.clone() } else { c.backdrop_filters = of.clone() } }
+        .Cut { of } => { c.clip = of }, .Seen { v: s } => { c.text.visibility = s }
+        .Moves { of } => m.put(p, of.clone())
+        .Else => ()
+    }
+}
+
+/// A value on its way as scripts see it, in a box of this size. Empty for those that `getComputedStyle` reads from the cascade.
+pub fn Amount.text(v: Amount, p: Prop, width: f32, height: f32) -> str {
+    let out = ""
+    match v {
+        .Num { v: n } => { put_number(mut out, n); out.push(if p is .Opacity | .FontWeight | .FlexGrow | .FlexShrink { "" } else if p == .FontStretch { "%" } else { "px" }) }
+        .Int { v: n } => out.push("$n"), .Len { l } | .Maybe { l: .Some(l) } | .Size { of: .Set { to: l } } => out.push(length_text(l))
+        .Tone { c } | .MaybeTone { c: .Some(c) } => out.push(color_text(c)), .Two { a, b } => { out.push(length_text(a)); if a != b || p is .TransformOrigin | .ObjectPosition { out.push(" "); out.push(length_text(b)) } }
+        .Seen { v: s } => out.push(match s { .Visible => "visible", .Hidden => "hidden", .Collapse => "collapse" })
+        .Lens { of } if p != .MaskPosition => { for n in 0..of.len() { between(mut out, n, ", "); out.push(length_text(of[n])) } }
+        .Moves { of: .Some(of) } => {
+            if p == .Transform { return matrix_text(steps_matrix(of, width), width, height) }
+            for s in of {
+                match s {
+                    .Shift { x, y } => { out.push(length_text(x)); if y != (Length {}) { out.push(" "); out.push(length_text(y)) } }, .Turn { degrees } => { put_number(mut out, degrees); out.push("deg") }
+                    .Scale { x, y } => { put_number(mut out, x); if x != y { out.push(" "); put_number(mut out, y) } }, _ => ()
+                }
+            }
+        }
+        .Shadows { of } => {
+            for n in 0..of.len() {
+                between(mut out, n, ", ")
+                out.push("${color_text(of[n].color)} ${px_text(of[n].dx)} ${px_text(of[n].dy)} ${px_text(of[n].blur)}")
+                if p == .BoxShadow { out.push(" ${px_text(of[n].spread)}") }
+                if of[n].inset { out.push(" inset") }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+/// Whether two styles differ in a property, without copying lists.
+priv fn differ(a: Computed, am: Option<view Moved>, b: Computed, bm: Option<view Moved>, p: Prop) -> bool {
+    match p {
+        .TextShadow => a.text.text_shadows != b.text.text_shadows, .BoxShadow => a.shadows != b.shadows, .Filter => a.filters != b.filters, .BackdropFilter => a.backdrop_filters != b.backdrop_filters, .GridTemplateColumns => a.columns != b.columns, .GridTemplateRows => a.rows != b.rows
+        .BackgroundPositionX | .BackgroundPositionY | .BackgroundSize => (!a.backgrounds.is_empty() || !b.backgrounds.is_empty()) && !same_amount(amount_of(a, am, p), amount_of(b, bm, p))
+        .MaskPosition | .MaskSize => (!a.masks.is_empty() || !b.masks.is_empty()) && !same_amount(amount_of(a, am, p), amount_of(b, bm, p))
+        .Transform | .Translate | .Rotate | .Scale if am.is_none() && bm.is_none() => false
+        _ => !same_amount(amount_of(a, am, p), amount_of(b, bm, p))
+    }
+}
+
+priv fn same_amount(a: Amount, b: Amount) -> bool {
+    match (a, b) {
+        (.Num { v: x }, .Num { v: y }) => x == y, (.Int { v: x }, .Int { v: y }) => x == y, (.Len { l: x }, .Len { l: y }) => x == y, (.Maybe { l: x }, .Maybe { l: y }) => x == y, (.Size { of: x }, .Size { of: y }) => x == y
+        (.Tone { c: x }, .Tone { c: y }) => x == y, (.MaybeTone { c: x }, .MaybeTone { c: y }) => x == y, (.Two { a: x, b: z }, .Two { a: y, b: w }) => x == y && z == w, (.Lens { of: x }, .Lens { of: y }) => x == y
+        (.Sizes { of: x }, .Sizes { of: y }) => x == y, (.Tracks { of: x }, .Tracks { of: y }) => x == y, (.Shadows { of: x }, .Shadows { of: y }) => x == y, (.Filters { of: x }, .Filters { of: y }) => x == y, (.Cut { of: x }, .Cut { of: y }) => x == y
+        (.Seen { v: x }, .Seen { v: y }) => x == y, (.Moves { of: x }, .Moves { of: y }) => x == y, (.Else, .Else) => true, _ => false
+    }
+}
+
+priv fn lerp(a: f32, b: f32, t: f32) -> f32 { let v = a * (1.0 - t) + b * t; if std.f32.is_finite(v) { v } else { b } }
+
+priv fn mix_length(a: Length, b: Length, t: f32) -> Length {
+    if is_line(a) && is_line(b) { return Length { px: lerp(a.px, b.px, t), percent: lerp(a.percent, b.percent, t) } }
+    let l = a.times(1.0 - t).plus(b.times(t), 1000.0)
+    if l.is_broken() { b } else { l }
+}
+
+/// Colours are mixed with their alpha worked in (css-color-4, 12.3), so that a clear one has no say in the hue.
+priv fn mix_color(a: base.Color, b: base.Color, t: f32) -> base.Color {
+    let (p, q) = (a.a.to_f32(), b.a.to_f32())
+    let alpha = std.f32.clamp(lerp(p, q, t), 0.0, 255.0)
+    if alpha <= 0.0 { return base.TRANSPARENT }
+    let one = [lerp(a.r.to_f32() * p, b.r.to_f32() * q, t), lerp(a.g.to_f32() * p, b.g.to_f32() * q, t), lerp(a.b.to_f32() * p, b.b.to_f32() * q, t)]
+    base.Color { r: rounded_byte(one[0] / alpha), g: rounded_byte(one[1] / alpha), b: rounded_byte(one[2] / alpha), a: rounded_byte(alpha) }
+}
+
+priv fn rounded_byte(v: f32) -> u8 { std.f32.clamp(v + 0.5, 0.0, 255.0).to_u8() }
+
+priv fn mix_shadow(a: Shadow, b: Shadow, t: f32) -> Shadow { Shadow { dx: lerp(a.dx, b.dx, t), dy: lerp(a.dy, b.dy, t), blur: above_zero(lerp(a.blur, b.blur, t)), spread: lerp(a.spread, b.spread, t), color: mix_color(a.color, b.color, t), inset: b.inset } }
+
+/// The value at `t` between two, where 0 is `a` and 1 is `b`. `None` when they don't mix.
+priv fn between_amounts(a: Amount, b: Amount, t: f32) -> Option<Amount> {
+    match (a, b) {
+        (.Num { v: x }, .Num { v: y }) => .Some(.Num { v: lerp(x, y, t) }), (.Int { v: x }, .Int { v: y }) => .Some(.Int { v: std.f64.floor(x.to_f64() * (1.0 - t.to_f64()) + y.to_f64() * t.to_f64() + 0.5).to_i32() })
+        (.Len { l: x }, .Len { l: y }) => .Some(.Len { l: mix_length(x, y, t) }), (.Maybe { l: .Some(x) }, .Maybe { l: .Some(y) }) => .Some(.Maybe { l: .Some(mix_length(x, y, t)) })
+        (.Size { of: .Set { to: x } }, .Size { of: .Set { to: y } }) => .Some(.Size { of: .Set { to: mix_length(x, y, t) } })
+        (.Tone { c: x }, .Tone { c: y }) => .Some(.Tone { c: mix_color(x, y, t) }), (.MaybeTone { c: .Some(x) }, .MaybeTone { c: .Some(y) }) => .Some(.MaybeTone { c: .Some(mix_color(x, y, t)) })
+        (.Two { a: x, b: z }, .Two { a: y, b: w }) => .Some(.Two { a: mix_length(x, y, t), b: mix_length(z, w, t) })
+        (.Lens { of: x }, .Lens { of: y }) if x.len() == y.len() => .Some(.Lens { of: [mix_length(x[n], y[n], t) for n in 0..x.len()] })
+        (.Sizes { of: x }, .Sizes { of: y }) if x.len() == y.len() => { let of: Vec<BackgroundSize> = []; for n in 0..x.len() { of.push(mix_size(x[n], y[n], t)?) }; .Some(.Sizes { of }) }
+        (.Tracks { of: x }, .Tracks { of: y }) if x.len() == y.len() => { let of: Vec<Track> = []; for n in 0..x.len() { of.push(mix_track(x[n], y[n], t)?) }; .Some(.Tracks { of }) }
+        (.Shadows { of: x }, .Shadows { of: y }) => {
+            let of: Vec<Shadow> = []
+            for n in 0..std.num.max(x.len(), y.len()) {
+                // The shorter list goes on with shadows that nobody sees (css-backgrounds-3, 6.1.2).
+                let one = if n < x.len() { x[n] } else { Shadow { dx: 0.0, dy: 0.0, blur: 0.0, color: base.TRANSPARENT, inset: y[n].inset } }
+                let two = if n < y.len() { y[n] } else { Shadow { dx: 0.0, dy: 0.0, blur: 0.0, color: base.TRANSPARENT, inset: x[n].inset } }
+                if one.inset != two.inset { return .None }
+                of.push(mix_shadow(one, two, t))
+            }
+            .Some(.Shadows { of })
+        }
+        (.Filters { of: x }, .Filters { of: y }) => {
+            let of: Vec<Filter> = []
+            for n in 0..std.num.max(x.len(), y.len()) { of.push(mix_filter(if n < x.len() { x[n] } else { neutral(y[n]) }, if n < y.len() { y[n] } else { neutral(x[n]) }, t)?) }
+            .Some(.Filters { of })
+        }
+        (.Cut { of: x }, .Cut { of: y }) => .Some(.Cut { of: mix_clip(x, y, t)? })
+        // Something that is seen at one end is seen all the way (css-display-4, 4).
+        (.Seen { v: x }, .Seen { v: y }) => if x == .Visible || y == .Visible { .Some(.Seen { v: if t <= 0.0 { x } else if t >= 1.0 { y } else { .Visible } }) } else { .None }
+        (.Moves { of: x }, .Moves { of: y }) => {
+            if x.is_none() && y.is_none() { return .Some(.Moves { of: .None }) }
+            .Some(.Moves { of: .Some(mix_steps(x ?? [], y ?? [], t)) })
+        }
+        _ => .None
+    }
+}
+
+priv fn mix_size(a: BackgroundSize, b: BackgroundSize, t: f32) -> Option<BackgroundSize> {
+    let (.Set { w: aw, h: ah }, .Set { w: bw, h: bh }) = (a, b) else { return if a == b { .Some(a) } else { .None } }
+    .Some(.Set { w: mix_extent(aw, bw, t)?, h: mix_extent(ah, bh, t)? })
+}
+
+priv fn mix_extent(a: Extent, b: Extent, t: f32) -> Option<Extent> { if a is .Set { to: x } && b is .Set { to: y } { .Some(.Set { to: not_negative(mix_length(x, y, t)) }) } else if a == b { .Some(a) } else { .None } }
+
+priv fn mix_track(a: Track, b: Track, t: f32) -> Option<Track> {
+    match (a, b) {
+        (.Set { to: x }, .Set { to: y }) => .Some(.Set { to: not_negative(mix_length(x, y, t)) }), (.Fr { of: x }, .Fr { of: y }) => .Some(.Fr { of: above_zero(lerp(x, y, t)) })
+        (.Between { min: x, max_fr: p }, .Between { min: y, max_fr: q }) => .Some(.Between { min: not_negative(mix_length(x, y, t)), max_fr: above_zero(lerp(p, q, t)) })
+        _ => if a == b { .Some(a) } else { .None }
+    }
+}
+
+/// A filter of the same kind that does nothing.
+priv fn neutral(f: Filter) -> Filter {
+    match f {
+        .Blur => .Blur { px: 0.0 }, .Brightness => .Brightness { by: 1.0 }, .Contrast => .Contrast { by: 1.0 }, .Grayscale => .Grayscale { by: 0.0 }, .HueRotate => .HueRotate { degrees: 0.0 }, .Invert => .Invert { by: 0.0 }, .Opacity => .Opacity { by: 1.0 }
+        .Saturate => .Saturate { by: 1.0 }, .Sepia => .Sepia { by: 0.0 }, .DropShadow => .DropShadow { of: Shadow { dx: 0.0, dy: 0.0, blur: 0.0, color: base.TRANSPARENT } }
+    }
+}
+
+priv fn mix_filter(a: Filter, b: Filter, t: f32) -> Option<Filter> {
+    .Some(match (a, b) {
+        (.Blur { px: x }, .Blur { px: y }) => .Blur { px: above_zero(lerp(x, y, t)) }, (.Brightness { by: x }, .Brightness { by: y }) => .Brightness { by: above_zero(lerp(x, y, t)) }, (.Contrast { by: x }, .Contrast { by: y }) => .Contrast { by: above_zero(lerp(x, y, t)) }
+        (.Grayscale { by: x }, .Grayscale { by: y }) => .Grayscale { by: std.f32.clamp(lerp(x, y, t), 0.0, 1.0) }, (.HueRotate { degrees: x }, .HueRotate { degrees: y }) => .HueRotate { degrees: lerp(x, y, t) }, (.Invert { by: x }, .Invert { by: y }) => .Invert { by: std.f32.clamp(lerp(x, y, t), 0.0, 1.0) }
+        (.Opacity { by: x }, .Opacity { by: y }) => .Opacity { by: std.f32.clamp(lerp(x, y, t), 0.0, 1.0) }, (.Saturate { by: x }, .Saturate { by: y }) => .Saturate { by: above_zero(lerp(x, y, t)) }, (.Sepia { by: x }, .Sepia { by: y }) => .Sepia { by: std.f32.clamp(lerp(x, y, t), 0.0, 1.0) }
+        (.DropShadow { of: x }, .DropShadow { of: y }) => .DropShadow { of: mix_shadow(x, y, t) }, _ => return .None
+    })
+}
+
+priv fn mix_clip(a: Clip, b: Clip, t: f32) -> Option<Clip> {
+    match (a, b) {
+        (.Inset { by: x, radius: r }, .Inset { by: y, radius: q }) => .Some(.Inset { by: [mix_length(x[0], y[0], t), mix_length(x[1], y[1], t), mix_length(x[2], y[2], t), mix_length(x[3], y[3], t)], radius: not_negative(mix_length(r, q, t)) })
+        (.Circle { r, x: ax, y: ay }, .Circle { r: q, x: bx, y: by }) => .Some(.Circle { r: not_negative(mix_length(r, q, t)), x: mix_length(ax, bx, t), y: mix_length(ay, by, t) })
+        _ => .None
+    }
+}
+
+/// A function of the same kind that moves nothing.
+priv fn resting(s: Step) -> Step { match s { .Matrix => .Matrix { m: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }, .Shift => .Shift { x: Length {}, y: Length {} }, .Scale => .Scale { x: 1.0, y: 1.0 }, .Turn => .Turn { degrees: 0.0 }, .Skew => .Skew { x: 0.0, y: 0.0 } } }
+
+/// Lists of transform functions (css-transforms-1, 11): one by one as long as they are of a kind, and the rest as two matrices.
+priv fn mix_steps(a: Vec<Step>, b: Vec<Step>, t: f32) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for n in 0..std.num.max(a.len(), b.len()) {
+        let (x, y) = (if n < a.len() { a[n] } else { resting(b[n]) }, if n < b.len() { b[n] } else { resting(a[n]) })
+        match (x, y) {
+            (.Shift { x: p, y: q }, .Shift { x: r, y: s }) => out.push(.Shift { x: mix_length(p, r, t), y: mix_length(q, s, t) }), (.Scale { x: p, y: q }, .Scale { x: r, y: s }) => out.push(.Scale { x: lerp(p, r, t), y: lerp(q, s, t) })
+            (.Turn { degrees: p }, .Turn { degrees: r }) => out.push(.Turn { degrees: lerp(p, r, t) }), (.Skew { x: p, y: q }, .Skew { x: r, y: s }) => out.push(.Skew { x: lerp(p, r, t), y: lerp(q, s, t) })
+            _ => { mix_matrices(steps_matrix(a.slice(std.num.min(n, a.len()), a.len()), 0.0), steps_matrix(b.slice(std.num.min(n, b.len()), b.len()), 0.0), t, mut out); break }
+        }
+    }
+    out
+}
+
+/// What a matrix does to a box, in parts that can be mixed (css-transforms-1, 11.1).
+@derive(Copy) struct Apart { pub sx: f32, pub sy: f32, pub angle: f32, pub m: [f32; 4] }
+
+priv fn taken_apart(t: Transform) -> Apart {
+    let (sx, sy) = (std.f32.hypot(t.a, t.b), std.f32.hypot(t.c, t.d))
+    if t.a * t.d - t.b * t.c < 0.0 { if t.a < t.d { sx = -sx } else { sy = -sy } }
+    let (a, b) = if sx != 0.0 { (t.a / sx, t.b / sx) } else { (t.a, t.b) }
+    let (c, d) = if sy != 0.0 { (t.c / sy, t.d / sy) } else { (t.c, t.d) }
+    let angle = std.f32.atan2(b, a)
+    let (sin, cos) = std.f32.sin_cos(-angle)
+    if angle == 0.0 { Apart { sx, sy, angle, m: [a, b, c, d] } } else { Apart { sx, sy, angle: angle * 180.0 / std.f32.PI, m: [cos * a - sin * b, sin * a + cos * b, cos * c - sin * d, sin * c + cos * d] } }
+}
+
+priv fn mix_matrices(a: Transform, b: Transform, t: f32, mut out: Vec<Step>) {
+    let (x, y) = (taken_apart(a), taken_apart(b))
+    // Two mirrored axes are half a turn.
+    if (x.sx < 0.0 && y.sy < 0.0) || (x.sy < 0.0 && y.sx < 0.0) { x.sx = -x.sx; x.sy = -x.sy; x.angle += if x.angle < 0.0 { 180.0 } else { -180.0 } }
+    // The short way round.
+    if (x.angle - y.angle).abs() > 180.0 { if x.angle > y.angle { x.angle -= 360.0 } else { y.angle -= 360.0 } }
+    out.push(.Shift { x: mix_length(a.e, b.e, t), y: mix_length(a.f, b.f, t) })
+    out.push(.Turn { degrees: lerp(x.angle, y.angle, t) })
+    out.push(.Matrix { m: [lerp(x.m[0], y.m[0], t), lerp(x.m[1], y.m[1], t), lerp(x.m[2], y.m[2], t), lerp(x.m[3], y.m[3], t), 0.0, 0.0] })
+    out.push(.Scale { x: lerp(x.sx, y.sx, t), y: lerp(x.sy, y.sy, t) })
+}

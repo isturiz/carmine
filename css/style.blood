@@ -113,7 +113,7 @@ priv fn current_bit(p: Prop) -> u8 { match p { .BorderTopColor => 1, .BorderRigh
 priv fn is_special(p: Prop) -> bool {
     p is .FontFamily | .FontSize | .FontWeight | .FontStyle | .FontStretch | .FontVariantCaps | .FontFeatureSettings | .FontVariantNumeric | .LineHeight | .Direction | .WritingMode | .ColorScheme | .Color | .TextAlign | .WhiteSpaceCollapse | .TextWrapMode | .Quotes
         | .GridTemplateColumns | .GridTemplateRows | .GridTemplateAreas | .GridRowStart | .GridColumnStart | .GridRowEnd | .GridColumnEnd | .Content | .CounterReset | .CounterIncrement | .CounterSet | .Transform | .Translate | .Rotate | .Scale | .UserSelect
-        | .BoxOrient | .UnicodeBidi | .ContainerName | .AnimationName | .AnimationFillMode | .AnimationIterationCount
+        | .BoxOrient | .UnicodeBidi | .ContainerName || (p.index() >= Prop.AnimationName.index() && p.index() <= Prop.TransitionBehavior.index())
 }
 
 /// What the units of an element are worth, once its font and line height are known.
@@ -126,7 +126,7 @@ pub fn Run.metrics(r: Run, e: Env, c: Computed) -> Metrics {
 /// Makes the style of an element, or of a box that it makes, out of the winners. Returns its place in the list.
 pub fn Run.make(mut r: Run, e: Env, node: u32, parent: u32, kind: Pseudo) -> u32 {
     r.cascade(e, parent)
-    r.finish_animations(e, parent)
+    if !r.over.is_empty() { r.overlay(e, parent) }
     let pa = parent.to_u64()
     let root = node == e.root && kind == .None
     let handed = r.extra[pa]
@@ -169,10 +169,11 @@ pub fn Run.make(mut r: Run, e: Env, node: u32, parent: u32, kind: Pseudo) -> u32
         }
     }
     r.text_rest(e, mut c, mut x, parent)
-    r.transforms(e, m, mut c, pa)
+    r.transforms(e, m, mut c, mut x, parent)
     r.grid(e, m, mut c, mut x, parent)
     r.finish(e, mut c, mut x, node, parent, kind)
     r.hold(e, mut x)
+    if r.motion_of(e, parent) is .Some(m) { r.motions.push(move m); x.motion = r.motions.len().to_u32() }
     r.out.list.push(move c)
     r.extra.push(x)
     r.out.list.len().to_u32() - 1
@@ -206,16 +207,16 @@ pub fn Run.text_rest(r: Run, e: Env, mut c: Computed, mut x: Extra, parent: u32)
     if r.given(.UserSelect) is .Some(g) && g.val is .Word { w } && w != .Auto { c.user_select = user_select_of(w) ?? .Text }
 }
 
-/// `translate`, `rotate`, `scale` and `transform` as one (css-transforms-2, 5).
-pub fn Run.transforms(r: Run, e: Env, m: Metrics, mut c: Computed, parent: u64) {
-    let t = Transform {}
-    let any = false
+/// `translate`, `rotate`, `scale` and `transform`, as one matrix and as the functions that a transition needs.
+pub fn Run.transforms(mut r: Run, e: Env, m: Metrics, mut c: Computed, mut x: Extra, parent: u32) {
+    let all = Moved {}
     for p in [Prop.Translate, .Rotate, .Scale, .Transform] {
         let .Some(g) = r.given(p) else { continue }
-        if p == .Transform && g.val is .Wide { to: .Inherit } { if r.out.list[parent].transform is .Some(v) { t = joined(t, v, m.width); any = true }; continue }
-        if r.rich(e, g) is .Some(.Moves { of }) { let w = Worth { store: store_of(e.units, r.mine, g.unit), m, palette: Palette {}, rtl: false }; w.moves(mut t, of); any = true }
+        if g.val is .Wide { to: .Inherit } { let up = r.extra[parent.to_u64()].moved; if up != 0 { all.put(p, r.moves[up.to_u64() - 1].part(p)) }; continue }
+        if r.rich(e, g) is .Some(.Moves { of }) { let w = Worth { store: store_of(e.units, r.mine, g.unit), m, palette: Palette {}, rtl: false }; all.put(p, .Some(w.steps(of))) }
     }
-    if any { c.transform = .Some(t) }
+    c.transform = all.whole(m.width)
+    if c.transform.is_some() { r.moves.push(move all); x.moved = r.moves.len().to_u32() }
 }
 
 /// Tracks, areas and the lines that an item stands between.

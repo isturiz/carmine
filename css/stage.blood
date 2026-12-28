@@ -1,0 +1,482 @@
+/// Transitions and animations while they run (css-transitions-2, 3; css-animations-1, 4). The cascade makes the styles as if nothing moved, and
+/// what moves lies over them: after each styling, and at each tick of the clock, those elements get a style of their own for that moment.
+namespace css
+
+/// A transition that is under way.
+struct Going {
+    pub prop: Prop
+    pub from: Amount
+    pub to: Amount
+    pub start: f64
+    pub lasts: f64
+    pub waits: f64
+    pub curve: Easing
+    /// Where a turn back would end, and which share of the whole way this one goes (css-transitions-2, 3.2).
+    pub back: Amount
+    pub share: f32 = 1.0
+    pub has_begun: bool = false
+}
+
+/// An animation that an element has, also when it's over.
+struct Playing {
+    pub name: str
+    pub start: f64
+    /// The time that it stands at while it's paused.
+    pub held: Option<f64> = .None
+    /// The styles of its steps, which were made for the style `base` at the time `age`.
+    pub steps: Vec<StepStyle> = []
+    pub base: u32 = NOWHERE
+    pub age: u32 = 0
+    pub phase: Phase = Phase.Before
+    pub round: f64 = 0.0
+}
+
+struct StepStyle { pub at: f32, pub curve: Option<Easing>, pub style: u32, pub of: Vec<Prop>, pub from: Vec<Stretch> }
+
+/// An element, or a box that it makes, with something that moves or has moved. `key` is eight times the node and one for each kind of box.
+struct Actor {
+    pub key: u64
+    pub going: Vec<Going> = []
+    pub playing: Vec<Playing> = []
+    /// The style that it has now, made for the style `base` at the time `age`, and what isn't of the cascade in it: values, and whole properties
+    /// from the style of a step.
+    pub shown: u32 = NOWHERE
+    pub base: u32 = NOWHERE
+    pub age: u32 = 0
+    pub values: Vec<(Prop, Amount)> = []
+    pub sudden: Vec<(Prop, u32)> = []
+}
+
+/// What happened to a transition or animation, for the event that tells the page.
+@derive(Copy, Eq, Show) pub enum MotionKind { TransitionRun, TransitionStart, TransitionEnd, TransitionCancel, AnimationStart, AnimationIteration, AnimationEnd, AnimationCancel }
+
+/// The name of the event.
+pub fn MotionKind.name(k: MotionKind) -> str {
+    match k {
+        .TransitionRun => "transitionrun", .TransitionStart => "transitionstart", .TransitionEnd => "transitionend", .TransitionCancel => "transitioncancel"
+        .AnimationStart => "animationstart", .AnimationIteration => "animationiteration", .AnimationEnd => "animationend", .AnimationCancel => "animationcancel"
+    }
+}
+
+/// An event to send. `name` is the property or the animation, `pseudo` is `::before` or `::after` or empty, and `elapsed` is in seconds.
+@derive(Eq, Show) pub struct MotionEvent { pub kind: MotionKind, pub node: dom.NodeId, pub pseudo: str, pub name: str, pub elapsed: f32 }
+
+struct Stage {
+    /// Somebody tells the time. Without a clock everything looks as it does at the end, and nothing is sent.
+    pub on: bool = false
+    pub now: f64 = std.f64.INFINITY
+    /// In the order of `key`.
+    pub actors: Vec<Actor> = []
+    pub events: Vec<MotionEvent> = []
+    /// When something will look different next.
+    pub wake: f64 = std.f64.INFINITY
+    /// Styles got new places this many times.
+    pub age: u32 = 0
+    /// The styles of the steps of animations, by the style that they were made for and the place of the animation in it.
+    pub known: Map<u64, Vec<StepStyle>> = Map.new<u64, Vec<StepStyle>>()
+    /// Boxes with generated text showed something else than the cascade's styles.
+    pub boxed: bool = false
+    /// What the cascade gave, while the styles show something else.
+    pub plain: Option<Plain> = .None
+}
+
+/// The styles of nodes and of their boxes as the cascade gave them.
+struct Plain { pub of: Vec<u32>, pub made: Map<u64, u32>, pub marker: Map<u32, u32>, pub placeholder: Map<u32, u32>, pub selection: Map<u32, u32> }
+
+/// The styles from before a change, to compare with. `run` holds them when a new run took over, and is empty when they are still in this one.
+struct Was { pub of: Vec<u32>, pub made: Map<u64, u32>, pub run: Vec<Run> }
+
+/// The most elements that move at once. The rest look as they do at the end.
+priv const MAX_ACTORS: u64 = 4000
+priv const MAX_EVENTS: u64 = 20_000
+/// How many styles may be handed down again in one moment.
+priv const MAX_AGAIN: u64 = 200_000
+/// When there are as many styles, further animations get none for their steps, and don't show.
+priv const MAX_STEP_STYLES: u64 = 60_000
+
+/// Puts the cascade's own styles back in their places, before the cascade runs again.
+pub fn Run.put_back(mut r: Run) {
+    let .Some(p) = std.mem.take(mut r.stage.plain) else { return }
+    let Plain { of, made, marker, placeholder, selection } = move p
+    r.out.of = of
+    r.made = made
+    r.out.marker = marker
+    r.out.placeholder = placeholder
+    r.out.selection = selection
+}
+
+/// The style that the cascade gave a node or its box, or `NOWHERE`.
+priv fn style_at(of: Vec<u32>, made: Map<u64, u32>, key: u64) -> u32 {
+    let n = key / 8
+    match key % 8 { 0 => if n < of.len() && of[n] != HIDDEN { of[n] } else { NOWHERE }, 1 => made.lookup(n * 2) ?? NOWHERE, _ => made.lookup(n * 2 + 1) ?? NOWHERE }
+}
+
+/// What moves of an element or of its box.
+pub fn Stage.actor(s: Stage, node: u32, kind: Pseudo) -> Option<view Actor> {
+    let key = node.to_u64() * 8 + (match kind { .None => 0, .Before => 1, .After => 2, _ => return .None })
+    let (from, to): (u64, u64) = (0, s.actors.len())
+    while from < to { let mid = (from + to) / 2; if s.actors[mid].key < key { from = mid + 1 } else { to = mid } }
+    if from < s.actors.len() && s.actors[from].key == key { .Some(s.actors[from]) } else { .None }
+}
+
+priv fn kind_of(key: u64) -> Pseudo { match key % 8 { 0 => .None, 1 => .Before, _ => .After } }
+
+pub fn Stage.tell(mut s: Stage, kind: MotionKind, key: u64, name: str, elapsed: f64) {
+    if !s.on || s.events.len() >= MAX_EVENTS { return }
+    s.events.push(MotionEvent { kind, node: dom.NodeId { ix: (key / 8).to_u32() }, pseudo: match key % 8 { 0 => "", 1 => "::before", _ => "::after" }, name: owned(name), elapsed: (elapsed / 1000.0).to_f32() })
+}
+
+priv fn take_last<T>(mut of: Vec<T>) -> Option<T> { (try of.pop()).ok() }
+
+/// Decides, after the cascade has run, which transitions and animations there are now. `was` are the styles before, unless this is the first time.
+pub fn Run.cast(mut r: Run, e: Env, was: Option<Was>) {
+    if r.motions.is_empty() && r.stage.actors.is_empty() { return }
+    let old = std.mem.take(mut r.stage.actors)
+    old.reverse()
+    let keys: Vec<u64> = []
+    for n in 0..r.out.of.len() { if r.out.of[n] != HIDDEN && r.extra[r.out.of[n].to_u64()].motion != 0 { keys.push(n * 8) } }
+    let boxes = keys.len()
+    for (k, v) in r.made.entries() { if r.extra[v.to_u64()].motion != 0 { keys.push(k / 2 * 8 + 1 + k % 2) } }
+    if keys.len() > boxes { keys.sort() }
+    // Many elements go from one style to another together.
+    let same: Map<u64, Vec<Prop>> = Map.new<u64, Vec<Prop>>()
+    for key in keys {
+        while old.len() > 0 && old[old.len() - 1].key < key { if take_last(mut old) is .Some(a) { r.stage.dismiss(a) } }
+        let a = if old.len() > 0 && old[old.len() - 1].key == key { take_last(mut old) ?? Actor { key } } else { Actor { key } }
+        let style = style_at(r.out.of, r.made, key)
+        if r.out.list[style.to_u64()].display == .None || !e.doc.is_connected(dom.NodeId { ix: (key / 8).to_u32() }) { r.stage.dismiss(a); continue }
+        let m = r.extra[style.to_u64()].motion.to_u64() - 1
+        r.hire(mut a, m)
+        if was is .Some(w) {
+            let before = style_at(w.of, w.made, key)
+            if before != NOWHERE && !(w.run.is_empty() && before == style) { r.set_going(mut a, m, before, style, w, mut same) }
+        }
+        if (!a.going.is_empty() || !a.playing.is_empty()) && r.stage.actors.len() < MAX_ACTORS { r.stage.actors.push(move a) }
+    }
+    while take_last(mut old) is .Some(a) { r.stage.dismiss(a) }
+}
+
+/// Tells of everything that ends with an element, or with its place among those that move.
+pub fn Stage.dismiss(mut s: Stage, a: Actor) {
+    for g in a.going { s.tell(.TransitionCancel, a.key, prop_text(g.prop), std.f64.clamp(s.now - g.start - g.waits, 0.0, g.lasts)) }
+    for p in a.playing { if p.phase == .Active { s.tell(.AnimationCancel, a.key, p.name, s.now - p.start) } }
+}
+
+/// Matches the animations that an element has with those that its style names now, from the last to the first (css-animations-2, 4.2).
+pub fn Run.hire(mut r: Run, mut a: Actor, m: u64) {
+    if a.playing.is_empty() && r.motions[m].plays.is_empty() { return }
+    let have = std.mem.take(mut a.playing)
+    let now = if r.stage.on { r.stage.now } else { 0.0 }
+    for n in 0..r.motions[m].plays.len() {
+        let p = r.motions[m].plays[r.motions[m].plays.len() - 1 - n]
+        let at: Option<u64> = .None
+        for k in 0..have.len() { if have[have.len() - 1 - k].name == p.name { at = .Some(have.len() - 1 - k); break } }
+        let one = if at is .Some(k) { have.remove(k) ?? Playing { name: p.name.clone(), start: now } } else { Playing { name: p.name.clone(), start: now } }
+        if p.paused && one.held.is_none() { one.held = .Some(now - one.start) }
+        else if !p.paused && one.held is .Some(t) { one.start = now - t; one.held = .None }
+        a.playing.push(move one)
+    }
+    a.playing.reverse()
+    let gone = Actor { key: a.key, playing: have }
+    r.stage.dismiss(gone)
+}
+
+/// Starts, turns and stops transitions of an element that went from the style `before` to `style` (css-transitions-2, 3).
+pub fn Run.set_going(mut r: Run, mut a: Actor, m: u64, before: u32, style: u32, was: Was, mut same: Map<u64, Vec<Prop>>) {
+    if !r.stage.on || (a.going.is_empty() && r.motions[m].changes.is_empty()) { return }
+    let now = r.stage.now
+    let pair = before.to_u64() << 32 | style.to_u64()
+    if !same.contains(pair) {
+        let of = if was.run.is_empty() { changed(r, before, r, style) } else { changed(was.run[0], before, r, style) }
+        same.insert(pair, of)
+    }
+    // What isn't asked for any more stops, and so does what has a new end.
+    let kept: Vec<Going> = []
+    let turned: Vec<Going> = []
+    let have = std.mem.take(mut a.going)
+    have.reverse()
+    while take_last(mut have) is .Some(g) {
+        let end = r.amount(style, g.prop)
+        if r.motions[m].change_for(g.prop).is_some() && same_amount(g.to, end) { kept.push(g) } else { turned.push(g) }
+    }
+    let list = same.get_cloned(pair) ?? []
+    for p in list {
+        if kept.any({ g => g.prop == p }) || turned.any({ g => g.prop == p }) { continue }
+        let .Some(n) = r.motions[m].change_for(p) else { continue }
+        let from = if was.run.is_empty() { r.amount(before, p) } else { was.run[0].amount(before, p) }
+        let to = r.amount(style, p)
+        let c = r.motions[m].changes[n]
+        if std.f64.max(c.lasts, 0.0) + c.waits <= 0.0 || between_amounts(from, to, 0.5).is_none() { continue }
+        r.stage.tell(.TransitionRun, a.key, prop_text(p), std.f64.clamp(0.0 - c.waits, 0.0, c.lasts))
+        kept.push(Going { prop: p, back: from.clone(), from, to, start: now, lasts: c.lasts, waits: c.waits, curve: c.curve.clone() })
+    }
+    for g in turned {
+        r.stage.tell(.TransitionCancel, a.key, prop_text(g.prop), std.f64.clamp(now - g.start - g.waits, 0.0, g.lasts))
+        let .Some(n) = r.motions[m].change_for(g.prop) else { continue }
+        let end = r.amount(style, g.prop)
+        let done = g.done(now)
+        let at = between_amounts(g.from, g.to, done) ?? g.to.clone()
+        let c = r.motions[m].changes[n]
+        if std.f64.max(c.lasts, 0.0) + c.waits <= 0.0 || same_amount(at, end) || between_amounts(at, end, 0.5).is_none() { continue }
+        let next = Going { prop: g.prop, back: at.clone(), from: at, to: end.clone(), start: now, lasts: c.lasts, waits: c.waits, curve: c.curve.clone() }
+        // Back to where it came from: as much shorter as it hasn't gone all the way.
+        if same_amount(g.back, end) {
+            next.share = std.f32.clamp((done * g.share + (1.0 - g.share)).abs(), 0.0, 1.0)
+            next.back = g.to.clone()
+            next.lasts = std.f64.round(c.lasts * next.share.to_f64() * 1000.0) / 1000.0
+            if c.waits < 0.0 { next.waits = std.f64.round(c.waits * next.share.to_f64() * 1000.0) / 1000.0 }
+        }
+        r.stage.tell(.TransitionRun, a.key, prop_text(g.prop), std.f64.clamp(0.0 - next.waits, 0.0, next.lasts))
+        kept.push(move next)
+    }
+    a.going = kept
+}
+
+/// The properties in which two styles differ and that can go from one to the other.
+priv fn changed(one: Run, a: u32, two: Run, b: u32) -> Vec<Prop> {
+    let of: Vec<Prop> = []
+    for p in SMOOTH { if differ(one.out.list[a.to_u64()], moved_at(one.moves, one.extra[a.to_u64()].moved), two.out.list[b.to_u64()], moved_at(two.moves, two.extra[b.to_u64()].moved), p) { of.push(p) } }
+    of
+}
+
+priv fn moved_at(all: Vec<Moved>, at: u32) -> Option<view Moved> { if at == 0 { .None } else { .Some(all[at.to_u64() - 1]) } }
+
+/// How far along its curve a transition is.
+pub fn Going.done(g: Going, now: f64) -> f32 {
+    let t = now - g.start - g.waits
+    if t < 0.0 { return 0.0 }
+    if t >= g.lasts { return 1.0 }
+    g.curve.at((t / g.lasts).to_f32())
+}
+
+/// Gives everything that moves its style for this moment.
+pub fn Run.perform(mut r: Run, e: Env) {
+    r.stage.wake = std.f64.INFINITY
+    if r.stage.actors.is_empty() { if r.stage.boxed { r.number(e); r.stage.boxed = false }; return }
+    r.stage.plain = .Some(Plain { of: r.out.of.clone(), made: r.made.clone(), marker: r.out.marker.clone(), placeholder: r.out.placeholder.clone(), selection: r.out.selection.clone() })
+    let actors = std.mem.take(mut r.stage.actors)
+    if r.stage.known.len() > 500 { r.stage.known.clear() }
+    // Those outside go first, because what they hand down changes what the ones inside start from.
+    let order: Vec<(u32, u64)> = [(chain(e.doc, dom.NodeId { ix: (actors[n].key / 8).to_u32() }).len().to_u32() * 2 + (if actors[n].key % 8 == 0 { 0 } else { 1 }), n) for n in 0..actors.len()]
+    order.sort()
+    let boxed = false
+    for o in order {
+        let key = actors[o.1].key
+        let node = (key / 8).to_u32()
+        let base = style_at(r.out.of, r.made, key)
+        if base == NOWHERE { continue }
+        r.act(e, mut actors[o.1], base)
+        let shown = actors[o.1].shown
+        if shown == base { continue }
+        if key % 8 != 0 { r.made.insert(key / 8 * 2 + key % 8 - 1, shown); boxed = true; continue }
+        r.out.of[key / 8] = shown
+        if actors[o.1].values.any({ v => v.0.inherits() }) || actors[o.1].sudden.any({ v => v.0.inherits() || v.0 == .Display }) {
+            // Everything inside is styled again under the new parent. Where movers stand in movers without end, the inner ones wait for theirs.
+            if r.dirty.len() > MAX_AGAIN { continue }
+            let first = e.doc.flat_first(dom.NodeId { ix: node })
+            if !first.is_none() {
+                let frames: Vec<Frame> = [Frame { node, style: shown }]
+                let filters: Vec<u64> = Vec.filled<u64>(FILTER, 0)
+                for x in chain(e.doc, dom.NodeId { ix: node }) { add_names(mut filters, e.matcher.facts, x, e.doc.nodes[x.to_u64()].name.ix) }
+                r.walk(e, first, mut frames, mut filters, false)
+            }
+            r.boxes_again(e, node, shown)
+            boxed = true
+        }
+    }
+    actors.retain { a => !a.going.is_empty() || !a.playing.is_empty() }
+    r.stage.actors = actors
+    // Boxes that something moved the last time have to come back too.
+    if boxed || r.stage.boxed { r.number(e) }
+    r.stage.boxed = boxed
+}
+
+/// The boxes of an element whose own style is another one now.
+pub fn Run.boxes_again(mut r: Run, e: Env, node: u32, style: u32) {
+    r.gather_hits(e, node)
+    if r.others.is_empty() { return }
+    r.forget_boxes(node)
+    r.boxes(e, node, style)
+}
+
+/// Works out the style of one element for this moment, tells what began or ended, and drops the transitions that are over.
+pub fn Run.act(mut r: Run, e: Env, mut a: Actor, base: u32) {
+    let now = r.stage.now
+    let values: Vec<(Prop, Amount)> = []
+    let sudden: Vec<(Prop, u32)> = []
+    let m = r.extra[base.to_u64()].motion
+    for n in 0..a.playing.len() {
+        let count = if m == 0 { 0u64 } else { r.motions[m.to_u64() - 1].plays.len() }
+        if n >= count { break }
+        r.play(e, mut a.playing[n], a.key, base, m.to_u64() - 1, n, mut values, mut sudden)
+    }
+    let kept: Vec<Going> = []
+    let have = std.mem.take(mut a.going)
+    have.reverse()
+    while take_last(mut have) is .Some(x) {
+        let g = x
+        let t = now - g.start - g.waits
+        if t >= 0.0 && !g.has_begun { g.has_begun = true; r.stage.tell(.TransitionStart, a.key, prop_text(g.prop), std.f64.clamp(0.0 - g.waits, 0.0, g.lasts)) }
+        if t >= g.lasts { r.stage.tell(.TransitionEnd, a.key, prop_text(g.prop), g.lasts); continue }
+        r.stage.wake = std.f64.min(r.stage.wake, if t < 0.0 { g.start + g.waits } else { now })
+        let at = between_amounts(g.from, g.to, g.done(now)) ?? g.to.clone()
+        values.retain { v => v.0 != g.prop }
+        sudden.retain { v => v.0 != g.prop }
+        values.push((g.prop, at))
+        kept.push(g)
+    }
+    a.going = kept
+    // A step that lasts, a pause and an end that stays need no new style each time.
+    let same = a.base == base && a.age == r.stage.age && a.sudden == sudden && a.values.len() == values.len()
+    for n in 0..values.len() { if !same { break }; same = a.values[n].0 == values[n].0 && same_amount(a.values[n].1, values[n].1) }
+    if same { return }
+    a.shown = if values.is_empty() && sudden.is_empty() { base } else { r.dressed(base, values, sudden, e.media.width) }
+    a.base = base
+    a.age = r.stage.age
+    a.values = values
+    a.sudden = sudden
+}
+
+/// One animation at this moment (css-animations-1, 4.1).
+pub fn Run.play(mut r: Run, e: Env, mut p: Playing, key: u64, base: u32, m: u64, n: u64, mut values: Vec<(Prop, Amount)>, mut sudden: Vec<(Prop, u32)>) {
+    let spec = r.motions[m].plays[n]
+    // Without a clock an endless animation doesn't show, and one that ends is over.
+    if !r.stage.on && !spec.paused && !std.f64.is_finite(spec.count) { return }
+    let t = p.held ?? r.stage.now - p.start
+    let (total, waits, lasts, name, tree) = (spec.total(), spec.waits, spec.lasts, spec.name.clone(), spec.tree)
+    let at = spec.at(t)
+    if p.steps.is_empty() || p.base != base || p.age != r.stage.age {
+        // Elements with one style between them share these too.
+        let place = base.to_u64() << 16 | n
+        if !r.stage.known.contains(place) { let of = r.step_styles(e, key, name, tree); r.stage.known.insert(place, of) }
+        p.steps = r.stage.known.get_cloned(place) ?? []
+        p.base = base
+        p.age = r.stage.age
+    }
+    if p.steps.is_empty() { return }
+    if p.phase == .Before && at.phase != .Before { r.stage.tell(.AnimationStart, key, name, std.f64.clamp(0.0 - waits, 0.0, total)) }
+    else if p.phase == .Active && at.phase == .Active && at.round != p.round { r.stage.tell(.AnimationIteration, key, name, at.round * lasts) }
+    if p.phase != .After && at.phase == .After { r.stage.tell(.AnimationEnd, key, name, total) }
+    p.phase = at.phase
+    p.round = at.round
+    if at.phase == .Before && p.held.is_none() { r.stage.wake = std.f64.min(r.stage.wake, p.start + waits) }
+    let .Some(progress) = at.progress else { return }
+    let curve = r.motions[m].plays[n].curve.clone()
+    // How long nothing changes from here on, as a share of one round.
+    let rest: f64 = 2.0
+    let done: Vec<Prop> = []
+    for s in p.steps {
+        for x in s.of {
+            if done.contains(x) { continue }
+            done.push(x)
+            let (low, high, lc): (f64, f64, Easing) = (0.0, 1.0, curve.clone())
+            let (a, b): (u32, u32) = (NOWHERE, NOWHERE)
+            for k in p.steps {
+                if !k.of.contains(x) { continue }
+                if k.at.to_f64() <= progress { low = k.at.to_f64(); a = k.style; if k.curve is .Some(c) { lc = c.clone() } else { lc = curve.clone() } } else { high = k.at.to_f64(); b = k.style; break }
+            }
+            // At the end there is nothing after the last step.
+            if a != NOWHERE && b == NOWHERE && low >= 1.0 { put_value(mut values, mut sudden, x, r.amount(a, x), a); continue }
+            let (from, to) = (if a == NOWHERE { base } else { a }, if b == NOWHERE { base } else { b })
+            let local = if high > low { (progress - low) / (high - low) } else { 1.0 }
+            let eased = lc.at(local.to_f32(), at.phase == .Before)
+            rest = std.f64.min(rest, if lc is .Steps { count, .. } { still(local, count, at.is_back) * (high - low) } else { 0.0 })
+            let (v, w) = (r.under(values, from, base, x), r.under(values, to, base, x))
+            if between_amounts(v, w, eased) is .Some(z) { put_value(mut values, mut sudden, x, z, from) } else {
+                let side = if eased < 0.5 { from } else { to }
+                if side != base { put_value(mut values, mut sudden, x, .Else, side) }
+            }
+        }
+    }
+    if at.phase == .Active && p.held.is_none() { r.stage.wake = std.f64.min(r.stage.wake, r.stage.now + (if rest > 1.0 { 0.0 } else { rest * lasts })) }
+}
+
+/// How far it is to the next jump of `steps()`, as a share of the way between two keyframes.
+priv fn still(t: f64, count: u32, is_back: bool) -> f64 {
+    let at = t * count.to_f64()
+    let next = if is_back { at - std.f64.floor(at) } else { std.f64.floor(at) + 1.0 - at }
+    if next <= 0.0 { 1.0 / count.to_f64() } else { next / count.to_f64() }
+}
+
+pub fn Run.amount(r: Run, style: u32, p: Prop) -> Amount { amount_of(r.out.list[style.to_u64()], moved_at(r.moves, r.extra[style.to_u64()].moved), p) }
+
+/// The value at one end: that of a step, or where no step says one, what the animations before this one have made.
+pub fn Run.under(r: Run, values: Vec<(Prop, Amount)>, style: u32, base: u32, p: Prop) -> Amount {
+    if style == base { for v in values { if v.0 == p { return v.1.clone() } } }
+    r.amount(style, p)
+}
+
+priv fn put_value(mut values: Vec<(Prop, Amount)>, mut sudden: Vec<(Prop, u32)>, p: Prop, move v: Amount, style: u32) {
+    values.retain { x => x.0 != p }
+    sudden.retain { x => x.0 != p }
+    if v is .Else { sudden.push((p, style)) } else { values.push((p, v)) }
+}
+
+/// A copy of a style with other values for some properties.
+pub fn Run.dressed(mut r: Run, base: u32, values: Vec<(Prop, Amount)>, sudden: Vec<(Prop, u32)>, width: f32) -> u32 {
+    let c = r.out.list[base.to_u64()].clone()
+    let x = r.extra[base.to_u64()]
+    let m = if x.moved == 0 { Moved {} } else { r.moves[x.moved.to_u64() - 1].clone() }
+    x.text = NOWHERE
+    for s in sudden {
+        copy_property(mut c, r.out.list[s.1.to_u64()], s.0)
+        if s.0 == .Content { x.content = r.extra[s.1.to_u64()].content; c.content = .None; c.content_image = .None }
+    }
+    for v in values {
+        if v.0 != .Color { continue }
+        put_amount(mut c, mut m, v.0, v.1)
+        // Lines in the colour of the text go along.
+        for n in 0u64..4 { if x.current >> n.to_u8() & 1 != 0 { c.border[n].color = c.text.color } }
+        if x.current & 16 != 0 { c.outline.color = c.text.color }
+        if x.current & 32 != 0 { c.column_rule.color = c.text.color }
+    }
+    let moved = false
+    for v in values {
+        if v.0 == .Color { continue }
+        put_amount(mut c, mut m, v.0, v.1)
+        if v.0 is .Transform | .Translate | .Rotate | .Scale { moved = true }
+        if v.0 == .LineHeight { x.line = .None }
+        if v.0 == .FontSize && x.line is .Some(l) { c.text.line_height = .Px { to: l * c.text.font_size } }
+    }
+    if moved { c.transform = m.whole(width); r.moves.push(move m); x.moved = r.moves.len().to_u32() }
+    r.out.list.push(move c)
+    r.extra.push(x)
+    r.out.list.len().to_u32() - 1
+}
+
+/// The style of an element at each step of an animation: what the cascade gives when the step's declarations go over all that isn't `!important`.
+pub fn Run.step_styles(mut r: Run, e: Env, key: u64, name: str, tree: u32) -> Vec<StepStyle> {
+    if r.out.list.len() > MAX_STEP_STYLES { return [] }
+    let (node, kind) = ((key / 8).to_u32(), kind_of(key))
+    let up = e.doc.flat_parent(dom.NodeId { ix: node })
+    let parent = if kind != .None { r.out.of[node.to_u64()] } else if up.is_none() || up == dom.DOCUMENT { 0 } else { r.out.of[up.at()] }
+    let out: Vec<StepStyle> = []
+    for s in steps_named(e, name, tree) {
+        r.gather_hits(e, node)
+        if kind != .None { r.box_hits(kind) }
+        r.over = s.from.clone()
+        r.over_curve = .None
+        let style = r.make(e, node, parent, kind)
+        r.over = []
+        out.push(StepStyle { at: s.at, curve: std.mem.take(mut r.over_curve), style, of: std.mem.take(mut r.over_props), from: s.from.clone() })
+    }
+    out
+}
+
+/// Lets the declarations of a step win over those of the cascade, except where one is `!important` (css-cascade-5, 6.1).
+pub fn Run.overlay(mut r: Run, e: Env, parent: u32) {
+    r.over_props = []
+    for w in r.over.clone() {
+        for at in w.from..w.to {
+            let d = e.units[w.unit.to_u64()].sheet.store.decls[at.to_u64()]
+            if d.prop == .AnimationTimingFunction && d.val is .Rich { at: k } && e.units[w.unit.to_u64()].sheet.store.rich[k.to_u64()] is .Easings { of } { r.over_curve = .Some(of[0].clone()); continue }
+            if d.prop.is_shorthand() || d.prop == .Custom || (d.prop.index() >= Prop.AnimationName.index() && d.prop.index() <= Prop.TransitionBehavior.index()) || d.val is .Wide { to: .Revert | .RevertLayer } { continue }
+            let p = if d.prop.is_logical() { r.physical(e, d.prop, parent) } else { d.prop }
+            if has_bit(r.fixed, p) { continue }
+            let i = p.index()
+            r.has[i / 64] |= 1u64 << (i % 64)
+            r.won[i] = Won { unit: w.unit, decl: at }
+            if !r.over_props.contains(p) { r.over_props.push(p) }
+        }
+    }
+}

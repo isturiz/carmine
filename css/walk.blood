@@ -34,7 +34,7 @@ pub fn Run.text_style(mut r: Run, parent: u32) -> u32 {
     if have != NOWHERE { return have }
     let c = Computed { text: r.out.list[parent.to_u64()].text.clone(), user_select: r.out.list[parent.to_u64()].user_select }
     r.out.list.push(move c)
-    r.extra.push(r.extra[parent.to_u64()])
+    r.extra.push(Extra { motion: 0, moved: 0, ..r.extra[parent.to_u64()] })
     let at = r.out.list.len().to_u32() - 1
     r.extra[parent.to_u64()].text = at
     at
@@ -373,15 +373,28 @@ priv fn moved(a: Vec<u32>, b: Vec<u32>, mut out: Vec<dom.NodeId>) {
 pub fn Styler.run_over(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, at: Interaction, changed: Option<view Vec<dom.NodeId>>) -> Vec<dom.NodeId> {
     let part = changed
     // A name that the document didn't have may be one that the browser's sheet speaks of.
-    if s.missing.any({ m => doc.names.find(m).is_some() }) { s = Styler.new(doc, sheets, s.media); part = .None }
-    if s.era != doc.era { part = .None }
+    if s.missing.any({ m => doc.names.find(m).is_some() }) { let media = s.media; s.renew(doc, sheets, media); part = .None }
+    // Without a clock nothing has to be compared with what was before.
+    let same = s.era == doc.era && s.run.stage.on
+    if s.era != doc.era { part = .None; s.run.stage.actors.clear() }
     s.era = doc.era
+    let shown: Vec<u32> = if s.run.stage.plain.is_some() { s.run.out.of.clone() } else { [] }
+    s.run.put_back()
     let roots = if part is .Some(c) { s.roots(doc, at, c) } else { Option<Vec<dom.NodeId>>.None }
     s.at = at
     s.hover = chain(doc, at.hover)
     s.active = chain(doc, at.active)
     s.within = chain(doc, at.focus)
     let whole = roots.is_none()
+    let was: Option<Was> = .None
+    if same && s.run.out.of.len() > 1 && (whole || !s.run.motions.is_empty()) {
+        let (of, made) = (s.run.out.of.clone(), s.run.made.clone())
+        if whole {
+            let old = std.mem.replace(mut s.run, new_run(0, [], s.program))
+            s.run.stage = std.mem.replace(mut old.stage, Stage {})
+            was = .Some(Was { of, made, run: [move old] })
+        } else { was = .Some(Was { of, made, run: [] }) }
+    }
     s.enter(doc, sheets, if whole { .Afresh } else { .Change }) { mut r, e =>
         if roots is .Some(of) { r.walk_parts(e, of) } else {
             let frames: Vec<Frame> = [Frame { node: 0, style: 0 }]
@@ -390,10 +403,57 @@ pub fn Styler.run_over(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, at:
             r.walk(e, e.doc.node(dom.DOCUMENT).first, mut frames, mut filters, false)
         }
         r.number(e)
+        r.cast(e, was)
+        r.perform(e)
     }
     if whole { s.fresh = s.run.out.list.len(); s.fresh_decls = s.run.mine.decls.len() }
-    std.mem.take(mut s.run.dirty)
+    s.news(shown)
 }
+
+/// The nodes that got another style: those that the cascade changed, and those that show something else than they did in `shown`.
+pub fn Styler.news(mut s: Styler, shown: Vec<u32>) -> Vec<dom.NodeId> {
+    let out = std.mem.take(mut s.run.dirty)
+    if shown.is_empty() && s.run.stage.plain.is_none() { return out }
+    let of = s.run.out.of
+    if !shown.is_empty() { out.clear(); for n in 0..of.len() { if n >= shown.len() || of[n] != shown[n] { out.push(dom.NodeId { ix: n.to_u32() }) } } }
+    // A box has no node of its own. Its element stands for it.
+    for a in s.run.stage.actors { if a.key % 8 != 0 || shown.is_empty() { let id = dom.NodeId { ix: (a.key / 8).to_u32() }; if !out.contains(id) { out.push(id) } } }
+    out
+}
+
+/// Reads the sheets again, for others or another window, and keeps what moves on its way. Style everything after it.
+pub fn Styler.renew(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, media: Media) {
+    let next = Styler.new(doc, sheets, media)
+    let old = std.mem.replace(mut s, move next)
+    s.era = old.era
+    s.run = std.mem.replace(mut old.run, new_run(0, [], old.program))
+}
+
+/// Tells the time, in milliseconds that never go back. From the first call on transitions and animations run; without a clock, everything looks
+/// as it does when they are over. Call it before `style` and `restyle`.
+pub fn Styler.clock(mut s: Styler, now: f64) {
+    let v = if std.f64.is_finite(now) { now } else { 0.0 }
+    s.run.stage.now = if s.run.stage.on { std.f64.max(s.run.stage.now, v) } else { v }
+    s.run.stage.on = true
+}
+
+/// Moves on to another time with nothing else changed, and returns the nodes that look different.
+pub fn Styler.tick(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, now: f64) -> Vec<dom.NodeId> from {} {
+    s.clock(now)
+    if s.run.stage.actors.is_empty() && s.run.stage.plain.is_none() { return [] }
+    // Each moment leaves its styles behind.
+    if s.run.out.list.len() > s.fresh * 4 + 4000 { let at = s.at; return s.run_over(doc, sheets, at, .None) }
+    let shown = s.run.out.of.clone()
+    s.run.put_back()
+    s.enter(doc, sheets, .Look) { mut r, e => r.perform(e) }
+    s.news(shown)
+}
+
+/// When to call `tick` next: at once for something that is on its way, later for something that waits, and `None` when nothing moves.
+pub fn Styler.wakes(s: Styler) -> Option<f64> { let w = s.run.stage.wake; if s.run.stage.on && std.f64.is_finite(w) { .Some(w) } else { .None } }
+
+/// The events of transitions and animations since the last call, in their order.
+pub fn Styler.take_events(mut s: Styler) -> Vec<MotionEvent> from {} { std.mem.take(mut s.run.stage.events) }
 
 /// Whether nothing is kept of earlier styles, some of them may change, or they are only looked at.
 @derive(Copy, Eq) enum Reason { Afresh, Change, Look }
@@ -404,7 +464,13 @@ pub fn Styler.enter(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, how: R
     let units = units_of(s.own, sheets, s.media, mut layers)
     let same = s.facts_at == doc.revision
     if !same { s.facts = gather(doc, s.used); s.facts_at = doc.revision }
-    if how == .Afresh { let r = new_run(doc.nodes.len(), units, s.program); s.run = move r }
+    if how == .Afresh {
+        let r = new_run(doc.nodes.len(), units, s.program)
+        r.stage = std.mem.replace(mut s.run.stage, Stage {})
+        r.stage.age += 1
+        r.stage.known.clear()
+        s.run = move r
+    }
     else if how == .Look && same { s.run.memo.left = MATCH_STEPS }
     else { s.run.memo = new_memo(s.program.sel); s.run.unseen.clear(); while s.run.out.of.len() < doc.nodes.len() { s.run.out.of.push(HIDDEN) } }
     s.run.dirty = []

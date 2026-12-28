@@ -20,7 +20,8 @@ pub enum Prop {
     CounterSet, ColumnCount, ColumnWidth, ColumnRuleWidth, ColumnRuleStyle, ColumnRuleColor, ColumnSpan, ObjectFit, ObjectPosition, Clip, ClipPath, Filter,
     BackdropFilter, MixBlendMode, Isolation, WillChange, Contain, ContainerType, ContainerName, Appearance, Resize, UserSelect, ScrollBehavior, ScrollbarWidth,
     ScrollMarginTop, ScrollMarginRight, ScrollMarginBottom, ScrollMarginLeft, ScrollPaddingTop, ScrollPaddingRight, ScrollPaddingBottom, ScrollPaddingLeft,
-    UnicodeBidi, MaskImage, MaskPosition, MaskSize, MaskRepeat, MaskOrigin, MaskClip, MaskComposite, MaskMode, AnimationName, AnimationFillMode, AnimationIterationCount,
+    UnicodeBidi, MaskImage, MaskPosition, MaskSize, MaskRepeat, MaskOrigin, MaskClip, MaskComposite, MaskMode, AnimationName, AnimationDuration, AnimationTimingFunction, AnimationDelay,
+    AnimationIterationCount, AnimationDirection, AnimationFillMode, AnimationPlayState, TransitionProperty, TransitionDuration, TransitionTimingFunction, TransitionDelay, TransitionBehavior,
     MarginBlockStart, MarginInlineEnd, MarginBlockEnd, MarginInlineStart, PaddingBlockStart, PaddingInlineEnd, PaddingBlockEnd, PaddingInlineStart, InsetBlockStart,
     InsetInlineEnd, InsetBlockEnd, InsetInlineStart, BorderBlockStartWidth, BorderInlineEndWidth, BorderBlockEndWidth, BorderInlineStartWidth, BorderBlockStartStyle,
     BorderInlineEndStyle, BorderBlockEndStyle, BorderInlineStartStyle, BorderBlockStartColor, BorderInlineEndColor, BorderBlockEndColor, BorderInlineStartColor,
@@ -28,7 +29,7 @@ pub enum Prop {
     MaxBlockSize, OverflowInline, OverflowBlock,
     All, Margin, Padding, Border, BorderTop, BorderRight, BorderBottom, BorderLeft, BorderWidth, BorderStyle, BorderColor, BorderRadius, Inset, Background,
     BackgroundPosition, Font, FontVariant, ListStyle, Outline, Flex, FlexFlow, Gap, PlaceContent, PlaceItems, PlaceSelf, Grid, GridTemplate, GridArea, GridRow,
-    GridColumn, Overflow, TextDecoration, WhiteSpace, TextWrap, Columns, ColumnRule, Animation, MarginInline, MarginBlock, PaddingInline, PaddingBlock,
+    GridColumn, Overflow, TextDecoration, WhiteSpace, TextWrap, Columns, ColumnRule, Animation, Transition, MarginInline, MarginBlock, PaddingInline, PaddingBlock,
     InsetInline, InsetBlock, BorderInline, BorderBlock, BorderInlineStart, BorderInlineEnd, BorderBlockStart, BorderBlockEnd, BorderInlineWidth, BorderInlineStyle,
     BorderInlineColor, BorderBlockWidth, BorderBlockStyle, BorderBlockColor, Container, ScrollMargin, ScrollPadding, BorderImage, Mask,
     /// A custom property. Its name is with its value.
@@ -82,8 +83,10 @@ priv fn prefixed_prop(name: str) -> Option<Prop> {
     let webkit = at == 8
     match low[at..low.len()] {
         "align-content" if webkit => .Some(.AlignContent), "align-items" if webkit => .Some(.AlignItems), "align-self" if webkit => .Some(.AlignSelf)
-        "animation" if webkit => .Some(.Animation), "animation-name" if webkit => .Some(.AnimationName), "animation-fill-mode" if webkit => .Some(.AnimationFillMode)
-        "animation-iteration-count" if webkit => .Some(.AnimationIterationCount)
+        "animation" if webkit => .Some(.Animation), "animation-name" if webkit => .Some(.AnimationName), "animation-fill-mode" if webkit => .Some(.AnimationFillMode), "animation-iteration-count" if webkit => .Some(.AnimationIterationCount)
+        "animation-duration" if webkit => .Some(.AnimationDuration), "animation-timing-function" if webkit => .Some(.AnimationTimingFunction), "animation-delay" if webkit => .Some(.AnimationDelay), "animation-direction" if webkit => .Some(.AnimationDirection)
+        "animation-play-state" if webkit => .Some(.AnimationPlayState), "transition" if webkit => .Some(.Transition), "transition-property" if webkit => .Some(.TransitionProperty), "transition-duration" if webkit => .Some(.TransitionDuration)
+        "transition-timing-function" if webkit => .Some(.TransitionTimingFunction), "transition-delay" if webkit => .Some(.TransitionDelay)
         "appearance" => .Some(.Appearance), "user-select" => .Some(.UserSelect), "hyphens" => .Some(.Hyphens), "tab-size" => .Some(.TabSize)
         "backdrop-filter" if webkit => .Some(.BackdropFilter), "filter" if webkit => .Some(.Filter), "clip-path" if webkit => .Some(.ClipPath)
         "background-clip" if webkit => .Some(.BackgroundClip), "background-origin" if webkit => .Some(.BackgroundOrigin), "background-size" if webkit => .Some(.BackgroundSize)

@@ -27,7 +27,8 @@ priv fn parts_of(p: Prop) -> Vec<Prop> {
         .Grid => [.GridTemplateRows, .GridTemplateColumns, .GridTemplateAreas, .GridAutoRows, .GridAutoColumns, .GridAutoFlow], .GridTemplate => [.GridTemplateRows, .GridTemplateColumns, .GridTemplateAreas]
         .GridArea => [.GridRowStart, .GridColumnStart, .GridRowEnd, .GridColumnEnd], .GridRow => [.GridRowStart, .GridRowEnd], .GridColumn => [.GridColumnStart, .GridColumnEnd]
         .TextDecoration => [.TextDecorationLine, .TextDecorationStyle, .TextDecorationColor, .TextDecorationThickness], .WhiteSpace => [.WhiteSpaceCollapse, .TextWrapMode], .TextWrap => [.TextWrapMode]
-        .Columns => [.ColumnWidth, .ColumnCount], .Animation => [.AnimationName, .AnimationFillMode, .AnimationIterationCount], .Container => [.ContainerName, .ContainerType]
+        .Columns => [.ColumnWidth, .ColumnCount], .Animation => [.AnimationName, .AnimationDuration, .AnimationTimingFunction, .AnimationDelay, .AnimationIterationCount, .AnimationDirection, .AnimationFillMode, .AnimationPlayState]
+        .Transition => [.TransitionProperty, .TransitionDuration, .TransitionTimingFunction, .TransitionDelay, .TransitionBehavior], .Container => [.ContainerName, .ContainerType]
         .BorderImage | .Custom => []
         _ => [p]
     }
@@ -243,7 +244,7 @@ pub fn Store.shorthand(mut s: Store, p: Prop, mut i: In) -> Option<()> {
             s.add(.ColumnCount, n)
             .Some(())
         }
-        .Animation => s.animation(mut i)
+        .Animation => s.animation(mut i), .Transition => s.transition(mut i)
         .Container => {
             let name = s.longhand(.ContainerName, mut i)?
             s.add(.ContainerName, name)
@@ -478,41 +479,5 @@ pub fn Store.drawn(mut s: Store, mut i: In, mut rows: Val, mut areas: Val) -> Op
     i.at = j.at
     rows = s.put(.Tracks { of: t })
     areas = s.put(.GridAreas { rows: n, columns, of })
-    .Some(())
-}
-
-/// Keeps the names, the fill modes and whether each ends (css-animations-1, 4.9).
-pub fn Store.animation(mut s: Store, mut i: In) -> Option<()> {
-    let (of, fills, ends): (Vec<str>, Vec<Word>, Vec<bool>) = ([], [], [])
-    while true {
-        let part = i.part()
-        if part.done() || of.len() >= MAX_LIST { return .None }
-        let (name, fill, end): (str, Word, bool) = ("none", .None, true)
-        while !part.done() {
-            let t = part.token()
-            match t.kind {
-                .Ident => {
-                    let w = part.word()
-                    match w {
-                        .Some(.Infinite) => { end = false }, .Some(.Forwards | .Backwards | .Both) => { fill = w ?? .None }
-                        .Some(.Linear | .Ease | .EaseIn | .EaseOut | .EaseInOut | .StepStart | .StepEnd | .Normal | .Reverse | .Alternate | .AlternateReverse | .Running | .Paused | .None | .Auto) => ()
-                        _ => { if w is .Some(x) && wide_of(x).is_some() { return .None }; name = part.name().to_owned() }
-                    }
-                }
-                .Str => { name = part.text(t).to_owned() }
-                .Function | .Number | .Dimension => ()
-                _ => return .None
-            }
-            part.skip()
-        }
-        of.push(name)
-        fills.push(fill)
-        ends.push(end)
-        if i.done() { break }
-    }
-    let (a, b, c) = (s.put(.Names { of }), s.put(.Words { of: fills }), s.put(.Flags { of: ends }))
-    s.add(.AnimationName, a)
-    s.add(.AnimationFillMode, b)
-    s.add(.AnimationIterationCount, c)
     .Some(())
 }

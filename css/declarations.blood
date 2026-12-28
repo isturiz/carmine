@@ -75,7 +75,7 @@ pub fn Declarations.short_value(d: Declarations, p: Prop) -> Option<str> {
     if of.any({ x => (x.val is .Wide { .. } && !x.implied) || x.val is .Pending { .. } }) { return .None }
     let texts = [d.text_of(x) for x in of]
     let out = short_text(p, texts)?
-    if p is .Animation | .Background | .Mask | .Font | .ListStyle | .Grid | .GridTemplate | .GridArea | .GridRow | .GridColumn | .Container && !says(p, out, texts) { return .None }
+    if p is .Animation | .Transition | .Background | .Mask | .Font | .ListStyle | .Grid | .GridTemplate | .GridArea | .GridRow | .GridColumn | .Container && !says(p, out, texts) { return .None }
     .Some(out)
 }
 
@@ -119,9 +119,9 @@ pub fn Declarations.remove(mut d: Declarations, name: str) -> str {
 }
 
 /// Shorthands that may stand for their longhands in a text, those with more of them first.
-priv const SHORT: [Prop; 58] = [
+priv const SHORT: [Prop; 59] = [
     .Border, .Font, .Background, .Mask, .Grid, .BorderInline, .BorderBlock, .Margin, .Padding, .Inset, .BorderWidth, .BorderStyle, .BorderColor, .BorderRadius, .TextDecoration, .GridArea, .ScrollMargin, .ScrollPadding
-    .BorderTop, .BorderRight, .BorderBottom, .BorderLeft, .BorderInlineStart, .BorderInlineEnd, .BorderBlockStart, .BorderBlockEnd, .Outline, .ColumnRule, .ListStyle, .Flex, .GridTemplate, .Animation
+    .BorderTop, .BorderRight, .BorderBottom, .BorderLeft, .BorderInlineStart, .BorderInlineEnd, .BorderBlockStart, .BorderBlockEnd, .Outline, .ColumnRule, .ListStyle, .Flex, .GridTemplate, .Animation, .Transition
     .BackgroundPosition, .FontVariant, .FlexFlow, .Gap, .PlaceContent, .PlaceItems, .PlaceSelf, .GridRow, .GridColumn, .Overflow, .WhiteSpace, .Columns, .Container, .MarginInline, .MarginBlock, .PaddingInline, .PaddingBlock, .InsetInline, .InsetBlock
     .BorderInlineWidth, .BorderInlineStyle, .BorderInlineColor, .BorderBlockWidth, .BorderBlockStyle, .BorderBlockColor, .TextWrap
 ]

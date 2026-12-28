@@ -95,3 +95,27 @@ pub fn bench_ask_for_values(mut b: std.perf.Bencher) -> u64 {
     }
     n
 }
+
+/// A tick of the clock while every card of the page turns and fades.
+pub fn bench_tick_many_cards(mut b: std.perf.Bencher) -> u64 {
+    let doc = page_of(large_page(5000))
+    let sheets: Vec<Sheet> = [parse_sheet("${large_sheet(5000)} @keyframes k { to { opacity: 0; transform: rotate(360deg) } } .card { animation: k 1s linear infinite }", .Page, mut doc.names)]
+    let s = Styler.new(doc, sheets, Media { width: 1200.0, height: 800.0 })
+    s.clock(0.0)
+    s.style(doc, sheets, Interaction {})
+    let (n, now): (u64, f64) = (0, 0.0)
+    while b.step() { now += 16.0; n += s.tick(doc, sheets, now).len() }
+    n
+}
+
+/// The same while the colour of the whole page changes, which everything inherits.
+pub fn bench_tick_inherited_colour(mut b: std.perf.Bencher) -> u64 {
+    let doc = page_of(large_page(5000))
+    let sheets: Vec<Sheet> = [parse_sheet("${large_sheet(5000)} @keyframes k { from { color: red } to { color: blue } } body { animation: k 1s linear infinite }", .Page, mut doc.names)]
+    let s = Styler.new(doc, sheets, Media { width: 1200.0, height: 800.0 })
+    s.clock(0.0)
+    s.style(doc, sheets, Interaction {})
+    let (n, now): (u64, f64) = (0, 0.0)
+    while b.step() { now += 16.0; n += s.tick(doc, sheets, now).len() }
+    n
+}

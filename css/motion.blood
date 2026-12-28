@@ -1,0 +1,118 @@
+/// What a style asks of time: its transitions and animations with all their lists put together (css-transitions-2, 2; css-animations-1, 3).
+/// Times are in milliseconds, and exact to a thousandth of one.
+namespace css
+
+/// One entry of `transition`.
+struct Change {
+    /// It's for every property that can stand between two values, or only for these.
+    pub every: bool = false
+    pub of: Vec<Prop> = []
+    pub lasts: f64
+    pub waits: f64
+    pub curve: Easing
+}
+
+/// One entry of `animation`. `tree` is where the rule was that named it, which is where its steps are looked up first.
+struct Play { pub name: str, pub tree: u32, pub lasts: f64, pub waits: f64, pub count: f64, pub curve: Easing, pub way: Word, pub fill: Word, pub paused: bool }
+
+struct Motion { pub changes: Vec<Change> = [], pub plays: Vec<Play> = [] }
+
+/// The entry that counts for a property: the last one that names it.
+pub fn Motion.change_for(m: Motion, p: Prop) -> Option<u64> { for n in 0..m.changes.len() { let k = m.changes.len() - 1 - n; if m.changes[k].every || m.changes[k].of.contains(p) { return .Some(k) } }; .None }
+
+/// Where an animation is at some time after its start.
+@derive(Copy, Eq, Show) enum Phase { Before, Active, After }
+/// `progress` is that of the iteration, its direction worked in, and `None` when the animation changes nothing now.
+@derive(Copy) struct Moment { pub phase: Phase, pub round: f64, pub progress: Option<f64>, pub is_back: bool }
+
+pub fn Play.total(p: Play) -> f64 { if p.lasts <= 0.0 { 0.0 } else { p.lasts * p.count } }
+
+/// The timing model (web-animations-1, 4.8), as far as CSS can ask for it.
+pub fn Play.at(p: Play, t: f64) -> Moment {
+    let end = p.waits + p.total()
+    let phase: Phase = if t < p.waits { .Before } else if t >= end { .After } else { .Active }
+    let shown = match phase { .Before => p.fill is .Backwards | .Both, .Active => true, .After => p.fill is .Forwards | .Both }
+    let overall = match phase { .Before => 0.0, .Active => (t - p.waits) / p.lasts, .After => p.count }
+    if !std.f64.is_finite(overall) { return Moment { phase, round: 0.0, progress: .None, is_back: false } }
+    let round = std.f64.floor(overall)
+    let part = overall - round
+    // The end of the last round belongs to it.
+    if phase == .After && part == 0.0 && overall > 0.0 { round -= 1.0; part = 1.0 }
+    let odd = round % 2.0 >= 1.0
+    let is_back = p.way == .Reverse || (p.way == .Alternate && odd) || (p.way == .AlternateReverse && !odd)
+    Moment { phase, round, progress: if shown { .Some(if is_back { 1.0 - part } else { part }) } else { Option<f64>.None }, is_back }
+}
+
+pub fn Run.dims_of(r: Run, e: Env, p: Prop) -> Vec<f64> {
+    if r.given(p) is .Some(g) && r.rich(e, g) is .Some(.Dims { of }) { let s = store_of(e.units, r.mine, g.unit); return [std.f64.round(s.single(d, Metrics {}).to_f64() * 1.0e6) / 1000.0 for d in of] }
+    [0.0]
+}
+
+pub fn Run.words_of(r: Run, e: Env, p: Prop, initial: Word) -> Vec<Word> { if r.given(p) is .Some(g) && r.rich(e, g) is .Some(.Words { of }) { of.clone() } else { [initial] } }
+
+pub fn Run.curves_of(r: Run, e: Env, p: Prop) -> Vec<Easing> {
+    if r.given(p) is .Some(g) && r.rich(e, g) is .Some(.Easings { of }) { return of.clone() }
+    [Easing.Curve { word: .Ease, of: [0.25, 0.1, 0.25, 1.0] }]
+}
+
+/// Puts together what the winners say about time. `None` when nothing will ever move.
+pub fn Run.motion_of(mut r: Run, e: Env, parent: u32) -> Option<Motion> {
+    let m = Motion {}
+    if has_bit(r.has, .TransitionDuration) || has_bit(r.has, .TransitionDelay) {
+        let (lasts, waits) = (r.dims_of(e, .TransitionDuration), r.dims_of(e, .TransitionDelay))
+        let none = r.given(.TransitionProperty) is .Some(Got { val: .Word { w: .None }, .. })
+        if !none && (lasts.any({ x => x > 0.0 }) || waits.any({ x => x > 0.0 })) {
+            let names: Vec<str> = if r.given(.TransitionProperty) is .Some(g) && r.rich(e, g) is .Some(.Names { of }) { of.clone() } else { ["all"] }
+            let curves = r.curves_of(e, .TransitionTimingFunction)
+            for n in 0..names.len() {
+                let c = Change { every: names[n] == "all", lasts: lasts[n % lasts.len()], waits: waits[n % waits.len()], curve: curves[n % curves.len()].clone() }
+                if !c.every && find_prop(names[n]) is .Some(p) { for x in parts_of(p) { c.of.push(if x.is_logical() { r.physical(e, x, parent) } else { x }) } }
+                m.changes.push(move c)
+            }
+        }
+    }
+    if r.given(.AnimationName) is .Some(g) && r.rich(e, g) is .Some(.Names { of }) {
+        let names = of.clone()
+        let tree = if g.unit == MINE { r.memo.tree } else { e.units[g.unit.to_u64()].tree }
+        let (lasts, waits, curves) = (r.dims_of(e, .AnimationDuration), r.dims_of(e, .AnimationDelay), r.curves_of(e, .AnimationTimingFunction))
+        let (ways, fills, states) = (r.words_of(e, .AnimationDirection, .Normal), r.words_of(e, .AnimationFillMode, .None), r.words_of(e, .AnimationPlayState, .Running))
+        let counts: Vec<f32> = if r.given(.AnimationIterationCount) is .Some(c) && r.rich(e, c) is .Some(.Counts { of: list }) { list.clone() } else { [1f32] }
+        for n in 0..names.len() {
+            if names[n] == "none" { continue }
+            m.plays.push(Play {
+                name: names[n].clone(), tree, lasts: lasts[n % lasts.len()], waits: waits[n % waits.len()], count: counts[n % counts.len()].to_f64(), curve: curves[n % curves.len()].clone()
+                way: ways[n % ways.len()], fill: fills[n % fills.len()], paused: states[n % states.len()] == .Paused
+            })
+        }
+    }
+    if m.changes.is_empty() && m.plays.is_empty() { .None } else { .Some(move m) }
+}
+
+/// The steps of an animation at one place: the stretches of declarations that make it, from one or more blocks.
+struct StepAt { pub at: f32, pub from: Vec<Stretch> }
+@derive(Copy) struct Stretch { pub unit: u32, pub from: u32, pub to: u32 }
+
+/// The most places in one animation that count. Tools that turn films into CSS write some hundred.
+priv const MAX_STEPS: u64 = 400
+
+/// The `@keyframes` that a name means: of the rule's own tree, or else of the document, and of several the last (css-animations-1, 3). They are
+/// put together by their places.
+priv fn steps_named(e: Env, name: str, tree: u32) -> Vec<StepAt> {
+    let found: Option<(u64, u64)> = .None
+    let own = false
+    for u in 0..e.units.len() {
+        let t = e.units[u].tree
+        if t > MAIN_TREE && t != tree { continue }
+        if own && t != tree { continue }
+        let s = e.units[u].sheet
+        for k in 0..s.frames.len() { if s.frames[k].name == name && e.units[u].on[s.frames[k].cond.to_u64()] { found = .Some((u, k)); own = t == tree } }
+    }
+    let .Some((u, k)) = found else { return [] }
+    let out: Vec<StepAt> = []
+    for f in e.units[u].sheet.frames[k].frames {
+        let w = Stretch { unit: u.to_u32(), from: f.from, to: f.to }
+        let last = out.len()
+        if last > 0 && out[last - 1].at == f.at { out[last - 1].from.push(w) } else if last < MAX_STEPS { out.push(StepAt { at: f.at, from: [w] }) }
+    }
+    out
+}

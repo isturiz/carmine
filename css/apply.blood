@@ -93,18 +93,9 @@ pub fn Worth.layered(x: Worth, mut layers: Vec<Background>, p: Prop, v: Val) {
     }
 }
 
-/// Runs transform functions together, from left to right.
-pub fn Worth.moves(x: Worth, mut t: Transform, of: Vec<Move>) {
-    for m in of {
-        let n: Transform = match m {
-            .Matrix { m: v } => Transform { a: v[0], b: v[1], c: v[2], d: v[3], e: Length { px: v[4] }, f: Length { px: v[5] } }
-            .Translate { x: dx, y: dy } => Transform { e: x.length(dx), f: x.length(dy) }
-            .Scale { x: sx, y: sy } => Transform { a: sx, d: sy }
-            .Turn { degrees } => { let (sin, cos) = std.f32.sin_cos(degrees * std.f32.PI / 180.0); Transform { a: cos, b: sin, c: -sin, d: cos } }
-            .Skew { x: ax, y: ay } => { let (s1, c1) = std.f32.sin_cos(ax * std.f32.PI / 180.0); let (s2, c2) = std.f32.sin_cos(ay * std.f32.PI / 180.0); Transform { b: s2 / c2, c: s1 / c1 } }
-        }
-        t = joined(t, n, x.m.width)
-    }
+/// Transform functions with their lengths worked out.
+pub fn Worth.steps(x: Worth, of: Vec<Move>) -> Vec<Step> {
+    [(match m { .Matrix { m: v } => Step.Matrix { m: v }, .Translate { x: dx, y: dy } => Step.Shift { x: x.length(dx), y: x.length(dy) }, .Scale { x: sx, y: sy } => Step.Scale { x: sx, y: sy }, .Turn { degrees } => Step.Turn { degrees }, .Skew { x: ax, y: ay } => Step.Skew { x: ax, y: ay } }) for m in of]
 }
 
 /// `t` after `n`: first `n`, then `t`. A percentage in x stays one of the width only while nothing turns it, so `guess` stands in for the rest.
