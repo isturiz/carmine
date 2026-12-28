@@ -67,6 +67,35 @@ test "align-items and align-self" {
     assert p.at("d") == "30 0 10 20"
 }
 
+test "start follows the text, flex-start the container, left the side" {
+    let item = "<div id=a style='width:20px;height:10px'></div>"
+    // Along the main axis: where the item starts in 100 px.
+    for (flow, name, x) in [("row", "start", "0"), ("row", "right", "80"), ("row-reverse", "flex-start", "80"), ("row-reverse", "start", "0"), ("row-reverse", "end", "80"), ("row-reverse", "left", "0"), ("row-reverse", "right", "80"), ("row-reverse;direction:rtl", "flex-start", "0"), ("row-reverse;direction:rtl", "start", "80"), ("row;direction:rtl", "left", "0")] {
+        let p = page("<div style='display:flex;width:100px;flex-direction:$flow;justify-content:$name'>$item</div>")
+        assert "$flow $name ${p.at("a")}" == "$flow $name $x 0 20 10"
+    }
+    for (flow, name, y) in [("column-reverse", "flex-start", "90"), ("column-reverse", "start", "0"), ("column-reverse", "end", "90"), ("column", "right", "0")] {
+        let p = page("<div style='display:flex;height:100px;width:20px;flex-direction:$flow;justify-content:$name'>$item</div>")
+        assert "$flow $name ${p.at("a")}" == "$flow $name 0 $y 20 10"
+    }
+}
+
+test "start and flex-start across lines that go upwards" {
+    let item = "<div id=a style='width:20px;height:10px'></div>"
+    for (what, y) in [("align-content:flex-start", "90"), ("align-content:start", "0"), ("align-content:end", "90"), ("align-items:flex-start", "90"), ("align-items:start", "0"), ("align-items:flex-end", "0")] {
+        let p = page("<div style='display:flex;flex-wrap:wrap-reverse;height:100px;width:20px;$what'>$item</div>")
+        assert "$what ${p.at("a")}" == "$what 0 $y 20 10"
+    }
+}
+
+test "items align by their last baselines at the end of the line" {
+    let p = page("<div id=f style='display:flex;align-items:last baseline;height:100px'><div id=a>x<br>x</div><div id=b style='padding-bottom:10px'>x</div><div id=c style='align-self:start'>x</div></div>")
+    // The second reaches 14 px below its baseline, the first 4.
+    assert p.at("b") == "10 70 10 30"
+    assert p.at("a") == "0 50 10 40"
+    assert p.at("c") == "20 0 10 20"
+}
+
 test "items align by their baselines" {
     let p = page("<div id=f style='display:flex;align-items:baseline'><div id=a style='padding-top:10px'>x</div><div id=b style='font-size:40px'>x</div></div>")
     assert p.at("a") == "0 6 10 30"

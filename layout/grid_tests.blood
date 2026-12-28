@@ -119,6 +119,16 @@ test "baselines and auto margins in areas" {
     assert p.at("c") == "120 10 10 10"
 }
 
+test "sides and last baselines in grids" {
+    let p = page("<div style='display:grid;direction:rtl;width:300px;grid-template-columns:100px;justify-content:left'><div id=a style='width:20px;height:10px;justify-self:right'></div><div id=b style='width:20px;height:10px;justify-self:left'></div><div id=c style='width:20px;height:10px;justify-self:start'></div></div>")
+    assert (p.at("a"), p.at("b"), p.at("c")) == ("80 0 20 10", "0 10 20 10", "80 20 20 10")
+    let q = page("<div id=g style='display:grid;grid-template-columns:50px 50px;align-items:last baseline'><div id=a>x<br>x</div><div id=b style='padding-bottom:10px'>x</div></div>")
+    // 36 px above the shared baseline and 14 below it.
+    assert q.at("g") == "0 0 800 50"
+    assert q.at("a") == "0 0 50 40"
+    assert q.at("b") == "50 20 50 30"
+}
+
 test "percentages in areas and right-to-left grids" {
     let p = page("<div style='display:grid;grid-template-columns:100px 200px;grid-template-rows:50px;width:400px;direction:rtl'><div id=a><div id=b style='height:50%;width:50%'></div></div><div id=c></div></div>")
     assert p.at("a") == "300 0 100 50"

@@ -26,7 +26,7 @@ struct FlexItem {
 }
 
 @derive(Copy)
-struct FlexLine { from: u64, to: u64, cross: f32 = 0.0, at: f32 = 0.0, up: f32 = 0.0, down: f32 = 0.0 }
+struct FlexLine { from: u64, to: u64, cross: f32 = 0.0, at: f32 = 0.0, up: f32 = 0.0, down: f32 = 0.0, last_up: f32 = 0.0, last_down: f32 = 0.0 }
 
 /// What the steps share.
 @derive(Copy)
@@ -52,10 +52,28 @@ fn FlexBox.cross_size(c: FlexBox) -> Option<f32> { if c.row { c.h } else { .Some
 
 priv fn is_row(st: css.Computed) -> bool { st.flex_direction is .Row | .RowReverse }
 
-/// How an item is aligned in its line.
+/// The main and the cross axis of a container.
+priv fn main_axis(st: css.Computed) -> AlignAxis {
+    let rtl = st.text.direction == .Rtl
+    let turned = turns(st, rtl).0
+    if is_row(st) { AlignAxis { agrees: turned == rtl, from_left: .Some(!turned) } } else { AlignAxis { agrees: !turned, from_left: .None } }
+}
+
+priv fn cross_axis(st: css.Computed) -> AlignAxis {
+    let rtl = st.text.direction == .Rtl
+    let turned = turns(st, rtl).1
+    if is_row(st) { AlignAxis { agrees: !turned, from_left: .None } } else { AlignAxis { agrees: turned == rtl, from_left: .Some(!turned) } }
+}
+
+/// How an item is aligned in its line. Columns have no baselines to share, so there they are the ends (8.3).
 priv fn item_align(own: css.Computed, container: css.Computed) -> css.Align {
     let a = if own.align_self == .Auto { container.align_items } else { own.align_self }
-    if a is .Normal | .Auto { css.Align.Stretch } else { a }
+    if a is .Normal | .Auto { return css.Align.Stretch }
+    if !is_row(container) {
+        if a == .Baseline { a = .Start }
+        if a == .LastBaseline { a = .End }
+    }
+    on_axis(a, cross_axis(container))
 }
 
 /// Whether an item takes the size of its line: `stretch`, with an automatic size and margins that aren't.
@@ -96,7 +114,7 @@ priv fn layout_flex(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     let total: f32 = if lines.is_empty() { 0.0 } else { (lines.len() - 1).to_f32() * c.cross_gap }
     for l in lines { total += l.cross }
     let cross = c.cross_size() ?? within(total, lo_h, hi_h)
-    let content = if st.align_content == .Normal { css.Align.Stretch } else { st.align_content }
+    let content = if st.align_content == .Normal { css.Align.Stretch } else { on_axis(st.align_content, cross_axis(st)) }
     if c.wraps && content == .Stretch && cross > total && !lines.is_empty() {
         let more = (cross - total) / lines.len().to_f32()
         for i in 0..lines.len() { lines[i].cross += more }
@@ -410,23 +428,41 @@ priv fn item_baseline(e: Env, g: Frag) -> f32 {
     if e.box(g.box).scrolls { within(at, 0.0, g.h) } else { at }
 }
 
+/// The same for its last baseline.
+priv fn above_last(e: Env, o: Out, it: FlexItem) -> f32 {
+    let g = o.frag(it.frag)
+    let at = g.last_baseline ?? g.h
+    it.m.top + (if e.box(g.box).scrolls { within(at, 0.0, g.h) } else { at })
+}
+
 /// 9.4, 8: the cross size of a line.
 priv fn line_cross(e: Env, o: Out, c: FlexBox, items: Vec<FlexItem>, mut l: FlexLine) {
-    let (up, down, most) = (0.0f32, 0.0f32, 0.0f32)
-    let any = false
+    let most: f32 = 0.0
+    // How far the items reach above and below the baselines that they share: first ones, last ones.
+    let (first, last) = (Reach {}, Reach {})
     for i in l.from..l.to {
         let it = items[i]
         let outer = it.cross + c.cross_margin(it.m)
-        if c.row && it.align == .Baseline && !has_auto_cross(e.style(it.box), c.row) {
+        let shares = c.row && it.align is .Baseline | .LastBaseline && !has_auto_cross(e.style(it.box), c.row)
+        if !shares { most = most.max(outer) } else if it.align == .Baseline {
             let a = above(e, o, it)
-            if !any || a > up { up = a }
-            if !any || outer - a > down { down = outer - a }
-            any = true
-        } else { most = most.max(outer) }
+            first.cover(a, outer - a)
+        } else {
+            let a = above_last(e, o, it)
+            last.cover(a, outer - a)
+        }
     }
-    l.up = up
-    l.down = down
-    l.cross = if any { most.max(up + down) } else { most }
+    if first.up != NOWHERE {
+        l.up = first.up
+        l.down = first.down
+        most = most.max(first.up + first.down)
+    }
+    if last.up != NOWHERE {
+        l.last_up = last.up
+        l.last_down = last.down
+        most = most.max(last.up + last.down)
+    }
+    l.cross = most
 }
 
 priv fn has_auto_cross(st: css.Computed, row: bool) -> bool { if row { st.margin[0].is_none() || st.margin[2].is_none() } else { st.margin[1].is_none() || st.margin[3].is_none() } }
@@ -452,19 +488,6 @@ priv fn stretch_item(e: Env, mut o: Out, c: FlexBox, mut it: FlexItem, line: f32
     it.cross = w
 }
 
-/// Where the first of `count` things starts and how much space goes between two of them, when `free` is left over (CSS Box Alignment 3, 4.3 and 5.3).
-priv fn spread(a: css.Align, free: f32, count: u64) -> (f32, f32) {
-    let n = count.to_f32()
-    match a {
-        .End => (free, 0.0)
-        .Center => (snap(free / 2.0), 0.0)
-        .SpaceBetween => if free > 0.0 && count > 1 { (0.0, free / (n - 1.0)) } else { (0.0, 0.0) }
-        .SpaceAround => if free > 0.0 && count > 0 { (free / n / 2.0, free / n) } else { (0.0, 0.0) }
-        .SpaceEvenly => if free > 0.0 { (free / (n + 1.0), free / (n + 1.0)) } else { (0.0, 0.0) }
-        _ => (0.0, 0.0)
-    }
-}
-
 /// 9.5, 12: places the items of a line along the main axis.
 priv fn place_main(e: Env, c: FlexBox, st: css.Computed, mut items: Vec<FlexItem>, l: FlexLine, main: f32) {
     let free = main - (l.to - l.from - 1).to_f32() * c.main_gap
@@ -478,7 +501,7 @@ priv fn place_main(e: Env, c: FlexBox, st: css.Computed, mut items: Vec<FlexItem
         if own.margin[after].is_none() { autos += 1.0 }
     }
     let each = if autos > 0.0 && free > 0.0 { snap(free / autos) } else { 0.0 }
-    let (at, between) = if each > 0.0 { (0.0f32, 0.0f32) } else { spread(st.justify_content, free, l.to - l.from) }
+    let (at, between) = if each > 0.0 { (0.0f32, 0.0f32) } else { spread(on_axis(st.justify_content, main_axis(st)), free, l.to - l.from) }
     for i in l.from..l.to {
         let own = e.style(items[i].box)
         if each > 0.0 {
@@ -511,7 +534,9 @@ priv fn place_cross(e: Env, o: Out, c: FlexBox, mut items: Vec<FlexItem>, l: Fle
             .End => free
             .Center => snap(free / 2.0)
             // In a container whose lines go upwards the cross axis starts at the bottom.
-            .Baseline => if !c.row { 0.0 } else if c.upwards { l.down - (it.cross + c.cross_margin(it.m) - above(e, o, it)) } else { l.up - above(e, o, it) }
+            .Baseline => if c.upwards { l.down - (it.cross + c.cross_margin(it.m) - above(e, o, it)) } else { l.up - above(e, o, it) }
+            // Last baselines are shared at the other end of the line.
+            .LastBaseline => if c.upwards { l.cross - l.last_up - (it.cross + c.cross_margin(it.m) - above_last(e, o, it)) } else { l.cross - l.last_down - above_last(e, o, it) }
             _ => 0.0
         }
         items[i].off = l.at + shift
@@ -531,22 +556,13 @@ priv fn absent_items(e: Env, mut o: Out, c: FlexBox, st: css.Computed, fr: Frame
     while at != NIL {
         let x = e.box(at)
         if x.is_out() {
-            let along_main = edge_of(st.justify_content, turn_main)
+            let along_main = edge_of(on_axis(st.justify_content, main_axis(st)), turn_main)
             let along_cross = edge_of(item_align(e.style(at), st), turn_cross)
             let (w, h) = if c.row { (main, cross) } else { (cross, main) }
             let how = if c.row { How.Out { w, h, across: along_main, along: along_cross } } else { How.Out { w, h, across: along_cross, along: along_main } }
             o.stack.push(Link { frag: at, x: fr.left(), y: fr.top(), how })
         }
         at = x.next
-    }
-}
-
-/// The edge that an alignment stands for, on an axis that may run backwards.
-priv fn edge_of(a: css.Align, turned: bool) -> Edge {
-    match a {
-        .Center | .SpaceAround | .SpaceEvenly => Edge.Center
-        .End => if turned { Edge.Start } else { Edge.End }
-        _ => if turned { Edge.End } else { Edge.Start }
     }
 }
 

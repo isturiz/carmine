@@ -1,0 +1,53 @@
+/// What flexbox and grid share of alignment (CSS Box Alignment 3).
+namespace layout
+
+/// An axis of a container: whether it starts where text and blocks start, and at which side, if it's horizontal.
+@derive(Copy)
+struct AlignAxis { agrees: bool, from_left: Option<bool> }
+
+/// An alignment as it is along an axis: `Start` and `End` mean the axis's own ends, whatever the writing mode or the side was called. On a vertical axis `left` and `right` are `start`.
+priv fn on_axis(a: css.Align, x: AlignAxis) -> css.Align {
+    let start = if x.agrees { css.Align.Start } else { css.Align.End }
+    let end = if x.agrees { css.Align.End } else { css.Align.Start }
+    match a {
+        .FlexStart => css.Align.Start
+        .FlexEnd => css.Align.End
+        .Start => start
+        .End => end
+        .Left => if x.from_left is .Some(yes) { if yes { css.Align.Start } else { css.Align.End } } else { start }
+        .Right => if x.from_left is .Some(yes) { if yes { css.Align.End } else { css.Align.Start } } else { start }
+        _ => a
+    }
+}
+
+/// Where the first of `count` things starts and how much space goes between two of them, when `free` is left over (CSS Box Alignment 3, 4.3 and 5.3). `a` has gone through `on_axis`.
+priv fn spread(a: css.Align, free: f32, count: u64) -> (f32, f32) {
+    let n = count.to_f32()
+    match a {
+        .End => (free, 0.0)
+        .Center => (snap(free / 2.0), 0.0)
+        .SpaceBetween => if free > 0.0 && count > 1 { (0.0, free / (n - 1.0)) } else { (0.0, 0.0) }
+        .SpaceAround => if free > 0.0 && count > 0 { (free / n / 2.0, free / n) } else { (0.0, 0.0) }
+        .SpaceEvenly => if free > 0.0 { (free / (n + 1.0), free / (n + 1.0)) } else { (0.0, 0.0) }
+        _ => (0.0, 0.0)
+    }
+}
+
+/// How far a box is moved in its free space. `auto` margins go before alignment.
+priv fn aligned(a: css.Align, free: f32, before: bool, after: bool, turned: bool) -> f32 {
+    if (before || after) && free > 0.0 { return if before && after { snap(free / 2.0) } else if before { free } else { 0.0 } }
+    match a {
+        .Center => snap(free / 2.0)
+        .End => if turned { 0.0 } else { free }
+        _ => if turned { free } else { 0.0 }
+    }
+}
+
+/// The edge that an alignment stands for, on an axis that may run backwards.
+priv fn edge_of(a: css.Align, turned: bool) -> Edge {
+    match a {
+        .Center | .SpaceAround | .SpaceEvenly => Edge.Center
+        .End => if turned { Edge.Start } else { Edge.End }
+        _ => if turned { Edge.End } else { Edge.Start }
+    }
+}
