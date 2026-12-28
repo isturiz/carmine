@@ -232,6 +232,7 @@ priv fn length(v: str) -> css.Length {
 priv fn number_from(v: str) -> f32 { (std.num.parse_f64(v) ?? 0.0).to_f32() }
 
 priv fn extent_from(v: str) -> css.Extent {
+    if v.starts_with("fit-content(") { return css.Extent.FitContent { limit: .Some(length(v[12..v.len() - 1])) } }
     match v {
         "auto" | "none" => css.Extent.Auto
         "min-content" => css.Extent.MinContent

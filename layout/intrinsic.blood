@@ -92,6 +92,11 @@ priv fn outer(e: Env, mut o: Out, b: u32) -> Range {
             let r = range(e, mut o, b)
             Range { min: r.max, max: r.max }
         }
+        .FitContent { limit: .Some(l) } if !leans(l) => {
+            let r = range(e, mut o, b)
+            let w = within(boxed(st, px(l, 0.0), across), r.min, r.max)
+            Range { min: w, max: w }
+        }
         _ => if shaped_width(e, mut o, b) is .Some(w) { Range { min: w, max: w } } else { range(e, mut o, b) }
     }
     if gives_way(e, b) { r.min = least_given(st, r.min, across) }

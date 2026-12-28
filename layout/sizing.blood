@@ -59,20 +59,23 @@ priv fn width_in(e: Env, mut o: Out, b: u32, s: Space) -> f32 {
     clamp_width(e, mut o, b, w, s.base_w, room, f.across())
 }
 
+/// Whether a shape from the style is that of the border box. With `auto` in it, it's always that of the content (CSS Sizing 4, 5.1).
+priv fn shapes_border(st: css.Computed) -> bool { st.sizing == .Border && !st.ratio_is_fallback }
+
 /// The width that `aspect-ratio` gives when only the height is known.
 priv fn ratio_width(st: css.Computed, f: Frame, s: Space) -> Option<f32> {
     let .Some(r) = st.aspect_ratio else { return .None }
     let .Some(h) = first_of(s.set_h, set_height(st, f, s.base_h)) else { return .None }
     if !(r > 0.0) { return .None }
     let tall = clamp_height(st, f, h, s.base_h)
-    .Some(if st.sizing == .Border { snap(tall * r).max(f.across()) } else { snap((tall - f.along()) * r) + f.across() })
+    .Some(if shapes_border(st) { snap(tall * r).max(f.across()) } else { snap((tall - f.along()) * r) + f.across() })
 }
 
 /// The height that `aspect-ratio` gives for a width.
 priv fn ratio_height(st: css.Computed, f: Frame, w: f32) -> Option<f32> {
     let .Some(r) = st.aspect_ratio else { return .None }
     if !(r > 0.0) { return .None }
-    .Some(if st.sizing == .Border { snap(w / r).max(f.along()) } else { snap((w - f.across()) / r) + f.along() })
+    .Some(if shapes_border(st) { snap(w / r).max(f.along()) } else { snap((w - f.across()) / r) + f.along() })
 }
 
 /// The height a style sets, if it doesn't depend on the content.
@@ -113,13 +116,41 @@ priv fn replaced_size(e: Env, mut o: Out, b: u32, s: Space, settled: bool) -> ba
     let room = s.room - across(margins_of(st, s.base_w))
     // `min-content` and the like are the natural size here.
     let base_w: Option<f32> = if settled { .Some(s.base_w) } else { .None }
-    let hi_w = (fixed(st, st.max_width, base_w, wide) ?? FAR) - wide
-    let lo_w = (fixed(st, st.min_width, base_w, wide) ?? wide) - wide
-    let hi_h = most_height(st, f, s.base_h) - tall
     let lo_h = least_height(st, f, s.base_h) - tall
-    let set_w: Option<f32> = if s.set_w is .Some(w) { .Some(at_least(w - wide, 0.0)) } else if fixed(st, st.width, base_w, wide) is .Some(w) { .Some(within(w - wide, lo_w, hi_w)) } else { .None }
-    let set_h: Option<f32> = if s.set_h is .Some(h) { .Some(at_least(h - tall, 0.0)) } else if set_height(st, f, s.base_h) is .Some(h) { .Some(within(h - tall, lo_h, hi_h)) } else { .None }
-    let (w, h) = match (set_w, set_h) {
+    let hi_h = most_height(st, f, s.base_h) - tall
+    let lo_w = (fixed(st, st.min_width, base_w, wide) ?? wide) - wide
+    let hi_w = (fixed(st, st.max_width, base_w, wide) ?? FAR) - wide
+    let shape = Shape { n, ratio, more_w, more_h, styled, room: at_least(room - wide, 0.0) }
+    let given_w: Option<f32> = if fixed(st, st.width, base_w, wide) is .Some(w) { .Some(w - wide) } else { .None }
+    let given_h: Option<f32> = if set_height(st, f, s.base_h) is .Some(h) { .Some(h - tall) } else { .None }
+    let set_w: Option<f32> = if s.set_w is .Some(w) { .Some(at_least(w - wide, 0.0)) } else { .None }
+    let set_h: Option<f32> = if s.set_h is .Some(h) { .Some(at_least(h - tall, 0.0)) } else { .None }
+    // Limits such as `min-content` are the size that it would have without them and without a size in that direction. Something that gives way has no least one.
+    if is_keyword(st.min_width) || is_keyword(st.max_width) {
+        let own = shape.sized(set_w, set_h, .None, given_h, lo_w, hi_w, lo_h, hi_h).0
+        if is_keyword(st.max_width) { hi_w = own }
+        if is_keyword(st.min_width) && !(needs_base(st.width) || needs_base(st.max_width)) { lo_w = own }
+    }
+    if is_keyword(st.min_height) || is_keyword(st.max_height) {
+        let own = shape.sized(set_w, set_h, given_w, .None, lo_w, hi_w, lo_h, hi_h).1
+        if is_keyword(st.max_height) { hi_h = own }
+        if is_keyword(st.min_height) && !(needs_base(st.height) || needs_base(st.max_height)) { lo_h = own }
+    }
+    let (w, h) = shape.sized(set_w, set_h, given_w, given_h, lo_w, hi_w, lo_h, hi_h)
+    let _ = o.work
+    base.Size { w: w + wide, h: h + tall }
+}
+
+/// What a replaced element has of itself. `more_w` and `more_h` belong to the box that a shape from the style is for.
+@derive(Copy)
+struct Shape { n: Natural, ratio: Option<f32>, more_w: f32, more_h: f32, styled: bool, room: f32 }
+
+/// The size of the content box, from what the surroundings decided (`set_w` and `set_h`), what the style says, and limits.
+fn Shape.sized(x: Shape, set_w: Option<f32>, set_h: Option<f32>, given_w: Option<f32>, given_h: Option<f32>, lo_w: f32, hi_w: f32, lo_h: f32, hi_h: f32) -> (f32, f32) {
+    let Shape { n, ratio, more_w, more_h, styled, room } = x
+    let own_w: Option<f32> = if set_w.is_some() { set_w } else if given_w is .Some(w) { .Some(within(w, lo_w, hi_w)) } else { .None }
+    let own_h: Option<f32> = if set_h.is_some() { set_h } else if given_h is .Some(h) { .Some(within(h, lo_h, hi_h)) } else { .None }
+    match (own_w, own_h) {
         (.Some(w), .Some(h)) => (w, h)
         (.Some(w), .None) => {
             let h = if ratio is .Some(r) { at_least(snap((w + more_w) / r) - more_h, 0.0) } else { n.h ?? 150.0 }
@@ -130,14 +161,12 @@ priv fn replaced_size(e: Env, mut o: Out, b: u32, s: Space, settled: bool) -> ba
             (within(w, lo_w, hi_w), h)
         }
         (.None, .None) => {
-            let w = if n.w is .Some(w) { w } else if ratio is .Some(r) { if n.h is .Some(h) { snap(h * r) } else { at_least(room - wide, 0.0) } } else { 300.0 }
+            let w = if n.w is .Some(w) { w } else if ratio is .Some(r) { if n.h is .Some(h) { snap(h * r) } else { room } } else { 300.0 }
             let h = if n.h is .Some(h) && (n.w.is_some() || ratio.is_none()) { h } else if ratio is .Some(r) { at_least(snap((w + more_w) / r) - more_h, 0.0) } else { 150.0 }
             if styled && n.w.is_some() && ratio is .Some(r) { h = at_least(snap((w + more_w) / r) - more_h, 0.0) }
             if ratio is .Some(r) && w > 0.0 && h > 0.0 && more_w == 0.0 && more_h == 0.0 { fit_ratio(w, h, r, lo_w, hi_w, lo_h, hi_h) } else { (within(w, lo_w, hi_w), within(h, lo_h, hi_h)) }
         }
     }
-    let _ = o.work
-    base.Size { w: w + wide, h: h + tall }
 }
 
 /// A size from a style that needs no layout, as a border box.
