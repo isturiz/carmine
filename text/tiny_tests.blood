@@ -250,3 +250,17 @@ test "tiny: damage ends in a defined result" (seed: u64) {
         }
     }
 }
+
+test "tiny: a square is a square when glyphs are drawn exactly" {
+    let f = tiny()?
+    let face = f.pick(Query { families: ["Tiny"] }) ?? Face { ix: 0 }
+    let usual = f.mask(face, A, 100.0, 0u8)
+    f.draw_exactly(true)
+    let exact = f.mask(face, A, 100.0, 0u8)
+    assert (exact.left, exact.top, exact.w, exact.h) == (5, 70, 50, 70) && exact.coverage.all { c => c == 255u8 }
+    // White text as well, and pictures from before the switch aren't used.
+    let white = f.toned(face, base.WHITE)
+    assert f.mask(white, A, 100.0, 0u8) == exact && usual != exact
+    f.draw_exactly(false)
+    assert f.mask(face, A, 100.0, 0u8) == usual
+}
