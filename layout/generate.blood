@@ -126,7 +126,7 @@ priv fn box_for(st: css.Computed, node: dom.NodeId, part: Part, style: u32) -> B
     }
     let clips = !(st.overflow_x is .Visible | .Clip) || !(st.overflow_y is .Visible | .Clip)
     let scrolls = clips && !(kind is .Inline | .Row | .RowGroup | .Column | .ColumnGroup | .Table)
-    let alone = out || !(float is .None) || scrolls || kind is .Flex | .Grid | .Table | .Cell | .Caption || st.display is .InlineBlock | .FlowRoot
+    let alone = out || !(float is .None) || scrolls || kind is .Flex | .Grid | .Table | .Cell | .Caption || st.display is .InlineBlock | .FlowRoot || st.line_clamp.is_some()
     Box { kind, node, part, style, shown: style, inline_level, alone, scrolls, float, place: st.position }
 }
 

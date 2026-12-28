@@ -54,7 +54,11 @@ priv fn build_counted<M: Measure>(doc: dom.Document, styles: css.Styles, mut m: 
 
 /// The first and last fragment of a box.
 @derive(Copy, Eq, Show)
-struct Span { first: u32 = NIL, last: u32 = NIL }
+struct Span {
+    first: u32 = NIL, last: u32 = NIL
+    /// It has pieces, but none of them shows.
+    hidden: bool = false
+}
 
 /// A piece that is about to become a fragment.
 @derive(Copy)
@@ -66,6 +70,8 @@ struct Pending {
     root_x: f32, root_y: f32
     /// The content box of the containing block, for relative positions.
     cb_w: f32, cb_h: Option<f32>
+    /// Only absolutely positioned boxes inside of it may show.
+    hidden: bool = false
 }
 
 /// An absolutely positioned box, and the rectangle on the page where the flow would put it.
@@ -114,6 +120,11 @@ fn Finish.emit(mut t: Finish, e: Env, o: Out, start: Pending) {
             at.root_y += by.y
         }
         if x.alone { at.root_x = at.x; at.root_y = at.y }
+        if p.hidden {
+            t.place[g.box.to_u64()].hidden = true
+            t.push_children(e, o, at, g, NIL)
+            continue
+        }
         let id = t.fragments.len().to_u32()
         let part = if g.piece is .Dots { .. } || g.piece is .Wrapper { Part.Anonymous } else { x.part }
         t.fragments.push(Fragment { node: x.node, part, style: x.shown, rect: base.Rect { x: at.x, y: at.y, w: g.w, h: g.h }, border: g.border, padding: g.padding, content: content_of(e, g, at.x, at.y), order: x.order })
@@ -126,19 +137,25 @@ fn Finish.emit(mut t: Finish, e: Env, o: Out, start: Pending) {
             t.place[g.box.to_u64()].last = id
         }
         if x.kind == .Table { t.tables.insert(p.frag, id) }
-        if g.count == 0 { continue }
-        let inline = x.kind == .Inline
-        let cb_w = if inline { p.cb_w } else { g.w - across(g.border) - across(g.padding) }
-        let cb_h: Option<f32> = if inline { p.cb_h } else if g.firm { .Some(g.h - along(g.border) - along(g.padding)) } else { .None }
-        let i = g.first + g.count
-        while i > g.first {
-            i -= 1
-            let l = o.links[i.to_u64()]
-            match l.how {
-                .Inside => t.stack.push(Pending { frag: l.frag, x: at.x + l.x, y: at.y + l.y, parent: id, root_x: at.root_x, root_y: at.root_y, cb_w, cb_h })
-                .Float { .. } => t.stack.push(Pending { frag: l.frag, x: at.root_x + l.x, y: at.root_y + l.y, parent: id, root_x: at.root_x, root_y: at.root_y, cb_w, cb_h })
-                .Out { w, h, across, along } => t.absent.push(Absent { box: l.frag, rect: base.Rect { x: at.x + l.x, y: at.y + l.y, w, h }, across, along })
-            }
+        t.push_children(e, o, at, g, id)
+    }
+}
+
+/// Puts the children of a piece on the stack, which has its place in `at`, under the fragment `parent`.
+fn Finish.push_children(mut t: Finish, e: Env, o: Out, at: Pending, g: Frag, parent: u32) {
+    if g.count == 0 { return }
+    let inline = e.box(g.box).kind == .Inline
+    let cb_w = if inline { at.cb_w } else { g.w - across(g.border) - across(g.padding) }
+    let cb_h: Option<f32> = if inline { at.cb_h } else if g.firm { .Some(g.h - along(g.border) - along(g.padding)) } else { .None }
+    let i = g.first + g.count
+    while i > g.first {
+        i -= 1
+        let l = o.links[i.to_u64()]
+        let hidden = at.hidden || l.hidden
+        match l.how {
+            .Inside => t.stack.push(Pending { frag: l.frag, x: at.x + l.x, y: at.y + l.y, parent, root_x: at.root_x, root_y: at.root_y, cb_w, cb_h, hidden })
+            .Float { .. } => t.stack.push(Pending { frag: l.frag, x: at.root_x + l.x, y: at.root_y + l.y, parent, root_x: at.root_x, root_y: at.root_y, cb_w, cb_h, hidden })
+            .Out { w, h, across, along } => t.absent.push(Absent { box: l.frag, rect: base.Rect { x: at.x + l.x, y: at.y + l.y, w, h }, across, along })
         }
     }
 }
@@ -213,15 +230,15 @@ priv fn holds(e: Env, b: u32, fixed: bool) -> bool {
     !fixed && x.place != .Static
 }
 
-/// The containing block of an absolutely positioned box: its fragment and its rectangle (CSS 2.2, 10.1).
-fn Finish.containing(t: Finish, e: Env, b: u32) -> (u32, base.Rect) {
+/// The containing block of an absolutely positioned box: its fragment and its rectangle (CSS 2.2, 10.1). `None` if that is hidden.
+fn Finish.containing(t: Finish, e: Env, b: u32) -> Option<(u32, base.Rect)> {
     let fixed = e.box(b).place == .Fixed
     let up = e.box(b).parent
     while up != NIL && up != 0 && !holds(e, up, fixed) { up = e.box(up).parent }
     let window = base.Rect { w: e.window.w, h: e.window.h }
-    if up == NIL || up == 0 { return (0, window) }
+    if up == NIL || up == 0 { return .Some((0, window)) }
     let s = t.place[up.to_u64()]
-    if s.first == NIL { return (0, window) }
+    if s.first == NIL { return if s.hidden { .None } else { .Some((0, window)) } }
     let f = t.fragments[s.first.to_u64()]
     let r = f.rect
     let inner = base.Rect { x: r.x + f.border.left, y: r.y + f.border.top, w: at_least(r.w - across(f.border), 0.0), h: at_least(r.h - along(f.border), 0.0) }
@@ -231,7 +248,7 @@ fn Finish.containing(t: Finish, e: Env, b: u32) -> (u32, base.Rect) {
         inner.w = at_least(last.rect.right() - last.border.right - inner.x, 0.0)
         inner.h = at_least(last.rect.bottom() - last.border.bottom - inner.y, 0.0)
     }
-    (s.first, inner)
+    .Some((s.first, inner))
 }
 
 /// One axis of an absolutely positioned box (CSS 2.2, 10.3.7 and 10.6.4).
@@ -283,7 +300,10 @@ priv fn side(l: Option<css.Length>, base: f32) -> Option<f32> { if l is .Some(v)
 
 /// Sizes and places an absolutely positioned box, now that its containing block is there.
 fn Finish.position(mut t: Finish, e: Env, mut o: Out, a: Absent) {
-    let (parent, cb) = t.containing(e, a.box)
+    let .Some((parent, cb)) = t.containing(e, a.box) else {
+        t.place[a.box.to_u64()].hidden = true
+        return
+    }
     let grid = o.frag(t.pieces[parent.to_u64()]).grid
     if grid != NIL {
         // An area of the grid takes the place of its padding box, also for boxes deeper inside (CSS Grid Layout 1, 9).

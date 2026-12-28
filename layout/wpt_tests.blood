@@ -222,3 +222,26 @@ test "rows with a sized cell leave more height to the others" {
     assert p.at("a") == "0 0 10 30"
     assert p.at("b") == "0 30 10 70"
 }
+
+test "a clamp counts the lines of blocks inside and hides what follows" {
+    // css-overflow/line-clamp/line-clamp-012.html, line-clamp-024.html, line-clamp-036.html
+    let p = page("<div id=c style='line-clamp:2;padding:4px'><div id=a style='margin:4px;border:1px solid'>x<br><b id=b>y</b><br><b id=h>z</b></div><div id=n style='margin:20px;height:20px'></div></div><div id=z>x</div>")
+    assert p.at("a") == "8 8 784 42"
+    assert p.at("c") == "0 0 800 58"
+    assert p.at("h") == "" && p.at("n") == ""
+    assert p.at("z") == "0 58 800 20"
+}
+
+test "lines in formatting contexts of their own don't count for a clamp" {
+    // css-overflow/line-clamp/line-clamp-007.html, line-clamp-with-floats-017.html
+    let p = page("<div id=c style='line-clamp:2'><div style='float:left;height:90px;width:5px'></div><div style='display:flow-root'>x<br>x<br>x</div>y<br>y<br><b id=h>y</b></div>")
+    assert p.at("c") == "0 0 800 100"
+    assert p.at("h") == ""
+}
+
+test "an absolutely positioned box behind the clamp shows if what holds it does" {
+    // css-overflow/line-clamp/line-clamp-with-abspos-008.html, line-clamp-with-abspos-011.html
+    let p = page("<div style='line-clamp:1;position:relative'>x<br>y<div id=a style='position:absolute;width:5px;height:5px'></div><div style='position:relative'>z<div id=b style='position:absolute;top:0'></div></div></div>")
+    assert p.at("a") == "0 40 5 5"
+    assert p.at("b") == ""
+}

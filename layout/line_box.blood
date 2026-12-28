@@ -89,10 +89,13 @@ priv fn build_line(e: Env, mut o: Out, p: Paragraph, l: Lines, cut: Cut, y: f32)
     if align == .Justify && free > 0.0 { justify(p, mut bits, free) } else { x = snap(x + free_before(align, rtl, free)) }
     if rtl { x -= hangs }
     x += if rtl { 0.0 } else { indent }
+    // The ellipsis goes to the end of the line, which is the left one in text from right to left.
+    let dots_at = x
+    if end_piece != NIL && rtl { x += o.frag(end_piece).w }
     let cursor = place_bits(e, mut o, p, l, bits, carried, x, y, size)
     if end_piece != NIL {
         let f = e.font(l.b)
-        o.stack.push(Link { frag: end_piece, x: cursor, y: y + size.up - f.ascent })
+        o.stack.push(Link { frag: end_piece, x: if rtl { dots_at } else { cursor }, y: y + size.up - f.ascent })
     }
     o.bits = move bits
     o.carried = move carried

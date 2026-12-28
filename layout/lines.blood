@@ -32,8 +32,7 @@ struct Lines {
     open: Vec<u32> = []
     /// The line has to be here, however little room there is.
     stay: bool = false
-    /// How many lines may still come (`line-clamp`), and whether this is the last of them although there's more text.
-    left: Option<u32> = .None
+    /// Whether this is the last line that `line-clamp` lets through.
     clamped: bool = false
 }
 
@@ -52,23 +51,17 @@ priv fn is_solid(e: Env, p: Paragraph, it: Item) -> bool {
     }
 }
 
-/// Whether anything that shows follows in the paragraph.
-priv fn goes_on(e: Env, p: Paragraph, from: Spot) -> bool {
-    for i in from.item.to_u64()..p.items.len() {
-        let it = p.items[i]
-        let rest = Item { start: std.num.min(std.num.max(it.start, from.at), it.end), ..it }
-        if it.kind == .Block || is_solid(e, p, rest) && (it.kind != .Text || rest.end > rest.start) { return true }
-    }
-    false
-}
-
 /// Lays out the lines of a block container.
 priv fn flow_lines(e: Env, mut o: Out, mut f: Flow, b: u32, cb: Cb, mut top: Option<f32>, mut lines: Baselines) {
     let p = e.paragraphs[e.box(b).paragraph.to_u64()]
     let count = p.items.len().to_u32()
-    let l = Lines { b, cb, left: e.style(b).line_clamp }
+    let l = Lines { b, cb }
+    // The number of pieces when the clamp point came. Those behind it don't show.
+    let shown = NIL.to_u64()
+    let was = f.cut.is_some()
     let strut = line_height(e.style(b), e.font(b))
     while l.spot.item < count {
+        if f.cut.is_some() && !was && shown == NIL.to_u64() { shown = o.stack.len() }
         // What comes first: something that makes a line, or a block, or nothing?
         let ahead = l.spot.item
         while ahead < count && p.items[ahead.to_u64()].kind != .Block && !is_solid(e, p, p.items[ahead.to_u64()]) { ahead += 1 }
@@ -86,7 +79,7 @@ priv fn flow_lines(e: Env, mut o: Out, mut f: Flow, b: u32, cb: Cb, mut top: Opt
             y = next
             cut = break_line(e, mut o, mut f, p, mut l, y, tall)
         }
-        l.clamped = l.left is .Some(n) && n <= 1 && goes_on(e, p, cut.end)
+        l.clamped = f.clamp != NIL && f.cut.is_none() && f.left <= 1 && (goes_on(e, p, cut.end) || goes_on_after(e, f.clamp, b))
         let mark = o.stack.len()
         let line = build_line(e, mut o, p, l, cut, y)
         // A line that is taller than expected may reach floats further down.
@@ -100,10 +93,9 @@ priv fn flow_lines(e: Env, mut o: Out, mut f: Flow, b: u32, cb: Cb, mut top: Opt
             }
         }
         l.stay = false
-        lines.note(y + line.baseline)
+        if f.cut.is_none() { lines.note(y + line.baseline) }
         f.y = y + line.h
-        if l.clamped { return }
-        if l.left is .Some(n) { l.left = .Some(n - 1) }
+        if f.left > 0 { f.left -= 1 }
         l.advance(p, cut.end)
         l.first = false
         // `<br clear>`.
@@ -113,7 +105,10 @@ priv fn flow_lines(e: Env, mut o: Out, mut f: Flow, b: u32, cb: Cb, mut top: Opt
         }
         let later = std.mem.take(mut l.later)
         for c in later { let _ = flow_float(e, mut o, mut f, c, cb, .Some(f.y)) }
+        if l.clamped { f.cut = .Some(f.state()) }
+        l.clamped = false
     }
+    if shown < o.stack.len() { o.hide(shown) }
 }
 
 /// Moves on to `end` and keeps track of the inline boxes that are open there.

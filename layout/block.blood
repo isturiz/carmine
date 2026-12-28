@@ -11,13 +11,16 @@ priv fn layout_block(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     let set = if x.kind == .Cell { s.set_h } else { first_of(s.set_h, given_height(st, fr, w, s.base_h)) }
     let inner_h = inside_height(e, b, s, fr, set)
     let f = Flow { y: fr.top() }
+    if clamp_of(e, b) is .Some(n) { f.clamp = b; f.left = n }
     let mark = o.stack.len()
     let floats = o.floats.len()
     let top: Option<f32> = .Some(0.0)
     let lines = Baselines {}
     flow_children(e, mut o, mut f, b, Cb { x: fr.left(), w: at_least(w - fr.across(), 0.0), h: inner_h }, mut top, mut lines)
     // A formatting context reaches around its floats, and its last margin stays inside (10.6.7).
-    let natural = (f.y + f.strut.sum()).max(f.low_left).max(f.low_right) + fr.bottom()
+    // One that clamps its lines cuts them off instead (CSS Overflow 4, 5.2).
+    let floor = if f.clamp == NIL { f.low_left.max(f.low_right) } else { NOWHERE }
+    let natural = (f.y + f.strut.sum()).max(floor) + fr.bottom()
     if x.control is .Field | .Area | .Select { natural = control_height(e, mut o, b, natural, fr) }
     let h = if s.set_h is .Some(h) { at_least(h, 0.0) } else if x.kind == .Cell { natural } else { settled_height(st, fr, set, natural, s.base_h) }
     let tail = root_height(e, b, s, h)
@@ -77,15 +80,19 @@ priv fn root_height(e: Env, b: u32, s: Space, h: f32) -> f32 {
 
 /// Lays out the children of `b` in the formatting context `f`. `top` is the top of `b`'s border box, or `None` while margins can still move it.
 priv fn flow_children(e: Env, mut o: Out, mut f: Flow, b: u32, cb: Cb, mut top: Option<f32>, mut lines: Baselines) {
-    if e.box(b).paragraph != NIL {
-        flow_lines(e, mut o, mut f, b, cb, mut top, mut lines)
-        return
+    let was = f.cut.is_some()
+    if e.box(b).paragraph != NIL { flow_lines(e, mut o, mut f, b, cb, mut top, mut lines) } else {
+        let shown = NIL.to_u64()
+        let ignored = Baselines {}
+        let at = e.box(b).first
+        while at != NIL {
+            if f.cut.is_some() { flow_child(e, mut o, mut f, b, at, cb, mut top, mut ignored) } else { flow_child(e, mut o, mut f, b, at, cb, mut top, mut lines) }
+            if f.cut.is_some() && !was && shown == NIL.to_u64() { shown = o.stack.len() }
+            at = e.box(at).next
+        }
+        if shown < o.stack.len() { o.hide(shown) }
     }
-    let at = e.box(b).first
-    while at != NIL {
-        flow_child(e, mut o, mut f, b, at, cb, mut top, mut lines)
-        at = e.box(at).next
-    }
+    if !was { f.resume() }
 }
 
 /// Lays out one block-level child, a float or an absolutely positioned box.
@@ -175,6 +182,7 @@ priv fn flow_block(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut 
     }
     let mark = o.stack.len()
     let own = Baselines {}
+    let was = f.cut.is_some()
     flow_children(e, mut o, mut f, c, inner, mut top, mut own)
     let piece = Frag { box: c, w, h: 0.0, border: fr.border, padding: fr.padding, firm: inner.h.is_some() }
     if top.is_none() {
@@ -212,6 +220,7 @@ priv fn flow_block(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut 
     lines.join(Frag { baseline: own.first, last_baseline: own.last, ..piece }, 0.0)
     let id = o.close(mark, left, at, Frag { h, baseline: below(own.first, at), last_baseline: below(own.last, at), ..piece })
     o.stack.push(Link { frag: id, x: left, y: at })
+    if !was && f.cut.is_some() { f.cut = .Some(f.state()) }
 }
 
 /// A block-level box with a formatting context of its own, which has to stay clear of floats (9.5).

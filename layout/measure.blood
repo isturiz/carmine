@@ -80,6 +80,8 @@ priv fn measure<M: Measure>(mut g: Gen, doc: dom.Document, styles: css.Styles, m
     let queries: Vec<text.Query> = []
     let query_at = Vec.filled<u32>(count, NIL)
     let dots = Map.new<u32, Dots>()
+    let clamped = Vec.filled<bool>(count, false)
+    g.clamped_styles(styles, mut clamped)
     for i in 0..g.boxes.len() {
         let s = g.boxes[i].style
         let at = s.to_u64()
@@ -87,7 +89,7 @@ priv fn measure<M: Measure>(mut g: Gen, doc: dom.Document, styles: css.Styles, m
         let st = g.style(styles, i.to_u32())
         let q = query_of(st.text)
         fonts[at] = font_of(mut m, st.text, q)
-        if st.ellipsis || st.line_clamp.is_some() {
+        if st.ellipsis || clamped[at] {
             let runs = m.shape("\u{2026}", 0, 3, q, font_size(st.text), spacing_of(st.text), false)
             let width = width_of(runs)
             dots.insert(s, Dots { runs: move runs, width })

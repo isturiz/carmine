@@ -1,0 +1,102 @@
+/// `line-clamp` (CSS Overflow 4, 4 and 5): after so many lines of a formatting context, whatever follows is hidden. It's laid out all the same, because absolutely positioned boxes in it may still show, but nothing around it gets larger.
+namespace layout
+
+/// Where the flow goes on, for the boxes around the clamp point, as if nothing came after it.
+@derive(Copy, Eq, Show)
+struct Cutoff { y: f32, strut: Strut, sealed: bool, floats: u64, last_top: f32, low_left: f32, low_right: f32 }
+
+fn Flow.state(f: Flow) -> Cutoff { Cutoff { y: f.y, strut: f.strut, sealed: f.sealed, floats: f.floats.len(), last_top: f.last_top, low_left: f.low_left, low_right: f.low_right } }
+
+/// Goes back to the clamp point.
+fn Flow.resume(mut f: Flow) {
+    let .Some(k) = f.cut else { return }
+    f.y = k.y
+    f.strut = k.strut
+    f.sealed = k.sealed
+    f.clear_to = NOWHERE
+    f.floats.truncate(k.floats)
+    f.waiting.clear()
+    f.last_top = k.last_top
+    f.low_left = k.low_left
+    f.low_right = k.low_right
+}
+
+/// Hides the pieces above `mark` on the stack.
+fn Out.hide(mut o: Out, mark: u64) { for i in mark..o.stack.len() { o.stack[i].hidden = true } }
+
+/// How many lines a box lets through. A field shows what it always shows.
+priv fn clamp_of(e: Env, b: u32) -> Option<u32> { if e.box(b).control is .Field | .Area | .Select { .None } else { e.style(b).line_clamp } }
+
+/// Whether anything that shows follows in the paragraph.
+priv fn goes_on(e: Env, p: Paragraph, from: Spot) -> bool {
+    for i in from.item.to_u64()..p.items.len() {
+        let it = p.items[i]
+        if it.kind == .Block { if has_content(e, it.box) { return true }; continue }
+        let rest = Item { start: std.num.min(std.num.max(it.start, from.at), it.end), ..it }
+        if is_solid(e, p, rest) && (it.kind != .Text || rest.end > rest.start) { return true }
+    }
+    false
+}
+
+/// Whether anything follows the box `b` in the formatting context that `root` established.
+priv fn goes_on_after(e: Env, root: u32, b: u32) -> bool {
+    let c = b
+    while c != root && c != NIL {
+        let up = e.box(c).parent
+        if up == NIL { return false }
+        if e.box(up).kind == .Inline {
+            // A block inside inline boxes: the rest of the paragraph that they're in.
+            while e.box(up).kind == .Inline && e.box(up).parent != NIL { up = e.box(up).parent }
+            if e.box(up).paragraph != NIL && e.box(up).kind != .Table {
+                let p = e.paragraphs[e.box(up).paragraph.to_u64()]
+                for i in 0..p.items.len() {
+                    if p.items[i].kind == .Block && p.items[i].box == c { if goes_on(e, p, Spot { item: i.to_u32() + 1, at: p.items[i].end }) { return true }; break }
+                }
+            }
+        } else {
+            let next = e.box(c).next
+            while next != NIL {
+                if has_content(e, next) { return true }
+                next = e.box(next).next
+            }
+        }
+        c = up
+    }
+    false
+}
+
+/// Whether a box in the flow has a line, a size or a formatting context of its own.
+priv fn has_content(e: Env, b: u32) -> bool {
+    let stack: Vec<u32> = [b]
+    while stack.try_pop() is .Some(c) {
+        let x = e.box(c)
+        if !x.in_flow() { continue }
+        if x.alone || x.kind == .Replaced { return true }
+        let st = e.style(c)
+        let fr = frame_of(st, 0.0)
+        if fr.along() > 0.0 || least_height(st, fr, .None) > 0.0 { return true }
+        if set_height(st, fr, .None) is .Some(h) && h > 0.0 { return true }
+        if x.paragraph != NIL { if goes_on(e, e.paragraphs[x.paragraph.to_u64()], Spot { item: 0, at: 0 }) { return true }; continue }
+        let at = x.first
+        while at != NIL {
+            stack.push(at)
+            at = e.box(at).next
+        }
+    }
+    false
+}
+
+/// The styles of all boxes that a clamped line may be in, which need an ellipsis.
+fn Gen.clamped_styles(g: Gen, styles: css.Styles, mut into: Vec<bool>) {
+    let stack: Vec<u32> = []
+    for i in 0..g.boxes.len() { if g.style(styles, i.to_u32()).line_clamp.is_some() { stack.push(i.to_u32()) } }
+    while stack.try_pop() is .Some(b) {
+        into[g.boxes[b.to_u64()].style.to_u64()] = true
+        let at = g.boxes[b.to_u64()].first
+        while at != NIL {
+            let x = g.boxes[at.to_u64()]
+            if !x.alone && x.kind is .Block | .Inline { stack.push(at) }
+            at = x.next
+        }
+    }
+}
