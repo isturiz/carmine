@@ -70,7 +70,12 @@ pub fn enter() -> (Cell, net.Handle, std.sync.Sink<Vec<u8>>) needs { std.sys.Ran
         held: std.sync.Shared.new_mutex<Held>(Held { open: Map.new<u64, Open>() }), pen: std.sync.Shared.new_mutex<u8>(0)
     }
     let asks = said.sink()
-    let io = net.Handle.make(wanted.sink(), move events, net.Boot.disabled(now_ms, seed))
+    let boot = net.Boot.disabled(now_ms, seed)
+    match move (try unheard()) {
+        .Ok(w) => { net.Boot.release(std.mem.replace(mut boot, net.Boot.make(move w, now_ms, std.perf.now_ns(), seed))) }
+        .Err(_) => { problem = "it can't make the engine believe in a network" }
+    }
+    let io = net.Handle.make(wanted.sink(), move events, move boot)
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     if !start_threads(mut threads, common, inbox.sink(), move wanted, move said) { problem = "it can't start its threads" }
     if problem.is_empty() {
@@ -86,6 +91,18 @@ pub fn enter() -> (Cell, net.Handle, std.sync.Sink<Vec<u8>>) needs { std.sys.Ran
     }
     if problem.is_empty() { write_whole(SIDE, [LOCKED]) } else { write_whole(SIDE, problem) }
     (Cell { is_closed: problem.is_empty(), end: move end, memory: move memory, common: move common, inbox: move inbox, threads: move threads }, move io, move asks)
+}
+
+/// The engine calls whoever does its network awake after each command, and without somebody to call it takes itself for offline: then
+/// `navigator.cookieEnabled` is false, and `document.cookie` stays empty. Ours waits at the channel and hears by itself, so this calls nobody.
+priv fn unheard() -> std.sys.Waker fails { std.sys.IoError } {
+    // A queue in memory gives one without asking the system for anything.
+    provide { std.sys.Poll.Test } {
+        let queue = std.sys.Poll.open()?
+        let waker = queue.waker(std.sys.Token { raw: 1 })?
+        std.sys.Poll.close(mut queue) ?? ()
+        move waker
+    }
 }
 
 priv fn drop_line(move l: Option<mac.Lifeline>) needs { mac.System } { if move l is .Some(x) { mac.System.exit(move x, 3) } }

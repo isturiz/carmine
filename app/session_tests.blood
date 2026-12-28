@@ -293,3 +293,19 @@ test "a list is picked from, and the questions of a page are answered" {
         }
     }
 }
+
+@timeout(ms: 180000)
+test "scripts can set cookies and read them" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, ui.WindowHost, Desk.Session } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-session")?
+        defer dir.close_quiet()
+        let program = build_probe(dir)?
+        let site = open_site()?
+        defer close_site(move site)
+        provide { Store.InFolder(dir.join("profile")?), Pages.With(PagesConfig { program: .Some(program) }), Loader.Net(network_of(site), FileFolders {}) } {
+            let p = sit_down()
+            p.go_to("http://site.test:${site.port}/jar")
+            p.until("the script has read what it has set", { b => shows(b, "true taste=sweet") })
+        }
+    }
+}
