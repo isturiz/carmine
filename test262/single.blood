@@ -53,7 +53,7 @@ priv fn run_in(mut vm: js.Vm, mut h: Harness, path: str, source: str, m: Meta, m
     }
     let phase = "runtime"
     let ok = true
-    if mode == Mode.Module { return .Some("modules aren't supported yet") }
+    if mode == Mode.Module { return module_result(mut vm, path, source, m, root_of(h)) }
     let text = if mode == Mode.Strict { "\"use strict\";\n$source" } else { source }
     let s = vm.heap.str_from(text)
     match try vm.compile(s, path, 1, 0) {
@@ -72,8 +72,16 @@ priv fn run_in(mut vm: js.Vm, mut h: Harness, path: str, source: str, m: Meta, m
         return .None
     }
     if !ok { return .Some(describe(mut vm, vm.thrown)) }
-    let left = drain_jobs(mut vm)
+    let map = ModuleMap { paths: [], ids: [] }
+    let left = drain_all(mut vm, mut map, root_of(h), path)
     if vm.stopped { return .Some("stopped in a job") }
+    finish(vm, m, left)
+}
+
+priv fn root_of(h: Harness) -> str { h.root.clone() }
+
+/// What the jobs of a test left behind, compared with what is expected.
+priv fn finish(vm: js.Vm, m: Meta, left: Option<str>) -> Option<str> {
     if m.has("async") {
         let lines = std.hot.with_box<TestHost, Vec<str>>(vm.host_data) { x => x.printed.clone() }
         for l in lines {

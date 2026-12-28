@@ -1,0 +1,215 @@
+/// Reading the tables that test262/unicode.blood makes.
+namespace js
+
+/// Numbers with 5 bits in a character, lowest first, plus 32 if more follow.
+@derive(Copy)
+struct TableReader { at: u64 }
+
+@inline
+priv fn digit_of(c: u8) -> u32 {
+    if c >= 'a' { return (c - 'a').to_u32() + 26 }
+    if c >= 'A' { return (c - 'A').to_u32() }
+    if c >= '0' { return (c - '0').to_u32() + 52 }
+    if c == '+' { 62 } else { 63 }
+}
+
+pub fn TableReader.next(mut r: TableReader, s: [u8]) -> u32 {
+    let v: u32 = 0
+    let shift: u32 = 0
+    while true {
+        let d = digit_of(s[r.at])
+        r.at += 1
+        v = v | ((d & 31) << shift)
+        if d < 32 { break }
+        shift += 5
+    }
+    v
+}
+
+/// The entry of a table with this name.
+pub fn table_text(table: [(str, str)], name: str) -> Option<str> {
+    for e in table { if e.0 == name { return .Some(e.1.clone()) } }
+    .None
+}
+
+pub fn decode_set(text: str) -> CharSet {
+    let s: [u8] = text
+    let out = CharSet.new()
+    let r = TableReader { at: 0 }
+    let at: u32 = 0
+    while r.at < s.len {
+        let lo = at + r.next(s)
+        let hi = lo + r.next(s)
+        out.add(lo, hi)
+        at = hi + 1
+    }
+    out
+}
+
+/// Whether a set has a character, without unpacking it.
+priv fn table_has(text: str, c: u32) -> bool {
+    let s: [u8] = text
+    let r = TableReader { at: 0 }
+    let at: u32 = 0
+    while r.at < s.len {
+        let lo = at + r.next(s)
+        let hi = lo + r.next(s)
+        if c < lo { return false }
+        if c <= hi { return true }
+        at = hi + 1
+    }
+    false
+}
+
+priv const ID_START_AT: u64 = 29
+priv const ID_CONTINUE_AT: u64 = 28
+
+pub fn in_id_start(c: u32) -> bool { is_common_letter(c) || table_has(UC_BINARY[ID_START_AT].1, c) }
+pub fn in_id_continue(c: u32) -> bool { is_common_letter(c) || table_has(UC_BINARY[ID_CONTINUE_AT].1, c) }
+
+/// Letters of Western languages, Chinese and Korean, for which the table needn't be read.
+priv fn is_common_letter(c: u32) -> bool { c >= 0xC0 && c < 0x250 && c != 0xD7 && c != 0xF7 || c >= 0x4E00 && c <= 0x9FFF || c >= 0xAC00 && c <= 0xD7A3 }
+
+/// A mapping of single characters, in runs of the same difference.
+@derive(Copy)
+struct CaseRun { first: u32, last: u32, step: u32, delta: i32 }
+
+@derive(std.Default)
+pub struct CaseMap { runs: Vec<CaseRun> }
+
+/// `name` is `upper`, `lower` or `fold`.
+pub fn CaseMap.load(name: str) -> CaseMap {
+    let text = table_text(UC_CASE, name) ?? ""
+    let s: [u8] = text
+    let out: Vec<CaseRun> = []
+    let r = TableReader { at: 0 }
+    let at: u32 = 0
+    while r.at < s.len {
+        let first = at + r.next(s)
+        let n = r.next(s)
+        let step = r.next(s) + 1
+        let z = r.next(s)
+        let last = first + n * step
+        out.push(CaseRun { first, last, step, delta: if (z & 1) == 1 { 0 - (z / 2 + 1).to_i32() } else { (z / 2).to_i32() } })
+        at = last + 1
+    }
+    CaseMap { runs: move out }
+}
+
+pub fn CaseMap.is_empty(m: CaseMap) -> bool { m.runs.len() == 0 }
+
+pub fn CaseMap.get(m: CaseMap, c: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = m.runs.len()
+    while lo < hi {
+        let k = (lo + hi) / 2
+        if m.runs[k].last < c { lo = k + 1 } else { hi = k }
+    }
+    if lo == m.runs.len() || c < m.runs[lo].first || (c - m.runs[lo].first) % m.runs[lo].step != 0 { return c }
+    (c.to_i32() + m.runs[lo].delta).to_u32()
+}
+
+/// Every character that the mapping changes.
+pub fn CaseMap.changed(m: CaseMap) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for r in m.runs {
+        let c = r.first
+        while c <= r.last {
+            out.push(c)
+            c += r.step
+        }
+    }
+    out
+}
+
+/// Characters whose upper case has more than one character, with it.
+pub fn special_uppers() -> Vec<(u32, Vec<u32>)> {
+    let s: [u8] = UC_SPECIAL[0].1
+    let out: Vec<(u32, Vec<u32>)> = []
+    let r = TableReader { at: 0 }
+    let at: u32 = 0
+    while r.at < s.len {
+        at += r.next(s)
+        let n = r.next(s)
+        let to: Vec<u32> = []
+        for _ in 0..n { to.push(r.next(s)) }
+        out.push((at, move to))
+    }
+    out
+}
+
+/// What changing the case of text needs. The machine loads it once.
+@derive(std.Default)
+pub struct CaseTables { pub upper: CaseMap, pub lower: CaseMap, pub special: Vec<(u32, Vec<u32>)>, pub cased: CharSet, pub ignorable: CharSet }
+
+pub fn CaseTables.load() -> CaseTables {
+    CaseTables { upper: CaseMap.load("upper"), lower: CaseMap.load("lower"), special: special_uppers(), cased: decode_set(table_text(UC_BINARY, "Cased") ?? ""), ignorable: decode_set(table_text(UC_BINARY, "Case_Ignorable") ?? "") }
+}
+
+pub fn CaseTables.special_of(t: CaseTables, c: u32) -> Option<view Vec<u32>> {
+    let i = t.special.view_of().partition_point { e => e.0 < c }
+    if i < t.special.len() && t.special[i].0 == c { .Some(t.special[i].1) } else { .None }
+}
+
+// Properties, 22.2.1's UnicodeMatchProperty and UnicodeMatchPropertyValue. Names count exactly as they are written.
+
+/// The set for `\p{name}` or `\p{name=value}`.
+pub fn property_set(name: str, value: Option<str>) -> Option<CharSet> {
+    if value is .Some(v) {
+        if name == "General_Category" || name == "gc" { return category_set(v) }
+        if name != "Script" && name != "sc" && name != "Script_Extensions" && name != "scx" { return .None }
+        let long = if table_text(UC_SCRIPTS, v) is .Some(_) { v.clone() } else { table_text(UC_ALIASES, v)? }
+        if name == "Script_Extensions" || name == "scx" { if table_text(UC_EXTENSIONS, long) is .Some(t) { return .Some(decode_set(t)) } }
+        return .Some(decode_set(table_text(UC_SCRIPTS, long)?))
+    }
+    if name == "Any" { return .Some(CharSet.of([(0, 0x10FFFF)])) }
+    if name == "ASCII" { return .Some(CharSet.of([(0, 0x7F)])) }
+    if name == "Assigned" { return .Some(category_set("Cn")?.complement()) }
+    if table_text(UC_BINARY, name) is .Some(t) { return .Some(decode_set(t)) }
+    if table_text(UC_ALIASES, "b:$name") is .Some(long) { return .Some(decode_set(table_text(UC_BINARY, long)?)) }
+    category_set(name)
+}
+
+/// A general category, or a group of them such as `L`.
+priv fn category_set(name: str) -> Option<CharSet> {
+    if name.contains(":") { return .None }
+    let short = table_text(UC_ALIASES, "gc:$name")?
+    if table_text(UC_CATEGORIES, short) is .Some(t) { return .Some(decode_set(t)) }
+    let out = CharSet.new()
+    if short == "LC" { for n in ["Lu", "Ll", "Lt"] { out.add_all(decode_set(table_text(UC_CATEGORIES, n)?)) } } else { for e in UC_CATEGORIES { if e.0.starts_with(short) { out.add_all(decode_set(e.1)) } } }
+    if out.ranges.len() == 0 { return .None }
+    out.tidy()
+    .Some(move out)
+}
+
+/// A property of strings for the `v` flag: its single characters and its longer strings.
+pub fn property_strings(name: str) -> Option<(CharSet, Vec<Vec<u32>>)> {
+    let wanted: Vec<str> = []
+    match name {
+        "Basic_Emoji" | "Emoji_Keycap_Sequence" | "RGI_Emoji_Tag_Sequence" | "RGI_Emoji_ZWJ_Sequence" => wanted.push(name.clone()),
+        "RGI_Modifier_Sequence" | "RGI_Emoji_Modifier_Sequence" => wanted.push("RGI_Emoji_Modifier_Sequence"),
+        "RGI_Flag_Sequence" | "RGI_Emoji_Flag_Sequence" => wanted.push("RGI_Emoji_Flag_Sequence"),
+        "RGI_Emoji" => { for e in UC_SEQUENCES { wanted.push(e.0.clone()) } }
+        _ => return .None,
+    }
+    let chars = CharSet.new()
+    let strings: Vec<Vec<u32>> = []
+    for w in wanted {
+        let text = table_text(UC_SEQUENCES, w) ?? ""
+        let s: [u8] = text
+        let r = TableReader { at: 0 }
+        while r.at < s.len {
+            let n = r.next(s)
+            if n == 1 {
+                let c = r.next(s)
+                chars.add(c, c)
+                continue
+            }
+            let one: Vec<u32> = []
+            for _ in 0..n { one.push(r.next(s)) }
+            strings.push(move one)
+        }
+    }
+    chars.tidy()
+    .Some((move chars, move strings))
+}

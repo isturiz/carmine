@@ -66,41 +66,46 @@ pub fn digit_set() -> CharSet { CharSet.of([(48, 57)]) }
 pub fn word_set() -> CharSet { CharSet.of([(48, 57), (65, 90), (95, 95), (97, 122)]) }
 pub fn space_set() -> CharSet { CharSet.of([(9, 13), (32, 32), (0xA0, 0xA0), (0x1680, 0x1680), (0x2000, 0x200A), (0x2028, 0x2029), (0x202F, 0x202F), (0x205F, 0x205F), (0x3000, 0x3000), (0xFEFF, 0xFEFF)]) }
 
-/// Characters with other forms in upper or lower case: pairs of what a character is compared as and the character, sorted.
-pub struct CaseTable { pub pairs: Vec<(u32, u32)>, pub unicode: bool }
+/// What `/i` compares characters by, and which characters are the same to it.
+pub struct CaseTable {
+    map: CaseMap
+    /// Characters whose upper case is longer, which count as themselves without `u`.
+    special: Vec<(u32, Vec<u32>)>
+    /// What a character is compared as and the character, sorted, for those where they differ and what they map to.
+    pub pairs: Vec<(u32, u32)>
+    pub unicode: bool
+}
 
 /// Canonicalize, 22.2.2.7.3, for `/i` with or without `u` or `v`.
-pub fn canonical(c: u32, unicode: bool) -> u32 {
+pub fn CaseTable.canonical(t: CaseTable, c: u32) -> u32 {
     if c < 0x80 {
-        if unicode { return if c >= 65 && c <= 90 { c + 32 } else { c } }
+        if t.unicode { return if c >= 65 && c <= 90 { c + 32 } else { c } }
         return if c >= 97 && c <= 122 { c - 32 } else { c }
     }
-    if unicode { return simple_fold(c) }
-    if c > 0xFFFF || c >= 0xD800 && c < 0xE000 || special_upper(c) is .Some(_) { return c }
-    let u = std.text.upper_char(std.text.Char(c))
-    if u < 0x80 || u > 0xFFFF { c } else { u }
+    let u = t.map.get(c)
+    if t.unicode || u == c { return u }
+    if u < 0x80 || c > 0xFFFF { return c }
+    let i = t.special.view_of().partition_point { e => e.0 < c }
+    if i < t.special.len() && t.special[i].0 == c { c } else { u }
 }
 
 pub fn CaseTable.new(unicode: bool) -> CaseTable {
+    let t = CaseTable { map: CaseMap.load(if unicode { "fold" } else { "upper" }), special: special_uppers(), pairs: [], unicode }
     let pairs: Vec<(u32, u32)> = []
-    // Only characters that map to something else, and what they map to, matter.
     let targets: Vec<u32> = []
-    for block in CASED_BLOCKS { for c in block.0..block.1 + 1 {
-        let k = canonical(c, unicode)
-        if k != c {
-            pairs.push((k, c))
-            targets.push(k)
-        }
-    } }
+    for c in t.map.changed() {
+        let k = t.canonical(c)
+        if k == c { continue }
+        pairs.push((k, c))
+        targets.push(k)
+    }
     targets.sort()
     targets.dedup()
     for k in targets { pairs.push((k, k)) }
     pairs.sort()
-    CaseTable { pairs: move pairs, unicode }
+    t.pairs = move pairs
+    t
 }
-
-/// Ranges that contain every character with a case mapping, with room to spare.
-priv const CASED_BLOCKS: [(u32, u32); 13] = [(0x41, 0x7A), (0xB5, 0x588), (0x10A0, 0x1FFF), (0x2126, 0x2188), (0x24B6, 0x24E9), (0x2C00, 0x2D2D), (0xA640, 0xA7FF), (0xAB53, 0xABBF), (0xFB05, 0xFB06), (0xFF21, 0xFF5A), (0x10400, 0x10D85), (0x118A0, 0x16EFF), (0x1E900, 0x1E943)]
 
 /// Adds every character that `/i` can't tell from one in the set.
 pub fn CharSet.close_case(mut s: CharSet, t: CaseTable) {
@@ -125,7 +130,7 @@ pub fn CharSet.close_case(mut s: CharSet, t: CaseTable) {
 
 /// All characters that are the same as `c` for `/i`, itself included.
 pub fn CaseTable.variants(t: CaseTable, c: u32) -> Vec<u32> {
-    let k = canonical(c, t.unicode)
+    let k = t.canonical(c)
     let out: Vec<u32> = []
     let i = t.pairs.view_of().partition_point { p => p.0 < k }
     while i < t.pairs.len() && t.pairs[i].0 == k {

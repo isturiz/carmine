@@ -85,6 +85,12 @@ priv fn Vm.mark_roots(mut vm: Vm, mut t: Tracer) {
         t.value(r.reason)
     }
     for m in vm.modules { m.trace(mut t) }
+    for r in vm.requests {
+        t.value(Value.str(r.specifier))
+        if r.kind != 0 { t.value(Value.str(r.kind)) }
+        r.trace_promise(mut t)
+    }
+    for g in vm.graphs { g.trace(mut t) }
     for p in vm.programs { p.trace(mut t) }
 }
 

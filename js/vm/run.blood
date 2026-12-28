@@ -442,7 +442,11 @@ priv fn Vm.steps_until_stop(mut vm: Vm) -> Value needs { Host } fails { Throw } 
                 if vm.reload(mut top, mut pc, mut base, mut head, mut consts, mut sites) { continue }
             }
             OP_START => {
-                if (head.flags & CF_GENERATOR) == 0 { continue }
+                if (head.flags & CF_MODULE) != 0 {
+                    // The variables and functions of a module exist now. Its body runs later.
+                    vm.park(0, pc.to_u32())
+                    return UNDEFINED
+                }
                 let r = vm.start_generator(top, pc.to_u32())?
                 if (top.flags & FR_STOP) != 0 { return r }
                 vm.stack[top.dst.to_u64()] = r

@@ -1,0 +1,71 @@
+/// Finds the modules that tests import, in the folder of the one that asks.
+namespace test262
+
+/// Modules by path and kind, so that each is loaded once.
+pub struct ModuleMap { paths: Vec<str>, ids: Vec<u32> }
+
+/// Runs jobs and answers requests for modules until nothing is left.
+pub fn drain_all(mut vm: js.Vm, mut map: ModuleMap, root: str, main: str) -> Option<str> needs { std.sys.Fs, js.Host } {
+    let first: Option<str> = .None
+    while true {
+        let r = drain_jobs(mut vm)
+        if first is .None { first = r.clone() }
+        if vm.stopped { break }
+        let .Some(q) = vm.next_request() else { break }
+        let from = if q.referrer == 0 { main.clone() } else { vm.modules[q.referrer.to_u64()].url.clone() }
+        let name = vm.heap.text(q.specifier)
+        let path = std.path.normalize(std.path.join(std.path.parent(from) ?? "", name))
+        match try load(mut vm, mut map, root, path, q.kind) {
+            .Ok(id) => vm.finish_request(q.id, id, js.UNDEFINED),
+            .Err(_) => {
+                let why = vm.thrown
+                vm.finish_request(q.id, 0, why)
+            }
+        }
+    }
+    first
+}
+
+priv fn load(mut vm: js.Vm, mut map: ModuleMap, root: str, path: str, kind: u32) -> u32 needs { std.sys.Fs } fails { js.Throw } {
+    let type_name = if kind == 0 { "" } else { vm.heap.text(kind) }
+    let key = "$type_name:$path"
+    for i in 0..map.paths.len() { if map.paths[i] == key { return map.ids[i] } }
+    let full = std.path.join(root, path)
+    if !(std.sys.Fs.exists(full) ?? false) { fail vm.type_error("Cannot find module '$path'") }
+    let source = read_source(full)
+    let s = vm.heap.str_from(source)
+    let id: u32 = 0
+    if type_name == "json" {
+        let v = vm.parse_json(s)?
+        id = vm.new_value_module(v, path)
+    } else if type_name == "text" { id = vm.new_value_module(js.Value.str(s), path) } else if type_name != "" { fail vm.type_error("Unknown module type '$type_name'") } else { id = vm.new_module(s, path, 0)? }
+    map.paths.push(key)
+    map.ids.push(id)
+    id
+}
+
+/// Runs a test that is a module.
+pub fn module_result(mut vm: js.Vm, path: str, source: str, m: Meta, root: str) -> Option<str> needs { std.sys.Fs, js.Host } {
+    let map = ModuleMap { paths: [":$path"], ids: [] }
+    let s = vm.heap.str_from(source)
+    let made = try vm.new_module(s, path, 0)
+    let .Ok(id) = made else {
+        if m.negative_phase == "parse" && vm.thrown.is_object() && vm.constructor_name(vm.thrown.handle()) == m.negative_type { return .None }
+        return .Some(describe(mut vm, vm.thrown))
+    }
+    map.ids.push(id)
+    let p = vm.run_module(id)
+    let left = drain_all(mut vm, mut map, root, path)
+    if vm.stopped { return .Some("stopped: ${describe(mut vm, vm.thrown)}") }
+    let (state, value) = vm.promise_state(p)
+    if m.negative_type.len() > 0 {
+        if state != js.P_REJECTED { return .Some("should fail with ${m.negative_type}") }
+        let got = if value.is_object() { vm.constructor_name(value.handle()) } else { vm.show_value(value) }
+        let phase = if vm.modules[id.to_u64()].status < js.M_LINKED { "resolution" } else { "runtime" }
+        if got != m.negative_type || phase != m.negative_phase { return .Some("should fail with ${m.negative_type} in phase ${m.negative_phase}, not with ${describe(mut vm, value)} in phase $phase") }
+        return .None
+    }
+    if state == js.P_REJECTED { return .Some(describe(mut vm, value)) }
+    if state == js.P_PENDING && !m.has("async") { return .Some("the module never finished") }
+    finish(vm, m, left)
+}

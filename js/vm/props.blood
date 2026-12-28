@@ -210,6 +210,7 @@ pub fn Vm.has(mut vm: Vm, start: u32, k: Key) -> bool needs { Host } fails { Thr
     let o = start
     while o != 0 {
         if vm.heap.class_of(o) == C_PROXY { return vm.proxy_has(o, k)? }
+        if vm.heap.class_of(o) == C_NAMESPACE && !k.is_symbol() { return vm.namespace_has(o, k) }
         if vm.own_property(o, k)? is .Some(_) { return true }
         if vm.heap.class_of(o) == C_TYPED_ARRAY && vm.numeric_key(k) is .Some(_) { return false }
         o = vm.heap.proto_of(o)

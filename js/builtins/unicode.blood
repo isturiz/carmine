@@ -1,8 +1,8 @@
-/// Case mapping and normalization of UTF-16 text.
+/// Case mapping of UTF-16 text.
 namespace js
 
 /// Maps every character, with the special cases that don't depend on a language.
-pub fn map_case(units: [u16], upper: bool) -> Vec<u16> {
+pub fn CaseTables.map(t: CaseTables, units: [u16], upper: bool) -> Vec<u16> {
     let out: Vec<u16> = []
     let i: u64 = 0
     while i < units.len() {
@@ -12,20 +12,17 @@ pub fn map_case(units: [u16], upper: bool) -> Vec<u16> {
             c = std.utf16.surrogate_scalar(units[i], units[i + 1])
             n = 2
         }
-        if c >= 0xD800 && c < 0xE000 { out.push(c.to_u16()) } else if !upper && c == 0x3A3 { out.push(if is_final_sigma(units, i) { 0x3C2 } else { 0x3C3 }) } else if !upper && c == 0x130 {
+        if c >= 0xD800 && c < 0xE000 { out.push(c.to_u16()) } else if !upper && c == 0x3A3 { out.push(if t.is_final_sigma(units, i) { 0x3C2 } else { 0x3C3 }) } else if !upper && c == 0x130 {
             out.push(0x69)
             out.push(0x307)
-        } else if special_upper(c) is .Some(s) && upper { for u in std.utf16.utf8_to_utf16(s) { out.push(u) } } else {
-            let k = std.text.Char(c)
-            push_units(mut out, if upper { std.text.upper_char(k) } else { std.text.lower_char(k) })
-        }
+        } else if !upper { push_units(mut out, t.lower.get(c)) } else if t.special_of(c) is .Some(s) { for x in s { push_units(mut out, x) } } else { push_units(mut out, t.upper.get(c)) }
         i += n
     }
     out
 }
 
 /// Whether a capital sigma ends a word: a letter before it and none after it, not counting characters that case ignores.
-priv fn is_final_sigma(units: [u16], at: u64) -> bool {
+priv fn CaseTables.is_final_sigma(t: CaseTables, units: [u16], at: u64) -> bool {
     let i = at
     let before = false
     while i > 0 {
@@ -35,8 +32,8 @@ priv fn is_final_sigma(units: [u16], at: u64) -> bool {
             c = std.utf16.surrogate_scalar(units[i - 1], units[i])
             i -= 1
         }
-        if is_case_ignorable(c) { continue }
-        before = is_cased(c)
+        if t.ignorable.has(c) { continue }
+        before = t.cased.has(c)
         break
     }
     if !before { return false }
@@ -48,8 +45,8 @@ priv fn is_final_sigma(units: [u16], at: u64) -> bool {
             c = std.utf16.surrogate_scalar(units[j - 1], units[j])
             j += 1
         }
-        if is_case_ignorable(c) { continue }
-        return !is_cased(c)
+        if t.ignorable.has(c) { continue }
+        return !t.cased.has(c)
     }
     true
 }

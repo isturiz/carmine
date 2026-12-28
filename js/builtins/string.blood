@@ -166,7 +166,9 @@ pub fn Vm.string_fn(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails 
                 form = if f == "NFC" { 0 } else if f == "NFD" { 1 } else if f == "NFKC" { 2 } else if f == "NFKD" { 3 } else { fail vm.range_error("The normalization form should be one of NFC, NFD, NFKC, NFKD.") }
             }
             let units = vm.heap.units(s)
-            Value.str(vm.heap.str_from_units(normalize(units, form)))
+            if vm.normal.is_empty() { vm.normal = NormalTables.load() }
+            let out = vm.normal.normalize(units, form)
+            Value.str(vm.heap.str_from_units(out))
         }
         24 | 25 => {
             let want = vm.to_length(x)?
@@ -428,5 +430,7 @@ priv fn Vm.change_case(mut vm: Vm, s: u32, upper: bool) -> u32 {
         if plain { return if same { s } else { vm.heap.str_from_latin1(out) } }
     }
     let units = vm.heap.units(s)
-    vm.heap.str_from_units(map_case(units, upper))
+    if vm.cases.upper.is_empty() { vm.cases = CaseTables.load() }
+    let out = vm.cases.map(units, upper)
+    vm.heap.str_from_units(out)
 }

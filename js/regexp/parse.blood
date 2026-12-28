@@ -482,6 +482,7 @@ priv fn RegExpParser.atom_escape(mut p: RegExpParser) -> u32 fails { PatternFaul
         if p.unicode || n < p.count_groups() {
             p.at = i
             if n > p.max_back { p.max_back = n }
+            if (p.flags & RF_IGNORE_CASE) != 0 { p.need_fold() }
             return p.node(RN_BACK, n, if (p.flags & RF_IGNORE_CASE) != 0 { 1 } else { 0 }, 0)
         }
     }
@@ -489,6 +490,7 @@ priv fn RegExpParser.atom_escape(mut p: RegExpParser) -> u32 fails { PatternFaul
         p.at += 1
         if !p.eat('<') { fail p.bad("Invalid named reference") }
         let name = p.group_name()?
+        if (p.flags & RF_IGNORE_CASE) != 0 { p.need_fold() }
         let n = p.node(RN_NAMED_BACK, 0, 0, if (p.flags & RF_IGNORE_CASE) != 0 { 1 } else { 0 })
         p.pending.push((n, move name))
         return n

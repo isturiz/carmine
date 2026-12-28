@@ -93,6 +93,7 @@ pub const CF_CLASS: u32 = 128
 /// Sloppy code that uses `this`, which must be an object then.
 pub const CF_BOX_THIS: u32 = 256
 pub const CF_METHOD: u32 = 512
+pub const CF_MODULE: u32 = 1024
 
 pub const CT_LOOP: u8 = 0
 pub const CT_SWITCH: u8 = 1
@@ -336,6 +337,8 @@ pub fn Compiler.open_scope(mut c: Compiler, s: u32) fails { TooLarge } {
     let has_env = c.tree.scopes[s.to_u64()].has_env
     let lets: Vec<u32> = []
     let slots: u32 = 0
+    // The scope has the first register, where the module system looks for it.
+    let e = if has_env { c.reg()? } else { 0 }
     // Variables that start out undefined come first.
     for v in vars { if c.tree.vars[v.to_u64()].captured && starts_undefined(c.tree.vars[v.to_u64()].kind) {
         c.tree.vars[v.to_u64()].at = slots
@@ -365,7 +368,6 @@ pub fn Compiler.open_scope(mut c: Compiler, s: u32) fails { TooLarge } {
         }
     }
     if has_env {
-        let e = c.reg()?
         let up = c.env_of_parent(outer)
         c.emit(OP_NEW_ENV, std.num.min(plain, 255), e, up, slots)
         if plain > 255 {

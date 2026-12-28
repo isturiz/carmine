@@ -63,6 +63,8 @@ pub struct Program {
     /// Which Latin-1 units a match can start with, if that is known.
     pub first: Option<FastSet>
     pub source: u32
+    /// For comparing with groups under `/i`.
+    pub fold: Option<CaseTable>
 }
 
 pub fn Program.trace(p: Program, mut t: Tracer) { t.value(Value.str(p.source)) }
@@ -84,10 +86,10 @@ pub fn compile_regexp(pattern: [u16], flags: u32) -> Result<Program, str> {
     if m.too_big { return .Err("Regular expression too large") }
     let first = m.first_set(root)
     let ProgramMaker { p, code, counters, .. } = move m
-    let RegExpParser { classes, lists, groups, names, .. } = move p
+    let RegExpParser { classes, lists, groups, names, fold, .. } = move p
     let fast: Vec<FastSet> = []
     for s in move classes { fast.push(FastSet.new(move s)) }
-    .Ok(Program { code: move code, classes: move fast, lists: move lists, groups, counters, names: move names, flags, first: if first is .Some(s) { .Some(FastSet.new(CharSet { ranges: s.ranges.clone() })) } else { .None }, source: 0 })
+    .Ok(Program { code: move code, classes: move fast, lists: move lists, groups, counters, names: move names, flags, first: if first is .Some(s) { .Some(FastSet.new(CharSet { ranges: s.ranges.clone() })) } else { .None }, source: 0, fold: move fold })
 }
 
 priv fn ProgramMaker.emit(mut m: ProgramMaker, op: u8, a: u32, b: u32, c: u32) -> u64 {

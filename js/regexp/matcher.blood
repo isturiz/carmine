@@ -122,7 +122,7 @@ priv fn assertion_holds<U: CodeUnit + std.Copy>(kind: u32, s: [U], pos: u64) -> 
 }
 
 /// Compares the text of a group with what is at `pos`. Gives the place after it, or -1.
-priv fn match_back<U: CodeUnit + std.Copy>(m: Matcher, s: [U], group: u32, pos: u64, back: bool, fold: bool, unicode: bool) -> i64 {
+priv fn match_back<U: CodeUnit + std.Copy>(p: Program, m: Matcher, s: [U], group: u32, pos: u64, back: bool, fold: bool, unicode: bool) -> i64 {
     let a = m.caps[(group * 2).to_u64()]
     let b = m.caps[(group * 2 + 1).to_u64()]
     if a == NO_POSITION || b == NO_POSITION { return pos.to_i64() }
@@ -139,7 +139,8 @@ priv fn match_back<U: CodeUnit + std.Copy>(m: Matcher, s: [U], group: u32, pos: 
             c = std.utf16.surrogate_scalar(CodeUnit.wide(s[a.to_u64() + i - 1]), u)
             d = std.utf16.surrogate_scalar(CodeUnit.wide(s[at + i - 1]), v)
         }
-        if canonical(c, unicode) != canonical(d, unicode) { return -1 }
+        let same = if p.fold is .Some(t) { t.canonical(c) == t.canonical(d) } else { false }
+        if !same { return -1 }
     }
     (if back { at } else { at + n }).to_i64()
 }
@@ -163,7 +164,7 @@ priv fn run_match<U: CodeUnit + std.Copy>(p: Program, mut m: Matcher, s: [U], st
                 }
             }
             RI_BACK => {
-                let n = match_back(m, s, i.a, pos, i.b == 1, i.c == 1, unicode)
+                let n = match_back(p, m, s, i.a, pos, i.b == 1, i.c == 1, unicode)
                 if n < 0 { ok = false } else {
                     pos = n.to_u64()
                     pc += 1
@@ -174,7 +175,7 @@ priv fn run_match<U: CodeUnit + std.Copy>(p: Program, mut m: Matcher, s: [U], st
                 let n = pos.to_i64()
                 for k in i.a..i.a + i.b {
                     let g = p.lists[k.to_u64()]
-                    if m.caps[(g * 2).to_u64()] != NO_POSITION && m.caps[(g * 2 + 1).to_u64()] != NO_POSITION { n = match_back(m, s, g, pos, (i.c & 2) != 0, (i.c & 1) != 0, unicode) }
+                    if m.caps[(g * 2).to_u64()] != NO_POSITION && m.caps[(g * 2 + 1).to_u64()] != NO_POSITION { n = match_back(p, m, s, g, pos, (i.c & 2) != 0, (i.c & 1) != 0, unicode) }
                 }
                 if n < 0 { ok = false } else {
                     pos = n.to_u64()
