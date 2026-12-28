@@ -199,3 +199,52 @@ test "kept files are listed, the newest first, and none of private windows" {
     p.file_news(secret, .Kept { path: "/d/y.zip" }, mut out)
     assert p.kept_files.is_empty() && out.is_empty()
 }
+
+priv fn choices(id: u64, y: f32) -> ipc.FromPage {
+    .Choose { id, x: 1.0, y, w: 90.0, h: 20.0, at: 1, lines: [ipc.Line { text: "Reds", kind: .Label }, ipc.Line { text: "Car\u{202E}mine", kind: .Choice }, ipc.Line { text: "Rose", kind: .Off }] }
+}
+
+priv fn picks(out: Vec<Effect>) -> Vec<(u64, u32)> {
+    let all: Vec<(u64, u32)> = []
+    for e in out { if e is .Send { message: .Chosen { id, at }, .. } { all.push((id, at)) } }
+    all
+}
+
+test "a page's list gives one answer, and only for a line that can be picked" {
+    for (at, is_open) in [(1u32, true), (0, false), (2, false), (3, false), (9_999_999, false)] {
+        let (s, id) = page_at("https://a.test/")
+        let window = s.windows[0].id
+        assert hear(mut s, id, choices(4, std.f32.NAN)).is_empty()
+        assert s.windows[0].menu is .Choice && s.windows[0].tab().choice is .Some(c) && c.y == 0.0 && c.lines[1].text == "Carmine"
+        let out: Vec<Effect> = []
+        s.run(window, .Choose { at }, mut out)
+        s.run(window, .Choose { at: 1 }, mut out)
+        assert picks(out) == if is_open { [(4, 1)] } else { [] }
+        assert s.windows[0].menu is .None && s.windows[0].tab().choice is .None
+    }
+}
+
+test "a page's list opens only for whoever is using that page" {
+    let (s, id) = page_at("https://a.test/")
+    let window = s.windows[0].id
+    let out: Vec<Effect> = []
+    // Not while something is typed in the address bar, not over another menu, and not from a tab behind.
+    s.run(window, .FocusAddress, mut out)
+    let _ = hear(mut s, id, choices(1, 0.0))
+    assert s.windows[0].menu is .None && s.windows[0].tab().choice is .None
+    s.run(window, .FocusPage, mut out)
+    s.run(window, .OpenMenu { menu: .Main }, mut out)
+    let _ = hear(mut s, id, choices(2, 0.0))
+    assert s.windows[0].menu is .Main
+    s.run(window, .NewTab, mut out)
+    let _ = hear(mut s, id, choices(3, 0.0))
+    assert s.windows[0].menu is .None
+    // It goes with its document.
+    s.run(window, .PickTab { tab: id }, mut out)
+    s.run(window, .FocusPage, mut out)
+    let _ = hear(mut s, id, choices(4, 0.0))
+    assert s.windows[0].menu is .Choice
+    s.run(window, .Open { url: "https://b.test/" }, mut out)
+    let _ = arrive_at(mut s, id)
+    assert s.windows[0].menu is .None && s.windows[0].tab().choice is .None && picks(out).is_empty()
+}

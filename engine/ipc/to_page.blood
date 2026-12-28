@@ -110,6 +110,12 @@ pub fn ToPage.into_frame(move m: ToPage) -> Frame fails { Bad } {
             put_text(mut out, text, MAX_TEXT)?
             finish(move out)?
         }
+        .Chosen { id, at } => {
+            let out = head(20)
+            out.push_u64_le(id)
+            out.push_u32_le(at)
+            finish(move out)?
+        }
         .MayLeave { id } => {
             let out = head(16)
             out.push_u64_le(id)
@@ -186,6 +192,7 @@ pub fn Frame.into_to_page(move f: Frame) -> ToPage fails { Bad } {
         14 => ToPage.Return { url: get_text(mut r, MAX_URL)?, y: get_f32(mut r)? },
         15 => ToPage.Answer { id: get_u64(mut r)?, yes: get_bool(mut r)?, text: get_text(mut r, MAX_TEXT)? },
         16 => ToPage.MayLeave { id: get_u64(mut r)? },
+        20 => ToPage.Chosen { id: get_u64(mut r)?, at: get_u32(mut r)? },
         _ => fail Bad.Unknown,
     }
     finished(r)?

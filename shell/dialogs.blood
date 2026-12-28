@@ -65,6 +65,32 @@ fn State.page_asks(mut s: State, w: u64, t: u64, id: u64, kind: ipc.Question, te
     if s.windows[w].active == tab && s.windows[w].focus is .Page { s.focus(w, .Page) }
 }
 
+/// A list to choose from, which a page has opened. The place is in points of the page.
+@derive(Eq, Show)
+pub struct Choice {
+    pub id: u64
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub at: u32
+    pub lines: Vec<ipc.Line>
+}
+
+/// Shows the list of a page, if it's the one that someone is looking at and working with. It never takes the keys from the address bar.
+fn State.offer(mut s: State, w: u64, t: u64, move c: Choice) {
+    if s.windows[w].front() != t || !(s.windows[w].menu is .None) || !(s.windows[w].focus is .Page) || s.windows[w].tabs[t].dialog is .Some(_) { return }
+    if !c.lines.any({ l => l.kind is .Choice }) { return }
+    for l in mut c.lines { l.text = clean(l.text, MAX_TITLE) }
+    s.windows[w].tabs[t].choice = .Some(c)
+    s.windows[w].menu = .Choice
+}
+
+fn State.choose(mut s: State, w: u64, t: u64, at: u32, mut out: Vec<Effect>) {
+    let .Some(c) = std.mem.take(mut s.windows[w].tabs[t].choice) else { return }
+    if at.to_u64() < c.lines.len() && c.lines[at.to_u64()].kind is .Choice { out.push(.Send { tab: s.windows[w].tabs[t].id, message: .Chosen { id: c.id, at } }) }
+}
+
 fn State.answer_dialog(mut s: State, w: u64, t: u64, yes: bool, mut out: Vec<Effect>) {
     let .Some(d) = std.mem.take(mut s.windows[w].tabs[t].dialog) else { return }
     s.focus(w, .Page)
@@ -117,6 +143,8 @@ priv fn State.let_go(mut s: State, w: u64, t: u64) {
 fn State.forget_dialogs(mut s: State, w: u64, t: u64) {
     s.let_go(w, t)
     s.windows[w].tabs[t].dialogs = 0
+    s.windows[w].tabs[t].choice = .None
+    if s.windows[w].front() == t && s.windows[w].menu is .Choice { s.windows[w].menu = .None }
     s.windows[w].tabs[t].is_muted = false
     if s.windows[w].active == s.windows[w].tabs[t].id && s.windows[w].focus is .Dialog { s.focus(w, .Page) }
 }

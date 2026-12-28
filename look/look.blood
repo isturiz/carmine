@@ -17,8 +17,10 @@ pub enum Msg {
     /// A tab is held (`by` 0) or dragged so many places from where it was.
     Hold { window: shell.WindowId, tab: shell.TabId, index: u64 }
     Drag { window: shell.WindowId, tab: shell.TabId, by: i64 }
-    /// Moves the mark in an open menu, or picks what is marked.
-    Mark { window: shell.WindowId, by: i64 }
+    /// Moves the mark in an open menu, or picks what is marked. `part` is what shows of a list that is too long for the window.
+    Mark { window: shell.WindowId, by: i64, part: Part }
+    /// The wheel turned over such a list, by so many points.
+    Roll { window: shell.WindowId, by: f32, part: Part }
     PickMarked { window: shell.WindowId }
     /// The empty part of the title bar is pressed, and the window has to follow the mouse.
     Grab { window: shell.WindowId }
@@ -27,6 +29,10 @@ pub enum Msg {
     /// The window has another size or place, or came to the front or left it.
     Changed { window: shell.WindowId, info: ui.WindowInfo }
 }
+
+/// The lines `first..first + fits` of a list with `of` lines.
+@derive(Copy, Eq, Show)
+pub struct Part { pub first: u64, pub fits: u64, pub of: u64 }
 
 /// A style ready to draw with: its colours for the appearance in use, and whom the messages come from.
 pub struct Look {
@@ -85,6 +91,9 @@ pub struct Shown {
     pub menu_x: f32 = 0.0
     pub menu_y: f32 = 0.0
     pub marked: Option<u64> = .None
+    /// The first line that shows of a page's list, once someone has moved it, and what the wheel has turned short of a line.
+    pub top: Option<u64> = .None
+    pub turned: f32 = 0.0
     /// The tab under a pressed mouse and where it was when that began.
     pub held: Option<(shell.TabId, u64)> = .None
     /// The last `focus_turn` that was carried out.

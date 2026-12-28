@@ -57,3 +57,119 @@ test "what comes late is painted, though the document stays the same" {
         d.leave()
     }
 }
+
+test "text is selected with the mouse and copied" {
+    provide { Wire.Kept } {
+        let d = sit_down("<body style='margin:0;font:20px sans-serif'><p id=p style='margin:0'>one two three</p>")?
+        d.hears(.Down { x: 1.0, y: 10.0, button: 0, clicks: 1, keys: ipc.Keys {} })
+        d.hears(.Move { x: 200.0, y: 10.0 })
+        d.hears(.Up { x: 200.0, y: 10.0, button: 0, keys: ipc.Keys {} })
+        let _ = Heard.heard()
+        d.hears(.KeyDown { key: "c", text: "c", keys: ipc.Keys { command: true }, repeat: false })
+        assert Heard.heard().contains(.Selection { text: "one two three" })
+        // Two clicks take a word.
+        d.hears(.Down { x: 60.0, y: 10.0, button: 0, clicks: 1, keys: ipc.Keys {} })
+        d.hears(.Up { x: 60.0, y: 10.0, button: 0, keys: ipc.Keys {} })
+        d.hears(.Down { x: 60.0, y: 10.0, button: 0, clicks: 2, keys: ipc.Keys {} })
+        d.hears(.Up { x: 60.0, y: 10.0, button: 0, keys: ipc.Keys {} })
+        let _ = Heard.heard()
+        d.hears(.KeyDown { key: "c", text: "c", keys: ipc.Keys { command: true }, repeat: false })
+        assert Heard.heard().contains(.Selection { text: "two" })
+        d.leave()
+    }
+}
+
+test "a field takes what is typed, pasted and cut" {
+    provide { Wire.Kept } {
+        let d = sit_down("<body style='margin:0'><input id=i style='position:absolute;left:0;top:0;width:200px;height:30px'>")?
+        d.hears(.Down { x: 20.0, y: 10.0, button: 0, clicks: 1, keys: ipc.Keys {} })
+        d.hears(.Up { x: 20.0, y: 10.0, button: 0, keys: ipc.Keys {} })
+        for c in ["a", "ñ", "o"] { d.hears(.KeyDown { key: c.clone(), text: c.clone(), keys: ipc.Keys {}, repeat: false }); d.hears(.KeyUp { key: c.clone(), keys: ipc.Keys {} }) }
+        assert d.value("i.value") == "año"
+        d.hears(.Insert { text: " nuevo" })
+        assert d.value("i.value") == "año nuevo"
+        d.hears(.KeyDown { key: "Backspace", text: "", keys: ipc.Keys {}, repeat: false })
+        assert d.value("i.value") == "año nuev"
+        d.hears(.KeyDown { key: "a", text: "a", keys: ipc.Keys { command: true }, repeat: false })
+        let _ = Heard.heard()
+        d.hears(.KeyDown { key: "x", text: "x", keys: ipc.Keys { command: true }, repeat: false })
+        assert Heard.heard().contains(.Selection { text: "año nuev" })
+        assert d.value("i.value") == ""
+        d.leave()
+    }
+}
+
+test "links say where they lead, and open where they are told to" {
+    provide { Wire.Kept } {
+        let d = sit_down("<body style='margin:0'><a href='/next' style='position:absolute;left:0;top:0;width:100px;height:40px'>next</a><p style='position:absolute;top:100px'>text</p>")?
+        d.hears(.Move { x: 20.0, y: 10.0 })
+        let said = Heard.heard()
+        assert said.contains(.Hover { url: "https://site.test/next" }) && said.contains(.Pointer { shape: .Pointer })
+        d.hears(.Move { x: 5.0, y: 125.0 })
+        let said = Heard.heard()
+        assert said.contains(.Hover { url: "" }) && said.contains(.Pointer { shape: .Text })
+        for (keys, into) in [(ipc.Keys {}, ipc.Into.This), (ipc.Keys { command: true }, ipc.Into.Behind), (ipc.Keys { command: true, shift: true }, ipc.Into.Front)] {
+            d.hears(.Down { x: 20.0, y: 10.0, button: 0, clicks: 1, keys })
+            d.hears(.Up { x: 20.0, y: 10.0, button: 0, keys })
+            assert Heard.heard().any({ m => m is .Navigate { url, into: there, by_user: true, .. } && url == "https://site.test/next" && there == into })
+        }
+        d.leave()
+    }
+}
+
+test "a script moves through the history of its document" {
+    provide { Wire.Kept } {
+        let d = sit_down("<p>text</p>")?
+        let _ = Heard.heard()
+        let _ = d.value("history.pushState({n: 1}, '', '/one')")
+        d.pass(20)
+        assert Heard.heard().contains(.Moved { url: "https://site.test/one", replace: false })
+        let _ = d.value("history.replaceState({n: 2}, '', '/two')")
+        d.pass(20)
+        assert Heard.heard().contains(.Moved { url: "https://site.test/two", replace: true })
+        let _ = d.value("addEventListener('popstate', e => document.title = 'back ' + JSON.stringify(e.state))")
+        d.s.take(mut d.p, .Return { url: "https://site.test/page", y: 0.0 })
+        d.pass(40)
+        assert d.value("location.pathname") == "/page" && d.value("document.title") == "back null"
+        // The window asked for it, so it isn't news.
+        assert !Heard.heard().any({ m => m is .Moved { .. } })
+        d.leave()
+    }
+}
+
+test "keys that move the page ask it first" {
+    provide { Wire.Kept } {
+        let d = sit_down("<body style='margin:0'><div style='height:3000px'></div>")?
+        d.hears(.KeyDown { key: "ArrowDown", text: "", keys: ipc.Keys {}, repeat: false })
+        assert d.value("scrollY") == "40"
+        let _ = d.value("addEventListener('keydown', e => e.preventDefault())")
+        d.hears(.KeyDown { key: "End", text: "", keys: ipc.Keys {}, repeat: false })
+        assert d.value("scrollY") == "40"
+        d.leave()
+    }
+}
+
+test "a list to choose from opens in the window, and the page hears what was picked" {
+    provide { Wire.Kept } {
+        let d = sit_down("<body style='margin:0'><select id=s style='position:absolute;left:10px;top:20px;width:120px;height:30px'><option>one<optgroup label=more><option selected>two<option disabled>three</optgroup><option value=4>four</select>")?
+        let _ = d.value("(window.heard = [], ['input','change'].forEach(n => s.addEventListener(n, e => heard.push(e.type + s.value))), 0)")
+        let _ = Heard.heard()
+        d.hears(.Down { x: 30.0, y: 30.0, button: 0, clicks: 1, keys: ipc.Keys {} })
+        d.hears(.Up { x: 30.0, y: 30.0, button: 0, keys: ipc.Keys {} })
+        let asked = [m.clone() for m in Heard.heard() if m is .Choose { .. }]
+        assert asked.len() == 1
+        let .Choose { id, x, y, w, h, at, lines } = asked[0] else { assert false; return }
+        assert (x, y, w, h) == (10.0, 20.0, 120.0, 30.0) && at == 2
+        assert [l.text.clone() for l in lines] == ["one", "more", "two", "three", "four"]
+        assert lines[1].kind == .Label && lines[3].kind == .Off && lines[4].kind == .Choice
+        d.s.take(mut d.p, .Chosen { id, at: 4 })
+        d.pass(20)
+        assert d.value("s.value + ' ' + heard") == "4 input4,change4"
+        // Nothing is open any more, so another answer does nothing.
+        d.s.take(mut d.p, .Chosen { id, at: 0 })
+        assert d.value("s.value") == "4"
+        d.hears(.KeyDown { key: "ArrowDown", text: "", keys: ipc.Keys {}, repeat: false })
+        assert Heard.heard().any({ m => m is .Choose { at: 4, .. } })
+        d.leave()
+    }
+}

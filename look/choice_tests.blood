@@ -1,0 +1,86 @@
+/// The lists of pages: `<select>`.
+namespace look
+
+/// A page's list with so many lines, of which `at` is chosen, for a field at the given place.
+priv fn with_list(lines: u32, at: u32, x: f32, y: f32) -> Bench {
+    let b = Bench.of(sample(1), 1000.0, 700.0)
+    let out: Vec<shell.Effect> = []
+    b.h.s.said(b.h.s.windows[0].active, .Choose { id: 9, x, y, w: 240.0, h: 24.0, at, lines: [ipc.Line { text: "Line $i", kind: if i == 1 { .Off } else { .Choice } } for i in 0..lines] }, mut out)
+    b.step()
+    b
+}
+
+priv fn page_of(b: Bench) -> ui.Rect { b.h.look().places(b.h.s, b.h.s.windows[0], b.size).page }
+
+/// The place of the list in the window. It has none when it is closed.
+priv fn list_of(b: Bench) -> ui.Rect { b.scene.rect_of(b.h.look().choices_id()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+priv fn picked(b: Bench) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for e in b.h.out { if e is .Send { message: .Chosen { id: 9, at }, .. } { all.push(at) } }
+    all
+}
+
+priv fn Bench.key(mut b: Bench, key: ui.KeyIn) { b.give(.Key { key, mods: ui.Mods {} }) }
+
+priv fn Bench.wheel(mut b: Bench, dy: f32) {
+    let r = list_of(b)
+    b.give(.Wheel { x: r.x + 60.0, y: r.y + 60.0, dy, dx: 0.0, phase: .Changed, momentum_phase: .None, precise: true })
+}
+
+/// Clicks at a line, counted from the first one that shows.
+priv fn Bench.click_line(mut b: Bench, line: u64) {
+    let (r, z) = (list_of(b), b.h.look().size)
+    b.click(r.x + 60.0, r.y + z.menu_pad + z.row * (line.to_f32() + 0.5))
+}
+
+test "a page's list opens under its field, and a click or a key picks a line" {
+    let b = with_list(5, 2, 50.0, 100.0)
+    let (r, page) = (list_of(b), page_of(b))
+    assert r.x == page.x + 50.0 && r.y == page.y + 124.0 && r.w == 240.0
+    b.click_line(3)
+    assert picked(b) == [3] && b.h.s.windows[0].menu is .None
+    // The keys begin at the line that is chosen, and pass over the one that can't be picked.
+    let b = with_list(5, 2, 50.0, 100.0)
+    b.key(.Up)
+    b.key(.Enter)
+    assert picked(b) == [0]
+    let b = with_list(5, 2, 50.0, 100.0)
+    b.click_line(1)
+    assert picked(b).is_empty()
+    b.key(.Escape)
+    assert picked(b).is_empty() && b.h.s.windows[0].menu is .None
+}
+
+test "a long list opens at the line that is chosen, and the wheel and the keys go through all of it" {
+    let b = with_list(5_000, 2_500, 50.0, 100.0)
+    let z = b.h.look().size
+    let fits = ((list_of(b).h - z.menu_pad * 2.0) / z.row).to_u64()
+    assert fits > 10 && fits < 30
+    b.click_line(fits / 2)
+    assert picked(b) == [2_500]
+    let b = with_list(5_000, 2_500, 50.0, 100.0)
+    // Half a line and another half are one.
+    b.wheel(z.row / 2.0)
+    b.wheel(z.row / 2.0)
+    b.click_line(fits / 2)
+    assert picked(b) == [2_501]
+    let b = with_list(5_000, 2_500, 50.0, 100.0)
+    b.wheel(1.0e9)
+    b.click_line(fits - 1)
+    assert picked(b) == [4_999]
+    let b = with_list(5_000, 0, 50.0, 100.0)
+    for _ in 0..100 { b.key(.Down) }
+    b.click_line(fits - 1)
+    assert picked(b) == [101]
+}
+
+test "a page's list stays over the page, wherever the page says that its field is" {
+    for (x, y) in [(50.0f32, -900.0f32), (-900.0, 100.0), (5_000.0, 5_000.0), (50.0, 560.0), (0.0, 0.0)] {
+        for lines in [2u32, 5_000] {
+            let b = with_list(lines, 0, x, y)
+            let (r, page) = (list_of(b), page_of(b))
+            assert r.h > 0.0 && r.x >= page.x && r.y >= page.y && r.right() <= b.size.w && r.y + r.h <= b.size.h
+        }
+    }
+}

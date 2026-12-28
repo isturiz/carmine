@@ -1,0 +1,78 @@
+/// `<select>`: the engine has no window to open a list in, so ours shows it.
+namespace page
+
+/// The list that is open, or was last.
+struct Offer {
+    id: u64
+    doc: u32
+    node: base.NodeId
+    /// For each line the number of its option, or -1 for the name of a group.
+    options: Vec<i32> = []
+}
+
+/// Whether an element opens a list, instead of showing it on the page.
+fn opens_list(d: dom.Document, node: base.NodeId) -> bool {
+    node.is_some() && d.is_element(node, base.atom.SELECT) && !d.has_attr(node, base.atom.DISABLED) && !d.has_attr(node, base.atom.MULTIPLE) && (std.num.parse_u64(d.attr(node, base.atom.SIZE) ?? "1") ?? 1) <= 1
+}
+
+/// Hands the options of an element to the window. Its place counts from the corner of what the window shows of the page.
+fn State.offer(mut s: State, mut p: web.Page, doc: u32, node: base.NodeId) needs { Wire } {
+    p.host.enter(doc)
+    let offer = Offer { id: s.requests + 1, doc, node }
+    let lines: Vec<ipc.Line> = []
+    let option = 0
+    let chosen = web.HTMLSelectElement_selected_index(p.host.doc, node)
+    let at = 0u32
+    let boxes = web.node_boxes(mut p.host, node)
+    let d: view dom.Document = p.host.doc
+    let child = d.at(node).first
+    while child.is_some() && lines.len() < ipc.MAX_LINES {
+        if d.is_element(child, base.atom.OPTGROUP) {
+            lines.push(ipc.Line { text: clipped((d.attr(child, base.atom.LABEL) ?? "").to_owned(), LONGEST_LINE), kind: .Label })
+            offer.options.push(-1)
+            let off = d.has_attr(child, base.atom.DISABLED)
+            let inner = d.at(child).first
+            while inner.is_some() && lines.len() < ipc.MAX_LINES {
+                if d.is_element(inner, base.atom.OPTION) { add_option(d, inner, off, option, chosen, mut lines, mut offer.options, mut at); option += 1 }
+                inner = d.at(inner).next
+            }
+        } else if d.is_element(child, base.atom.OPTION) { add_option(d, child, false, option, chosen, mut lines, mut offer.options, mut at); option += 1 }
+        child = d.at(child).next
+    }
+    let scroll = p.host.view.scroll
+    p.host.enter(p.top)
+    if boxes.is_empty() || lines.is_empty() { return }
+    s.requests += 1
+    let (zoom, box) = (s.view.zoom, boxes[0])
+    s.offered = .Some(offer)
+    Wire.send(.Choose { id: s.requests, x: (box.x - scroll.x) * zoom, y: (box.y - scroll.y) * zoom, w: box.w * zoom, h: box.h * zoom, at, lines })
+}
+
+priv fn add_option(d: dom.Document, node: base.NodeId, off: bool, option: i32, chosen: i32, mut lines: Vec<ipc.Line>, mut options: Vec<i32>, mut at: u32) {
+    if d.has_attr(node, base.atom.HIDDEN) { return }
+    if option == chosen { at = lines.len().to_u32() }
+    let label = (d.attr(node, base.atom.LABEL) ?? "").to_owned()
+    lines.push(ipc.Line { text: clipped(if label.is_empty() { web.collapse(d.text_content(node)) } else { label }, LONGEST_LINE), kind: if off || d.has_attr(node, base.atom.DISABLED) { .Off } else { .Choice } })
+    options.push(option)
+}
+
+/// The longest line of a list.
+priv const LONGEST_LINE: u64 = 1_000
+
+/// Someone has picked a line. The page hears of it as from any other browser: `input` and then `change`.
+fn State.chosen(mut s: State, mut p: web.Page, id: u64, line: u32) {
+    let .Some(offer) = std.mem.take(mut s.offered) else { return }
+    if offer.id != id || line.to_u64() >= offer.options.len() || offer.options[line.to_u64()] < 0 || offer.doc >= p.host.documents() { return }
+    let option = offer.options[line.to_u64()]
+    let .Some(heap) = p.open_heap(offer.doc) else { return }
+    let is_there = offer.node.ix.to_u64() < p.runtimes[heap.ix].host.doc.nodes.len() && opens_list(p.runtimes[heap.ix].host.doc, offer.node)
+    if is_there && web.HTMLSelectElement_selected_index(p.runtimes[heap.ix].host.doc, offer.node) != option {
+        web.HTMLSelectElement_set_selected_index(mut p.runtimes[heap.ix].host.doc, offer.node, option)
+        for name in ["input", "change"] {
+            let target = web.node_target(p.runtimes[heap.ix].host.doc, offer.node)
+            let _ = web.fire_event(mut p.runtimes[heap.ix], target, name, true, false, name == "input")
+        }
+    }
+    p.close_heap(heap)
+    s.is_stale = true
+}

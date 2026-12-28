@@ -124,6 +124,7 @@ pub fn State.run(mut s: State, window: WindowId, move command: Command, mut out:
         .RemoveKept { path } => { s.kept_files.retain { f => f.path != path }; out.push(.Save { what: .Files }) }
         .AnswerDialog { yes } => s.answer_dialog(w, t, yes, mut out)
         .TypeDialog { text } => if s.windows[w].tabs[t].dialog is .Some(d) { s.windows[w].tabs[t].dialog = .Some(Dialog { value: clean_lines(text, MAX_DIALOG), ..d.clone() }) }
+        .Choose { at } => s.choose(w, t, at, mut out)
         .MuteDialogs => { s.windows[w].tabs[t].is_muted = true; s.answer_dialog(w, t, false, mut out) }
         .AnswerLeaving { yes } => s.answer_leaving(yes, mut out)
         .KeepFile { id } => s.keep_file(id, mut out)

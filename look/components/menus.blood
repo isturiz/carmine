@@ -4,6 +4,10 @@ namespace look
 /// A line of a menu.
 pub enum Entry {
     Do { which: Icon, name: str, command: shell.Command, checked: bool = false }
+    /// A line of a page's list. The mark is there for the one that is chosen, and its place is kept free in the others.
+    Pick { name: str, command: shell.Command, checked: bool }
+    /// One that can't be picked: a group's name, or a choice that isn't open.
+    Say { name: str, is_label: bool }
     Line
     /// The page's size, between a button for less and one for more.
     Zoom { percent: u32 }
@@ -50,6 +54,15 @@ pub fn entries(l: Look, s: shell.State, w: shell.Window) -> Vec<Entry> {
             out.push(entry(l, .All, .SelectAll, .SelectAll))
             out
         }
+        .Choice => {
+            let .Some(c) = w.tab().choice else { return [] }
+            let out: Vec<Entry> = []
+            for i in 0..c.lines.len() {
+                let name = if c.lines[i].text.is_empty() { " " } else { c.lines[i].text.clone() }
+                out.push(if c.lines[i].kind is .Choice { .Pick { name, command: .Choose { at: i.to_u32() }, checked: c.at.to_u64() == i } } else { .Say { name, is_label: c.lines[i].kind is .Label } })
+            }
+            out
+        }
         .Tabs => [Entry.Do { which: if t.id == w.active { .Check } else { .Window }, name: tab_name(l, t), command: .PickTab { tab: t.id } } for t in w.tabs]
     }
 }
@@ -61,6 +74,9 @@ priv fn height(l: Look, list: Vec<Entry>) -> f32 {
     h
 }
 
+/// As wide as its field, and not less than a menu needs or more than a card.
+priv fn choice_width(l: Look, w: shell.Window) -> f32 { if w.tab().choice is .Some(c) { std.f32.clamp(c.w, l.size.menu / 2.0, l.size.card + l.size.menu) } else { l.size.menu } }
+
 /// The open menu over everything, with a sheet behind it that closes it.
 fn menus(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown, places: Places) {
     if w.menu is .None { return }
@@ -68,28 +84,72 @@ fn menus(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: S
     let vp = v.vp()
     let list = entries(l, s, w)
     let below = places.address.y + z.address + z.gap
-    let tall = if w.menu is .Site { 0.0 } else { std.num.min(height(l, list), room(vp.h - below - z.gap)) }
-    let wide = if w.menu is .Site { z.card } else { z.menu }
+    let whole = height(l, list)
+    let tall = if w.menu is .Site { 0.0 } else { std.num.min(whole, room(vp.h - below - z.gap)) }
+    let wide = if w.menu is .Site { z.card } else if w.menu is .Choice { choice_width(l, w) } else { z.menu }
     let right = room(vp.w - wide - z.gap)
     let (x, y) = match w.menu {
         .Main => (right, below)
         .Site => (if l.plan.address_end[0] is .Protection { room(places.address.right() - wide) } else { std.num.min(right, room(places.address.right() - wide / 2.0)) }, below)
         .Tabs => (std.num.min(right, z.window_buttons), z.strip)
+        .Choice => {
+            let .Some(c) = w.tab().choice else { return }
+            // Below its field, or above it when there is more room. Wherever a page says that its field is, the list stays over the page.
+            let (left, top) = (places.page.x, places.page.y)
+            let lowest = std.num.max(top, vp.h - tall - z.gap)
+            let under = std.num.max(top, top + c.y + c.h)
+            let over = top + c.y - tall
+            (std.num.max(left, std.num.min(left + c.x, right)), if under <= lowest { under } else if over >= top { std.num.min(over, lowest) } else { lowest })
+        }
         _ => (std.num.min(shown.menu_x, right), std.num.min(shown.menu_y, room(vp.h - tall - z.gap)))
     }
+    let part = part_of(l, list, shown, tall)
     v.stack("menus", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { mut v =>
         v.key(.Escape, ui.Mods {}, l.run(.CloseMenu))
-        v.key(.Down, ui.Mods {}, .Mark { window: w.id, by: 1 })
-        v.key(.Up, ui.Mods {}, .Mark { window: w.id, by: -1 })
+        v.key(.Down, ui.Mods {}, .Mark { window: w.id, by: 1, part })
+        v.key(.Up, ui.Mods {}, .Mark { window: w.id, by: -1, part })
         v.key(.Enter, ui.Mods {}, .PickMarked { window: w.id })
         shortcut_keys(mut v, l)
         v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(CLEAR.color()), pad: ui.Insets.zero() }) })
         v.on_click(l.run(.CloseMenu))
         v.decorative()
         v.col("place", ui.Box { w: .Fixed(x + wide), h: .Hug, align: .End, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
-            if w.menu is .Site { site_card(mut v, l, w) } else { menu_list(mut v, l, list, shown, tall) }
+            if w.menu is .Site { site_card(mut v, l, w) } else if w.menu is .Choice { choice_list(mut v, l, list, shown, part, tall) } else { menu_list(mut v, l, list, shown, tall) }
         }
     }
+}
+
+/// What shows of a list. It opens with the line that is chosen in the middle.
+priv fn part_of(l: Look, list: Vec<Entry>, shown: Shown, tall: f32) -> Part {
+    let fits = std.num.max((room(tall - l.size.menu_pad * 2.0) / l.size.row).to_u64(), 1)
+    let chosen = list.find_index({ e => e is .Pick { checked: true, .. } }) ?? 0
+    Part { first: std.num.min(shown.top ?? chosen.saturating_sub(fits / 2), list.len().saturating_sub(fits)), fits, of: list.len() }
+}
+
+/// A page's list. It can have thousands of lines, so only those that show are drawn.
+priv fn choice_list(mut v: ui.View<Msg>, l: Look, list: Vec<Entry>, shown: Shown, part: Part, tall: f32) {
+    let z = l.size
+    let window = l.window
+    v.col("choices", ui.Box { h: .Fixed(tall), pad: ui.Insets.all(z.menu_pad - z.edge), style: v.style(ui.Style { clip_children: true, ..raised(l, l.radius.menu) }) }) { mut v =>
+        for i in part.first..std.num.min(part.first + part.fits, part.of) {
+            match list[i] {
+                .Say { name, is_label } => v.row_ix(i, ui.Box { h: .Fixed(z.row), gap: z.gap, align: .Center, pad: ui.Insets.xy(z.gap, 0.0) }) { mut v =>
+                    if !is_label { v.spacer("room", .Fixed(z.site_icon), .Fill) }
+                    line_of(mut v, "name", name, if is_label { l.letters.small + z.edge } else { l.letters.body }, if is_label { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, l.ink.dim, .Fill)
+                }
+                .Pick { name, command, checked } => {
+                    v.row_ix(i, ui.Box { h: .Fixed(z.row), gap: z.gap, align: .Center, style: v.style(row_style(l, shown.marked == .Some(i) || shown.marked is .None && checked, l.ink.raised)) }) { mut v =>
+                        if checked { icon(mut v, "check", .Check, z.site_icon, z.stroke, l.ink.accent) } else { v.spacer("room", .Fixed(z.site_icon), .Fill) }
+                        body_text(mut v, l, "name", name)
+                    }
+                    v.on_click(l.run(command.clone()))
+                    v.describe_click_label(name)
+                }
+                _ => ()
+            }
+        }
+    }
+    v.on_input { move e => if e.kind is .Wheel { dy, .. } { .Send(.Roll { window, by: dy, part }) } else { .Pass } }
 }
 
 priv fn menu_list(mut v: ui.View<Msg>, l: Look, list: Vec<Entry>, shown: Shown, tall: f32) {
@@ -100,6 +160,7 @@ priv fn menu_list(mut v: ui.View<Msg>, l: Look, list: Vec<Entry>, shown: Shown, 
                 match list[i] {
                     .Line => v.col_ix(i, ui.Box { h: .Fixed(z.gap + z.edge), pad: ui.Insets.xy(z.gap, z.gap_small) }) { mut v => v.rect("line", ui.Box { h: .Fixed(z.edge), style: v.style(ui.Style { bg: .Some(l.ink.raised_line.color()) }) }) }
                     .Zoom { percent } => zoom_line(mut v, l, i, percent)
+                    .Say { .. } | .Pick { .. } => ()
                     .Do { which, name, command, checked } => {
                         let keys = shell.shortcut_text(command)
                         v.row_ix(i, ui.Box { h: .Fixed(z.row), gap: z.gap + z.gap_small, align: .Center, style: v.style(row_style(l, shown.marked == .Some(i), l.ink.raised)) }) { mut v =>

@@ -3,7 +3,7 @@ namespace look
 
 pub fn Msg.window(m: Msg) -> shell.WindowId {
     match m {
-        .Do { window, .. } | .Address { window, .. } | .Find { window, .. } | .Dialog { window, .. } | .Page { window, .. } | .MenuAt { window, .. } | .Hold { window, .. } | .Drag { window, .. } | .Mark { window, .. } | .PickMarked { window } | .Grab { window } | .Follow { window } | .Changed { window, .. } => window
+        .Do { window, .. } | .Address { window, .. } | .Find { window, .. } | .Dialog { window, .. } | .Page { window, .. } | .MenuAt { window, .. } | .Hold { window, .. } | .Drag { window, .. } | .Mark { window, .. } | .Roll { window, .. } | .PickMarked { window } | .Grab { window } | .Follow { window } | .Changed { window, .. } => window
     }
 }
 
@@ -39,10 +39,23 @@ pub fn Shown.hear(mut shown: Shown, l: Look, s: shell.State, w: shell.Window, ms
             .Some(.MoveTab { tab, to: std.num.clamp(from.to_i64() + by, 0, w.tabs.len().to_i64() - 1).to_u64() })
         }
         .Grab { .. } | .Follow { .. } | .Changed { .. } => .None
-        .Mark { by, .. } => { shown.step_mark(entries(l, s, w), by); .None }
+        .Mark { by, part, .. } => {
+            shown.step_mark(entries(l, s, w), by)
+            if shown.marked is .Some(m) { shown.top = .Some(std.num.clamp(part.first, (m + 1).saturating_sub(part.fits), m)) }
+            .None
+        }
+        .Roll { by, part, .. } => {
+            shown.turned += by
+            let lines = std.f32.trunc(shown.turned / l.size.row)
+            shown.turned -= lines * l.size.row
+            shown.top = .Some(std.num.clamp(part.first.to_i64() + lines.to_i64(), 0, part.of.saturating_sub(part.fits).to_i64()).to_u64())
+            .None
+        }
         .PickMarked { .. } => {
             let list = entries(l, s, w)
-            if shown.marked is .Some(i) && i < list.len() && list[i] is .Do { command, .. } { .Some(command.clone()) } else { .None }
+            let .Some(i) = shown.marked else { return .None }
+            if i >= list.len() { return .None }
+            match list[i] { .Do { command, .. } | .Pick { command, .. } => .Some(command.clone()), _ => .None }
         }
     }
 }
@@ -51,17 +64,19 @@ pub fn Shown.hear(mut shown: Shown, l: Look, s: shell.State, w: shell.Window, ms
 priv fn Shown.step_mark(mut shown: Shown, list: Vec<Entry>, by: i64) {
     let n = list.len().to_i64()
     if n == 0 { return }
-    let at: i64 = if shown.marked is .Some(m) { m.to_i64() } else if by > 0 { -1 } else { n }
+    // In a list to choose from the way begins at the line that is chosen.
+    let chosen = list.find_index({ e => e is .Pick { checked: true, .. } })
+    let at: i64 = if (if shown.marked is .Some(_) { shown.marked } else { chosen }) is .Some(m) { m.to_i64() } else if by > 0 { -1 } else { n }
     for _ in 0..n {
         at = (at + by + n) % n
-        if list[at.to_u64()] is .Do { .. } { shown.marked = .Some(at.to_u64()); return }
+        if list[at.to_u64()] is .Do { .. } | .Pick { .. } { shown.marked = .Some(at.to_u64()); return }
     }
 }
 
 /// Lets the fields follow the state after a command, and says where the focus has to go if it has to move.
 pub fn Shown.follow(mut shown: Shown, l: Look, w: shell.Window) -> Option<ui.Id> {
     let t = w.tab()
-    if w.menu is .None { shown.marked = .None }
+    if w.menu is .None { shown.marked = .None; shown.top = .None; shown.turned = 0.0 }
     let text = if w.picked is .Some(p) && p < w.suggestions.len() { shell.clean(w.suggestions[p].url, shell.MAX_ADDRESS) } else { t.text() }
     if shown.address.value != text { shown.address.set(text) }
     let find = if t.find is .Some(f) { f.text.clone() } else { "" }

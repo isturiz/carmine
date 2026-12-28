@@ -250,3 +250,46 @@ test "a file is asked about, saved, and shown where it is" {
         assert std.sys.Fs.list(folders.downloads)?.len() == 1 && !std.sys.Fs.list(folders.waiting)?.any({ e => e.name.ends_with(".part") })
     }
 }
+
+@timeout(ms: 180000)
+test "a list is picked from, and the questions of a page are answered" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, ui.WindowHost, Desk.Session } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-session")?
+        defer dir.close_quiet()
+        let program = build_probe(dir)?
+        let site = open_site()?
+        defer close_site(move site)
+        let start = "http://site.test:${site.port}/"
+        provide { Store.InFolder(dir.join("profile")?), Pages.With(PagesConfig { program: .Some(program) }), Loader.Net(network_of(site), FileFolders {}) } {
+            let p = sit_down()
+            p.go_to("${start}pick")
+            p.until("the list is there", { b => shows(b, "Pick") })
+            p.click_page(150.0, 120.0)
+            p.until("it is open", { b => b.state.windows[0].menu is .Choice })
+            assert p.tab().choice is .Some(c) && [l.text.clone() for l in c.lines] == ["Ash", "Birch", "Cedar"] && c.at == 1
+            p.press(ui.engine.HOST_KEY_DOWN)
+            p.press(ui.engine.HOST_KEY_ENTER)
+            p.until("the page has heard of it", { b => shows(b, "Picked c") })
+            assert p.b.state.windows[0].menu is .None
+            // The questions of a script come one by one, and it waits for each.
+            p.go_to("${start}asks")
+            p.until("the page is there", { b => shows(b, "Asks") })
+            p.click_page(150.0, 120.0)
+            for (kind, text) in [(shell.DialogKind.Alert, "One"), (.Confirm, "Two?"), (.Prompt, "Three?")] {
+                p.until("$kind", { b => b.state.windows[0].tab().dialog is .Some(d) && d.kind == kind && d.text == text })
+                if kind is .Prompt { p.write("s") }
+                p.press(ui.engine.HOST_KEY_ENTER)
+            }
+            p.until("the script has its answers", { b => shows(b, "Said true s") })
+            // A page that minds being left is asked about, once someone has used it.
+            p.command('[')
+            p.until("leaving is a question", { b => b.state.windows[0].tab().dialog is .Some(d) && d.kind is .Leave })
+            p.press(ui.engine.HOST_KEY_ESCAPE)
+            p.until("no means that it stays", { b => b.state.windows[0].tab().dialog is .None && shows(b, "Said true s") })
+            p.command('[')
+            p.until("it is asked again", { b => b.state.windows[0].tab().dialog is .Some(_) })
+            p.press(ui.engine.HOST_KEY_ENTER)
+            p.until("yes leads away", { b => shows(b, "Pick") })
+        }
+    }
+}

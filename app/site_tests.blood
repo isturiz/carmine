@@ -71,6 +71,11 @@ priv fn page_at(path: str) -> Option<str> {
         return .Some("<title>Long</title>${PAGE_STYLE}$lines<p><a href='/'>Back to the start</a></p><p id=end>End</p>")
     }
     if path == "/form" { return .Some("<title>Form</title>${PAGE_STYLE}<form action='/found'><input class=at style='top:100px' name=q><button class=at style='top:200px'>Go</button></form>") }
+    if path == "/pick" { return .Some("<title>Pick</title>${PAGE_STYLE}<select class=at style='top:100px' onchange='document.title = `Picked ${"$"}{this.value}`'><option value=a>Ash<option value=b selected>Birch<option value=c>Cedar</select>") }
+    if path == "/asks" {
+        let ask = "let said = [alert(`One`), confirm(`Two?`), prompt(`Three?`, `tre`)]; document.title = `Said ${"$"}{said[1]} ${"$"}{said[2]}`"
+        return .Some("<title>Asks</title>${PAGE_STYLE}<button class=at style='top:100px' onclick='$ask'>Ask</button><input class=at style='top:200px'><script>addEventListener(`beforeunload`, e => e.preventDefault())</script>")
+    }
     if path.starts_with("/found?q=") { return .Some("<title>Found ${path[9..path.len()]}</title>${PAGE_STYLE}<p>Found</p>") }
     .None
 }

@@ -56,6 +56,8 @@ pub enum ToPage {
     Return { url: str, y: f32 }
     /// The answer to `Ask`: exactly one for each, unless a `Load` comes first. `text` is what someone typed into a prompt.
     Answer { id: u64, yes: bool, text: str }
+    /// The line that was picked from the list of a `Choose`. Without one there is no message.
+    Chosen { id: u64, at: u32 }
     /// Someone wants to leave the page. It answers with `Leaves` within a second, or is left anyway.
     MayLeave { id: u64 }
     /// The answer to a `Fetch`. `None` says that it failed or wasn't allowed, not why.
@@ -83,6 +85,10 @@ pub struct Reply { pub url: str, pub status: u16, pub headers: Vec<(str, str)>, 
 
 /// Where a page opens another one: in its own place, or in a new tab in front of it or behind.
 @derive(Copy, Eq, Show) pub enum Into { This, Front, Behind }
+
+/// A line of a list to choose from (`<select>`): one that can be chosen, one that can't, or the name of a group.
+@derive(Copy, Eq, Show) pub enum LineKind { Choice, Off, Label }
+@derive(Eq, Show) pub struct Line { pub text: str, pub kind: LineKind }
 
 /// From a page to the browser process.
 @derive(Eq, Show)
@@ -113,6 +119,8 @@ pub enum FromPage {
     Moved { url: str, replace: bool }
     /// A script asks something and waits for the `Answer`. One at a time. `value` is what a prompt begins with.
     Ask { id: u64, kind: Question, text: str, value: str }
+    /// Someone opened a list to choose from, at this place in points of the page. The window shows it, because it can be larger than the page. `at` is the line that is chosen now.
+    Choose { id: u64, x: f32, y: f32, w: f32, h: f32, at: u32, lines: Vec<Line> }
     /// Whether the page wants to be asked before it's left: it listens for `beforeunload`, and someone has used it.
     Guards { on: bool }
     /// The answer to `MayLeave`. The window asks in its own words when the page minds.

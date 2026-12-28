@@ -14,8 +14,8 @@ priv fn some_headers(mut t: std.Tape) -> Vec<(str, str)> {
 }
 
 priv const INPUTS: u64 = 10u64
-priv const TO_PAGE: u64 = 19u64
-priv const FROM_PAGE: u64 = 24u64
+priv const TO_PAGE: u64 = 20u64
+priv const FROM_PAGE: u64 = 25u64
 
 priv fn some_input(which: u64, mut t: std.Tape) -> Input {
     match which {
@@ -66,6 +66,7 @@ priv fn some_to_page(which: u64, mut t: std.Tape) -> ToPage {
             .Fonts { files, index: t.bytes(300) }
         }
         16 => .FontRead { id: t.pick_any(), bytes: t.bytes(300) },
+        18 => .Chosen { id: t.pick_any(), at: small(mut t) },
         17 => .CookieText { id: t.pick_any(), text: words(mut t) },
         _ => .Picture { slot: small(mut t) },
     }
@@ -106,6 +107,12 @@ priv fn some_from_page(which: u64, mut t: std.Tape) -> FromPage {
         19 => .ReadFont { id: t.pick_any(), path: words(mut t), head: small(mut t), tail: small(mut t) },
         20 => .FontIndex { bytes: t.bytes(300) },
         21 => .Cookies { id: t.pick_any(), set: words(mut t) },
+        23 => {
+            let kinds: [LineKind; 3] = [.Choice, .Off, .Label]
+            let lines: Vec<Line> = []
+            for _ in 0..t.pick(5) { lines.push(Line { text: words(mut t), kind: kinds[t.pick(3)] }) }
+            .Choose { id: t.pick_any(), x: number(mut t), y: number(mut t), w: number(mut t), h: number(mut t), at: small(mut t), lines }
+        }
         22 => .Travel { by: t.pick(5).to_i32() - 2 },
         18 => .Leaves { id: t.pick_any(), minds: t.bool() },
         _ => .IconPixels { pixels: Vec.filled<u8>(ICON_BYTES, t.pick(256).to_u8()) },

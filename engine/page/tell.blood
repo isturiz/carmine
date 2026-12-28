@@ -20,6 +20,8 @@ fn State.tell(mut s: State, mut p: web.Page) needs { Wire } {
         Wire.send(.Scrolled { x: at.x, y: at.y, width: size.w, height: size.h })
     }
     if is_there && !s.has_icon { s.has_icon = true; s.want_icon(mut p) }
+    // A page may only ask to stay when someone has used it (HTML, "sticky activation"), so before that nobody has to wait for its answer.
+    if !s.told.guards && p.host.html_api.ever_active { s.told.guards = true; Wire.send(.Guards { on: true }) }
     if !s.told.settled && p.host.view.phase is .Complete && !s.is_stale {
         s.told.settled = true
         Wire.send(.Settled)

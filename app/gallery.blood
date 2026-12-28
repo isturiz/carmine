@@ -7,7 +7,7 @@ priv const NOW: u64 = 1_798_400_460
 
 @derive(Copy)
 priv enum Setup {
-    Page, NewTab, MainMenu, SiteCard, PlainSiteCard, TabMenu, LinkMenu, Suggestions, Bookmarks, History, Find, Prompt, Certificate, NoSuchHost, Ended, Settings, Private, Loading, TabList, Files, Dialog, Leaving, KeptFiles
+    Page, NewTab, MainMenu, SiteCard, PlainSiteCard, TabMenu, LinkMenu, Suggestions, Bookmarks, History, Find, Prompt, Certificate, NoSuchHost, Ended, Settings, Private, Loading, TabList, List, Files, Dialog, Leaving, KeptFiles
 }
 
 /// What one picture shows.
@@ -46,6 +46,7 @@ priv fn shots() -> Vec<Shot> {
         out.push(Shot { name: "$style-dialog", style: style.clone(), dark: style == "side", setup: .Dialog })
         out.push(Shot { name: "$style-leaving", style: style.clone(), dark: style == "classic", setup: .Leaving })
         out.push(Shot { name: "$style-downloads", style: style.clone(), setup: .KeptFiles })
+        out.push(Shot { name: "$style-list", style: style.clone(), dark: style == "side", setup: .List })
         out.push(Shot { name: "$style-loading", style: style.clone(), setup: .Loading })
         out.push(Shot { name: "$style-english-menu", style: style.clone(), lang: .En, setup: .MainMenu })
     }
@@ -140,6 +141,10 @@ priv fn stage(shot: Shot) -> Stage {
         .Ended => s.ended(front)
         .Settings => s.run(id, .OpenSettings, mut out)
         .Loading => s.run(id, .Open { url: "https://docs.quillstone.example/en/guides/splices" }, mut out)
+        .List => {
+            let lines: [(str, ipc.LineKind); 8] = [("Reds", .Label), ("Carmine", .Choice), ("Madder", .Choice), ("Vermilion", .Choice), ("Dragon's blood (sold out)", .Off), ("Blues", .Label), ("Indigo", .Choice), ("Woad", .Choice)]
+            s.said(front, .Choose { id: 1, x: 420.0, y: 180.0, w: 260.0, h: 32.0, at: 2, lines: [ipc.Line { text: text.clone(), kind } for (text, kind) in lines] }, mut out)
+        }
         .TabList => s.run(id, .OpenMenu { menu: .Tabs }, mut out)
         .Dialog => {
             s.said(front, .Ask { id: 1, kind: .Alert, text: "", value: "" }, mut out)

@@ -60,6 +60,10 @@ fn State.input(mut s: State, mut p: web.Page, event: ipc.Input) needs { Wire } {
             let q = s.pointer(h, button, clicks, keys)
             if p.open_heap(h.doc) is .Some(heap) { web.user_down(mut p.runtimes[heap.ix], h.node, q); p.close_heap(heap) }
             follow_focus(mut p, h.doc)
+            p.host.enter(h.doc)
+            let is_list = button == 0 && h.node.is_some() && opens_list(p.host.doc, h.node)
+            p.host.enter(p.top)
+            if is_list { s.offer(mut p, h.doc, h.node) }
         }
         .Up { x, y, button, keys } => {
             let h = hit(mut p, base.Point { x: x / zoom, y: y / zoom })
@@ -94,6 +98,10 @@ fn State.input(mut s: State, mut p: web.Page, event: ipc.Input) needs { Wire } {
             if is_copy { s.give_selection(mut p) }
             let k = key_of(key, if keys.command || keys.control { "" } else { text }, keys, repeat)
             let doc = key_document(mut p)
+            if (key == " " || key == "ArrowDown" || key == "ArrowUp") && !keys.command && !keys.control && list_with_focus(mut p, doc) is .Some(node) {
+                if asks_page(mut p, doc, k) { s.offer(mut p, doc, node) }
+                return
+            }
             if scrolls_by(key, keys) is .Some(step) && !takes_keys(mut p, doc) { s.scroll_with_key(mut p, doc, k, step); return }
             if p.open_heap(doc) is .Some(heap) { web.user_key_down(mut p.runtimes[heap.ix], k, k.text.is_empty()); p.close_heap(heap) }
             if key == "Tab" { p.follow_tab(doc, keys.shift) }
@@ -243,8 +251,17 @@ priv fn takes_keys(mut p: web.Page, doc: u32) -> bool {
     takes
 }
 
-/// Tells the page about a key, and moves the page when it doesn't mind.
-priv fn State.scroll_with_key(mut s: State, mut p: web.Page, doc: u32, k: web.Key, step: Step) {
+/// The element with the focus, when it opens a list.
+priv fn list_with_focus(mut p: web.Page, doc: u32) -> Option<base.NodeId> {
+    p.host.enter(doc)
+    let node = p.host.html_api.focused.lookup(doc) ?? base.NO_NODE
+    let is_list = node.is_some() && opens_list(p.host.doc, node)
+    p.host.enter(p.top)
+    if is_list { .Some(node) } else { .None }
+}
+
+/// Tells the page about a key whose effect is ours, and says whether the page lets it happen.
+priv fn asks_page(mut p: web.Page, doc: u32, k: web.Key) -> bool {
     let goes_on = false
     if p.open_heap(doc) is .Some(heap) {
         let mods = web.EventModifierInit { base: web.UIEventInit { base: web.EventInit { bubbles: true, cancelable: true, composed: true }, r#view: web.WINDOW }, shift_key: k.shift, ctrl_key: k.ctrl, alt_key: k.alt, meta_key: k.meta }
@@ -255,7 +272,12 @@ priv fn State.scroll_with_key(mut s: State, mut p: web.Page, doc: u32, k: web.Ke
         p.close_heap(heap)
     }
     p.host.enter(p.top)
-    if !goes_on { return }
+    goes_on
+}
+
+/// Tells the page about a key, and moves the page when it doesn't mind.
+priv fn State.scroll_with_key(mut s: State, mut p: web.Page, doc: u32, k: web.Key, step: Step) {
+    if !asks_page(mut p, doc, k) { return }
     let at = p.host.view.scroll
     match step {
         .Line { x, y } => s.scroll_by(mut p, x, y)

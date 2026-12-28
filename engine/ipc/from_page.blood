@@ -72,6 +72,19 @@ pub fn FromPage.into_frame(move m: FromPage) -> Frame fails { Bad } {
             put_text(mut out, value, MAX_TEXT)?
             finish(move out)?
         }
+        .Choose { id, x, y, w, h, at, lines } => {
+            if lines.len() > MAX_LINES { fail Bad.TooLong }
+            let out = head(26)
+            out.push_u64_le(id)
+            for v in [x, y, w, h] { put_f32(mut out, v)? }
+            out.push_u32_le(at)
+            out.push_u32_le(lines.len().to_u32())
+            for l in lines {
+                out.push_byte(match l.kind { .Choice => 0, .Off => 1, .Label => 2 })
+                put_text(mut out, l.text, MAX_NAME)?
+            }
+            finish(move out)?
+        }
         .Guards { on } => {
             let out = head(20)
             put_bool(mut out, on)
@@ -178,6 +191,19 @@ pub fn Frame.into_from_page(move f: Frame) -> FromPage fails { Bad } {
             return FromPage.FontIndex { bytes: std.mem.take(mut f.body) }
         }
         24 => FromPage.Cookies { id: get_u64(mut r)?, set: get_text(mut r, MAX_NAME)? },
+        26 => {
+            let id = get_u64(mut r)?
+            let (x, y, w, h) = (get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?, get_f32(mut r)?)
+            let at = get_u32(mut r)?
+            let count = get_u32(mut r)?.to_u64()
+            if count > MAX_LINES { fail Bad.TooLong }
+            let lines: Vec<Line> = []
+            for _ in 0..count {
+                let kind: LineKind = match get_u8(mut r)? { 0 => .Choice, 1 => .Off, 2 => .Label, _ => fail Bad.Value }
+                lines.push(Line { text: get_text(mut r, MAX_NAME)?, kind })
+            }
+            FromPage.Choose { id, x, y, w, h, at, lines }
+        }
         25 => FromPage.Travel { by: get_u32(mut r)?.to_i32() },
         11 => FromPage.Settled,
         12 => FromPage.Console { level: get_u8(mut r)?, text: get_text(mut r, MAX_TEXT)? },

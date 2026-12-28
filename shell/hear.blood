@@ -91,6 +91,7 @@ pub fn State.said(mut s: State, tab: TabId, move message: ipc.FromPage, mut out:
             }
         }
         .Ask { id, kind, text, value } => s.page_asks(w, t, id, kind, text, value, mut out)
+        .Choose { id, x, y, w: wide, h, at, lines } => s.offer(w, t, Choice { id, x: tame(x), y: tame(y), w: tame(wide), h: tame(h), at, lines })
         .Guards { on } => s.windows[w].tabs[t].guards = on
         .Leaves { id, minds } => s.leaves(tab, id, minds, mut out)
         .Moved { url, replace } => s.move_inside(w, t, url, replace, mut out)

@@ -84,6 +84,8 @@ pub enum Command {
     /// The answer to the dialog in the tab in front.
     AnswerDialog { yes: bool }
     TypeDialog { text: str }
+    /// Picks a line of the page's list.
+    Choose { at: u32 }
     /// No more dialogs from this page. The one that is open gets a no.
     MuteDialogs
     /// The answer to whether to stop what is being downloaded.
@@ -100,7 +102,7 @@ pub enum Command {
     Quit
 }
 
-pub fn Command.count() -> u64 { 71 }
+pub fn Command.count() -> u64 { 72 }
 
 /// The place of a command's kind in the list, so that a test can tell that it has seen them all.
 pub fn Command.kind(c: Command) -> u64 {
@@ -121,6 +123,7 @@ pub fn Command.kind(c: Command) -> u64 {
         .Fullscreen => 60, .Quit => 61
         .KeepFile { .. } => 62, .DropFile { .. } => 63, .ShowFile { .. } => 64
         .ShowKept { .. } => 65, .RemoveKept { .. } => 66, .AnswerDialog { .. } => 67, .TypeDialog { .. } => 68, .MuteDialogs => 69, .AnswerLeaving { .. } => 70
+        .Choose { .. } => 71
     }
 }
 
@@ -138,7 +141,7 @@ pub fn Command.every(tab: TabId) -> Vec<Command> {
         .OpenMenu { menu: .Main }, .CloseMenu, .TogglePanel { panel: .History }, .ToggleBookmarksBar, .OpenSettings, .Answer { yes: true }
         .SetStyle { name: "side" }, .SetAppearance { to: .Dark }, .SetEngine { to: .Wikipedia }, .SetStart { to: .LastTabs }, .ForgetAll
         .Fullscreen, .Quit, .KeepFile { id: 1 }, .ShowFile { id: 1 }, .DropFile { id: 1 }
-        .ShowKept { path: "/a" }, .RemoveKept { path: "/a" }, .TypeDialog { text: "a" }, .MuteDialogs, .AnswerDialog { yes: true }, .AnswerLeaving { yes: false }
+        .ShowKept { path: "/a" }, .RemoveKept { path: "/a" }, .TypeDialog { text: "a" }, .Choose { at: 0 }, .MuteDialogs, .AnswerDialog { yes: true }, .AnswerLeaving { yes: false }
         .CloseTabsAfter { tab }, .CloseOtherTabs { tab }, .CloseTab { tab }, .ReopenTab, .CloseThisTab, .CloseWindow
     ]
 }
