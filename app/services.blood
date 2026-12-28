@@ -50,6 +50,8 @@ pub service Loader {
     fn keep(id: u64, name: str)
     /// Moves what has arrived to `into`, without waiting.
     fn poll(mut into: Vec<(u64, Loaded)>)
+    /// The cookies that scripts of a page may see, after one of them has set another (`set`, or nothing when it's empty). `page` is its address from the window's own records.
+    fn cookies(page: str, private: bool, set: str) -> str
     /// What sites have changed since the last call, for the store. Nothing of private windows is ever in it.
     fn take_changes() -> SiteChanges
     /// Connections that broke at their start since the last call, for tools that look for the reason.
@@ -115,8 +117,11 @@ pub service Desk {
     fn reveal(path: str)
     /// The key for the hash tables of a new page process.
     fn seed() -> [u8; 16]
-    /// The font files that every page process gets at its start.
-    fn fonts(mut into: Vec<Vec<u8>>)
-    /// The font file at `path`, when it is one of `text.system_fonts`. A page asks for it, so any other path gets nothing.
-    fn font(path: str) -> Option<Vec<u8>>
+    /// The font files that pages may ask for.
+    fn font_files() -> Vec<ipc.FontFile>
+    /// See `FontShelf.read`.
+    fn read_font(path: str, head: u32, tail: u32) -> Vec<u8>
+    /// What a page process without a page has found in the font files, from this run or an earlier one. Empty when none has.
+    fn font_index() -> Vec<u8>
+    fn keep_font_index(bytes: Vec<u8>)
 }

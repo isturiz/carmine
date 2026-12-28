@@ -58,8 +58,9 @@ pub fn info_plist() -> str {
 
 /// Runs a program and shows what it says when it fails. It gets only a few variables: `blood run` leaves one behind that
 /// keeps another `blood` from switching to the version of this workspace.
-priv fn step(program: str, args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn step(program: str, args: Vec<str>, folder: str = ".") -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
+    cmd.cwd = folder.clone()
     let env: Vec<str> = []
     for name in ["HOME", "PATH", "TMPDIR", "USER"] { if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") } }
     cmd.env = .Some(env)
@@ -75,15 +76,19 @@ pub fn main() -> u8 fails { std.sys.IoError, svg.Error, image.Error } {
     provide { std.sys.Host } {
         let args = std.os.args()
         let folder = if args.is_empty() { "build" } else { args[0].clone() }
-        let app = "$folder/$NAME.app"
+        let made = "$folder/$NAME.app"
         let blood = "${std.sys.Env.var("HOME").unwrap_or("")}/.blood/bin/blood"
-        std.sys.Fs.make_dir_all("$app/Contents/MacOS")?
-        std.sys.Fs.make_dir_all("$app/Contents/Resources")?
-        if !step(blood, ["build", "--release", "app.main", "-o", "$app/Contents/MacOS/$NAME"])? { return 1 }
-        std.sys.Fs.write("$app/Contents/Info.plist", std.bytes.of_str(info_plist()))?
-        std.sys.Fs.write("$app/Contents/Resources/$NAME.icns", icon_file()?)?
-        if !step("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", app.clone()])? { return 1 }
-        std.sys.Stdio.write_out("$app\n")?
+        std.sys.Fs.make_dir_all("$made/Contents/MacOS")?
+        std.sys.Fs.make_dir_all("$made/Contents/Resources")?
+        if !step(blood, ["build", "--release", "app.main", "-o", "$made/Contents/MacOS/$NAME"])? { return 1 }
+        // The program for pages, from the workspace of the engine. Paths there start one folder further down.
+        let page = std.sys.Fs.resolve("$made/Contents/MacOS")?
+        if !step(blood, ["build", "--release", "process.main", "-o", "$page/${app.PAGE_PROGRAM}"], "engine")? { return 1 }
+        std.sys.Fs.write("$made/Contents/Info.plist", std.bytes.of_str(info_plist()))?
+        std.sys.Fs.write("$made/Contents/Resources/$NAME.icns", icon_file()?)?
+        // The one inside first: the seal of the app covers it.
+        for what in ["$made/Contents/MacOS/${app.PAGE_PROGRAM}", made.clone()] { if !step("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", what.clone()])? { return 1 } }
+        std.sys.Stdio.write_out("$made\n")?
     }
     0
 }

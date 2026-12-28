@@ -1,0 +1,231 @@
+/// What the page process knows besides the engine, and the messages that change it.
+namespace page
+
+/// The part of the window that shows the page.
+@derive(Copy)
+struct View {
+    /// In device pixels.
+    w: u32 = 0
+    h: u32 = 0
+    /// Device pixels to a point of the window.
+    scale: f32 = 1.0
+    /// CSS pixels are as many times larger than points.
+    zoom: f32 = 1.0
+    dark: bool = false
+    visible: bool = true
+}
+
+/// Device pixels to a CSS pixel.
+fn View.density(v: View) -> f32 { v.scale * v.zoom }
+
+/// What the browser process has been told, so that it only hears news.
+struct Told {
+    url: str = ""
+    title: Option<str> = .None
+    /// How many steps the history of the document has, and which one is shown.
+    steps: u64 = 0
+    at: u64 = 0
+    scroll: Option<(base.Point, base.Size)> = .None
+    link: str = ""
+    shape: ipc.Pointer = ipc.Pointer.Default
+    settled: bool = true
+    guards: bool = false
+}
+
+struct State {
+    view: View = View {}
+    /// A page has been loaded into this process.
+    has_page: bool = false
+    has_started: bool = false
+    told: Told = Told {}
+    /// Where the page was when it was left, until it is long enough for that or a person has scrolled.
+    goal: Option<f32> = .None
+    mouse: Mouse = Mouse {}
+    find: Find = Find {}
+    slots: Slots = Slots {}
+    /// Whether the document has a canvas, and the version of it that this is about.
+    has_canvas: bool = false
+    canvas_at: u64 = 0
+    /// What the last picture showed (`marks_now`), and when it was drawn.
+    marks: u64 = 0
+    drawn_at: u64 = 0
+    /// Something has changed since the last picture.
+    is_stale: bool = false
+    /// When to go somewhere else by itself (`<meta http-equiv=refresh>`).
+    refresh: Option<(u64, str)> = .None
+    /// The last click asked for a tab behind this one.
+    behind: bool = false
+    /// The page is shown at this time, whatever is missing.
+    show_by: u64 = 0
+    /// Counts what changes the picture without changing the document, such as a place that was found.
+    turn: u64 = 0
+    /// The request for the site's icon, and whether that is the usual address.
+    icon: Option<(u64, bool)> = .None
+    has_icon: bool = false
+    requests: u64 = 0
+}
+
+/// How long a page waits for its style sheets before it shows itself without them.
+priv const PATIENCE_NS: u64 = 600_000_000
+
+/// Takes a message. Nothing in it can make the page trap.
+fn State.take(mut s: State, mut p: web.Page, move message: ipc.ToPage) needs { Wire } {
+    match move message {
+        .Start { seed: _, width, height, scale, dark } => {
+            if s.has_started { return }
+            s.has_started = true
+            s.view = View { w: width, h: height, scale: std.f32.clamp(scale, 0.25, 8.0), dark, ..s.view }
+            s.fit(mut p, false)
+            Wire.send(.Ready)
+        }
+        .Load { url, status, headers, body, y } => s.load(mut p, ipc.Reply { url, status, headers, body: move body }, y)
+        .Return { url, y } => if s.has_page { s.return_to(mut p, url, y) }
+        .Resize { width, height, scale } => {
+            s.view = View { w: width, h: height, scale: std.f32.clamp(scale, 0.25, 8.0), ..s.view }
+            s.fit(mut p, true)
+        }
+        .Appearance { dark } => { s.view.dark = dark; s.fit(mut p, false) }
+        .Zoom { factor } => {
+            // What is at the top stays at the top.
+            let kept = p.host.view.scroll.y / std.f32.max(p.host.view.tree.page.h, 1.0)
+            s.view.zoom = std.f32.clamp(factor, 0.2, 5.0)
+            s.fit(mut p, true)
+            p.host.ensure_layout()
+            s.scroll_to(mut p, kept * p.host.view.tree.page.h)
+        }
+        .Input { event } => if s.has_page { s.input(mut p, event) }
+        .Find { text, step } => if s.has_page { s.search(mut p, text, step) }
+        .FrameShown { slot } => s.slots.give_back(slot)
+        .Visible { on } => { s.view.visible = on; if on { s.is_stale = true } }
+        .MayLeave { id } => {
+            let top = p.top
+            Wire.send(.Leaves { id, minds: s.has_page && !p.may_leave(top) })
+        }
+        .Evaluate { id, source } => {
+            let answer = try { std.Result<str, str>.Ok(p.evaluate(source)?) } catch { web.ScriptError { message } => std.Result<str, str>.Err(message) }
+            let failed = answer.is_err()
+            Wire.send(.Evaluated { id, value: clipped(match answer { .Ok(v) => v, .Err(v) => v }, ipc.MAX_TEXT), failed })
+        }
+        .Picture { slot } => s.picture(mut p, slot)
+        // Whoever holds the other ends of the engine's channels takes these.
+        .Fetched { id, reply } => if s.has_page { s.icon_came(mut p, id, move reply) }
+        // The list lies with whoever holds the other ends of the engine's channels. Looking at it early saves the first page the wait.
+        .Fonts { .. } => p.host.start_fonts()
+        .Font { .. } | .FontRead { .. } | .CookieText { .. } | .Answer { .. } => ()
+    }
+}
+
+/// Gives the engine the size, the scale and the light of the window.
+fn State.fit(mut s: State, mut p: web.Page, tell: bool) {
+    let d = s.view.density()
+    let size = base.Size { w: std.f32.max(s.view.w.to_f32() / d, 1.0), h: std.f32.max(s.view.h.to_f32() / d, 1.0) }
+    let same = p.host.o.width == size.w && p.host.o.height == size.h && p.host.o.scale == d && p.host.o.dark == s.view.dark
+    if same { return }
+    p.host.o.width = size.w
+    p.host.o.height = size.h
+    p.host.o.scale = d
+    p.host.o.dark = s.view.dark
+    p.host.enter(p.top)
+    p.host.view.size = size
+    for doc in 0u32..p.host.documents() {
+        p.host.enter(doc)
+        let own = p.host.view.size
+        p.host.view.css.media = web.media_of(p.host.o, own)
+        p.host.view.sheets_dirty = true
+        p.host.view.layout_dirty = true
+    }
+    p.host.enter(p.top)
+    s.is_stale = true
+    s.slots.spoil()
+    if tell && s.has_page && p.open_heap(p.top) is .Some(h) {
+        web.user_resized(mut p.runtimes[h.ix])
+        p.close_heap(h)
+    }
+}
+
+/// Shows another document. The engine asks for it like for any other, and gets what the browser process has loaded.
+priv fn State.load(mut s: State, mut p: web.Page, move reply: ipc.Reply, y: Option<f32>) needs { Wire } {
+    let url = reply.url.clone()
+    Wire.expect(move reply)
+    // It has everything already, so this only waits for the other thread.
+    let _ = try p.goto_timed(url, 10_000)
+    s.begin(mut p, url, y)
+}
+
+/// Another document is there. Nothing of the one before stays but the window.
+fn State.begin(mut s: State, mut p: web.Page, url: str, y: Option<f32>) {
+    s.has_page = true
+    s.told = Told { url: url.clone(), settled: false }
+    s.goal = y
+    s.mouse = Mouse {}
+    s.find = Find {}
+    s.icon = .None
+    s.has_icon = false
+    s.refresh = .None
+    s.show_by = std.perf.now_ns() + PATIENCE_NS
+    s.is_stale = true
+    s.fit(mut p, false)
+    p.host.enter(p.top)
+    let (steps, at) = p.host.page_history(0)
+    s.told.steps = steps.len()
+    s.told.at = at
+}
+
+/// Someone went back or forward to an address that this document had before.
+priv fn State.return_to(mut s: State, mut p: web.Page, url: str, y: f32) {
+    p.host.enter(p.top)
+    let (steps, at) = p.host.page_history(0)
+    // The nearest one with that address, the way back first.
+    let best: Option<i64> = .None
+    for i in 0..steps.len() {
+        if i == at || steps[i] != url { continue }
+        let by = i.to_i64() - at.to_i64()
+        if best is .None || by.abs() < (best ?? 0).abs() { best = .Some(by) }
+    }
+    let .Some(by) = best else { return }
+    p.host.travel(0, by)
+    p.make_journeys()
+    let (now, there) = p.host.page_history(0)
+    // The browser process knows about this step.
+    s.told.steps = now.len()
+    s.told.at = there
+    s.told.url = p.host.doc.url.clone()
+    s.goal = .Some(y)
+}
+
+/// Does what has to be done between two turns of the engine: tells the news, follows wishes and draws.
+fn State.turn(mut s: State, mut p: web.Page) needs { Wire } {
+    if !s.has_page { return }
+    s.follow_wishes(mut p)
+    s.drop_notes(mut p)
+    let now = std.perf.now_ns()
+    if now >= s.drawn_at + FRAME_NS && s.view.visible {
+        // Styles that scripts changed are worked out as often as a screen would show them.
+        let _ = p.present()
+        p.host.enter(p.top)
+        s.reach_goal(mut p)
+        s.draw(mut p)
+    }
+    s.tell(mut p)
+}
+
+/// What a page wrote on its console, and other notes for tools that nobody here reads.
+priv fn State.drop_notes(mut s: State, mut p: web.Page) needs { Wire } {
+    if p.host.tools.events.is_empty() { return }
+    for e in std.mem.take(mut p.host.tools.events) {
+        if e is .Console { doc, kind, args, .. } {
+            for r in args { p.unroot(doc, r) }
+            Wire.send(.Console { level: if kind == "error" { 3 } else if kind == "warn" { 2 } else { 1 }, text: kind.clone() })
+        }
+    }
+    let _ = s.has_page
+}
+
+/// The text that a script of ours gives, or nothing when it fails. The engine hands values over as JSON.
+fn text_from(mut p: web.Page, source: str) -> str {
+    let said = try { p.evaluate(source)? } catch { web.ScriptError { .. } => return "" }
+    std.json.decode<str>(said) ?? ""
+}
+
+/// A text cut to a number of bytes, between two characters.
+fn clipped(text: str, limit: u64) -> str { if text.len() <= limit { text.clone() } else { text[0..text.floor_char_boundary(limit)].clone() } }

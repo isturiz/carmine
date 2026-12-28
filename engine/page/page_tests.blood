@@ -1,0 +1,35 @@
+namespace page
+
+/// The first column of a row that is mostly red. The bytes are blue, green, red and opacity.
+priv fn left_of_red(y: u64) -> Option<u64> needs { Heard } {
+    let (w, _, pixels) = Heard.picture()
+    for x in 0..w.to_u64() { let at = (y * w.to_u64() + x) * 4; if pixels[at + 2] > 200 && pixels[at] < 60 && pixels[at + 1] < 60 { return .Some(x) } }
+    .None
+}
+
+test "an animation goes on from one picture to the next" {
+    provide { Wire.Kept } {
+        let d = sit_down("<!doctype html><style>@keyframes go { to { transform: translateX(200px) } } div { width: 50px; height: 50px; background: red; animation: go 1s linear infinite alternate }</style><div></div>")?
+        let first = left_of_red(20) ?? 0
+        d.pass(200)
+        let second = left_of_red(20) ?? 0
+        assert second > first + 20
+        d.leave()
+    }
+}
+
+test "the engine gets time while a page is held back" {
+    provide { Wire.Kept } {
+        let d = sit_down("<p>nothing yet</p>")?
+        d.s.is_stale = true
+        d.s.show_by = std.perf.now_ns() + 10_000_000_000
+        d.p.host.active = 1
+        d.p.host.view.phase = .Interactive
+        assert d.s.is_held_back(d.p, std.perf.now_ns())
+        assert d.s.sleeps_until(d.p) > std.perf.now_ns()
+        d.p.host.active = 0
+        d.s.drawn_at = 0
+        assert d.s.sleeps_until(d.p) > std.perf.now_ns()
+        d.leave()
+    }
+}

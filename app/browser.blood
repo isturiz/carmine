@@ -44,12 +44,13 @@ priv struct Held {
     visible: bool = true
     /// How many more icons its page may send. Each one costs the window an upload.
     icons_left: u64 = MAX_ICONS_OF_PAGE
-    /// The system fonts that its page processes have asked for.
-    fonts: Vec<(PageId, str)> = []
+    /// How many pieces of font files its page may still ask for. Each one costs the window a read.
+    fonts_left: u64 = MAX_FONTS_OF_PAGE
 }
 
 priv const MAX_ICONS_OF_PAGE: u64 = 4
-priv const MAX_FONTS_OF_PAGE: u64 = 64
+/// A process without an index looks into every file once and then reads what it uses.
+priv const MAX_FONTS_OF_PAGE: u64 = 400
 
 /// What only the screen can do, for `run` to carry out.
 @derive(Eq, Show)
@@ -126,6 +127,9 @@ pub struct Browser {
     is_unseen: bool = false
     /// Something visible changed since `take_changed`.
     changed: bool = true
+    /// The process that looks into the fonts of the system, while it does, and whether there has been one.
+    reader: Option<PageId> = .None
+    has_read: bool = false
 }
 
 /// Starts with what was kept from the last run.
@@ -296,7 +300,8 @@ fn Browser.icon(b: Browser, w: u64, site: str) -> Option<(Vec<u8>, u64)> { if b.
 pub fn Browser.take_changed(mut b: Browser) -> bool { std.mem.replace(mut b.changed, false) }
 
 /// A page has said something, or ended.
-fn Browser.hear(mut b: Browser, page: PageId, move event: PageEvent) needs { Pages, Desk } {
+fn Browser.hear(mut b: Browser, page: PageId, move event: PageEvent) needs { Pages, Desk, Loader } {
+    if b.reader == .Some(page) { b.hear_reader(page, move event); return }
     let .Some(at) = b.held.find_index({ h => h.page == .Some(page) || h.coming == .Some(page) }) else { return }
     b.lively_until = b.ticks + LIVELY_MS
     let tab = b.held[at].tab
@@ -313,17 +318,59 @@ fn Browser.hear(mut b: Browser, page: PageId, move event: PageEvent) needs { Pag
         }
         .Said { message: .Frame { slot, w, h } } => b.take_frame(at, page, slot, w, h)
         .Said { message: .IconPixels { pixels } } => if page == newest { b.take_icon(at, move pixels) }
-        .Said { message: .FontWanted { path } } => b.give_font(at, page, path)
+        .Said { message: .ReadFont { id, path, head, tail } } => b.give_font(at, page, id, path, head, tail)
+        // Any page could have made this one up.
+        .Said { message: .FontIndex { .. } } => ()
+        .Said { message: .Cookies { id, set } } => if b.state.place(tab) is .Some((w, t)) && page == newest {
+            Pages.send(page, .CookieText { id, text: Loader.cookies(b.state.windows[w].tabs[t].url, b.state.windows[w].private, set) })
+        }
         // After an address has arrived, only the process that got it speaks for the tab.
         .Said { message } => if page == newest { b.changed = true; b.state.said(tab, message, mut b.effects) }
     }
 }
 
-/// Sends a system font that a page asks for, each once and no more than `MAX_FONTS_OF_PAGE`: reading them takes the window's time.
-priv fn Browser.give_font(mut b: Browser, at: u64, page: PageId, path: str) needs { Pages, Desk } {
-    if b.held[at].fonts.len() >= MAX_FONTS_OF_PAGE || b.held[at].fonts.contains((page, path.clone())) { return }
-    b.held[at].fonts.push((page, path.clone()))
-    if Desk.font(path) is .Some(bytes) { Pages.send(page, .Font { bytes: bytes.clone() }) }
+/// The fonts for a new page process. As long as nobody has looked into them, a page only gets the most common ones, which it can look into itself without anyone waiting long.
+priv fn Browser.fonts_for_page(mut b: Browser) -> ipc.ToPage needs { Pages, Desk } {
+    let files = Desk.font_files()
+    let index = Desk.font_index()
+    if index.is_empty() {
+        b.start_reader(files)
+        files.retain { f => COMMON_FONTS.any({ name => f.path.contains(name) }) }
+    }
+    .Fonts { files, index }
+}
+
+/// The families that most pages name, and those that text gets without any style.
+priv const COMMON_FONTS: [str; 7] = ["/Helvetica.ttc", "/Times.ttc", "/Menlo.ttc", "/SFNS.ttf", "/Arial.ttf", "/Arial Bold.ttf", "/Georgia.ttf"]
+
+/// Starts a page process that never gets a page, so that what it says about the fonts can be believed by all others.
+priv fn Browser.start_reader(mut b: Browser, files: Vec<ipc.FontFile>) needs { Pages, Desk } {
+    if b.reader.is_some() || files.is_empty() || b.has_read { return }
+    b.has_read = true
+    let page = Pages.open(1, 1) catch { std.sys.IoError { .. } => return }
+    b.reader = .Some(page)
+    Pages.send(page, .Start { seed: Desk.seed(), width: 1, height: 1, scale: 1.0, dark: false })
+    Pages.send(page, .Fonts { files: files.clone(), index: [] })
+}
+
+priv fn Browser.hear_reader(mut b: Browser, page: PageId, move event: PageEvent) needs { Pages, Desk } {
+    match move event {
+        .Gone { .. } => b.reader = .None
+        .Said { message: .ReadFont { id, path, head, tail } } => Pages.send(page, .FontRead { id, bytes: Desk.read_font(path, head, tail) })
+        .Said { message: .FontIndex { bytes } } => {
+            Desk.keep_font_index(bytes)
+            Pages.close(page)
+            b.reader = .None
+        }
+        .Said { .. } => ()
+    }
+}
+
+/// Reads a font file for a page.
+priv fn Browser.give_font(mut b: Browser, at: u64, page: PageId, id: u64, path: str, head: u32, tail: u32) needs { Pages, Desk } {
+    let left = b.held[at].fonts_left
+    b.held[at].fonts_left = left.saturating_sub(1)
+    Pages.send(page, .FontRead { id, bytes: if left == 0 { [] } else { Desk.read_font(path, head, tail) } })
 }
 
 /// Keeps a new picture, and gives the one before back to the page. With two or more places for frames there is always one that may be shown again, for instance when the tab comes back to the front.
@@ -437,9 +484,7 @@ priv fn Browser.open_page(mut b: Browser, tab: shell.TabId, move reply: ipc.Repl
     let page = Pages.open(std.num.max(screen.w, pw), std.num.max(screen.h, ph)) catch { std.sys.IoError { .. } => { b.close_pages(tab); b.state.ended(tab); return } }
     let dark = b.look(b.state.windows[w]).dark
     Pages.send(page, .Start { seed: Desk.seed(), width: pw, height: ph, scale, dark })
-    let fonts: Vec<Vec<u8>> = []
-    Desk.fonts(mut fonts)
-    for bytes in move fonts { Pages.send(page, .Font { bytes }) }
+    Pages.send(page, b.fonts_for_page())
     Pages.send(page, load)
     let visible = b.state.windows[w].front() == t
     if !visible { Pages.send(page, .Visible { on: false }) }

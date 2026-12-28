@@ -1,0 +1,18 @@
+/// What a page can reach besides the network.
+namespace page
+
+/// The browser process and the shared memory. The process provides it over a socket, tests from a list.
+///
+/// The network isn't here. The engine asks for it over the channels of its `net.Handle`, and whoever holds their other ends turns that
+/// into messages. A message that comes while the engine waits there has to wake it, with any event that belongs to no request.
+pub service Wire {
+    /// The next message, if one has come. Never waits.
+    fn take() -> Option<ipc.ToPage>
+    fn send(move what: ipc.FromPage)
+    /// Copies whole rows, from the row `top` on, into a picture of `w` by `h` device pixels in the frame memory. Says `false` when they have no place there.
+    fn put(slot: u32, w: u32, h: u32, top: u32, rows: [u8]) -> bool
+    /// The next document the engine asks for is this one.
+    fn expect(move reply: ipc.Reply)
+    /// Whether the browser process is still there.
+    fn is_open() -> bool
+}

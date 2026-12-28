@@ -195,6 +195,8 @@ layer Desk.Session: Desk needs { std.sys.Clock, std.sys.Fs } {
     fn open(url: str) { let _ = url }
     fn reveal(path: str) { let _ = path }
     fn seed() -> [u8; 16] { [7; 16] }
-    fn fonts(mut into: Vec<Vec<u8>>) { for f in text.system_fonts() { if f.at_start && read_font(f.path) is .Some(bytes) { into.push(bytes.clone()) } } }
-    fn font(path: str) -> Option<Vec<u8>> { for f in text.system_fonts() { if f.path == path { return read_font(f.path) } }; .None }
+    fn font_files() -> Vec<ipc.FontFile> { FontShelf.look().files }
+    fn read_font(path: str, head: u32, tail: u32) -> Vec<u8> { FontShelf.look().read(path, head, tail) }
+    fn font_index() -> Vec<u8> { [] }
+    fn keep_font_index(bytes: Vec<u8>) { let _ = bytes.len() }
 }

@@ -3,14 +3,14 @@ namespace app
 
 /// How often the appearance is asked for, in nanoseconds.
 priv const ASK_NS: u64 = 3_000_000_000
-/// Right for emoji in text of up to 24 points on a screen with two pixels to a point.
-priv const EMOJI_PIXELS: u32 = 48
 
 priv struct Asking { child: Option<std.sys.IoChild>, dark: bool, asked_at: u64 }
 
-pub layer Desk.Mac: Desk needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, mac.Windows, mac.Menus, mac.Hand } {
+/// `font_index_file` is where an index of the fonts outlives the run, or nothing.
+pub layer Desk.Mac(font_index_file: str): Desk needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, mac.Windows, mac.Menus, mac.Hand } {
     let state: std.sync.Mutex<Asking> = first_answer()
     defer drop_asking(move state)
+    let fonts: std.sync.Mutex<Fonts> = std.sync.Mutex.new<Fonts>(Fonts {})
 
     fn now() -> u64 { std.num.max(std.sys.Clock.wall().ns / 1_000_000_000, 0).to_u64() }
     fn zone() -> i64 { std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0 }
@@ -43,22 +43,25 @@ pub layer Desk.Mac: Desk needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std
         for i in 0..16 { out[i] = bytes[i] }
         out
     }
-    fn fonts(mut into: Vec<Vec<u8>>) {
-        for f in text.system_fonts() { if f.at_start && read_font(f.path) is .Some(bytes) { into.push(bytes.clone()) } }
+    fn font_files() -> Vec<ipc.FontFile> { fonts.with { mut f => { f.look(); f.shelf[0].files.clone() } } }
+    fn read_font(path: str, head: u32, tail: u32) -> Vec<u8> { fonts.with { mut f => { f.look(); f.shelf[0].read(path, head, tail) } } }
+    fn font_index() -> Vec<u8> {
+        fonts.with { mut f => {
+            if f.index.is_empty() && !font_index_file.is_empty() { f.index = std.sys.Fs.read(font_index_file) ?? [] }
+            f.index.clone()
+        } }
     }
-    fn font(path: str) -> Option<Vec<u8>> {
-        for f in text.system_fonts() { if f.path == path { return read_font(f.path) } }
-        .None
+    fn keep_font_index(bytes: Vec<u8>) {
+        fonts.with { mut f => { f.index = bytes.clone() } }
+        // It is only there to save time. Without a place for it the next run finds the same again.
+        if !font_index_file.is_empty() { let _ = try std.sys.Fs.write(font_index_file, bytes) }
     }
 }
 
-/// A font that this version of macOS doesn't have is one less to choose from.
-priv fn read_font(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let file = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
-    if !path.contains("Emoji") { return .Some(file) }
-    // The whole file has pictures of every size and 192 MB.
-    .Some(text.slim_emoji(file, EMOJI_PIXELS) ?? [])
-}
+/// The fonts, looked at when a page first needs them.
+priv struct Fonts { shelf: Vec<FontShelf> = [], index: Vec<u8> = [] }
+
+priv fn Fonts.look(mut f: Fonts) needs { std.sys.Fs } { if f.shelf.is_empty() { f.shelf.push(FontShelf.look()) } }
 
 priv fn first_answer() -> std.sync.Mutex<Asking> needs { std.sys.Clock, std.sys.Process } {
     std.sync.Mutex.new<Asking>(Asking { child: .None, dark: ask("AppleInterfaceStyle").contains("Dark"), asked_at: std.sys.Clock.now() })

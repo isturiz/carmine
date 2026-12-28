@@ -1,0 +1,93 @@
+/// The thread that reads what the browser process says.
+namespace process
+
+/// Something for the main thread.
+enum Item {
+    Message { what: ipc.ToPage }
+    /// Is the loop still running?
+    Question
+    /// The browser process is gone.
+    End
+}
+
+/// The number of an event that belongs to no request. It wakes the engine, which drops it.
+const DOORBELL: net.ReqId = net.ReqId { raw: 0 }
+
+/// From the browser on the side socket: is the loop still running?
+const ASK: u8 = 5
+/// The answer to it.
+const ALIVE: u8 = 2
+
+/// Reads until the browser process is gone.
+fn hear(c: Common, inbox: std.sync.Sink<Item>) needs { mac.System } {
+    let wire = std.os.from_raw(c.wire)
+    let side = std.os.from_raw(c.side)
+    let coming = ipc.Inbox.new()
+    let is_open = true
+    while is_open {
+        // The browser process sends nothing malformed, so there is nobody left to talk to when it does.
+        loop {
+            let next = try { coming.next()? } catch { e => { c.say("a message is malformed: $e"); is_open = false; break } }
+            let .Some(frame) = next else { break }
+            let message = try { frame.clone().into_to_page()? } catch { e => { c.say("a message is malformed: $e"); is_open = false; break } }
+            c.hand_on(inbox, move message)
+        }
+        if !is_open { break }
+        let (message, question) = mac.System.wait(wire, side, .None)
+        if question {
+            let asked = std.bytes.Bytes.new()
+            if !(mac.System.read(side.borrow(), mut asked, 64) is .Bytes { .. }) { break }
+            // A script that waits for a person hangs as it should.
+            if std.sync.Shared.with_mutex(c.held, { mut h => h.asking.is_some() }) { let _ = mac.System.write(side, [ALIVE]) } else { put(c, inbox, .Question) }
+        }
+        if message && coming.fill({ (mut into: std.bytes.Bytes, most: u64) -> u64 => if mac.System.read(wire.borrow(), mut into, most) is .Bytes { n } { n } else { 0 } }) == 0 { break }
+    }
+    put(c, inbox, .End)
+    let _ = std.os.into_raw(move wire)
+    let _ = std.os.into_raw(move side)
+}
+
+priv fn put(c: Common, inbox: std.sync.Sink<Item>, move i: Item) {
+    let _ = inbox.send(move i)
+    c.tell(.UploadReady(DOORBELL))
+}
+
+/// Gives a message to whoever waits for it.
+priv fn Common.hand_on(c: Common, inbox: std.sync.Sink<Item>, move message: ipc.ToPage) {
+    match move message {
+        .Fetched { id, reply } => {
+            // Those of the main thread itself, and not of the engine.
+            if id >= page.OWN_REQUESTS && id < net.LOCAL_ID { put(c, inbox, .Message { what: .Fetched { id, reply: move reply } }); return }
+            let open = std.sync.Shared.with_mutex(c.held, { mut h => h.open.remove(id) })
+            if open is .Some(o) { c.answer(id, o, move reply) }
+        }
+        .Fonts { files, index } => { std.sync.Shared.with_mutex(c.held, { mut h => { h.fonts = files.clone(); h.font_index = index.clone() } }); put(c, inbox, .Message { what: .Fonts { files: [], index: [] } }) }
+        .FontRead { id, bytes } => {
+            let of = net.ReqId { raw: id }
+            if bytes.is_empty() { c.tell(.Failed { id: of, kind: .NotFound, message: "no such font" }) } else { c.tell(.Done { id: of, bytes: move bytes }) }
+        }
+        .CookieText { id, text } => c.tell(.Cookies { id: net.ReqId { raw: id }, text })
+        .Answer { id, yes, text } => {
+            let waits = std.sync.Shared.with_mutex(c.held, { mut h => { let is_it = h.asking == .Some(id); if is_it { h.asking = .None }; is_it } })
+            if waits { c.reply_to_dialog(yes, text) }
+        }
+        other => put(c, inbox, .Message { what: move other })
+    }
+}
+
+/// Tells the engine what came for a request.
+fn Common.answer(c: Common, raw: u64, open: Open, move reply: Option<ipc.Reply>) {
+    let id = net.ReqId { raw }
+    let .Some(r) = move reply else {
+        c.tell(.Failed { id, kind: if open.cors { .Cors } else { .Connect }, message: "the request failed" })
+        return
+    }
+    let ipc.Reply { url, status, headers, body } = move r
+    let list: Vec<net.Header> = []
+    for (name, value) in headers { list.push(net.Header { name: std.text.lower(name), value: value.clone() }) }
+    c.tell(.Head { id, head: net.Head { status, status_text: "", url, redirected: false, headers: move list, protocol: "h2", opaque: open.opaque } })
+    if open.stream {
+        c.tell(.Data { id, bytes: move body })
+        c.tell(.Done { id, bytes: [] })
+    } else { c.tell(.Done { id, bytes: move body }) }
+}

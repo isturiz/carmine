@@ -1,0 +1,66 @@
+/// A page without a process around it: messages go in as calls, and what it says and draws is kept.
+namespace page
+
+service Heard {
+    fn heard() -> Vec<ipc.FromPage>
+    /// The last picture and its size.
+    fn picture() -> (u32, u32, Vec<u8>)
+}
+
+struct Kept { said: Vec<ipc.FromPage> = [], w: u32 = 0, h: u32 = 0, pixels: Vec<u8> = [] }
+
+layer Wire.Kept: Wire, Heard {
+    let kept: std.sync.Mutex<Kept> = std.sync.Mutex.new<Kept>(Kept {})
+    fn take() -> Option<ipc.ToPage> { .None }
+    fn send(move what: ipc.FromPage) { kept.with { mut k => k.said.push(what.clone()) } }
+    fn put(slot: u32, w: u32, h: u32, top: u32, rows: [u8]) -> bool {
+        if ipc.place(slot, w, h).is_none() { return false }
+        kept.with { mut k => {
+            if k.w != w || k.h != h { k.w = w; k.h = h; k.pixels = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0) }
+            k.pixels.copy_from_slice(top.to_u64() * w.to_u64() * 4, rows, 0, rows.len)
+        } }
+        true
+    }
+    fn expect(move reply: ipc.Reply) { let _ = reply.status }
+    fn is_open() -> bool { true }
+    fn heard() -> Vec<ipc.FromPage> { kept.with { mut k => std.mem.take(mut k.said) } }
+    fn picture() -> (u32, u32, Vec<u8>) { kept.with { k => (k.w, k.h, k.pixels.clone()) } }
+}
+
+/// A page with the engine that shows it.
+linear struct Desk { p: web.Page, s: State, asks: std.sync.Channel<Vec<u8>> }
+
+/// Opens a document in a window of 400 by 300 points.
+fn sit_down(html: str) -> Desk needs { Wire } fails { std.sys.IoError } {
+    let io = net.Handle.offline()?
+    let asks = std.sync.Channel.new<Vec<u8>>(0)
+    let p = open(move io, asks.sink())
+    let s = State {}
+    s.take(mut p, .Start { seed: [1; 16], width: 400, height: 300, scale: 1.0, dark: false })
+    let _ = p.set_content(html, "https://site.test/page")
+    s.begin(mut p, "https://site.test/page", .None)
+    let d = Desk { p: move p, s, asks: move asks }
+    d.pass(60)
+    d
+}
+
+/// Lets so many milliseconds pass, and gives every picture back at once.
+fn Desk.pass(mut d: Desk, ms: u64) needs { Wire } {
+    let until = std.perf.now_ns() + ms * 1_000_000
+    while std.perf.now_ns() < until {
+        d.s.turn(mut d.p)
+        for slot in 0u32..3 { d.s.take(mut d.p, .FrameShown { slot }) }
+        let _ = d.p.pump(std.num.min(until, d.s.sleeps_until(d.p)))
+    }
+    d.s.turn(mut d.p)
+}
+
+fn Desk.hears(mut d: Desk, move event: ipc.Input) needs { Wire } { d.s.take(mut d.p, .Input { event }); d.pass(5) }
+
+fn Desk.value(mut d: Desk, source: str) -> str { text_from(mut d.p, "String($source)") }
+
+fn Desk.leave(move d: Desk) {
+    let Desk { p, asks, .. } = move d
+    p.close()
+    std.sync.Channel.release(move asks)
+}

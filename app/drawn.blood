@@ -151,6 +151,7 @@ pub layer Loader.Drawn: Loader, Loader.Log {
     fn cancel(id: u64) { all.with { mut l => l.ready.retain { r => r.0 != id } } }
     fn keep(id: u64, name: str) { all.with { mut l => l.ready.push((id, .FileKept { path: "/Downloads/$name" })) } }
     fn poll(mut into: Vec<(u64, Loaded)>) { all.with { mut l => for r in std.mem.take(mut l.ready) { into.push((r.0, r.1.clone())) } } }
+    fn cookies(page: str, private: bool, set: str) -> str { let _ = (page.len(), private); set.clone() }
     fn take_changes() -> SiteChanges { all.with { mut l => std.mem.replace(mut l.changes, SiteChanges {}) } }
     fn take_broken_starts() -> Vec<net.BrokenStart> { [] }
     fn forget_private() { all.with { mut l => l.forgotten += 1 } }
@@ -237,6 +238,8 @@ pub layer Desk.Fixed: Desk, Desk.Log {
     fn open(url: str) { let _ = url }
     fn reveal(path: str) { let _ = path }
     fn seed() -> [u8; 16] { [7; 16] }
-    fn fonts(mut into: Vec<Vec<u8>>) { into.clear() }
-    fn font(path: str) -> Option<Vec<u8>> { let _ = path; .None }
+    fn font_files() -> Vec<ipc.FontFile> { [] }
+    fn read_font(path: str, head: u32, tail: u32) -> Vec<u8> { let _ = (path.len(), head, tail); [] }
+    fn font_index() -> Vec<u8> { [] }
+    fn keep_font_index(bytes: Vec<u8>) { let _ = bytes.len() }
 }

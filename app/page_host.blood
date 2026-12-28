@@ -45,8 +45,24 @@ linear struct Process {
 
 /// Starts a process and doesn't wait for it.
 priv fn start(config: PagesConfig) -> Process needs { mac.System, std.sys.Process } fails { std.sys.IoError } {
-    let program = if config.program is .Some(path) { path.clone() } else { std.sys.Process.self_path()? }
+    let program = if config.program is .Some(path) { path.clone() } else { beside(std.sys.Process.self_path()?) }
     try { start_program(program, config.argument)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, program) }
+}
+
+/// On the side socket, from the page: it is locked in.
+priv const LOCKED: u8 = 1
+/// The answer to `ASK`.
+priv const ALIVE: u8 = 2
+/// To the page: is the loop still running?
+priv const ASK: u8 = 5
+
+/// The name of the program for pages, which lies in the folder of this one.
+pub const PAGE_PROGRAM: str = "carmine-page"
+
+priv fn beside(path: str) -> str {
+    let cut = path.len()
+    while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
+    "${path[0..cut]}$PAGE_PROGRAM"
 }
 
 priv fn start_program(program: str, argument: str) -> Process needs { mac.System } fails { std.os.Errno } {
@@ -66,7 +82,7 @@ priv fn start_program(program: str, argument: str) -> Process needs { mac.System
     defer mac.System.close(move their_memory)
     let memory = mac.System.map(their_memory, ipc.MEMORY_BYTES, false)?
     errdefer mac.System.unmap(move memory)
-    // In the order of the constants in `page_process.blood`, from 2 on.
+    // In the order of the constants in `engine/process/main.blood`, from 2 on.
     let child = mac.System.spawn(program, [argument.clone()], [their_side.borrow(), their_wire.borrow(), their_life.borrow(), their_memory.borrow()])?
     Process {
         id: PageId { n: 0 }

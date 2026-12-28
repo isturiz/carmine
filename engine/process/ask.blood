@@ -1,0 +1,145 @@
+/// The threads that say what the engine wants.
+namespace process
+
+/// Takes what the engine asks for until it quits.
+fn ask(c: Common, wanted: std.sync.Channel<net.Cmd>) needs { mac.System } {
+    loop {
+        match move (try wanted.recv()) {
+            .Ok(cmd) => if !c.carry_out(move cmd) { return }
+            .Err(_) => return
+        }
+    }
+}
+
+/// Says `false` when the engine has ended.
+priv fn Common.carry_out(c: Common, move cmd: net.Cmd) -> bool needs { mac.System } {
+    match move cmd {
+        .Quit => return false
+        .Start { id, req } => c.start(id, move req)
+        .Cancel(id) => {
+            if std.sync.Shared.with_mutex(c.held, { mut h => h.open.remove(id.raw).is_some() }) { c.send(.Cancel { id: id.raw }) }
+        }
+        .Cookie { id, set, .. } => c.send(.Cookies { id: id.raw, set: if set.len() <= ipc.MAX_NAME { set } else { "" } })
+        .ListFonts(id) | .CheckFonts { id, .. } => {
+            let (files, index) = std.sync.Shared.with_mutex(c.held, { mut h => {
+                let files: Vec<net.FontFile> = []
+                for f in h.fonts { files.push(net.FontFile { path: f.path.clone(), size: f.size, mtime: f.changed }) }
+                (files, h.font_index.clone())
+            } })
+            c.tell(.Fonts { id, files: move files, index: move index })
+        }
+        .ReadFile { id, path, sample } => {
+            let (first, last) = if sample is .Some(s) { (s.head.to_u32(), s.tail.to_u32()) } else { (0u32, 0u32) }
+            c.send(.ReadFont { id: id.raw, path, head: first, tail: last })
+        }
+        // The engine keeps two kinds of files between runs. This process has no disk, so there is never one.
+        .LoadCache { id, .. } => c.tell(.Done { id, bytes: [] })
+        .SaveCache { name, bytes } => if name == net.FONT_CACHE { c.send(.FontIndex { bytes: move bytes }) }
+        .AllCookies(id) => c.tell(.CookieList { id, cookies: [] })
+        .SnapshotHttp(id) => c.tell(.Done { id, bytes: [] })
+        .ReadUpload { id, .. } => c.tell(.Uploads { id, files: [] })
+        .WsOpen { id, .. } => c.tell(.WsClosed { id, code: 1006, reason: "", clean: false })
+        // Settings of a network that is somewhere else, and what only tools send.
+        _ => {}
+    }
+    true
+}
+
+/// Asks the browser process for something, or answers at once when that needs nobody.
+priv fn Common.start(c: Common, id: net.ReqId, move req: net.Request) needs { mac.System } {
+    if req.dest is .Document {
+        // The browser process has loaded it before. Everything else that wants to be the page goes through `Navigate`.
+        let kept = std.sync.Shared.with_mutex(c.held, { mut h => std.mem.take(mut h.document) })
+        let open = Open { stream: req.stream, opaque: false, cors: false }
+        c.answer(id.raw, open, move kept)
+        return
+    }
+    if req.url.starts_with("data:") {
+        c.answer(id.raw, Open { stream: req.stream, opaque: false, cors: false }, data_reply(req.url))
+        return
+    }
+    let is_web = req.url.starts_with("http:") || req.url.starts_with("https:") || req.url.starts_with("file:")
+    let purpose: Option<ipc.Purpose> = match req.dest {
+        .Style => .Some(.Style), .Script | .Worker => .Some(.Script), .Image => .Some(.Image), .Font => .Some(.Font), .Fetch | .Xhr => .Some(.Fetch)
+        // Frames would bring other sites into this process, and sound and film can't be played.
+        .Document | .Frame | .Media | .WebSocket | .Other => .None
+    }
+    let .Some(p) = purpose else { c.tell(.Failed { id, kind: .Blocked, message: "not loaded" }); return }
+    if !is_web || req.url.len() > ipc.MAX_URL { c.tell(.Failed { id, kind: .BadUrl, message: "not an address of the web" }); return }
+    let open = Open { stream: req.stream, opaque: req.mode is .NoCors && !is_same_origin(req.url, req.referrer), cors: req.dest is .Fetch | .Xhr }
+    std.sync.Shared.with_mutex(c.held, { mut h => { h.open.insert(id.raw, open) } })
+    let headers: Vec<(str, str)> = []
+    for h in req.headers { headers.push((h.name.clone(), h.value.clone())) }
+    c.send(.Fetch { id: id.raw, url: req.url.clone(), method: req.method.clone(), headers, body: std.mem.take(mut req.body), purpose: p })
+}
+
+priv fn is_same_origin(a: str, b: str) -> bool {
+    let (.Ok(x), .Ok(y)) = (try std.url.parse(a), try std.url.parse(b)) else { return false }
+    x.scheme == y.scheme && x.host == y.host && x.port == y.port
+}
+
+/// What a `data:` address stands for (Fetch, "data: URL processor").
+priv fn data_reply(url: str) -> Option<ipc.Reply> {
+    let plain = url[0..std.bytes.find_byte(url, 0, url.len(), '#')].clone()
+    let comma = std.bytes.find_byte(plain, 0, plain.len(), ',')
+    if comma == plain.len() { return .None }
+    let kind = plain[5..comma].trim()
+    let body: Vec<u8> = percent_decoded(plain[comma + 1..plain.len()])
+    if std.text.lower(kind).ends_with(";base64") {
+        kind = kind[0..kind.len() - 7].trim()
+        body.retain({ b => b != ' ' && b != '\n' && b != '\r' && b != '\t' && b != 12 && b != '=' })
+        let .Ok(bytes) = try std.enc.base64_decode_vec(body, .StandardNoPad) else { return .None }
+        body = bytes
+    }
+    if kind.is_empty() { kind = "text/plain;charset=US-ASCII" } else if kind.starts_with(";") { kind = "text/plain$kind" }
+    .Some(ipc.Reply { url: url.clone(), status: 200, headers: [("content-type", kind)], body })
+}
+
+priv fn hex(b: u8) -> Option<u8> { if b >= '0' && b <= '9' { .Some(b - '0') } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) } else { .None } }
+
+priv fn percent_decoded(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at = 0u64
+    while at < text.len {
+        if text[at] == '%' && at + 2 < text.len + 0 && hex(text[at + 1]) is .Some(high) && hex(text[at + 2]) is .Some(low) { out.push(high * 16 + low); at += 3 } else { out.push(text[at]); at += 1 }
+    }
+    out
+}
+
+/// Takes what the engine tells its tools, of which only dialogs matter here.
+fn quote(c: Common, said: std.sync.Channel<Vec<u8>>) needs { mac.System } {
+    loop {
+        match move (try said.recv()) {
+            .Ok(bytes) => c.open_dialog(bytes)
+            .Err(_) => return
+        }
+    }
+}
+
+/// Eight bytes come before the text of a frame: its length, its kind and the number of the session.
+priv const FRAME_HEAD: u64 = 9
+
+priv fn Common.open_dialog(c: Common, bytes: [u8]) needs { mac.System } {
+    if bytes.len <= FRAME_HEAD { return }
+    let .Ok(v) = try std.json.decode_value_bytes(bytes[FRAME_HEAD..], 64) else { return }
+    if text_of(v, "method") != "Page.javascriptDialogOpening" { return }
+    let .Some(p) = v.get_view("params") else { return }
+    let kind: ipc.Question = match text_of(p, "type") {
+        "alert" => .Alert, "confirm" => .Confirm, "prompt" => .Prompt
+        // The window asks that in its own words.
+        _ => { std.sync.Shared.with_mutex(c.held, { mut h => { h.minds = true } }); c.reply_to_dialog(false, ""); return }
+    }
+    let id = std.sync.Shared.with_mutex(c.held, { mut h => { h.questions += 1; h.asking = .Some(h.questions); h.questions } })
+    c.send(.Ask { id, kind, text: text_of(p, "message"), value: text_of(p, "defaultPrompt") })
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// Lets the script go on that waits for an answer: a command of the engine's tools, in a frame of ours.
+fn Common.reply_to_dialog(c: Common, yes: bool, text: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1)
+    b.push_u32_le(page.SESSION)
+    b.push_str("{\"id\":1,\"method\":\"Page.handleJavaScriptDialog\",\"params\":{\"accept\":$yes,\"promptText\":${std.json.encode(text)}}}")
+    c.tell(.WsMessage { id: net.WIRE, text: false, bytes: std.bytes.Bytes.into_vec(move b) })
+}

@@ -1,0 +1,42 @@
+/// The font files of the system, read for pages: they can't open files, so they get a list and ask for what their text uses.
+namespace app
+
+/// Right for emoji in text of up to 24 points on a screen with two pixels to a point.
+priv const EMOJI_PIXELS: u32 = 48
+
+/// The fonts that pages may ask for.
+pub struct FontShelf {
+    pub files: Vec<ipc.FontFile>
+    /// The font of emoji without the pictures that nothing needs. The whole file has 192 MB, and this takes 17 ms to make.
+    priv emoji: Vec<u8>
+    priv emoji_path: str
+}
+
+/// Looks which of the fonts this version of macOS has. One that is missing is one less to choose from.
+pub fn FontShelf.look() -> FontShelf needs { std.sys.Fs } {
+    let s = FontShelf { files: [], emoji: [], emoji_path: "" }
+    for f in text.system_fonts() {
+        let .Ok(m) = try std.sys.Fs.stat(f.path) else { continue }
+        let size = m.len
+        if f.path.contains("Emoji") {
+            let .Ok(file) = try std.sys.Fs.read(f.path) else { continue }
+            s.emoji = text.slim_emoji(file, EMOJI_PIXELS) ?? []
+            if s.emoji.is_empty() { continue }
+            s.emoji_path = f.path.clone()
+            size = s.emoji.len()
+        }
+        s.files.push(ipc.FontFile { path: f.path.clone(), size, changed: m.modified.ns / 1_000_000_000 })
+    }
+    s
+}
+
+/// A whole file, or its first `head` and last `tail` bytes in one piece. Empty for anything that isn't in the list, whoever asks.
+pub fn FontShelf.read(s: FontShelf, path: str, head: u32, tail: u32) -> Vec<u8> needs { std.sys.Fs } {
+    if !s.files.any({ f => f.path == path }) { return [] }
+    let whole = if path == s.emoji_path { s.emoji.clone() } else { std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return [] } }
+    let (first, last) = (head.to_u64(), tail.to_u64())
+    if first == 0 || first + last >= whole.len() { return whole }
+    let out = whole.slice(0, first)
+    out.append_move(whole.slice(whole.len() - last, whole.len()))
+    out
+}

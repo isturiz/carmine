@@ -1,6 +1,9 @@
 /// The messages. Neither side may assume that the other is honest; the browser process least of all.
 namespace ipc
 
+/// The argument with which the browser process starts a page process.
+pub const PAGE_ARGUMENT: str = "--page-process"
+
 @derive(Copy, Eq, Show) pub struct Keys { pub shift: bool = false, pub control: bool = false, pub option: bool = false, pub command: bool = false }
 
 @derive(Eq, Show)
@@ -23,6 +26,10 @@ pub enum Input {
 /// What a resource is for, which decides the rules it has to pass.
 @derive(Copy, Eq, Show) pub enum Purpose { Page, Style, Script, Image, Font, Fetch }
 
+/// A font file of the system that a page may ask for. `size` and `changed` tell whether an index of the fonts still holds.
+@derive(Eq, Show)
+pub struct FontFile { pub path: str, pub size: u64, pub changed: i64 }
+
 /// What a script asks with `alert`, `confirm` or `prompt`.
 @derive(Copy, Eq, Show) pub enum Question { Alert, Confirm, Prompt }
 
@@ -33,6 +40,12 @@ pub enum ToPage {
     Start { seed: [u8; 16], width: u32, height: u32, scale: f32, dark: bool }
     /// A system font file with all faces in it: before the first `Load`, or as the answer to `FontWanted`.
     Font { bytes: Vec<u8> }
+    /// The font files that there are, and what a process without any page has found in them (`FontIndex`), if one has. Before the first `Load`.
+    Fonts { files: Vec<FontFile>, index: Vec<u8> }
+    /// The answer to `ReadFont`. Empty when the file isn't in the list or can't be read.
+    FontRead { id: u64, bytes: Vec<u8> }
+    /// The answer to `Cookies`: those that scripts of the page may see.
+    CookieText { id: u64, text: str }
     /// A page to show. `url` is the address after redirects. `y` is how far down it was when it was left, in CSS pixels, if someone comes back to it.
     Load { url: str, status: u16, headers: Vec<(str, str)>, body: Vec<u8>, y: Option<f32> }
     /// Someone went back or forward to an address that this same document had before.
@@ -80,6 +93,14 @@ pub enum FromPage {
     IconPixels { pixels: Vec<u8> }
     /// A file of `text.system_fonts` that the page's text could use. The browser process sends it when it is in that list, and otherwise says nothing.
     FontWanted { path: str }
+    /// Asks for a file in `Fonts`: all of it when `head` is 0, and otherwise its first `head` and its last `tail` bytes in one piece.
+    ReadFont { id: u64, path: str, head: u32, tail: u32 }
+    /// What is in the font files, for `Fonts` of other processes. Only believed when it comes from a process that never had a page.
+    FontIndex { bytes: Vec<u8> }
+    /// `document.cookie`. Sets one cookie unless `set` is empty, and always asks for all. The browser process knows for which page.
+    Cookies { id: u64, set: str }
+    /// A script goes back (negative) or forward in the history, past what this document has of it.
+    Travel { by: i32 }
     /// The size of the page and how far it has scrolled, in CSS pixels.
     Scrolled { x: f32, y: f32, width: f32, height: f32 }
     /// The user followed a link or sent a form, or a script asked to go somewhere.

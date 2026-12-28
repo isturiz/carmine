@@ -39,6 +39,19 @@ pub layer Loader.Net(move config: net.Config, move folders: FileFolders): Loader
     fn cancel(id: u64) { nets.with { mut n => n.cancel(id) } }
     fn keep(id: u64, name: str) { nets.with { n => n.files.order(.Keep { id, name: clean_name(name) }) } }
     fn poll(mut into: Vec<(u64, Loaded)>) { nets.with { mut n => n.poll(mut into) } }
+    fn cookies(page: str, private: bool, set: str) -> str {
+        nets.with { n => {
+            if (if private { n.private.is_empty_linear() } else { n.usual.is_empty_linear() }) { return "" }
+            let top = net.Origin.parse(page)
+            if private {
+                if !set.is_empty() { n.private[0].set_page_cookie(set, page, top) }
+                n.private[0].page_cookies(page, top)
+            } else {
+                if !set.is_empty() { n.usual[0].set_page_cookie(set, page, top) }
+                n.usual[0].page_cookies(page, top)
+            }
+        } }
+    }
     fn take_changes() -> SiteChanges {
         nets.with { n => if n.usual.is_empty_linear() { SiteChanges {} } else { SiteChanges { cookies: n.usual[0].take_cookie_changes(), hosts: n.usual[0].take_host_changes() } } }
     }

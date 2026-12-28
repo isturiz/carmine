@@ -106,7 +106,12 @@ pub fn State.said(mut s: State, tab: TabId, move message: ipc.FromPage, mut out:
         .Fetch { id, url, method, headers, body, purpose } => out.push(.Fetch { tab, id, url, method, headers, body, purpose })
         .Cancel { id } => out.push(.CancelFetch { tab, id })
         .Navigate { url, method, body, content_type, into, replace, by_user } => s.follow(w, t, Request { url, method, body, content_type, private: s.windows[w].private, by_user }, into, replace, by_user, mut out)
-        .Ready | .Frame { .. } | .IconPixels { .. } | .FontWanted { .. } | .Console { .. } | .Evaluated { .. } => ()
+        // A script may only go where the arrows go.
+        .Travel { by } => {
+            let to = s.windows[w].tabs[t].at.to_i64() + by.to_i64()
+            if by != 0 && to >= 0 && to < s.windows[w].tabs[t].stops.len().to_i64() { s.go_to_stop(w, t, to.to_u64(), mut out) }
+        }
+        .Ready | .Frame { .. } | .IconPixels { .. } | .FontWanted { .. } | .ReadFont { .. } | .FontIndex { .. } | .Cookies { .. } | .Console { .. } | .Evaluated { .. } => ()
     }
 }
 

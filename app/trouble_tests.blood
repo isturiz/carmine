@@ -4,7 +4,7 @@ namespace app
 /// The page processes of this test's own program.
 priv fn processes(program: str) -> Vec<u64> needs { std.sys.Process } fails { std.sys.IoError } {
     let search = std.sys.command("/usr/bin/pgrep")
-    for a in ["-f", "$program $PAGE_ARGUMENT"] { std.sys.arg(mut search, a) }
+    for a in ["-f", "$program ${ipc.PAGE_ARGUMENT}"] { std.sys.arg(mut search, a) }
     let found = std.sys.Process.run_status(search)?
     let out: Vec<u64> = []
     for line in found.stdout.lines() {
@@ -26,7 +26,8 @@ test "a page that dies or hangs costs neither the window nor another tab" {
         provide { Store.Memory(Kept {}), Pages.With(PagesConfig { program: .Some(program.clone()), spare: false, hang_ms: 8_000 }), Loader.Net(network_of(site), FileFolders {}) } {
             let p = sit_down()
             p.go_to("${start}long")
-            p.until("the first tab", { b => shows(b, "Long") })
+            // The one that looks into the fonts doesn't stay, and isn't a page.
+            p.until("the first tab", { b => shows(b, "Long") && b.reader is .None })
             let first = processes(program)?
             p.command('t')
             p.go_to(start)

@@ -1,8 +1,7 @@
-/// A program for tests and measurements of page processes.
-///
-/// With the argument `app.PAGE_ARGUMENT` it is a page process like the browser's. With `ATTEMPTS` it locks itself in the same way, but then it does what `Evaluate` tells it to: attempts to get out, and ways to break. Without an argument it measures.
+/// A program for tests and measurements of page processes, from the side of the browser. The page processes are the program `probe` of the workspace `engine`, whose path comes after the argument.
 namespace app.probe
 
+/// See `engine/probe`.
 pub const ATTEMPTS: str = "--attempts"
 /// Says that it is locked in and isn't.
 pub const PRETEND: str = "--pretend"
@@ -20,35 +19,21 @@ pub const STARTS: str = "--starts"
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let argument = std.sys.Env.arg(0) ?? ""
-        if argument == app.PAGE_ARGUMENT { return app.page_main() }
-        if argument == ATTEMPTS {
-            let .Some(cell) = app.enter_cell() else { return 3 }
-            provide { app.Socket(cell) } { obey() }
-            cell.leave()
-            return 0
-        }
-        if argument == PRETEND || argument == SILENT {
-            if argument == PRETEND { mac.Attempts.write(2, [1]) }
-            while true { let _ = std.perf.now_ns() }
-        }
+        let .Some(program) = std.sys.Env.arg(1) else { std.sys.Stdio.eprintln("usage: probe --hold|--starts|--exercise|--measure PROGRAM"); return 2 }
         if argument == HOLD {
-            provide { app.Pages.With(app.PagesConfig { argument: ATTEMPTS }) } { hold()? }
+            provide { app.Pages.With(app.PagesConfig { program: .Some(program), argument: ATTEMPTS }) } { hold()? }
             return 0
         }
         if argument == STARTS {
-            provide { app.Pages.With(app.PagesConfig { argument: ATTEMPTS, spare: false }) } { starts()? }
-            return 0
-        }
-        if argument == WORK {
-            work(std.sys.Env.arg(1) ?? "")?
+            provide { app.Pages.With(app.PagesConfig { program: .Some(program), argument: ATTEMPTS, spare: false }) } { starts()? }
             return 0
         }
         if argument == EXERCISE {
-            provide { app.Pages.With(app.PagesConfig { argument: ATTEMPTS, spare: false, hang_ms: 3_000 }) } { exercise()? }
+            provide { app.Pages.With(app.PagesConfig { program: .Some(program), argument: ATTEMPTS, spare: false, hang_ms: 3_000 }) } { exercise()? }
             return 0
         }
-        provide { app.Pages.With(app.PagesConfig { spare: false }) } { measure()? }
-        provide { app.Pages.With(app.PagesConfig {}) } { measure_spare()? }
+        provide { app.Pages.With(app.PagesConfig { program: .Some(program.clone()), spare: false }) } { measure()? }
+        provide { app.Pages.With(app.PagesConfig { program: .Some(program) }) } { measure_spare()? }
         0
     }
 }
@@ -103,87 +88,4 @@ pub fn ask(id: app.PageId, what: str) -> str needs { app.Pages } {
             if e.1 is .Gone { why } { return "gone: $why" }
         }
     }
-}
-
-priv fn obey() needs { page.Wire, mac.Attempts, std.sys.Env } {
-    loop {
-        match page.Wire.receive(.None) {
-            .Closed | .Nothing => break,
-            .Message { what } => match what {
-                .Start { .. } => page.Wire.send(.Ready),
-                .Evaluate { id, source } => {
-                    let value = if source == "pid" { "${std.os.current_pid()}" } else if source == "environment" { std.text.join([v.0.clone() for v in std.sys.Env.vars()], " ") } else if mac.Attempts.attempt(source) is .Some(o) { o.text() } else { misbehave(source) }
-                    page.Wire.send(.Evaluated { id, value, failed: false })
-                }
-                _ => (),
-            },
-        }
-    }
-}
-
-/// The ways in which a page can break. Most of them don't return.
-priv fn misbehave(how: str) -> str needs { page.Wire, mac.Attempts } {
-    match how {
-        "hang" => { while true { let _ = std.perf.now_ns() } }
-        "trap" => { let none: Vec<u64> = []; return "never ${none[how.len()]}" }
-        "exit" => mac.Attempts.exit(7),
-        "garbage" => garbage(std.bytes.of_str("This is no message at all, but it is long enough for a prefix.")),
-        "reserve 1" => { let _ = Vec.with_capacity<u8>(1 << 30).cap().black_box() }
-        "reserve 16" => { let _ = Vec.with_capacity<u8>(16 << 30).cap().black_box() }
-        "churn" => churn(),
-        "small" => {
-            // Some 600 MiB of what a tree of nodes and texts consists of.
-            let blocks = [Vec.filled<u8>(100 + n % 900, 1) for n in 0..1_000_000u64]
-            return "had ${blocks.len()}"
-        }
-        "mixed" => {
-            // Sizes from 16 bytes to 256 KiB, freed in another order than they came.
-            let rng = std.rand.seeded(2)
-            let held: Vec<Vec<u8>> = [[] for _ in 0..4_096]
-            for _ in 0..400_000 { held[rng.below(4_096)] = Vec.filled<u8>(16 << rng.below(15), 2) }
-            let _ = held.len().black_box()
-        }
-        "arena" => {
-            // Small blocks and large ones, in arenas that come and go.
-            let sum = 0u64
-            for round in 0..200u64 {
-                provide { std.mem.Arena } {
-                    for size in [10u64, 1_000, 30_000, 1_000_000] {
-                        for _ in 0..20 { let block: [u8] = std.slice.new<u8>(size, 1); sum += block[round % size].to_u64() }
-                    }
-                    for _ in 0..1_000 { sum += (try { std.ffi.CStr.from_str("text")?.len() } catch { std.Malformed { .. } => 0 }) }
-                }
-            }
-            return "sum $sum"
-        }
-        // A head of one byte with a number that no message has.
-        "unknown" => garbage([1, 0, 0, 0, 0, 0, 0, 0, 99]),
-        "huge" => garbage([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
-        "misplaced" => page.Wire.send(.Frame { slot: 9, w: 10, h: 10 }),
-        "oversized" => page.Wire.send(.Frame { slot: 0, w: 0xffffffff, h: 0xffffffff }),
-        "flood" => { while true { page.Wire.send(.Title { text: "again" }) } }
-        "eat" => {
-            // Different bytes, so that the system can't compress them away.
-            let blocks: Vec<Vec<u8>> = []
-            while true { blocks.push(std.rand.stream_bytes(blocks.len(), 16 * 1024 * 1024)) }
-        }
-        _ => return "unknown: $how",
-    }
-    "done"
-}
-
-priv fn garbage(bytes: [u8]) needs { mac.Attempts } {
-    mac.Attempts.write(3, bytes)
-}
-
-/// Takes and gives back memory of all sizes, as a page does, to show that the profile allows what the allocator needs.
-priv fn churn() {
-    let rng = std.rand.seeded(1)
-    let held: Vec<Vec<u8>> = [[] for _ in 0..64]
-    for round in 0..4_000u64 {
-        let bits = rng.below(26)
-        let size = 1 + rng.below(1 << bits)
-        held[rng.below(64)] = Vec.filled<u8>(size, round.to_u8())
-    }
-    let _ = held.len().black_box()
 }

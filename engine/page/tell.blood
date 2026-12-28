@@ -1,0 +1,75 @@
+/// What the browser process hears about a page.
+namespace page
+
+/// Tells what is new: address, title, place, and that everything has come.
+fn State.tell(mut s: State, mut p: web.Page) needs { Wire } {
+    p.host.enter(p.top)
+    s.tell_address(mut p)
+    let is_there = p.host.view.phase is .Interactive | .Complete
+    if is_there || p.host.doc.find(p.host.doc.root, base.atom.TITLE).is_some() {
+        let title = clipped(p.title(), 4_096)
+        if s.told.title != .Some(title.clone()) {
+            s.told.title = .Some(title.clone())
+            Wire.send(.Title { text: title })
+        }
+    }
+    let at = p.host.view.scroll
+    let size = p.host.view.tree.page
+    if s.told.scroll != .Some((at, size)) && at.x.is_finite() && at.y.is_finite() && size.w.is_finite() && size.h.is_finite() {
+        s.told.scroll = .Some((at, size))
+        Wire.send(.Scrolled { x: at.x, y: at.y, width: size.w, height: size.h })
+    }
+    if is_there && !s.has_icon { s.has_icon = true; s.want_icon(mut p) }
+    if !s.told.settled && p.host.view.phase is .Complete && !s.is_stale {
+        s.told.settled = true
+        Wire.send(.Settled)
+    }
+}
+
+/// A script or a link to a place in the page has given the document another address.
+fn State.tell_address(mut s: State, mut p: web.Page) needs { Wire } {
+    let (steps, at) = p.host.page_history(0)
+    let is_new = steps.len() > s.told.steps || at > s.told.at
+    if p.host.doc.url == s.told.url && !is_new { s.told.steps = steps.len(); s.told.at = at; return }
+    let url = p.host.doc.url.clone()
+    s.told.url = url.clone()
+    s.told.steps = steps.len()
+    s.told.at = at
+    Wire.send(.Moved { url, replace: !is_new })
+}
+
+/// Goes where links, forms and scripts want to go. The browser process loads the page, and the one that is there stays until then.
+fn State.follow_wishes(mut s: State, mut p: web.Page) needs { Wire } {
+    let by_user = p.host.html_api.activated != 0 && std.perf.now_ns() < p.host.html_api.activated + GESTURE_NS
+    let top = p.top
+    if p.take_navigation(top) is .Some(req) { go(req, .This, by_user) }
+    if p.take_refresh(top) is .Some(r) { s.refresh = .Some((std.perf.now_ns() + (std.f64.clamp(r.0, 0.0, 86_400.0) * 1e9).to_u64(), r.1.clone())) }
+    let due: Option<str> = if s.refresh is .Some(r) && std.perf.now_ns() >= r.0 { .Some(r.1.clone()) } else { .None }
+    if due is .Some(url) {
+        s.refresh = .None
+        // A page that only loads itself again would never let anybody read it.
+        if url != p.host.doc.url { go(net.Request { url: url.clone() }, .This, false) }
+    }
+    for w in std.mem.take(mut p.host.tools.popups) { go(net.Request { url: w.url.clone() }, if s.behind { .Behind } else { .Front }, by_user) }
+    for d in std.mem.take(mut p.host.tools.downloads) { if d.0.starts_with("http") { go(net.Request { url: d.0.clone() }, .This, by_user) } }
+    // Windows that scripts open get a tab of their own, which their opener can't reach.
+    for t in p.host.tops.clone() {
+        if t.context == 0 || t.closed { continue }
+        let doc = p.host.window_doc(t.context)
+        if doc == web.NO_SLOT { continue }
+        let wish = p.take_navigation(doc)
+        p.close_window(t.context)
+        if wish is .Some(req) { go(req, .Front, by_user) }
+    }
+    if p.host.tools.travel != 0 { Wire.send(.Travel { by: std.mem.replace(mut p.host.tools.travel, 0) }) }
+}
+
+/// How long after a click or a key what a script does counts as a person's wish (HTML, "transient activation").
+priv const GESTURE_NS: u64 = 5_000_000_000
+
+priv fn go(r: net.Request, into: ipc.Into, by_user: bool) needs { Wire } {
+    let content_type = ""
+    for h in r.headers { if std.text.eq_ignore_ascii_case(h.name, "content-type") { content_type = h.value.clone() } }
+    let url = if r.fragment.is_empty() || r.url.contains("#") { r.url.clone() } else { "${r.url}#${r.fragment}" }
+    Wire.send(.Navigate { url, method: r.method.clone(), body: r.body.clone(), content_type, into, replace: false, by_user })
+}

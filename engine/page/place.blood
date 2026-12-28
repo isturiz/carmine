@@ -1,0 +1,97 @@
+/// Where the page is scrolled to, and looking for text.
+namespace page
+
+/// Scrolls the page to a height, as far as it goes.
+fn State.scroll_to(mut s: State, mut p: web.Page, y: f32) {
+    if !y.is_finite() { return }
+    if p.open_heap(p.top) is .Some(heap) {
+        let _ = web.Window_scroll_to_2(mut p.runtimes[heap.ix], p.host.view.scroll.x.to_f64(), y.to_f64())
+        p.close_heap(heap)
+    }
+    s.is_stale = true
+}
+
+/// Moves the page as a wheel over it would, but without telling it.
+fn State.scroll_by(mut s: State, mut p: web.Page, dx: f32, dy: f32) {
+    if p.open_heap(p.top) is .Some(heap) {
+        let _ = web.touch_scroll(mut p.runtimes[heap.ix], base.NO_NODE, dx, dy)
+        p.close_heap(heap)
+    }
+    s.is_stale = true
+}
+
+/// Goes back to where the page was when it was left, as soon as it is long enough.
+fn State.reach_goal(mut s: State, mut p: web.Page) {
+    let .Some(y) = s.goal else { return }
+    if !(p.host.view.phase is .Interactive | .Complete) { return }
+    p.host.ensure_layout()
+    let room = p.host.view.tree.page.h - p.host.view.size.h
+    // A page that is complete doesn't get longer by itself, so this is as close as it gets.
+    if y <= room || p.host.view.phase is .Complete {
+        s.scroll_to(mut p, y)
+        s.goal = .None
+    }
+}
+
+struct Find {
+    text: str = ""
+    at: u32 = 0
+    of: u32 = 0
+}
+
+/// The most places that are counted.
+priv const MOST_PLACES: u32 = 10_000
+
+/// Looks for a text. `step` goes to the next (1) or previous (-1) place, and an empty text ends it.
+fn State.search(mut s: State, mut p: web.Page, text: str, step: i32) needs { Wire } {
+    s.turn += 1
+    if text.is_empty() {
+        s.find = Find {}
+        let _ = try p.execute("getSelection().removeAllRanges()")
+        Wire.send(.Found { at: 0, of: 0 })
+        return
+    }
+    if text != s.find.text {
+        s.find = Find { text: text.clone(), at: 0, of: count(p.host.doc, text) }
+        let _ = try p.execute("getSelection().removeAllRanges()")
+    }
+    if s.find.of > 0 {
+        let back = step < 0
+        let is_found = false
+        if p.open_heap(p.top) is .Some(heap) {
+            is_found = web.Window_find(mut p.runtimes[heap.ix], text, false, back, true, false, false, false)
+            p.close_heap(heap)
+        }
+        if is_found {
+            s.find.at = if back { if s.find.at <= 1 { s.find.of } else { s.find.at - 1 } } else if s.find.at >= s.find.of { 1 } else { s.find.at + 1 }
+            let _ = try p.execute("(() => { const r = getSelection().getRangeAt(0).getBoundingClientRect(); if (r.top < 0 || r.bottom > innerHeight) scrollBy({ top: r.top - innerHeight / 3, behavior: 'instant' }) })()")
+        }
+    }
+    Wire.send(.Found { at: s.find.at, of: s.find.of })
+}
+
+/// How often a text is in the page, in the texts that `Window_find` looks through.
+priv fn count(doc: dom.Document, text: str) -> u32 {
+    let body = doc.find(doc.root, base.atom.BODY)
+    if body.is_none() { return 0 }
+    let want = std.text.lower(text)
+    let found = 0u32
+    let at = doc.next_in(body, body)
+    while at.is_some() && found < MOST_PLACES {
+        if doc.at(at).kind is .Text {
+            let up = doc.at(at).parent
+            let is_hidden = doc.is_element(up, base.atom.SCRIPT) || doc.is_element(up, base.atom.STYLE) || doc.is_element(up, base.atom.NOSCRIPT) || doc.is_element(up, base.atom.TEMPLATE)
+            if !is_hidden {
+                let low = std.text.lower(doc.at(at).text)
+                let from = 0u64
+                while from < low.len() {
+                    let k = low[from..].find(want) ?? { break }
+                    found += 1
+                    from += k + want.len()
+                }
+            }
+        }
+        at = doc.next_in(at, body)
+    }
+    found
+}

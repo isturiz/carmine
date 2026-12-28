@@ -1,11 +1,11 @@
 /// What a page process may do once it is locked in.
 ///
-/// The process loads its libraries, maps its shared memory and starts its one other thread before, so nothing here has to allow that. What is left is computing, memory, and the descriptors that it has.
+/// The process loads its libraries, maps its shared memory and starts its other threads before, so nothing here has to allow that. What is left is computing, memory, and the descriptors that it has.
 ///
 /// `(deny default)` alone isn't enough: it still lets a process make sockets, which it can't connect, and read the arguments and the environment of every other process of the user. So the three ways into the kernel are closed as well, and opened for single functions. That also keeps a page away from most of the kernel's code, whatever mistakes there are in it.
 ///
 /// Each allowed line was found by taking it out: `probe --exercise` then breaks in the way described. These were tried and aren't needed, because the system's allocator doesn't ask for them or has another way: `mmap`, `munmap`, `madvise`, and the Mach traps to allocate, deallocate and protect memory and to make a port. The system logs what is denied, by number: `log show --last 1m --predicate 'eventMessage CONTAINS "deny" AND eventMessage CONTAINS "carmine("'`.
-namespace app
+namespace process
 
 pub const PAGE_PROFILE: str = r#"(version 1)
 
@@ -25,7 +25,12 @@ pub const PAGE_PROFILE: str = r#"(version 1)
     ; `std.mem.Arena` reserves addresses first and opens them bit by bit. Without it the first arena traps.
     SYS_mprotect
     ; How the runtime writes why it trapped. Without it a crash has no reason.
-    SYS_write_nocancel))
+    SYS_write_nocancel
+    ; Its threads wait for each other: `os_sync_wait_on_address`, without a time and with one, and the call that wakes. They work on an
+    ; address of this process and reach nothing else. Without them each wait is a loop that eats a core.
+    SYS_ulock_wait
+    SYS_ulock_wait2
+    SYS_ulock_wake))
 
 (deny syscall-mach)
 (allow syscall-mach (machtrap-number

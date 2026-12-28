@@ -1,0 +1,73 @@
+/// What the threads of the process share.
+///
+/// The main thread belongs to the engine, which sometimes stands still inside of a script until something has come: a cookie, a font, the answer to a question. So three others keep its connections, and only wait and translate:
+///
+/// - `hear` reads messages. What the engine waits for goes into its channel, everything else into `inbox`.
+/// - `ask` takes what the engine wants from the network and from the disk, and asks the browser process for it.
+/// - `quote` takes what the engine says when a script opens a dialog.
+namespace process
+
+/// A request that hasn't been answered.
+priv struct Open {
+    /// The engine wants the body in pieces, apart from the end.
+    stream: bool
+    /// Scripts may not read the answer (Fetch, "opaque filtered response").
+    opaque: bool
+    /// It is for a script, which hears why it failed only in general words.
+    cors: bool
+}
+
+struct Held {
+    open: Map<u64, Open>
+    /// The document that the browser process has loaded, until the engine asks for it.
+    document: Option<ipc.Reply> = .None
+    fonts: Vec<ipc.FontFile> = []
+    font_index: Vec<u8> = []
+    /// The question that a script waits with, and whether it was about leaving the page.
+    asking: Option<u64> = .None
+    questions: u64 = 0
+    /// Someone wants to leave the page, so a question about that is only noted.
+    minds: bool = false
+}
+
+/// Handles to all that is shared. Each thread has its own.
+linear struct Common {
+    wire: i32
+    side: i32
+    held: std.sync.Shared<std.sync.Mutex<Held>>
+    /// Whoever has this may write to `wire`, so that messages stay whole.
+    pen: std.sync.Shared<std.sync.Mutex<u8>>
+    /// What the engine waits for.
+    events: std.sync.Sink<net.Event>
+}
+
+fn Common.share(c: Common) -> Common {
+    Common { wire: c.wire, side: c.side, held: std.sync.Shared.share(c.held), pen: std.sync.Shared.share(c.pen), events: std.sync.Sink.share(c.events) }
+}
+
+fn Common.release(move c: Common) {
+    let Common { held, pen, events, .. } = move c
+    std.sync.Shared.release_mutex(move held)
+    std.sync.Shared.release_mutex(move pen)
+    std.sync.Sink.release(move events)
+}
+
+/// Gives the engine an event. Nobody is left to hear it when that fails.
+fn Common.tell(c: Common, move e: net.Event) { let _ = c.events.send(move e) }
+
+/// Sends a message. A message that is over a limit is a mistake of ours that must not stay hidden, but the page goes on without it.
+fn Common.send(c: Common, move what: ipc.FromPage) needs { mac.System } {
+    let frame = try { what.into_frame()? } catch { e => { c.say("a message to the browser was dropped: $e"); return } }
+    std.sync.Shared.with_mutex(c.pen, { mut _pen => { write_whole(c.wire, frame.head); write_whole(c.wire, frame.body) } })
+}
+
+/// For a person who reads why a page ended.
+fn Common.say(c: Common, text: str) needs { mac.System } { write_whole(c.side, text) }
+
+/// Writes everything and waits when the socket is full. When the browser process is gone, reading says so.
+fn write_whole(raw: i32, bytes: [u8]) needs { mac.System } {
+    let fd = std.os.from_raw(raw)
+    let at = 0u64
+    while at < bytes.len { if mac.System.write(fd, bytes[at..bytes.len]) is .Bytes { n } { at += n } else { break } }
+    let _ = std.os.into_raw(move fd)
+}

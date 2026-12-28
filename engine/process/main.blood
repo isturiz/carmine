@@ -1,0 +1,185 @@
+/// The inside of a page process: how it locks itself in, and how its threads start.
+///
+/// It has six descriptors. 0 and 1 are `/dev/null`, so that nothing else ever gets these numbers. The others are the constants below. It gets no environment and no arguments but the one that says what it is.
+namespace process
+
+/// A socket for everything that isn't a message: that the process is locked in, that it is alive, and what the runtime writes when it traps, which goes to descriptor 2.
+priv const SIDE: i32 = 2
+/// The socket for messages.
+priv const WIRE: i32 = 3
+/// Closed by the system when the browser process ends.
+priv const LIFE: i32 = 4
+/// The shared memory. Closed once it is mapped.
+priv const MEMORY: i32 = 5
+
+/// On the side socket: it is locked in.
+priv const LOCKED: u8 = 1
+
+/// How much a page process may map after its start. The browser process ends it much earlier for what it really uses; this is for the time between two looks.
+priv const ADDRESSES: u64 = 8u64 * 1024u64 * 1024u64 * 1024u64
+/// Channels without a limit: what goes through them is limited where it comes from, and a thread that waits for room could wait for itself.
+priv const ROOM: u64 = 0
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live } {
+        if (std.sys.Env.arg(0) ?? "") != ipc.PAGE_ARGUMENT { return 2 }
+        let (cell, io, asks) = enter()
+        if cell.is_closed { provide { Inside(cell) } { page.run(move io, move asks) } } else { io.close(); std.sync.Sink.release(move asks) }
+        cell.leave()
+    }
+}
+
+/// What a process has after it locked itself in.
+pub linear struct Cell {
+    /// The door is closed. When it isn't, the process has said why and only has to end.
+    pub is_closed: bool
+    priv end: Option<mac.Lifeline>
+    priv memory: Option<mac.Shared>
+    priv common: Common
+    priv inbox: std.sync.Channel<Item>
+    priv threads: Vec<std.sys.Thread<()>>
+}
+
+/// Locks this process in. After this it can compute, use the memory it has and talk over its descriptors, and nothing else. No message has been read yet. Gives the engine's connections as well.
+pub fn enter() -> (Cell, net.Handle, std.sync.Sink<Vec<u8>>) needs { std.sys.Random, std.sys.Clock, std.sys.Threads, mac.System } {
+    let problem = ""
+    let end: Option<mac.Lifeline> = .None
+    match move (try mac.System.end_with(std.os.from_raw(LIFE))) {
+        .Ok(l) => drop_line(std.mem.replace(mut end, .Some(move l)))
+        // Without this thread there is no way to end the process but to return from `main`.
+        .Err(e) => { problem = "it can't watch the browser process: ${e.kind.message()}" }
+    }
+    let opened = std.os.from_raw(MEMORY)
+    let memory: Option<mac.Shared> = .None
+    match move (try mac.System.map(opened, ipc.MEMORY_BYTES, true)) {
+        .Ok(m) => drop_memory(std.mem.replace(mut memory, .Some(move m)))
+        .Err(e) => { problem = "it can't map its memory: error ${e.code}" }
+    }
+    mac.System.close(move opened)
+    // Both have to be asked for before the door closes.
+    let seed: [u8; 32] = [0; 32]
+    if (try std.sys.Random.bytes(32)) is .Ok(fresh) { for i in 0..32u64 { seed[i] = fresh[i] } } else { problem = "there are no random numbers" }
+    let now_ms = std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
+
+    let events = std.sync.Channel.new<net.Event>(ROOM)
+    let wanted = std.sync.Channel.new<net.Cmd>(ROOM)
+    let said = std.sync.Channel.new<Vec<u8>>(ROOM)
+    let inbox = std.sync.Channel.new<Item>(ROOM)
+    let common = Common {
+        wire: WIRE, side: SIDE, events: events.sink()
+        held: std.sync.Shared.new_mutex<Held>(Held { open: Map.new<u64, Open>() }), pen: std.sync.Shared.new_mutex<u8>(0)
+    }
+    let asks = said.sink()
+    let io = net.Handle.make(wanted.sink(), move events, net.Boot.disabled(now_ms, seed))
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    if !start_threads(mut threads, common, inbox.sink(), move wanted, move said) { problem = "it can't start its threads" }
+    if problem.is_empty() {
+        problem = try {
+            // Descriptors 0 to 4 stay open, so there is no number left for another one.
+            mac.System.limit(ADDRESSES, 5)?
+            mac.System.lock_in(PAGE_PROFILE)?
+            ""
+        } catch {
+            std.os.Errno { code } => "it can't limit itself: error $code"
+            mac.NotLockedIn { why } => "the sandbox refused: $why"
+        }
+    }
+    if problem.is_empty() { write_whole(SIDE, [LOCKED]) } else { write_whole(SIDE, problem) }
+    (Cell { is_closed: problem.is_empty(), end: move end, memory: move memory, common: move common, inbox: move inbox, threads: move threads }, move io, move asks)
+}
+
+priv fn drop_line(move l: Option<mac.Lifeline>) needs { mac.System } { if move l is .Some(x) { mac.System.exit(move x, 3) } }
+priv fn drop_memory(move m: Option<mac.Shared>) needs { mac.System } { if move m is .Some(x) { mac.System.unmap(move x) } }
+
+/// Ends the process.
+pub fn Cell.leave(move c: Cell) -> u8 needs { mac.System } {
+    let Cell { is_closed, end, memory, common, inbox, threads } = move c
+    let code: u8 = if is_closed { 0 } else { 3 }
+    if move end is .Some(l) { mac.System.exit(move l, code) }
+    // Nothing gets here unless the end couldn't be prepared. The rest is for the compiler, which wants to know where everything goes.
+    drop_memory(move memory)
+    std.sync.Channel.release(move inbox)
+    common.release()
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+    code
+}
+
+/// Starts the threads and waits until all of them run. That matters because the process locks itself in afterwards: a thread makes system calls of its own while it starts, and one that may not is a crash. None of them reads a message before that, since the browser process sends none until the door is closed.
+priv fn start_threads(mut threads: Vec<std.sys.Thread<()>>, c: Common, move inbox: std.sync.Sink<Item>, move wanted: std.sync.Channel<net.Cmd>, move said: std.sync.Channel<Vec<u8>>) -> bool needs { std.sys.Threads, mac.System } {
+    let ready = std.sync.Channel.new<u8>(4)
+    let good = start(mut threads, "hear", Work.Hear { c: c.share(), inbox: move inbox, ready: ready.sink() })
+    good = start(mut threads, "ask", Work.Ask { c: c.share(), wanted: move wanted, ready: ready.sink() }) && good
+    good = start(mut threads, "quote", Work.Quote { c: c.share(), said: move said, ready: ready.sink() }) && good
+    if good { for _ in 0..3 { if (try ready.recv()) is .Err { good = false } } }
+    std.sync.Channel.release(move ready)
+    good
+}
+
+/// What a thread does, with the handles it needs. `ready` hears when it runs.
+priv linear enum Work {
+    Hear { c: Common, inbox: std.sync.Sink<Item>, ready: std.sync.Sink<u8> }
+    Ask { c: Common, wanted: std.sync.Channel<net.Cmd>, ready: std.sync.Sink<u8> }
+    Quote { c: Common, said: std.sync.Channel<Vec<u8>>, ready: std.sync.Sink<u8> }
+}
+
+/// They run until the process ends, so nobody waits for them.
+priv fn start(mut threads: Vec<std.sys.Thread<()>>, name: str, move w: Work) -> bool needs { std.sys.Threads, mac.System } {
+    match move std.sys.Thread.spawn(move w, named(name), { move w => work(move w, true) }) {
+        .Ok(t) => { threads.push_linear(move t); true }
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; work(move arg, false); false }
+    }
+}
+
+/// Does the work, or only gives the handles back.
+priv fn work(move w: Work, does: bool) needs { mac.System } {
+    match move w {
+        .Hear { c, inbox, ready } => {
+            if does { let _ = ready.send(1); hear(c, inbox) }
+            c.release()
+            std.sync.Sink.release(move inbox)
+            std.sync.Sink.release(move ready)
+        }
+        .Ask { c, wanted, ready } => {
+            if does { let _ = ready.send(1); ask(c, wanted) }
+            c.release()
+            std.sync.Channel.release(move wanted)
+            std.sync.Sink.release(move ready)
+        }
+        .Quote { c, said, ready } => {
+            if does { let _ = ready.send(1); quote(c, said) }
+            c.release()
+            std.sync.Channel.release(move said)
+            std.sync.Sink.release(move ready)
+        }
+    }
+}
+
+priv fn named(name: str) -> std.sys.Thread.Options { std.sys.Thread.Options { name: .Some(name.clone()), stack_bytes: .Some(512 * 1024) } }
+
+/// The way out of the engine's thread.
+pub layer Inside(cell: Cell): page.Wire needs { mac.System } {
+    let open: std.sync.Mutex<bool> = std.sync.Mutex.new<bool>(true)
+
+    fn take() -> Option<ipc.ToPage> {
+        loop {
+            match move cell.inbox.try_recv() {
+                .Ok(i) => match move i {
+                    .Message { what } => return .Some(move what)
+                    .Question => write_whole(cell.common.side, [ALIVE])
+                    .End => { open.with({ mut o => { o = false } }); return .None }
+                }
+                .Err(_) => return .None
+            }
+        }
+    }
+    fn send(move what: ipc.FromPage) { cell.common.send(move what) }
+    fn put(slot: u32, w: u32, h: u32, top: u32, rows: [u8]) -> bool {
+        let .Some(at) = ipc.place(slot, w, h) else { return false }
+        let .Some(memory) = cell.memory else { return false }
+        let row = w.to_u64() * 4
+        if top > h || rows.len > (h - top).to_u64() * row { return false }
+        mac.System.store(memory, at + top.to_u64() * row, rows)
+    }
+    fn expect(move reply: ipc.Reply) { std.sync.Shared.with_mutex(cell.common.held, { mut h => { h.document = .Some(reply.clone()) } }) }
+    fn is_open() -> bool { open.with({ o => o }) }
+}

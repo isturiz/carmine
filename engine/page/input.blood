@@ -1,0 +1,301 @@
+/// Mouse and keyboard, as the engine wants them.
+namespace page
+
+struct Mouse {
+    /// Every button that is held, as in `MouseEvent.buttons`.
+    held: u16 = 0
+    /// How often in a row the button went down.
+    clicks: u8 = 0
+    /// The document that the mouse was over last.
+    over: u32 = 0
+    /// The last place, in CSS pixels, to look again after the page has moved under the mouse.
+    at: Option<base.Point> = .None
+}
+
+/// A node, the document that it's in, and the place in the coordinates of that one.
+priv struct Hit { doc: u32, node: base.NodeId, at: base.Point }
+
+/// How many frames deep a hit is followed.
+priv const MOST_FRAMES: u64 = 32
+
+/// What is at a place of the window, also inside of frames.
+priv fn hit(mut p: web.Page, at: base.Point) -> Hit {
+    let found = Hit { doc: p.top, node: base.NO_NODE, at }
+    for _ in 0..MOST_FRAMES {
+        p.host.enter(found.doc)
+        let node = web.pointer_hit(mut p.host, found.at.x, found.at.y)
+        found.node = node
+        if node.is_none() { break }
+        let .Some(inner) = p.host.view.frames.lookup(node.ix) else { break }
+        let .Some(there) = web.into_frame(mut p.host, node, found.at) else { break }
+        found.at = there
+        found.doc = inner
+    }
+    // Between the boxes of a page lies its root element.
+    if found.node.is_none() {
+        p.host.enter(found.doc)
+        found.node = web.root_element(p.host.doc)
+    }
+    p.host.enter(p.top)
+    found
+}
+
+priv fn button_mask(button: u8) -> u16 { match button { 0 => 1, 1 => 4, 2 => 2, 3 => 8, _ => 16 } }
+
+fn State.input(mut s: State, mut p: web.Page, event: ipc.Input) needs { Wire } {
+    let zoom = s.view.zoom
+    match event {
+        .Move { x, y } => {
+            let at = base.Point { x: x / zoom, y: y / zoom }
+            let h = hit(mut p, at)
+            s.move_to(mut p, h, ipc.Keys {})
+            s.point_at(mut p, h)
+        }
+        .Down { x, y, button, clicks, keys } => {
+            let h = hit(mut p, base.Point { x: x / zoom, y: y / zoom })
+            s.goal = .None
+            s.move_to(mut p, h, keys)
+            s.mouse.held |= button_mask(button)
+            s.mouse.clicks = clicks
+            let q = s.pointer(h, button, clicks, keys)
+            if p.open_heap(h.doc) is .Some(heap) { web.user_down(mut p.runtimes[heap.ix], h.node, q); p.close_heap(heap) }
+            follow_focus(mut p, h.doc)
+        }
+        .Up { x, y, button, keys } => {
+            let h = hit(mut p, base.Point { x: x / zoom, y: y / zoom })
+            s.mouse.held &= ~button_mask(button)
+            // As everywhere on a Mac: with Command the new tab stays behind, and with Shift as well it comes to the front.
+            s.behind = (keys.command || button == 1) && !keys.shift
+            let q = s.pointer(h, button, s.mouse.clicks, keys)
+            if p.open_heap(h.doc) is .Some(heap) { web.user_up(mut p.runtimes[heap.ix], h.node, q); p.close_heap(heap) }
+            s.point_at(mut p, h)
+        }
+        .Leave => {
+            s.mouse.at = .None
+            let q = web.Pointer { at: base.Point { x: -1.0, y: -1.0 }, buttons: s.mouse.held }
+            if s.mouse.over < p.host.documents() && p.open_heap(s.mouse.over) is .Some(heap) { web.user_move(mut p.runtimes[heap.ix], base.NO_NODE, q); p.close_heap(heap) }
+            s.say_pointer("", .Default)
+        }
+        .Wheel { x, y, dx, dy, keys } => {
+            let h = hit(mut p, base.Point { x: x / zoom, y: y / zoom })
+            s.goal = .None
+            // With Shift, a wheel that only goes up and down goes sideways.
+            let sideways = keys.shift && dx == 0.0
+            let (along, down) = if sideways { (dy / zoom, 0.0f32) } else { (dx / zoom, dy / zoom) }
+            let q = s.pointer(h, 0, 0, keys)
+            let is_done = true
+            if p.open_heap(h.doc) is .Some(heap) { is_done = web.user_wheel(mut p.runtimes[heap.ix], h.node, q, along, down); p.close_heap(heap) }
+            if !is_done { p.wheel_outer(h.doc, along, down) }
+        }
+        .KeyDown { key, text, keys, repeat } => {
+            s.goal = .None
+            s.behind = keys.command && !keys.shift
+            let is_copy = keys.command && !keys.option && !keys.control && (key == "c" || key == "x")
+            if is_copy { s.give_selection(mut p) }
+            let k = key_of(key, if keys.command || keys.control { "" } else { text }, keys, repeat)
+            let doc = key_document(mut p)
+            if scrolls_by(key, keys) is .Some(step) && !takes_keys(mut p, doc) { s.scroll_with_key(mut p, doc, k, step); return }
+            if p.open_heap(doc) is .Some(heap) { web.user_key_down(mut p.runtimes[heap.ix], k, k.text.is_empty()); p.close_heap(heap) }
+            if key == "Tab" { p.follow_tab(doc, keys.shift) }
+        }
+        .KeyUp { key, keys } => {
+            let doc = key_document(mut p)
+            if p.open_heap(doc) is .Some(heap) { web.user_key_up(mut p.runtimes[heap.ix], key_of(key, "", keys, false)); p.close_heap(heap) }
+        }
+        .Insert { text } => {
+            let doc = key_document(mut p)
+            if p.open_heap(doc) is .Some(heap) { web.user_text(mut p.runtimes[heap.ix], text); p.close_heap(heap) }
+        }
+        // The engine has no text that an input method is still working on. It gets it when it is complete.
+        .Marked { .. } | .Focus { .. } => ()
+    }
+    p.host.enter(p.top)
+}
+
+priv fn State.pointer(s: State, h: Hit, button: u8, clicks: u8, keys: ipc.Keys) -> web.Pointer {
+    web.Pointer { at: h.at, button: button.to_i16(), buttons: s.mouse.held, count: clicks.to_i32(), shift: keys.shift, ctrl: keys.control, alt: keys.option, meta: keys.command }
+}
+
+/// The mouse has moved. Another document than before has to hear that it left.
+priv fn State.move_to(mut s: State, mut p: web.Page, h: Hit, keys: ipc.Keys) {
+    let q = s.pointer(h, 0, 0, keys)
+    if s.mouse.over != h.doc && s.mouse.over < p.host.documents() {
+        if p.open_heap(s.mouse.over) is .Some(heap) { web.user_move(mut p.runtimes[heap.ix], base.NO_NODE, q); p.close_heap(heap) }
+    }
+    s.mouse.over = h.doc
+    s.mouse.at = .Some(h.at)
+    if p.open_heap(h.doc) is .Some(heap) { web.user_move(mut p.runtimes[heap.ix], h.node, q); p.close_heap(heap) }
+}
+
+/// Tells the browser process which link is under the mouse and what the pointer looks like.
+priv fn State.point_at(mut s: State, mut p: web.Page, h: Hit) needs { Wire } {
+    p.host.enter(h.doc)
+    let link = ""
+    let is_link = false
+    let node = h.node
+    while node.is_some() {
+        if (p.host.doc.is_element(node, base.atom.A) || p.host.doc.is_element(node, base.atom.AREA)) && p.host.doc.has_attr(node, base.atom.HREF) {
+            is_link = true
+            link = p.host.resolve(p.host.doc.attr(node, base.atom.HREF) ?? "") ?? ""
+            break
+        }
+        node = p.host.doc.at(node).parent
+    }
+    let shape: ipc.Pointer = match cursor_of(p.host.view.styles, h.node) {
+        "pointer" | "grab" => .Pointer
+        "text" | "vertical-text" => .Text
+        "ew-resize" | "col-resize" | "e-resize" | "w-resize" => .ResizeEw
+        "ns-resize" | "row-resize" | "n-resize" | "s-resize" => .ResizeNs
+        "auto" | "" => if is_link { .Pointer } else if is_text(p.host.doc, h.node) { .Text } else { .Default }
+        _ => .Default
+    }
+    p.host.enter(p.top)
+    s.say_pointer(clipped(link, 4_096), shape)
+}
+
+/// The `cursor` of an element, "auto" when it has no style yet.
+priv fn cursor_of(st: css.Styles, node: base.NodeId) -> str {
+    if node.is_none() { return "auto" }
+    let id = css.style_id(st, node, .None)
+    if id.to_u64() >= st.pool.len() || st.pool[id].text.to_u64() >= st.texts.len() { return "auto" }
+    st.texts[st.pool[id].text].cursor.clone()
+}
+
+/// Whether an element has text of its own, or is a field to write in.
+priv fn is_text(doc: dom.Document, node: base.NodeId) -> bool {
+    if node.is_none() { return false }
+    if doc.is_element(node, base.atom.TEXTAREA) { return true }
+    if doc.is_element(node, base.atom.INPUT) { let kind: str = std.text.lower(doc.attr(node, base.atom.TYPE) ?? "text"); return !(kind is "checkbox" | "radio" | "button" | "submit" | "reset" | "range" | "color" | "file" | "image") }
+    let child = doc.at(node).first
+    while child.is_some() {
+        if doc.at(child).kind is .Text && !doc.at(child).text.trim().is_empty() { return true }
+        child = doc.at(child).next
+    }
+    false
+}
+
+priv fn State.say_pointer(mut s: State, link: str, shape: ipc.Pointer) needs { Wire } {
+    if shape != s.told.shape { s.told.shape = shape; Wire.send(.Pointer { shape }) }
+    if link != s.told.link { s.told.link = link.clone(); Wire.send(.Hover { url: link.clone() }) }
+}
+
+/// The document that has the keyboard: the innermost frame whose element has the focus.
+priv fn key_document(mut p: web.Page) -> u32 {
+    let doc = p.top
+    for _ in 0..MOST_FRAMES {
+        p.host.enter(doc)
+        let node = p.host.html_api.focused.lookup(doc) ?? base.NO_NODE
+        let inner: Option<u32> = if node.is_some() { p.host.view.frames.lookup(node.ix) } else { .None }
+        let .Some(d) = inner else { break }
+        doc = d
+    }
+    p.host.enter(p.top)
+    doc
+}
+
+/// Gives the keyboard to the frame that was clicked in, all the way up.
+priv fn follow_focus(mut p: web.Page, doc: u32) {
+    let at = doc
+    for _ in 0..MOST_FRAMES {
+        if at == p.top { break }
+        p.host.enter(at)
+        let (owner, up) = (p.host.view.owner, p.host.view.parent)
+        if up == web.NO_SLOT { break }
+        p.host.html_api.focused.insert(up, owner)
+        at = up
+    }
+    p.host.enter(p.top)
+}
+
+/// How far a key moves the page. The engine has no window, so it leaves these keys to whoever has one.
+@derive(Copy) priv enum Step { Line { x: f32, y: f32 }, Window { down: f32 }, Start, End }
+
+/// How far an arrow goes, in CSS pixels.
+priv const LINE: f32 = 40.0
+/// How much of a window stays in sight when a key goes on by one.
+priv const KEPT: f32 = 0.875
+
+priv fn scrolls_by(key: str, keys: ipc.Keys) -> Option<Step> {
+    if keys.control || keys.option { return .None }
+    // As everywhere on a Mac, Command goes all the way.
+    if keys.command { return match key { "ArrowUp" => .Some(.Start), "ArrowDown" => .Some(.End), _ => .None } }
+    match key {
+        "ArrowUp" => .Some(.Line { x: 0.0, y: -LINE }), "ArrowDown" => .Some(.Line { x: 0.0, y: LINE })
+        "ArrowLeft" => .Some(.Line { x: -LINE, y: 0.0 }), "ArrowRight" => .Some(.Line { x: LINE, y: 0.0 })
+        "PageUp" => .Some(.Window { down: -KEPT }), "PageDown" => .Some(.Window { down: KEPT })
+        " " => .Some(.Window { down: if keys.shift { -KEPT } else { KEPT } })
+        "Home" => .Some(.Start), "End" => .Some(.End)
+        _ => .None
+    }
+}
+
+/// Whether the element with the focus does something of its own with such keys.
+priv fn takes_keys(mut p: web.Page, doc: u32) -> bool {
+    p.host.enter(doc)
+    let node = p.host.html_api.focused.lookup(doc) ?? base.NO_NODE
+    let takes = false
+    if node.is_some() {
+        let d: view dom.Document = p.host.doc
+        for name in [base.atom.INPUT, base.atom.TEXTAREA, base.atom.SELECT, base.atom.BUTTON, base.atom.SUMMARY, base.atom.VIDEO, base.atom.AUDIO] { if d.is_element(node, name) { takes = true } }
+        if web.ElementContentEditable_is_content_editable(d, node) { takes = true }
+    }
+    p.host.enter(p.top)
+    takes
+}
+
+/// Tells the page about a key, and moves the page when it doesn't mind.
+priv fn State.scroll_with_key(mut s: State, mut p: web.Page, doc: u32, k: web.Key, step: Step) {
+    let goes_on = false
+    if p.open_heap(doc) is .Some(heap) {
+        let mods = web.EventModifierInit { base: web.UIEventInit { base: web.EventInit { bubbles: true, cancelable: true, composed: true }, r#view: web.WINDOW }, shift_key: k.shift, ctrl_key: k.ctrl, alt_key: k.alt, meta_key: k.meta }
+        let e = web.KeyboardEvent_new(mut p.runtimes[heap.ix], "keydown", web.KeyboardEventInit { base: mods, repeat: k.repeat, key: k.key.clone(), code: k.code.clone(), key_code: k.vk })
+        let node = p.runtimes[heap.ix].host.html_api.focused.lookup(doc) ?? p.runtimes[heap.ix].host.doc.find(p.runtimes[heap.ix].host.doc.root, base.atom.BODY)
+        let target = web.node_target(p.runtimes[heap.ix].host.doc, if node.is_some() { node } else { p.runtimes[heap.ix].host.doc.root })
+        goes_on = web.dispatch_event(mut p.runtimes[heap.ix], target, e, true)
+        p.close_heap(heap)
+    }
+    p.host.enter(p.top)
+    if !goes_on { return }
+    let at = p.host.view.scroll
+    match step {
+        .Line { x, y } => s.scroll_by(mut p, x, y)
+        .Window { down } => s.scroll_by(mut p, 0.0, p.host.view.size.h * down)
+        .Start => s.scroll_by(mut p, 0.0, -at.y)
+        .End => s.scroll_by(mut p, 0.0, p.host.view.tree.page.h)
+    }
+}
+
+/// Answers a copy with what is selected, in a field or in the page.
+priv fn State.give_selection(mut s: State, mut p: web.Page) needs { Wire } {
+    let source = "(() => { const a = document.activeElement; if (a && 'selectionStart' in a && a.selectionStart !== null && a.selectionStart !== a.selectionEnd && a.type !== 'password') return a.value.slice(a.selectionStart, a.selectionEnd); return String(getSelection()) })()"
+    let text = text_from(mut p, source)
+    let _ = s.has_page
+    Wire.send(.Selection { text: clipped(text, ipc.MAX_TEXT) })
+}
+
+/// A key as UI Events describes it. The browser process only sends its name and what it types.
+priv fn key_of(key: str, text: str, keys: ipc.Keys, repeat: bool) -> web.Key {
+    let (code, number) = place_of(key)
+    // Return types a carriage return, which is how the engine knows it.
+    let typed = if key == "Enter" && !keys.command && !keys.control { "\r" } else if key.len() > 1 && text.len() == 1 && text.byte(0) < 0x20 { "" } else { text }
+    web.Key { key: key.clone(), code, vk: number, text: typed.clone(), shift: keys.shift, ctrl: keys.control, alt: keys.option, meta: keys.command, repeat }
+}
+
+/// `KeyboardEvent.code` and `keyCode` for a key by its name, on a keyboard with the letters of the United States.
+fn place_of(key: str) -> (str, u32) {
+    if key.len() == 1 {
+        let b = key.byte(0)
+        let up = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+        if up >= 'A' && up <= 'Z' { return ("Key${std.text.upper(key)}", up.to_u32()) }
+        if b >= '0' && b <= '9' { return ("Digit$key", b.to_u32()) }
+    }
+    match key {
+        " " => ("Space", 32), "Enter" => ("Enter", 13), "Tab" => ("Tab", 9), "Escape" => ("Escape", 27), "Backspace" => ("Backspace", 8), "Delete" => ("Delete", 46)
+        "ArrowLeft" => (key.clone(), 37), "ArrowUp" => (key.clone(), 38), "ArrowRight" => (key.clone(), 39), "ArrowDown" => (key.clone(), 40)
+        "PageUp" => (key.clone(), 33), "PageDown" => (key.clone(), 34), "End" => (key.clone(), 35), "Home" => (key.clone(), 36)
+        "Shift" => ("ShiftLeft", 16), "Control" => ("ControlLeft", 17), "Alt" => ("AltLeft", 18), "Meta" => ("MetaLeft", 91), "CapsLock" => (key.clone(), 20)
+        "-" | "_" => ("Minus", 189), "=" | "+" => ("Equal", 187), "," | "<" => ("Comma", 188), "." | ">" => ("Period", 190), "/" | "?" => ("Slash", 191)
+        ";" | ":" => ("Semicolon", 186), "'" | "\"" => ("Quote", 222), "[" | "{" => ("BracketLeft", 219), "]" | "}" => ("BracketRight", 221), "\\" | "|" => ("Backslash", 220), "`" | "~" => ("Backquote", 192)
+        _ => ("", 0)
+    }
+}

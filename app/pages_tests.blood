@@ -5,18 +5,23 @@
 /// These tests need a run outside any other sandbox, because macOS doesn't nest them. Inside one they fail and say so.
 namespace app
 
-/// Builds the probe program and returns where it is. The compiler reuses what it has built before.
-priv fn build_probe(dir: std.r#test.TempDir) -> str needs { std.sys.Host, mac.System, std.test.Asserts } fails { std.sys.IoError } {
+/// Builds a program and returns where it is. The compiler reuses what it has built before.
+priv fn built(dir: std.r#test.TempDir, folder: str, entry: str) -> str needs { std.sys.Host, mac.System, std.test.Asserts } fails { std.sys.IoError } {
     std.test.assert_msg(!mac.System.is_locked_in(std.os.current_pid().to_i32()), "this test starts page processes and can't run inside another sandbox: run it outside")
-    let program = dir.join("probe")?
+    let program = dir.join(entry)?
     // The compiler that runs this test says where it is.
     let compiler = std.sys.Env.var("BLOOD_WS_TEST_COMPILER") ?? "blood"
     // Two builds of one workspace get in each other's way, and tests run at the same time.
     std.sys.Fs.make_dir_all("build")?
-    let built = std.sys.Fs.with_lock("build/probe.lock", .Exclusive) { => std.sys.Process.run_status(std.sys.argv_command([compiler, "build", "app.probe.main", "-o", program.clone()]))? }?
-    std.test.assert_msg(built.status == std.sys.Exit.Code { code: 0 }, "the probe program can't be built: ${built.stderr}")
+    let cmd = std.sys.argv_command([compiler, "build", entry.clone(), "-o", program.clone()])
+    cmd.cwd = folder.clone()
+    let done = std.sys.Fs.with_lock("build/probe.lock", .Exclusive) { => std.sys.Process.run_status(cmd)? }?
+    std.test.assert_msg(done.status == std.sys.Exit.Code { code: 0 }, "$entry can't be built: ${done.stderr}")
     program
 }
+
+/// The page process that does what it is told to. It is a program of the workspace `engine`.
+priv fn build_probe(dir: std.r#test.TempDir) -> str needs { std.sys.Host, mac.System, std.test.Asserts } fails { std.sys.IoError } { built(dir, "engine", "probe.main")? }
 
 priv fn attempts_of(program: str) -> PagesConfig { PagesConfig { program: .Some(program.clone()), argument: probe.ATTEMPTS, spare: false } }
 
@@ -269,7 +274,7 @@ test "when the browser process is killed its pages end, also one that hangs" {
         let dir = std.r#test.TempDir.with_prefix("carmine-killed")?
         defer dir.close()?
         let program = build_probe(dir)?
-        let browser = std.sys.spawn_io(std.sys.argv_command([program, probe.HOLD]), std.sys.SpawnOptions.piped())?
+        let browser = std.sys.spawn_io(std.sys.argv_command([built(dir, ".", "app.probe.main")?, probe.HOLD, program]), std.sys.SpawnOptions.piped())?
         let pids = pids_of(mut browser)
         let alive = pids.count({ pid => mac.System.footprint(pid).is_some() })
         // SIGKILL: it can't tidy up.
@@ -359,17 +364,16 @@ test "a spare process waits for the next page, locked in like the others" {
 }
 
 @timeout(ms: 180000)
-test "the test pattern moves, and its pictures arrive whole" {
+test "a page that moves sends one whole picture after the other" {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
-        let dir = std.r#test.TempDir.with_prefix("carmine-pattern")?
+        let dir = std.r#test.TempDir.with_prefix("carmine-moving")?
         defer dir.close()?
         let program = build_probe(dir)?
         provide { Pages.With(PagesConfig { program: .Some(program), spare: false }) } {
             let id = Pages.open(640, 400)?
-            Pages.send(id, .Start { seed: [1; 16], width: 640, height: 400, scale: 2.0, dark: false })
-            Pages.send(id, .Load { url: page.PATTERN_URL, status: 200, headers: [], body: [], y: .None })
-            let expected = page.Pattern.new(640, 400)
-            let moments: Set<u64> = Set.new<u64>()
+            Pages.send(id, .Start { seed: [1; 16], width: 640, height: 400, scale: 1.0, dark: false })
+            Pages.send(id, .Load { url: "https://a.test/", status: 200, headers: [("content-type", "text/html")], body: std.bytes.of_str(probe.MOVING), y: .None })
+            let places: Set<u64> = Set.new<u64>()
             let picture: Vec<u8> = []
             for _ in 0..40 {
                 let (slot, w, h) = next_frame(id)
@@ -378,15 +382,21 @@ test "the test pattern moves, and its pictures arrive whole" {
                 // Another size than the page said gives nothing.
                 assert !Pages.frame(id, slot, w + 1, h, mut picture)
                 assert picture.len() == 640 * 400 * 4
-                // Which part of the pattern it is shows in the picture; then every byte has to fit.
-                let moment = for ms in 0..256u64 { if picture.view_of() == expected.at(ms * 2) { break ms } } else { 256 }
-                assert moment < 256
-                let _ = moments.insert(moment)
+                // A red square of 200 pixels, 8 from the top. In a picture that isn't whole its rows would begin in different columns.
+                let first = left_of_red(picture, 20)
+                for y in [60u64, 120, 200] { assert left_of_red(picture, y) == first }
+                if first is .Some(x) { let _ = places.insert(x) }
                 Pages.send(id, .FrameShown { slot })
             }
-            assert moments.len() > 1
+            assert places.len() > 10
         }
     }
+}
+
+/// The first column of a row of a picture 640 pixels wide that is mostly red. Its bytes are blue, green, red and opacity.
+priv fn left_of_red(picture: Vec<u8>, y: u64) -> Option<u64> {
+    for x in 0..640u64 { let at = (y * 640 + x) * 4; if picture[at + 2] > 200 && picture[at] < 60 && picture[at + 1] < 60 { return .Some(x) } }
+    .None
 }
 
 @timeout(ms: 180000)

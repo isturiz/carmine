@@ -196,6 +196,8 @@ pub fn Page.take(mut p: Page, move message: ipc.ToPage) needs { Wire, Engine, Sc
             Wire.send(.Evaluated { id, value: clipped(match result { .Ok(v) => v, .Err(v) => v }, ipc.MAX_TEXT), failed })
         }
         .Picture { slot } => p.picture(slot)
+        // Only the page process of `engine/` asks for these.
+        .Fonts { .. } | .FontRead { .. } | .CookieText { .. } => ()
     }
 }
 

@@ -1,13 +1,12 @@
-/// The program: the browser process, or one of its page processes when it was started as one.
+/// The program: the browser process. Its page processes are another program, `carmine-page`, which lies beside it.
 /// `carmine [--profile FOLDER] [ADDRESS...]`
 namespace app
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live } {
-        if (std.sys.Env.arg(0) ?? "") == PAGE_ARGUMENT { return page_main() }
         let .Some(asked) = Asked.read(std.os.args()) else { std.sys.Stdio.eprintln("usage: carmine [--profile FOLDER] [ADDRESS...]"); return 2 }
         let place = Folders.of(asked, std.os.env("HOME") ?? "")
-        provide { ui.WindowHost, mac.AppKit, mac.MenuKit, mac.Events, mac.Windows.Live, mac.Menus.Live, mac.Hand.Live, Desk.Mac, Store.InFolder(place.profile) } {
+        provide { ui.WindowHost, mac.AppKit, mac.MenuKit, mac.Events, mac.Windows.Live, mac.Menus.Live, mac.Hand.Live, Desk.Mac(place.fonts()), Store.InFolder(place.profile) } {
             provide { Pages.Live, Loader.Net(network(place.cache.clone()), place.files()) } {
                 let code = run(asked.addresses)
                 // Everything is saved by now. Taking the services down in order would wait for name lookups that the system may
@@ -48,6 +47,9 @@ fn Folders.of(asked: Asked, home: str) -> Folders {
     if home.is_empty() { return Folders { profile: "", cache: "", downloads: "" } }
     Folders { profile: "$home/Library/Application Support/Carmine", cache: "$home/Library/Caches/Carmine/net", downloads: "$home/Downloads" }
 }
+
+/// What is in the fonts of the system, which only saves time.
+fn Folders.fonts(f: Folders) -> str { if f.cache.is_empty() { "" } else { "${f.cache}-fonts.idx" } }
 
 /// Files wait beside what is kept of the network, and only complete ones get to the person's folder.
 fn Folders.files(f: Folders) -> FileFolders { if f.cache.is_empty() { FileFolders {} } else { FileFolders { waiting: "${f.cache}-files", downloads: f.downloads.clone() } } }

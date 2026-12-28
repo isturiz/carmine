@@ -29,6 +29,26 @@ pub fn FromPage.into_frame(move m: FromPage) -> Frame fails { Bad } {
             put_text(mut out, text, MAX_NAME)?
             finish(move out)?
         }
+        .ReadFont { id, path, head: first, tail } => {
+            let out = head(22)
+            out.push_u64_le(id)
+            put_text(mut out, path, MAX_NAME)?
+            out.push_u32_le(first)
+            out.push_u32_le(tail)
+            finish(move out)?
+        }
+        .FontIndex { bytes } => finish(head(23), move bytes)?,
+        .Cookies { id, set } => {
+            let out = head(24)
+            out.push_u64_le(id)
+            put_text(mut out, set, MAX_NAME)?
+            finish(move out)?
+        }
+        .Travel { by } => {
+            let out = head(25)
+            out.push_u32_le(by.to_u32())
+            finish(move out)?
+        }
         .Scrolled { x, y, width, height } => {
             let out = head(7)
             for v in [x, y, width, height] { put_f32(mut out, v)? }
@@ -119,7 +139,7 @@ pub fn FromPage.into_frame(move m: FromPage) -> Frame fails { Bad } {
 /// The message in a frame. Any bytes give a message or a failure.
 pub fn Frame.into_from_page(move f: Frame) -> FromPage fails { Bad } {
     let (tag, r) = fields(f)?
-    if tag != 2 && tag != 8 && tag != 16 { bodiless(f)? }
+    if tag != 2 && tag != 8 && tag != 16 && tag != 23 { bodiless(f)? }
     let m = match tag {
         1 => FromPage.Ready,
         2 => {
@@ -152,6 +172,13 @@ pub fn Frame.into_from_page(move f: Frame) -> FromPage fails { Bad } {
         19 => FromPage.Ask { id: get_u64(mut r)?, kind: question_of(get_u8(mut r)?)?, text: get_text(mut r, MAX_TEXT)?, value: get_text(mut r, MAX_TEXT)? },
         20 => FromPage.Guards { on: get_bool(mut r)? },
         21 => FromPage.Leaves { id: get_u64(mut r)?, minds: get_bool(mut r)? },
+        22 => FromPage.ReadFont { id: get_u64(mut r)?, path: get_text(mut r, MAX_NAME)?, head: get_u32(mut r)?, tail: get_u32(mut r)? },
+        23 => {
+            finished(r)?
+            return FromPage.FontIndex { bytes: std.mem.take(mut f.body) }
+        }
+        24 => FromPage.Cookies { id: get_u64(mut r)?, set: get_text(mut r, MAX_NAME)? },
+        25 => FromPage.Travel { by: get_u32(mut r)?.to_i32() },
         11 => FromPage.Settled,
         12 => FromPage.Console { level: get_u8(mut r)?, text: get_text(mut r, MAX_TEXT)? },
         13 => FromPage.Found { at: get_u32(mut r)?, of: get_u32(mut r)? },

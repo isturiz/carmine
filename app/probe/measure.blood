@@ -52,17 +52,19 @@ priv fn bodies() needs { app.Pages, std.sys.Stdio } fails { std.sys.IoError } {
     app.Pages.close(id)
 }
 
-/// Runs the test pattern for some seconds, and copies every picture out as the window does.
+/// A page in which something always moves.
+pub const MOVING: str = "<!doctype html><style>@keyframes go { to { transform: translateX(400px) } } div { width: 200px; height: 200px; background: red; animation: go 1s linear infinite alternate }</style><div></div>"
+
+/// Runs it for some seconds, and copies every picture out as the window does.
 priv fn frames() needs { app.Pages, std.sys.Stdio } fails { std.sys.IoError } {
     let id = app.Pages.open(W, H)?
     app.Pages.send(id, .Start { seed: [7; 16], width: W, height: H, scale: 2.0, dark: false })
-    app.Pages.send(id, .Load { url: page.PATTERN_URL, status: 200, headers: [], body: [], y: .None })
+    app.Pages.send(id, .Load { url: "https://a.test/", status: 200, headers: [("content-type", "text/html")], body: std.bytes.of_str(MOVING), y: .None })
     let picture: Vec<u8> = []
     let shown = 0u64
     let copy_ns = 0u64
     let began = 0u64
-    // The first pictures include the painting of the pattern.
-    while shown < 1_010 {
+    while shown < 310 {
         let events: Vec<(app.PageId, app.PageEvent)> = []
         app.Pages.poll(mut events)
         for e in events {

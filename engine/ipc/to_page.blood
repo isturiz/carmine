@@ -14,6 +14,28 @@ pub fn ToPage.into_frame(move m: ToPage) -> Frame fails { Bad } {
             finish(move out)?
         }
         .Font { bytes } => finish(head(2), move bytes)?
+        .Fonts { files, index } => {
+            let out = head(17)
+            if files.len() > MAX_FONT_FILES { fail Bad.TooLong }
+            out.push_u32_le(files.len().to_u32())
+            for f in files {
+                put_text(mut out, f.path, MAX_NAME)?
+                out.push_u64_le(f.size)
+                out.push_u64_le(f.changed.to_u64())
+            }
+            finish(move out, move index)?
+        }
+        .FontRead { id, bytes } => {
+            let out = head(18)
+            out.push_u64_le(id)
+            finish(move out, move bytes)?
+        }
+        .CookieText { id, text } => {
+            let out = head(19)
+            out.push_u64_le(id)
+            put_text(mut out, text, MAX_TEXT)?
+            finish(move out)?
+        }
         .Load { url, status, headers, body, y } => {
             let out = head(3)
             put_reply(mut out, url, status, headers)?
@@ -103,7 +125,7 @@ pub fn ToPage.into_frame(move m: ToPage) -> Frame fails { Bad } {
 /// The message in a frame. Any bytes give a message or a failure.
 pub fn Frame.into_to_page(move f: Frame) -> ToPage fails { Bad } {
     let (tag, r) = fields(f)?
-    let with_body = tag == 2 || tag == 3 || tag == 4
+    let with_body = tag == 2 || tag == 3 || tag == 4 || tag == 17 || tag == 18
     if !with_body { bodiless(f)? }
     let m = match tag {
         1 => {
@@ -133,6 +155,20 @@ pub fn Frame.into_to_page(move f: Frame) -> ToPage fails { Bad } {
             finished(r)?
             return ToPage.Fetched { id, reply: .Some(Reply { url, status, headers, body: std.mem.take(mut f.body) }) }
         }
+        17 => {
+            let count = get_u32(mut r)?.to_u64()
+            if count > MAX_FONT_FILES { fail Bad.TooLong }
+            let files: Vec<FontFile> = []
+            for _ in 0..count { files.push(FontFile { path: get_text(mut r, MAX_NAME)?, size: get_u64(mut r)?, changed: get_u64(mut r)?.to_i64() }) }
+            finished(r)?
+            return ToPage.Fonts { files, index: std.mem.take(mut f.body) }
+        }
+        18 => {
+            let id = get_u64(mut r)?
+            finished(r)?
+            return ToPage.FontRead { id, bytes: std.mem.take(mut f.body) }
+        }
+        19 => ToPage.CookieText { id: get_u64(mut r)?, text: get_text(mut r, MAX_TEXT)? },
         5 => ToPage.Resize { width: get_u32(mut r)?, height: get_u32(mut r)?, scale: get_f32(mut r)? },
         6 => ToPage.Appearance { dark: get_bool(mut r)? },
         7 => ToPage.Input { event: get_input(mut r)? },

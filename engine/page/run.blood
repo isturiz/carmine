@@ -1,0 +1,52 @@
+/// The life of a page process: messages, scripts, pictures, sleep.
+namespace page
+
+/// The time between two pictures. Nothing is drawn more often, however often a page changes.
+priv const FRAME_NS: u64 = 8_000_000
+/// The least time that the engine gets between two looks at messages and pictures.
+priv const LEAST_NS: u64 = 1_000_000
+/// How long the engine may sleep when nothing is due. A message wakes it earlier.
+priv const SLEEP_NS: u64 = 1_000_000_000
+/// How often a page is looked at that can change without a trace in its document: one with a canvas.
+priv const LOOK_NS: u64 = 33_000_000
+
+/// Runs pages until the browser process is gone. `asks` takes what the engine says about dialogs.
+pub fn run(move io: net.Handle, move asks: std.sync.Sink<Vec<u8>>) needs { Wire } {
+    let p = open(move io, move asks)
+    let s = State {}
+    while Wire.is_open() {
+        while Wire.take() is .Some(m) { s.take(mut p, m) }
+        p.host.enter(p.top)
+        s.turn(mut p)
+        let _ = p.pump(s.sleeps_until(p))
+    }
+    p.close()
+}
+
+/// Opens the engine.
+fn open(move io: net.Handle, move asks: std.sync.Sink<Vec<u8>>) -> web.Page {
+    io.offline = false
+    let p = web.Page.open(move io, web.PageOptions { scripts: true, visuals: true, styles: true, native_depth: NATIVE_DEPTH })
+    p.host.tools.connect(move asks, .None)
+    // With a session the engine asks before it opens a dialog, and it leaves navigation to us.
+    p.host.tools.sessions.push(web.ToolSession { window: 0, ix: SESSION, sid: "", page: true })
+    p.host.tools.names.insert(0, "page")
+    p.host.tools.automated = false
+    p
+}
+
+/// The number of our session with the engine's tools.
+pub const SESSION: u32 = 1
+
+/// How deep natives and the scripts they call may nest, as Blood Browser's own page process sets it for a stack of 8 MiB.
+priv const NATIVE_DEPTH: u32 = 92
+
+/// When the engine should come back at the latest.
+fn State.sleeps_until(s: State, p: web.Page) -> u64 {
+    let now = std.perf.now_ns()
+    if !s.has_page { return now + SLEEP_NS }
+    // The engine always gets some time, or a page that is due for a picture would never come further.
+    if s.is_stale && s.can_draw() { return if s.is_held_back(p, now) { std.num.max(std.num.min(s.show_by, now + SLEEP_NS), now + LEAST_NS) } else { std.num.max(s.drawn_at + FRAME_NS, now + LEAST_NS) } }
+    if s.is_lively(p) { return now + LOOK_NS }
+    now + SLEEP_NS
+}
