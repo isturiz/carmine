@@ -1,0 +1,141 @@
+/// A page as far as scripts see it: files come from the folder of the suite, and time passes only when nothing else is left to do.
+namespace web.suite
+
+struct Desk {
+    root: str
+    asked: Vec<(u64, str)>
+    lines: Vec<str>
+    /// The time that scripts see, in milliseconds since 1970.
+    now: f64
+    /// When the real clock ends a script, in nanoseconds.
+    deadline: u64
+}
+
+layer web.Page.Files: web.Page {
+    fn now(page: u64) -> f64 { std.hot.with_box<Desk, f64>(page) { d => d.now } }
+    fn utc_offset(_page: u64, _at: f64) -> f64 { 0.0 }
+    fn is_overdue(page: u64) -> bool { std.perf.now_ns() > std.hot.with_box<Desk, u64>(page) { d => d.deadline } }
+    fn console(page: u64, level: str, text: str) { std.hot.with_box_mut<Desk, ()>(page) { d => d.lines.push("$level: $text") } }
+    fn follow(_page: u64, _link: dom.NodeId) {}
+    fn submit(_page: u64, _form: dom.NodeId, _button: dom.NodeId) {}
+    fn fetch(page: u64, id: u64, r: web.Request) { std.hot.with_box_mut<Desk, ()>(page) { d => d.asked.push((id, r.url.clone())) } }
+    fn blocks_scripts(_page: u64) -> bool { false }
+}
+
+/// The address under which the tests think they are served.
+priv const SITE: str = "https://web-platform.test"
+
+/// The file that WPT leaves to each browser: it says how results are told. Here they stay in the page until the runner asks.
+priv const REPORT: str = "
+setup({ output: false });
+add_completion_callback((tests, status) => {
+    window.__told = [status.status + ' ' + JSON.stringify(status.message || ''), ...tests.map(t => t.status + ' ' + JSON.stringify(t.name + (t.message ? ': ' + t.message : '')))].join('\\n');
+});
+"
+
+/// How long a page may run, in seconds of real time and in milliseconds of its own.
+priv const REAL_SECONDS: u64 = 10
+priv const OWN_TIME: f64 = 60000.0
+
+/// What a file gave. `why` is said when the harness itself didn't come to an end.
+pub struct Outcome { pub passed: u64, pub total: u64, pub why: str, pub failures: Vec<str> }
+
+/// Runs one test: a page, or a script that the suite puts into a page of its own.
+pub fn run_file(root: str, path: str) -> Outcome needs { std.sys.Fs } {
+    let html = if path.ends_with(".js") { page_for_script(root, path) } else { read_file("$root/$path") }
+    let url = "$SITE/${path.replace(".any.js", ".any.html").replace(".window.js", ".window.html")}"
+    let start = std.perf.now_ns()
+    let page = std.hot.box_new<Desk>(Desk { root: root.clone(), asked: [], lines: [], now: 1798329600000.0, deadline: start + REAL_SECONDS * 1_000_000_000 })
+    let told = provide { web.Page.Files } {
+        let s = web.open(dom.Document.new(base.fixed_key()), page, url, base.fixed_key(), 1)
+        // The server says utf-8 for scripts and pages alike.
+        s.begin(markup.Options { scripting: true, charset: if html.starts_with("<!--generated") { .Some("utf-8") } else { .None } })
+        s.feed(html)
+        s.finish()
+        let told = live(mut s, page, root, start)
+        let _ = web.close(move s)
+        told
+    }
+    let lines = std.hot.box_into_inner<Desk>(page).lines
+    if told.is_empty() { return Outcome { passed: 0, total: 0, why: if lines.is_empty() { "no result" } else { lines[0].clone() }, failures: [] } }
+    read_results(told)
+}
+
+/// Lets the page live until it has told its results, or nothing goes on any more.
+priv fn live(mut s: web.Scripts, page: u64, root: str, start: u64) -> str needs { web.Page, std.sys.Fs } {
+    let end = std.hot.with_box<Desk, f64>(page) { d => d.now } + OWN_TIME
+    let is_loaded = false
+    while std.perf.now_ns() - start < REAL_SECONDS * 1_000_000_000 {
+        match s.read() { .Restart { .. } => return "", _ => {} }
+        let asked = std.hot.with_box_mut<Desk, Vec<(u64, str)>>(page) { d => std.mem.take(mut d.asked) }
+        for (id, url) in asked { s.answer(id, answer_from(root, url)) }
+        if !asked.is_empty() { continue }
+        if !is_loaded && !s.is_loading() {
+            is_loaded = true
+            s.loaded()
+        }
+        if s.wants_frame() { s.frame() }
+        if s.evaluate("typeof __told == 'string' ? __told : ''") is .Ok(told) && !told.is_empty() { return told }
+        let Option.Some(due) = s.next_due() else { if s.wants_frame() { pass(page, 16.0); continue }; return "" }
+        std.hot.with_box_mut<Desk, ()>(page) { d => if due > d.now { d.now = due } }
+        let now = std.hot.with_box<Desk, f64>(page) { d => d.now }
+        if now > end { return "" }
+        s.turn()
+        pass(page, 0.1)
+    }
+    ""
+}
+
+priv fn pass(page: u64, ms: f64) { std.hot.with_box_mut<Desk, ()>(page) { d => d.now += ms } }
+
+/// A file of the suite as the server would send it.
+priv fn answer_from(root: str, url: str) -> Option<web.Answer> needs { std.sys.Fs } {
+    if !url.starts_with("$SITE/") { return .None }
+    let rest = url[SITE.len() + 1..url.len()].clone()
+    let path = rest[0..cut_at(rest)].clone()
+    if path == "resources/testharnessreport.js" { return .Some(web.Answer { status: 200, url: url.clone(), headers: [], body: bytes_of(REPORT) }) }
+    let .Ok(body) = try std.sys.Fs.read("$root/$path") else { return .Some(web.Answer { status: 404, url: url.clone(), headers: [], body: [] }) }
+    .Some(web.Answer { status: 200, url: url.clone(), headers: [], body })
+}
+
+/// Where the query or the fragment of an address begins.
+priv fn cut_at(s: str) -> u64 { std.num.min(std.bytes.find_byte(s, 0, s.len(), '?'), std.bytes.find_byte(s, 0, s.len(), '#')) }
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.append_copy(std.bytes.of_str(text))
+    out
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } { if (try std.sys.Fs.read(path)) is .Ok(b) { std.text.from_utf8_lossy(b) } else { "" } }
+
+/// The page that the server of the suite makes for `x.any.js` and `x.window.js`. Lines `// META: script=...` name more scripts.
+priv fn page_for_script(root: str, path: str) -> str needs { std.sys.Fs } {
+    let out: str = "<!--generated--><!doctype html><meta charset=utf-8><script>self.GLOBAL = { isWindow: () => true, isWorker: () => false, isShadowRealm: () => false };</script><script src=/resources/testharness.js></script><script src=/resources/testharnessreport.js></script>"
+    for line in read_file("$root/$path").lines() {
+        if !line.starts_with("// META:") { continue }
+        let m = line[8..line.len()].trim()
+        if m.starts_with("script=") { out.push("<script src=\"${m[7..m.len()]}\"></script>") }
+        if m.starts_with("title=") { out.push("<title>${m[6..m.len()]}</title>") }
+    }
+    out.push("<div id=log></div><script src=\"/$path\"></script>")
+    out
+}
+
+/// The harness's own report: its status and message in the first line, then those of each test. 0 is good.
+priv fn read_results(told: str) -> Outcome {
+    let out = Outcome { passed: 0, total: 0, why: "", failures: [] }
+    let is_first = true
+    for line in told.lines() {
+        let is_good = line.starts_with("0 ")
+        if is_first {
+            is_first = false
+            if !is_good { out.why = "harness: $line" }
+            continue
+        }
+        out.total += 1
+        if is_good { out.passed += 1 } else { out.failures.push(line.clone()) }
+    }
+    if out.total == 0 && out.why.is_empty() { out.why = "no tests" }
+    out
+}

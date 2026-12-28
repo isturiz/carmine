@@ -1,0 +1,187 @@
+/// Runs the tests of web-platform-tests that use `testharness.js`:
+///
+///     blood run --release web.suite.main -- [--root DIR] [--expected FILE] [--update] [-v] [--out FILE] [PATH...]
+///
+/// DIR is `third_party/wpt`, FILE `tests/expected/harness.txt`; a PATH is a file or a folder of the suite. Pages run in child processes, some at a time in each, without a layout and without a server: what needs one fails.
+///
+/// The list says for each file how many of its tests pass and how many there are. A file that passes fewer than listed makes the run fail. `--update` writes the list, and still names what got worse.
+namespace web.suite
+
+/// What runs without a PATH.
+priv const FOLDERS: [str; 5] = ["dom", "encoding", "html/dom", "html/syntax", "url"]
+priv const CHUNK: u64 = 20
+priv const CHUNK_SECONDS: u64 = 120
+
+fn walk(root: str, path: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<(str, bool)> = []
+    for e in std.sys.Fs.list("$root/$path")? { names.push((e.name.clone(), e.kind is .Dir)) }
+    names.sort()
+    for (name, is_dir) in names {
+        // Helpers of other tests.
+        if is_dir { if name != "resources" && name != "support" && name != "crashtests" && name != "tools" { walk(root, "$path/$name", mut out)? }; continue }
+        if name.ends_with(".any.js") || name.ends_with(".window.js") { out.push("$path/$name"); continue }
+        if !(name.ends_with(".html") || name.ends_with(".htm")) || name.contains("-ref.") || name.contains("-manual") { continue }
+        if read_file("$root/$path/$name").contains("/resources/testharness.js") { out.push("$path/$name") }
+    }
+}
+
+/// A child: runs the files in a list from number `from` on, and adds the lines of each to another file.
+fn work(root: str, list: str, from: u64, out: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths = read_file(list).lines()
+    for i in from..paths.len() {
+        let r = run_file(root, paths[i].clone())
+        let text = "R\t${paths[i]}\t${r.passed}\t${r.total}\t${r.why.replace("\t", " ").replace("\n", " ")}\n"
+        for f in r.failures { text.push("F\t${paths[i]}\t${f.replace("\t", " ")}\n") }
+        append(out, "${text}D\t$i\n")?
+    }
+}
+
+priv fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Runs one part of the files. If the results can't be passed on, every file of the part has failed.
+fn run_chunk(program: str, root: str, dir: str, id: u64, paths: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    if (try run_children(program, root, dir, id, paths)) is .Ok(lines) { return lines }
+    let lost: Vec<str> = []
+    for p in paths { lost.push("R\t$p\t0\t0\tthe result could not be written") }
+    lost
+}
+
+fn run_children(program: str, root: str, dir: str, id: u64, paths: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let list = "$dir/list$id"
+    let out = "$dir/out$id"
+    let text: str = ""
+    for p in paths { text.push("$p\n") }
+    std.sys.write_text(list, text)?
+    std.sys.write_text(out, "")?
+    let from: u64 = 0
+    while from < paths.len {
+        let c = std.sys.command(program)
+        c.args = ["--worker", root.clone(), list.clone(), std.text.show(from), out.clone()]
+        c.timeout_ns = CHUNK_SECONDS * 1_000_000_000
+        let in_time = run_child(c)
+        let next = from
+        for l in read_file(out).lines() { if l.starts_with("D\t") { next = (std.num.parse_u64(l[2..l.len()].clone()) ?? next) + 1 } }
+        if next >= paths.len { break }
+        append(out, "R\t${paths[next]}\t0\t0\t${if in_time { "crash" } else { "timeout" }}\nD\t$next\n")?
+        from = next + 1
+    }
+    let lines: Vec<str> = []
+    for l in read_file(out).lines() { if !l.starts_with("D\t") { lines.push(l.clone()) } }
+    lines
+}
+
+priv fn run_child(c: std.sys.Command) -> bool needs { std.sys.Process } {
+    try { let _ = std.sys.Process.run(c)?; true } catch { std.sys.IoError { .. } => false, std.sys.Nonzero { .. } => true }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 5 && args[0] == "--worker" {
+            work(args[1], args[2], std.num.parse_u64(args[3]) ?? 0, args[4])?
+            return 0
+        }
+        let (root, expected, results) = ("third_party/wpt", "tests/expected/harness.txt", "")
+        let (update, verbose) = (false, false)
+        let wanted: Vec<str> = []
+        let i: u64 = 0
+        while i < args.len() {
+            let value = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+            match args[i] {
+                "--root" => { root = value; i += 1 }
+                "--expected" => { expected = value; i += 1 }
+                "--out" => { results = value; i += 1 }
+                "--update" => update = true,
+                "-v" => verbose = true,
+                _ => {
+                    if args[i].starts_with("-") {
+                        std.sys.Stdio.eprintln("usage: web.suite.main [--root DIR] [--expected FILE] [--update] [-v] [--out FILE] [PATH...]")
+                        return 2
+                    }
+                    wanted.push(args[i].clone())
+                }
+            }
+            i += 1
+        }
+        let is_whole = wanted.is_empty()
+        if is_whole { for f in FOLDERS { wanted.push(f.clone()) } }
+        let paths: Vec<str> = []
+        for x in wanted { if x.ends_with(".html") || x.ends_with(".htm") || x.ends_with(".js") { paths.push(x.clone()) } else { walk(root, x, mut paths)? } }
+        let program = std.sys.Process.self_path()?
+        let dir = std.r#test.TempDir.with_prefix("harness")?
+        let place = dir.path().clone()
+        let parts: Vec<(u64, u64)> = []
+        let at: u64 = 0
+        while at < paths.len() { parts.push((at, std.num.min(at + CHUNK, paths.len()))); at += CHUNK }
+        let start = std.perf.now_ns()
+        let chunks = std.tasks.par_map_dynamic(parts, 1) { part => run_chunk(program, root, place, part.0, paths[part.0..part.1]) }
+        let seconds = (std.perf.now_ns() - start) / 1_000_000_000
+        std.r#test.TempDir.close(move dir)?
+        let report: str = ""
+        let rows: Vec<Row> = []
+        for lines in chunks { for l in lines {
+            report.push("$l\n")
+            let f = l.split("\t")
+            if f[0] == "R" { rows.push(Row { path: f[1].clone(), passed: std.num.parse_u64(f[2]) ?? 0, total: std.num.parse_u64(f[3]) ?? 0, why: f[4].clone() }) } else if verbose { std.sys.Stdio.write_out("${f[1]}: ${f[2]}\n")? }
+        } }
+        if !results.is_empty() { std.sys.write_text(results, report)? }
+        for f in FOLDERS { summary(f, rows.filter({ r => r.path.starts_with("$f/") }))? }
+        summary("all", rows)?
+        std.sys.Stdio.write_out("time: $seconds s\n")?
+        let known = read_list(read_file(expected))
+        let worse = compare(known, rows)?
+        if !update { return if worse { 1 } else { 0 } }
+        // The list keeps what it says of files that didn't run.
+        for r in rows { known.insert(r.path.clone(), (r.passed, r.total)) }
+        let text: str = ""
+        let names = known.keys()
+        names.sort()
+        for n in names {
+            if is_whole && !rows.any({ r => r.path == n }) { continue }
+            let (p, t) = known.get_cloned(n) ?? (0, 0)
+            text.push("$n $p/$t\n")
+        }
+        std.sys.write_text(expected, text)?
+        0
+    }
+}
+
+struct Row { path: str, passed: u64, total: u64, why: str }
+
+priv fn summary(name: str, rows: Vec<Row>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if rows.is_empty() { return }
+    let (files, passed, total): (u64, u64, u64) = (0, 0, 0)
+    for r in rows {
+        if r.total > 0 && r.passed == r.total && r.why.is_empty() { files += 1 }
+        passed += r.passed
+        total += r.total
+    }
+    let none = rows.count({ r => r.total == 0 })
+    std.sys.Stdio.write_out("$name: $files of ${rows.len()} files pass whole, $passed of $total tests; $none files gave no result\n")?
+}
+
+priv fn read_list(text: str) -> Map<str, (u64, u64)> {
+    let out = Map.new<str, (u64, u64)>()
+    for l in text.lines() {
+        let (space, slash) = (std.bytes.rfind_byte(l, ' ') ?? 0, std.bytes.rfind_byte(l, '/') ?? 0)
+        if space == 0 || slash < space { continue }
+        out.insert(l[0..space].clone(), (std.num.parse_u64(l[space + 1..slash].clone()) ?? 0, std.num.parse_u64(l[slash + 1..l.len()].clone()) ?? 0))
+    }
+    out
+}
+
+/// Names the files that pass fewer tests than listed. True if there are any.
+priv fn compare(known: Map<str, (u64, u64)>, rows: Vec<Row>) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let worse = false
+    for r in rows {
+        let (p, _) = known.get_cloned(r.path) ?? (0, 0)
+        if r.passed >= p { continue }
+        worse = true
+        std.sys.Stdio.write_out("worse: ${r.path} passes ${r.passed}, not $p ${r.why}\n")?
+    }
+    worse
+}

@@ -54,3 +54,7 @@ The page around a document implements the service `Page` and drives `Scripts`:
 - **Time:** `Page.is_overdue` is asked while a script runs. True ends that script; the page goes on.
 
 What comes in this way must not call `Scripts` again from inside of `Page`.
+
+## Checking it
+
+`blood run --release web.suite.main` runs the tests of web-platform-tests that use `testharness.js`, without a layout, and compares with `tests/expected/harness.txt`: how many tests of each file pass. `-v` names what fails and why, a path runs a part, `--update` writes the list. Renew it in the commit that makes more pass.
