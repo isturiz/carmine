@@ -1,4 +1,4 @@
-/// Writes `text/unicode_data.blood`: `blood run textview.tables.main -- FOLDER > text/unicode_data.blood`, where FOLDER holds these files from https://www.unicode.org/Public/18.0.0/ucd/, without their subfolders: UnicodeData.txt, LineBreak.txt, EastAsianWidth.txt, DerivedBidiClass.txt, BidiBrackets.txt, BidiMirroring.txt, DerivedJoiningType.txt, Scripts.txt, emoji-data.txt, DerivedCoreProperties.txt, DerivedNormalizationProps.txt.
+/// Writes `text/unicode_data.blood`: `blood run textview.tables.main -- FOLDER > text/unicode_data.blood`, where FOLDER holds these files from https://www.unicode.org/Public/18.0.0/ucd/, without their subfolders: UnicodeData.txt, LineBreak.txt, EastAsianWidth.txt, DerivedBidiClass.txt, BidiBrackets.txt, BidiMirroring.txt, DerivedJoiningType.txt, Scripts.txt, emoji-data.txt, DerivedCoreProperties.txt, DerivedNormalizationProps.txt, WordBreakProperty.txt.
 namespace textview.tables
 
 priv const LIMIT: u64 = 0x110000
@@ -10,6 +10,8 @@ priv const BIDI_CLASSES: str = "L R AL EN ES ET AN CS NSM BN B S WS ON LRE LRO R
 /// The order is the one of `text.Script`. Scripts that aren't here share the number 2.
 priv const SCRIPTS: str = "Common Inherited Unknown Latin Greek Cyrillic Armenian Georgian Hebrew Arabic Syriac Thaana Nko Han Hiragana Katakana Bopomofo Hangul Thai Lao Devanagari Bengali Gurmukhi Gujarati Oriya Tamil Telugu Kannada Malayalam Sinhala Tibetan Myanmar Khmer Ethiopic Mongolian Cherokee Coptic Tifinagh"
 priv const JOINING: str = "U R L D C T"
+/// The order is the one of `text.WB_OTHER` and the constants after it.
+priv const WORD_CLASSES: str = "Other CR LF Newline Extend ZWJ Format Regional_Indicator Katakana Hebrew_Letter ALetter Single_Quote Double_Quote MidNumLet MidLetter MidNum Numeric ExtendNumLet WSegSpace"
 
 priv fn hex(s: str) -> u64 {
     let v = std.num.parse_u64_radix(s.trim(), 16) ?? LIMIT
@@ -134,6 +136,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
     rows(std.sys.Fs.read_text(std.path.join(dir, "DerivedJoiningType.txt"))?, false) { lo, hi, name =>
         let .Some(at) = index(JOINING, name) else { assert false; return }
         put(mut table, lo, hi, 17, 3, at)
+    }
+    rows(std.sys.Fs.read_text(std.path.join(dir, "WordBreakProperty.txt"))?, false) { lo, hi, name =>
+        let .Some(at) = index(WORD_CLASSES, name) else { assert false; return }
+        put(mut table, lo, hi, 42, 5, at)
     }
     rows(std.sys.Fs.read_text(std.path.join(dir, "emoji-data.txt"))?, false) { lo, hi, name =>
         match name {

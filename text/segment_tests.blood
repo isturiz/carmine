@@ -1,0 +1,47 @@
+namespace text
+
+test "every line of WordBreakTest.txt breaks where Unicode says" {
+    provide { std.sys.Host } {
+        let ran: u64 = 0
+        let wrong = ""
+        for line in unicode_test("WordBreakTest")?.lines() {
+            let sample = line.split("#")[0].trim()
+            if sample.is_empty() { continue }
+            let text = ""
+            let want: Vec<u32> = []
+            for word in sample.split(" ") {
+                if word == "÷" { if !text.is_empty() { want.push(text.len().to_u32()) } } else if word != "×" { std.text.push_char(mut text, std.text.Char(std.num.parse_u64_radix(word, 16)?.to_u32())) }
+            }
+            ran += 1
+            if [w.end for w in split_words(text)] != want && wrong.len() < 2000 { wrong.push("$line\n") }
+        }
+        assert wrong == ""
+        assert ran > 1900
+    }
+}
+
+test "words are told from what stands between them" {
+    let text = "It's 3.5 km, isn't it? 漢字 สวัสดี ครับ"
+    assert [text[w.start.to_u64()..w.end.to_u64()].clone() for w in split_words(text) if w.is_word] == ["It's", "3.5", "km", "isn't", "it", "漢", "字", "สวัสดี", "ครับ"]
+    assert split_words("").is_empty()
+}
+
+priv fn folded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in text.chars() { push_folded(mut out, c) }
+    std.text.from_utf8_lossy(out)
+}
+
+test "folding forgets case and accents, and keeps what makes another letter" {
+    assert folded("Ångström ÉTÉ e\u{301}") == "angstrom ete e"
+    assert folded("“It’s”\u{A0}re\u{AD}al") == "\"it's\" real"
+    assert folded("Ελληνικά") == folded("ΕΛΛΗΝΙΚΑ")
+    assert folded("שָׁלוֹם") == folded("שלום")
+    assert folded("السَّلَام") == folded("السلام")
+    assert folded("ế") == "e"
+    // Another syllable, another letter, another vowel.
+    assert folded("が") != folded("か")
+    assert folded("각") != folded("가")
+    assert folded("कि") != folded("क")
+    assert folded("ß") != folded("s")
+}

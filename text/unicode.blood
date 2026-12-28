@@ -72,6 +72,27 @@ priv const BC_RLI: u8 = 20
 priv const BC_FSI: u8 = 21
 priv const BC_PDI: u8 = 22
 
+/// Word breaking classes (UAX #29). The order is the generator's.
+priv const WB_OTHER: u8 = 0
+priv const WB_CR: u8 = 1
+priv const WB_LF: u8 = 2
+priv const WB_NEWLINE: u8 = 3
+priv const WB_EXTEND: u8 = 4
+priv const WB_ZWJ: u8 = 5
+priv const WB_FORMAT: u8 = 6
+priv const WB_FLAG: u8 = 7
+priv const WB_KATAKANA: u8 = 8
+priv const WB_HEBREW: u8 = 9
+priv const WB_LETTER: u8 = 10
+priv const WB_SINGLE_QUOTE: u8 = 11
+priv const WB_DOUBLE_QUOTE: u8 = 12
+priv const WB_MID_NUM_LET: u8 = 13
+priv const WB_MID_LETTER: u8 = 14
+priv const WB_MID_NUM: u8 = 15
+priv const WB_NUMERIC: u8 = 16
+priv const WB_EXTEND_NUM_LET: u8 = 17
+priv const WB_SPACE: u8 = 18
+
 /// Scripts. The order is the generator's; a script without a number of its own is `SC_OTHER`.
 priv const SC_COMMON: u64 = 0
 priv const SC_INHERITED: u64 = 1
@@ -132,6 +153,10 @@ priv fn unicode(ch: u32) -> u64 {
 @inline priv fn is_final_quote(u: u64) -> bool { (u >> 36) & 3 == 2 }
 @inline priv fn is_future_emoji(u: u64) -> bool { (u >> 38) & 1 == 1 }
 @inline priv fn has_mirror(u: u64) -> bool { (u >> 39) & 1 == 1 }
+/// Letters of Thai, Lao, Khmer, Burmese and others that write words without spaces, whose line breaks need a dictionary.
+@inline priv fn needs_dictionary(u: u64) -> bool { (u >> 40) & 1 == 1 }
+@inline priv fn word_class(u: u64) -> u8 { ((u >> 42) & 31).to_u8() }
+@inline priv fn is_pictographic(u: u64) -> bool { (u >> 31) & 1 == 1 }
 @inline priv fn is_bracket(u: u64) -> bool { (u >> 41) & 1 == 1 }
 
 /// Where `key` is in the sorted first column of a table of `width` columns.
