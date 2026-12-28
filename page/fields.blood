@@ -43,7 +43,7 @@ priv fn remove_attr(mut doc: dom.Document, node: dom.NodeId, name: str) {
 fn Page.set_value(mut p: Page, node: dom.NodeId, value: str) {
     p.keep_default(node)
     write_value(mut p.doc, node, value)
-    p.edited()
+    p.edited(node)
 }
 
 priv fn write_value(mut doc: dom.Document, node: dom.NodeId, value: str) {
@@ -77,7 +77,7 @@ fn Page.reset_control(mut p: Page, node: dom.NodeId) {
     if kind == "checkbox" || kind == "radio" { set_flag(mut p.doc, node, "checked", !was.is_empty()) }
     else if p.doc.is(node, "option") { set_flag(mut p.doc, node, "selected", !was.is_empty()) }
     else { write_value(mut p.doc, node, was) }
-    p.edited()
+    p.edited(node)
 }
 
 fn set_flag(mut doc: dom.Document, node: dom.NodeId, name: str, on: bool) { if on { doc.set_attr(node, name, "") } else { remove_attr(mut doc, node, name) } }
@@ -92,7 +92,7 @@ fn Page.focus(mut p: Page, node: dom.NodeId, by_key: bool) needs { Wire, Scripts
     }
     p.field = .None
     if !old.is_none() { let _ = Scripts.event(mut p.doc, old, "blur") }
-    p.moved(css.Interaction { focus: node, ..p.at })
+    p.moved(css.Interaction { focus: node, focus_visible: by_key || !node.is_none() && is_text_field(p.doc, node), ..p.at })
     if node.is_none() { return }
     let _ = Scripts.event(mut p.doc, node, "focus")
     if is_text_field(p.doc, node) {

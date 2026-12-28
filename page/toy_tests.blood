@@ -1,4 +1,4 @@
-/// A tiny engine and a wire that remembers, for the tests of the loop.
+/// A tiny engine and a wire that remembers, for the tests of the loop. Its styles are the real ones.
 ///
 /// Every element of the toy's pages starts a new line, a character is 10 by 20 CSS pixels, and a line has as many as fit in the window. A box is painted in a colour that depends on its node, a character in one that depends on itself, so that a picture shows what stands where.
 namespace page
@@ -17,21 +17,23 @@ service Toy {
 
 layer Engine.Toy: Engine, Toy {
     let bench: std.sync.Mutex<Bench> = std.sync.Mutex.new<Bench>(new_bench())
-    fn parse(bytes: [u8], _options: markup.Options, key: std.crypto.SipKey) -> dom.Document { toy_parse(std.text.from_utf8_lossy(bytes), key) }
-    fn sheet(source: str, origin: css.Origin, mut names: base.Names) -> css.Sheet {
+    fn parse(bytes: [u8], _xml: bool, _options: markup.Options, key: std.crypto.SipKey) -> dom.Document { toy_parse(std.text.from_utf8_lossy(bytes), key) }
+    fn sheet(source: str, origin: css.Origin, mut names: base.Names, quirks: bool) -> css.Sheet {
         bench.with { mut b => b.sheets.push(source.clone()) }
-        let s = css.parse_sheet("", origin, mut names)
-        s.imports = toy_imports(source)
-        s.fonts = css.parse_sheet(source, origin, mut names).fonts.clone()
-        s
+        css.parse_sheet(source, origin, mut names, quirks)
     }
-    fn style(doc: dom.Document, sheets: Vec<css.Sheet>, _media: css.Media, at: css.Interaction) -> css.Styles {
+    fn styler(doc: dom.Document, sheets: Vec<css.Sheet>, media: css.Media) -> css.Styler { css.Styler.new(doc, sheets, media) }
+    fn style(mut s: css.Styler, doc: dom.Document, sheets: Vec<css.Sheet>, at: css.Interaction) {
         bench.with { mut b => b.log.push("style") }
-        let _ = sheets.len()
-        toy_styles(doc, at)
+        s.style(doc, sheets, at)
     }
-    fn lay_out(doc: dom.Document, _styles: css.Styles, mut _fonts: text.Fonts, images: layout.Images, view: base.Size) -> layout.Tree {
+    fn restyle(mut s: css.Styler, doc: dom.Document, sheets: Vec<css.Sheet>, at: css.Interaction, changed: Vec<dom.NodeId>) -> Vec<dom.NodeId> {
+        bench.with { mut b => b.log.push("restyle") }
+        s.restyle(doc, sheets, at, changed)
+    }
+    fn lay_out(doc: dom.Document, styles: css.Styles, mut _fonts: text.Fonts, images: layout.Images, view: base.Size) -> layout.Tree {
         let tree = toy_layout(doc, images, view)
+        for at in 1..tree.fragments.len() { tree.fragments[at].style = styles.of[tree.fragments[at].node.at()] }
         bench.with { mut b =>
             b.log.push("lay out")
             b.tree = layout.Tree { fragments: tree.fragments.clone(), size: tree.size }
@@ -62,12 +64,6 @@ layer Engine.Toy: Engine, Toy {
 }
 
 priv fn new_bench() -> Bench { Bench { log: [], sheets: [], tree: layout.Tree { fragments: [], size: base.Size {} }, parents: [], draws: [] } }
-
-priv fn toy_imports(source: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for part in source.split("@import \"") { if part != source.split("@import \"")[0] { out.push(part.split("\"")[0].clone()) } }
-    out
-}
 
 priv fn is_void(tag: str) -> bool { match tag { "img" | "input" | "br" | "link" | "meta" | "base" | "source" => true, _ => false } }
 
@@ -115,30 +111,6 @@ priv fn toy_parse(source: str, key: std.crypto.SipKey) -> dom.Document {
         if !is_void(inner[0..name_end].clone()) { open.push(node) }
     }
     doc
-}
-
-/// Style 0 is an inline, 1 a block, and each element with `fixed`, `background` or the mouse on a `hot` one has a style of its own.
-priv fn toy_styles(doc: dom.Document, at: css.Interaction) -> css.Styles {
-    let list = [css.Computed {}, css.Computed { display: .Block }]
-    let of: Vec<u32> = []
-    let own: Vec<css.Computed> = []
-    for n in 0..doc.nodes.len() {
-        let id = dom.NodeId { ix: n.to_u32() }
-        let is_block = doc.is(id, "div") || doc.is(id, "p") || doc.is(id, "h1") || doc.is(id, "form")
-        let c = css.Computed { display: if is_block { .Block } else { .Inline } }
-        let is_own = false
-        if doc.node(id).kind == .Element {
-            if doc.attr(id, "fixed").is_some() { c.position = .Fixed; is_own = true }
-            if doc.attr(id, "background") is .Some(url) { c.backgrounds = [css.Background { image: .Url(url.to_owned()) }]; is_own = true }
-            if doc.attr(id, "font") is .Some(family) { c.text.families = [family.to_owned()]; c.text.font_weight = (std.num.parse_u64(attribute(doc, id, "weight")) ?? 400).to_u16(); is_own = true }
-            if doc.attr(id, "hot").is_some() && at.hover == id { c.opacity = 0.5; is_own = true }
-        }
-        if is_own { of.push((2 + own.len()).to_u32()); own.push(c) } else { of.push(if is_block { 1 } else { 0 }) }
-    }
-    let all: Vec<css.Computed> = []
-    for c in list { all.push(c.clone()) }
-    all.append_move(own)
-    css.Styles { list: all, of, before: Map.new<u32, u32>(), after: Map.new<u32, u32>(), marker: Map.new<u32, u32>() }
 }
 
 /// What a control shows, as the real layout has it.

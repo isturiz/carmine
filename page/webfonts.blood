@@ -36,11 +36,11 @@ fn Page.want_fonts(mut p: Page) needs { Wire } {
     p.gather_letters()
     // Styles by the thousand share a few fonts.
     let used: Vec<(str, u16, bool)> = []
-    for c in p.styles.list {
+    for c in p.styles().list {
         for family in c.text.families {
             if !p.loading.fonts.faces.any({ w => std.text.eq_ignore_ascii_case(w.face.family, family) }) { continue }
-            let one = (std.text.ascii_lower_str(family), c.text.font_weight, c.text.italic)
-            if !used.any({ u => u.0 == one.0 && u.1 == one.1 && u.2 == one.2 }) { used.push(one) }
+            let (weight, italic) = (c.text.font_weight, c.text.italic)
+            if !used.any({ u => u.1 == weight && u.2 == italic && std.text.eq_ignore_ascii_case(u.0, family) }) { used.push((family.clone(), weight, italic)) }
         }
     }
     for u in used {

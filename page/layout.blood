@@ -20,30 +20,21 @@ fn Page.update(mut p: Page) needs { Wire, Engine, Scripts } {
     if !p.has_started || p.pattern.is_some() { return }
     if p.loading.is_hidden() && Wire.now_ms() < p.loading.show_by { return }
     if p.doc.revision != p.seen {
-        // A script has changed the document.
+        // A script has changed the document, and nobody knows where.
         p.seen = p.doc.revision
-        p.mark(.Style)
+        p.restyles = std.num.max(p.restyles, .Again)
+        p.needs_layout = true
         p.collect()
     }
-    if p.stale == .Nothing { return }
+    if !p.is_stale() { return }
     let view = p.view()
-    if p.stale == .Style {
-        let media = p.media(Scripts.on())
-        let styles = Engine.style(p.doc, p.loading.parsed, media, p.at)
-        // Most moves of the mouse change no style at all.
-        let same = !p.tree.fragments.is_empty() && !p.loading.is_new && styles.of == p.styles.of && styles.list == p.styles.list && styles.before == p.styles.before && styles.after == p.styles.after && styles.marker == p.styles.marker
-        let is_only_style = same && !p.needs_layout
-        p.styles = styles
-        p.want_fonts()
-        if is_only_style { p.stale = .Nothing; return }
-        p.want_backgrounds()
-    }
+    let has_new_look = p.restyle()
+    if !has_new_look && !p.needs_layout { return }
     p.needs_layout = false
-    p.stale = .Nothing
-    p.tree = Engine.lay_out(p.doc, p.styles, mut p.fonts, p.loading.images, view)
+    p.tree = Engine.lay_out(p.doc, p.styler.styles(), mut p.fonts, p.loading.images, view)
     // Text is laid out again when they arrive.
     for path in p.fonts.take_wanted() { Wire.send(.FontWanted { path: path.clone() }) }
-    p.list = Engine.list(p.doc, p.styles, p.tree)
+    p.list = Engine.list(p.doc, p.styler.styles(), p.tree)
     p.loading.is_new = false
     p.make_index()
     p.screen.spoil()
@@ -54,6 +45,28 @@ fn Page.update(mut p: Page) needs { Wire, Engine, Scripts } {
     p.want_near()
     p.find_again()
     p.tell_scroll()
+}
+
+/// Brings the styles up to date. Says whether any node looks different now.
+priv fn Page.restyle(mut p: Page) -> bool needs { Wire, Engine, Scripts } {
+    let slots = p.doc.assign_slots()
+    p.seen = p.doc.revision
+    let has_news = if p.restyles == .Again || p.restyles == .Everything {
+        if p.restyles == .Everything { p.styler = Engine.styler(p.doc, p.loading.parsed, p.media(Scripts.on())) }
+        Engine.style(mut p.styler, p.doc, p.loading.parsed, p.at)
+        true
+    } else if !p.touched.is_empty() || !slots.is_empty() || p.at != p.styled_at {
+        p.touched.append_move(slots)
+        !Engine.restyle(mut p.styler, p.doc, p.loading.parsed, p.at, p.touched).is_empty()
+    } else { return false }
+    p.restyles = .Nothing
+    p.touched.clear()
+    p.styled_at = p.at
+    if has_news {
+        p.want_fonts()
+        p.want_backgrounds()
+    }
+    has_news
 }
 
 priv fn Page.make_index(mut p: Page) {
@@ -68,14 +81,14 @@ priv fn Page.make_index(mut p: Page) {
             lines.push(at.to_u32())
             p.index.lines.insert(f.node.ix, lines)
         }
-        if !p.index.has_fixed && f.style.to_u64() < p.styles.list.len() { p.index.has_fixed = p.styles.list[f.style.to_u64()].position is .Fixed | .Sticky }
+        if !p.index.has_fixed && f.style.to_u64() < p.styles().list.len() { p.index.has_fixed = p.styles().list[f.style.to_u64()].position is .Fixed | .Sticky }
     }
     let rank = 0u32
     let at = dom.DOCUMENT
     while !at.is_none() {
         p.index.rank[at.at()] = rank
         rank += 1
-        at = p.doc.following(at, dom.DOCUMENT)
+        at = p.doc.flat_following(at, dom.DOCUMENT)
     }
 }
 
@@ -90,8 +103,9 @@ fn Page.box_of(p: Page, node: dom.NodeId) -> Option<base.Rect> {
 
 /// The style of a node. Nodes that came after the last styling have the first one.
 fn Page.style_of(p: Page, node: dom.NodeId) -> view css.Computed {
-    let at = if node.at() < p.styles.of.len() { p.styles.of[node.at()].to_u64() } else { 0 }
-    p.styles.list[if at < p.styles.list.len() { at } else { 0 }]
+    let s = p.styler.styles()
+    let at = if node.at() < s.of.len() { s.of[node.at()].to_u64() } else { 0 }
+    s.list[if at < s.list.len() { at } else { 0 }]
 }
 
 /// The boxes that can scroll keep their place when the page is laid out again.

@@ -168,11 +168,11 @@ test "imports come before their sheet, start from where it was found, and don't 
         let asked = fetches(Desk.sent())
         assert asked.len() == 1 && asked[0].1 == "https://cdn.test/deep/more.css"
         assert p.loading.is_hidden()
-        assert Toy.sheets().any({ s => s.starts_with("@media (min-width: 1px) {") && s.contains("url(\"https://cdn.test/deep/a%20b.png\")") })
+        assert Toy.sheets().any({ s => s.contains("url(\"https://cdn.test/deep/a%20b.png\")") })
         p.take(.Fetched { id: asked[0].0, reply: .Some(ipc.Reply { url: "https://cdn.test/deep/more.css", status: 200, headers: [], body: std.bytes.of_str("@import \"s.css\"; @import \"more.css\";") }) })
         assert fetches(Desk.sent()).is_empty()
-        assert [s.url.clone() for s in p.loading.sheets] == ["https://cdn.test/deep/more.css", "https://cdn.test/deep/s.css"]
-        assert !p.loading.is_hidden()
+        // All of them are inside the one sheet that the page has.
+        assert p.loading.sheets.len() == 1 && p.loading.parsed.len() == 1 && !p.loading.is_hidden()
     }
 }
 
@@ -213,7 +213,7 @@ test "only the fonts that the page has text for are asked for, and another sourc
     provide { Wire.Taped, Engine.Toy, Scripts.None } {
         let rules = "@font-face{font-family:A;src:local(x),url(a.eot) format('embedded-opentype'),url(a.woff2) format('woff2'),url(a.ttf);unicode-range:U+0-ff}"
         let more = "@font-face{font-family:A;src:url(cyr.woff2);unicode-range:U+400-4ff}@font-face{font-family:A;font-weight:700;src:url(bold.woff2)}@font-face{font-family:B;src:url(b.woff2)}"
-        let p = opened("<style>$rules$more</style><p font=\"a\" weight=\"300\">Text</p><p>x</p>")
+        let p = opened("<style>$rules$more</style><p style=\"font-family:a;font-weight:300\">Text</p><p>x</p>")
         let first = fetches(Desk.sent())
         assert [f.1.clone() for f in first] == ["https://a.test/dir/a.woff2"] && first[0].2 == .Font
         // The page is shown meanwhile, and what isn't a font is no reason to give up.
@@ -473,20 +473,22 @@ test "text is found over the borders of elements, and the page goes there" {
 
 test "nothing is drawn when nothing changed, and only the part that did" {
     provide { Wire.Taped, Engine.Toy, Scripts.None } {
-        let p = opened("<input value=\"abc\"><p>line</p><p hot>hot</p>")
+        let p = opened("<html><body><input value=\"abc\"><p>line</p><style>.hot:hover{opacity:.5}</style><p class=\"hot\">hot</p></body></html>")
+        p.take(.Input { event: .Move { x: 5.0, y: 10.0 } })
+        p.turn()
         let _ = show(mut p)
         let _ = (Toy.calls(), Toy.drawn(), Desk.puts())
         // The mouse goes over things whose look doesn't depend on it.
         p.take(.Input { event: .Move { x: 5.0, y: 30.0 } })
         p.turn()
-        assert Toy.calls() == ["style"]
+        assert Toy.calls() == ["restyle"]
         p.take(.Input { event: .Move { x: 15.0, y: 30.0 } })
         p.turn()
         assert Toy.calls().is_empty() && show(mut p) == 0
         // Over one whose look does.
         p.take(.Input { event: .Move { x: 5.0, y: 50.0 } })
         p.turn()
-        assert Toy.calls() == ["style", "lay out", "draw"] && show(mut p) == 1
+        assert Toy.calls() == ["restyle", "lay out", "draw"] && show(mut p) == 1
         // A caret that blinks costs its own rows and nothing more.
         press_at(mut p, 5.0, 10.0)
         let _ = show(mut p)
@@ -529,11 +531,29 @@ test "a page doesn't draw faster than its pictures are taken" {
     }
 }
 
+test "a shadow tree is shown with its own sheets, and the page works in it" {
+    provide { Wire.Taped, Engine.Live, Scripts.None } {
+        let p = opened("<html><style>p{height:50px;margin:0;background:red}</style><body style=\"margin:0\"><div><template shadowrootmode=\"open\"><link rel=\"stylesheet\" href=\"in.css\"><style>p{height:30px;background:blue} ::slotted(a){display:block;height:20px}</style><p></p><slot></slot><input id=\"in\"></template><a href=\"/x\">link</a></div><p></p></body></html>")
+        let asked = fetches(Desk.sent())
+        assert [f.1.clone() for f in asked] == ["https://a.test/dir/in.css"]
+        p.take(answer(asked[0].0, "p{height:40px !important}"))
+        p.turn()
+        let heights = [f.rect.h for f in p.tree.fragments if p.doc.is(f.node, "p")]
+        // The page's rule holds outside, the two of the shadow tree inside.
+        assert heights == [40.0, 50.0]
+        // The page's `margin: 0` doesn't reach into the shadow tree either.
+        press_at(mut p, 5.0, 80.0)
+        assert target(Desk.sent()) is .Some(t) && t.url == "https://a.test/x"
+        hit_key(mut p, "Tab")
+        assert attribute(p.doc, p.at.focus, "id") == "in"
+    }
+}
+
 test "after any scrolling the picture is the one that drawing it anew gives" (seed: u64) {
     provide { Wire.Taped, Engine.Toy, Scripts.None } {
         let rng = std.rand.seeded(seed)
         let lines = std.text.repeat("<p>some line</p><img src=\"x\">", 40)
-        let fixed = if seed % 4 == 3 { "<p fixed>stays</p>" } else { "" }
+        let fixed = if seed % 4 == 3 { "<p style=\"position:fixed\">stays</p>" } else { "" }
         let p = started(if seed % 2 == 0 { 2.0 } else { 1.5 })
         p.take(.Load { url: "https://a.test/", status: 200, headers: [], body: std.bytes.of_str("$fixed<input value=\"x\"><div scroll=\"50\">$lines</div>$lines") })
         p.turn()
@@ -681,7 +701,7 @@ priv fn some_message(mut rng: std.rand.Rng) -> ipc.ToPage {
                 "", "<", "<<p>>", "<p>", "</p></p>x", "<p a=\"\u{e9}", "<p =>\u{1f600}</p>"
                 "<form><input value=\"\u{1f600}a\"><textarea>\u{e9}\n\n</textarea><input type=\"password\" value=\"\u{e9}\"><select><option>a<option>b</select><input type=\"radio\"><button>b</button></form>"
                 "<div scroll=\"30\"><p>one</p><p>two</p><p>three</p></div><a href=\"#x\">a</a><a href=\"::\">b</a><p id=\"x\">\u{e9}\u{1f600}</p>"
-                "<link rel=\"stylesheet\" href=\"a\"><style>@import \"b\"</style><img src=\"c\" loading=\"lazy\"><p background=\"d\" hot tabindex=\"99999999999999999999\">e</p>"
+                "<link rel=\"stylesheet\" href=\"a\"><style>@import \"b\"</style><img src=\"c\" loading=\"lazy\"><p style=\"background:url(d)\" tabindex=\"99999999999999999999\">e</p>"
             ])
             let url = one_of(mut rng, ["https://a.test/#x", "", "about:blank", "::", "https://a.test/a.txt"])
             let kind = one_of(mut rng, ["", "text/plain", "image/png", "text/html"])

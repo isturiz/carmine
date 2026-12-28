@@ -63,7 +63,7 @@ fn Page.clipped_by_boxes(p: Page, fragment: u64, rect: base.Rect) -> base.Rect {
     let at = p.index.parents[fragment]
     while at != 0 {
         let f = p.tree.fragments[at.to_u64()]
-        let style = p.styles.list[std.num.min(f.style.to_u64(), p.styles.list.len() - 1)]
+        let style = p.styles().list[std.num.min(f.style.to_u64(), p.styles().list.len() - 1)]
         if f.scroll.is_some() || !(style.overflow_y is .Visible) || !(style.overflow_x is .Visible) {
             let s = p.shift(at.to_u64())
             let (left, top) = (std.f32.max(r.x, f.rect.x + f.border.left - s.x), std.f32.max(r.y, f.rect.y + f.border.top - s.y))

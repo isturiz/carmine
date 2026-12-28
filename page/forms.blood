@@ -6,11 +6,12 @@ namespace page
 
 /// The form that a control belongs to.
 priv fn form_of(doc: dom.Document, node: dom.NodeId) -> dom.NodeId {
+    let root = doc.tree_root(node)
     if doc.attr(node, "form") is .Some(id) {
-        let at = doc.following(dom.DOCUMENT, dom.DOCUMENT)
+        let at = doc.following(root, root)
         while !at.is_none() {
             if doc.is(at, "form") && doc.attr(at, "id") is .Some(i) && i == id { return at }
-            at = doc.following(at, dom.DOCUMENT)
+            at = doc.following(at, root)
         }
         return dom.NONE
     }
@@ -21,10 +22,10 @@ priv fn form_of(doc: dom.Document, node: dom.NodeId) -> dom.NodeId {
     }
     // In old tables a `<form>` closes before its fields, which the parser alone knows. The last form before the field that has none inside is that one.
     let found = dom.NONE
-    let walk = doc.following(dom.DOCUMENT, dom.DOCUMENT)
+    let walk = doc.following(root, root)
     while !walk.is_none() && walk != node {
         if doc.is(walk, "form") { found = if doc.node(walk).first.is_none() { walk } else { dom.NONE } }
-        walk = doc.following(walk, dom.DOCUMENT)
+        walk = doc.following(walk, root)
     }
     found
 }
@@ -32,10 +33,12 @@ priv fn form_of(doc: dom.Document, node: dom.NodeId) -> dom.NodeId {
 /// The controls of a form, in the order of the document.
 fn controls_of(doc: dom.Document, form: dom.NodeId) -> Vec<dom.NodeId> {
     let out: Vec<dom.NodeId> = []
-    let at = doc.following(dom.DOCUMENT, dom.DOCUMENT)
+    // A form and its controls are in one tree.
+    let root = if form.is_none() { dom.DOCUMENT } else { doc.tree_root(form) }
+    let at = doc.following(root, root)
     while !at.is_none() {
         if (doc.is(at, "input") || doc.is(at, "button") || doc.is(at, "select") || doc.is(at, "textarea")) && form_of(doc, at) == form { out.push(at) }
-        at = doc.following(at, dom.DOCUMENT)
+        at = doc.following(at, root)
     }
     out
 }

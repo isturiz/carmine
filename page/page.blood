@@ -3,8 +3,11 @@
 /// A message only notes what has to be done again. `Page.turn` then does it once, however many messages there were, and sends a picture when there is something new to see and a slot for it.
 namespace page
 
-/// What is out of date. Each includes what comes after it.
-@derive(Copy, Eq, Ord, Show) enum Stale { Nothing, Layout, Style }
+/// What has changed for the whole page: only sizes, or what styles are made from.
+@derive(Copy, Eq, Show) enum Stale { Layout, Style }
+
+/// How much has to be styled again besides the nodes in `Page.touched`: nothing, all of the document, or all of it with other sheets or in another window.
+@derive(Copy, Eq, Ord, Show) enum Restyle { Nothing, Again, Everything }
 
 /// The part of the window that shows the page.
 @derive(Copy)
@@ -44,12 +47,15 @@ pub struct Page {
     /// The fonts that pages of this site have brought, with where they came from.
     web_fonts: Vec<(str, css.FontFace)> = []
     loading: Loading
-    styles: css.Styles
+    styler: css.Styler
+    /// The nodes that have changed since the last styling, and where the mouse and the focus were then.
+    touched: Vec<dom.NodeId> = []
+    styled_at: css.Interaction = css.Interaction {}
+    restyles: Restyle = Restyle.Everything
     tree: layout.Tree
     list: paint.List
     index: Index
-    stale: Stale = Stale.Nothing
-    /// Sizes have changed, so even equal styles need a new layout.
+    /// Sizes or texts have changed, so even equal styles need a new layout.
     needs_layout: bool = true
 
     /// How far the page has scrolled, in CSS pixels, and the boxes in it, by node.
@@ -79,12 +85,12 @@ pub struct Page {
 
 pub fn Page.new(key: std.crypto.SipKey) -> Page {
     let doc = dom.Document.new(key)
-    let styles = css.Styles { list: [css.Computed {}], of: [0], before: Map.new<u32, u32>(), after: Map.new<u32, u32>(), marker: Map.new<u32, u32>() }
+    let styler = css.Styler.new(doc, [], css.Media { width: 0.0, height: 0.0 })
     let tree = layout.Tree { fragments: [], size: base.Size {} }
-    let list = paint.list(doc, styles, tree)
+    let list = paint.list(doc, styler.styles(), tree)
     Page {
         key, window: Window {}, doc: move doc, fonts: text.Fonts.new(), loading: Loading.new(key)
-        styles: move styles, tree: move tree, list: move list
+        styler: move styler, tree: move tree, list: move list
         index: Index {}, inner: Map.new<u32, base.Point>(), defaults: Map.new<u32, str>(), scrolls: paint.Scrolls { by_fragment: Map.new<u32, base.Point>() }
         find: Find {}, screen: Screen.new()
     }
@@ -108,23 +114,24 @@ fn Page.visible_part(p: Page) -> base.Rect {
     base.Rect { x: p.scroll.x, y: p.scroll.y, w: v.w, h: v.h }
 }
 
+fn Page.styles(p: Page) -> view css.Styles { p.styler.styles() }
+
 fn Page.mark(mut p: Page, what: Stale) {
-    p.stale = std.num.max(p.stale, what)
+    if what == .Style { p.restyles = .Everything }
     p.needs_layout = true
 }
 
 /// The mouse or the focus is at another element, which only matters when a style depends on it.
-fn Page.moved(mut p: Page, at: css.Interaction) {
-    if at == p.at { return }
-    p.at = at
-    p.stale = .Style
+fn Page.moved(mut p: Page, at: css.Interaction) { p.at = at }
+
+/// The page itself has changed a node, for instance a field in which someone types.
+fn Page.edited(mut p: Page, node: dom.NodeId) {
+    p.seen = p.doc.revision
+    p.touched.push(node)
+    p.needs_layout = true
 }
 
-/// The page itself has changed its document, for instance a field in it.
-fn Page.edited(mut p: Page) {
-    p.seen = p.doc.revision
-    p.mark(.Style)
-}
+fn Page.is_stale(p: Page) -> bool { p.needs_layout || p.restyles != .Nothing || !p.touched.is_empty() || p.at != p.styled_at }
 
 /// Takes a message. Nothing in it can make the page trap.
 pub fn Page.take(mut p: Page, move message: ipc.ToPage) needs { Wire, Engine, Scripts } {

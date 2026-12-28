@@ -5,9 +5,6 @@ namespace page
 priv const PATIENCE_MS: u64 = 600
 /// The most files that one page may ask for.
 priv const MAX_FILES: u64 = 3_000
-priv const MAX_SHEETS: u64 = 600
-/// How deep style sheets may import others.
-priv const MAX_IMPORTS: u8 = 6
 
 /// What a file is for.
 @derive(Eq, Show)
@@ -26,17 +23,6 @@ enum Use {
     Icon { is_usual: bool }
 }
 
-/// A style sheet, at the same place in `sheets` as in `Loading.parsed`.
-priv struct SheetFile {
-    serial: u64
-    node: dom.NodeId
-    url: str
-    /// What `media` says, for a sheet that doesn't always count.
-    media: str
-    depth: u8
-    is_waiting: bool
-}
-
 /// The elements that show a picture, and how many of its pixels make a CSS pixel for each.
 priv struct PictureFile { nodes: Vec<(dom.NodeId, f32)>, size: Option<base.Size> }
 
@@ -47,8 +33,10 @@ struct Loading {
     /// The files that were asked for, by the number of the `Fetch`.
     waiting: Map<u64, Use>
     asked: u64
+    /// Every sheet that something can still be put into.
     sheets: Vec<SheetFile>
-    /// Holds an empty sheet for each that hasn't come.
+    /// The sheets of the page itself by their numbers, with the elements that they are there for, and in the same order their rules. One that hasn't come is empty.
+    tops: Vec<(u64, dom.NodeId)>
     parsed: Vec<css.Sheet>
     files: std.SecureMap<str, PictureFile>
     backgrounds: std.SecureMap<str, bool>
@@ -69,7 +57,7 @@ struct Loading {
 
 fn Loading.new(key: std.crypto.SipKey) -> Loading {
     Loading {
-        next: 1, waiting: Map.new<u64, Use>(), asked: 0, sheets: [], parsed: []
+        next: 1, waiting: Map.new<u64, Use>(), asked: 0, sheets: [], tops: [], parsed: []
         files: std.SecureMap.with_key<str, PictureFile>(key), backgrounds: std.SecureMap.with_key<str, bool>(key), lazy: []
         scripts: [], next_script: 0
         images: layout.Images { sizes: Map.new<u32, base.Size>() }
@@ -79,7 +67,7 @@ fn Loading.new(key: std.crypto.SipKey) -> Loading {
 }
 
 /// A page that hasn't been shown and still lacks a style sheet.
-fn Loading.is_hidden(l: Loading) -> bool { l.is_new && l.sheets.any({ s => s.is_waiting }) }
+fn Loading.is_hidden(l: Loading) -> bool { l.is_new && l.sheets.any({ s => s.is_waiting && s.is_urgent }) }
 
 /// Whether something is missing that belongs to the page. Its icon doesn't.
 fn Loading.is_waiting(l: Loading) -> bool { l.waiting.values_view().any({ u => !(u is .Icon { .. }) }) }
@@ -126,14 +114,15 @@ fn Page.load(mut p: Page, url: str, headers: Vec<(str, str)>, move body: Vec<u8>
     let kind = media_type(headers)
     if kind.starts_with("image/") && kind != "image/svg+xml" { p.show_picture(body) }
     else if is_plain(kind) { p.show_text(body) }
-    else { p.doc = Engine.parse(body, markup.Options { charset: charset(headers), scripting: Scripts.on() }, p.key) }
+    else { p.doc = Engine.parse(body, is_xml(kind), markup.Options { charset: charset(headers), scripting: Scripts.on() }, p.key) }
     p.seen = p.doc.revision
     p.introduce()
     p.collect()
 }
 
 /// Types that are shown as they are written.
-priv fn is_plain(kind: str) -> bool { kind.starts_with("text/") && kind != "text/html" || kind.ends_with("json") || kind.ends_with("javascript") }
+priv fn is_xml(kind: str) -> bool { kind == "text/xml" || kind == "application/xml" || kind.ends_with("+xml") }
+priv fn is_plain(kind: str) -> bool { kind.starts_with("text/") && kind != "text/html" && !is_xml(kind) || kind.ends_with("json") || kind.ends_with("javascript") }
 
 /// A document of a single picture.
 priv fn Page.show_picture(mut p: Page, bytes: [u8]) needs { Engine } {
@@ -220,93 +209,18 @@ priv fn refresh_of(content: str, from: str, now: u64) -> Option<(u64, str)> {
 
 /// Looks through the document for what it needs, and asks for what it hasn't asked for yet. Style sheets go first, because the first picture waits for them.
 fn Page.collect(mut p: Page) needs { Wire, Engine, Scripts } {
-    let sheets: Vec<dom.NodeId> = []
-    let others: Vec<dom.NodeId> = []
-    let at = p.doc.following(dom.DOCUMENT, dom.DOCUMENT)
-    while !at.is_none() {
-        if p.doc.is(at, "style") || p.doc.is(at, "link") && is_sheet(p.doc, at) { sheets.push(at) }
-        else if p.doc.is(at, "img") || p.doc.is(at, "input") || p.doc.is(at, "script") { others.push(at) }
-        at = p.doc.following(at, dom.DOCUMENT)
+    p.collect_sheets()
+    let found: Vec<dom.NodeId> = []
+    for root in trees_of(p.doc) {
+        let at = p.doc.following(root, root)
+        while !at.is_none() {
+            if p.doc.is(at, "img") || p.doc.is(at, "input") || p.doc.is(at, "script") { found.push(at) }
+            at = p.doc.following(at, root)
+        }
     }
-    // Sheets whose element is gone, or stands somewhere else now, make it simplest to begin again. A page rarely does that.
-    let now = [s.node for s in p.loading.sheets if s.depth == 0]
-    if now != sheets {
-        p.loading.sheets = []
-        p.loading.parsed = []
-        for node in sheets { p.want_sheet(node) }
-        p.mark(.Style)
-    }
-    for node in others {
+    for node in found {
         if p.doc.is(node, "script") { if Scripts.on() { p.want_script(node) } }
         else if p.doc.is(node, "img") || std.text.eq_ignore_ascii_case(attribute(p.doc, node, "type"), "image") { p.want_picture(node) }
-    }
-}
-
-priv fn is_sheet(doc: dom.Document, node: dom.NodeId) -> bool {
-    let rel = attribute(doc, node, "rel")
-    has_word(rel, "stylesheet") && !has_word(rel, "alternate") && doc.attr(node, "disabled").is_none()
-}
-
-priv fn Page.want_sheet(mut p: Page, node: dom.NodeId) needs { Wire, Engine } {
-    if p.loading.sheets.len() >= MAX_SHEETS { return }
-    let media = attribute(p.doc, node, "media")
-    let file = SheetFile { serial: p.loading.next, node, url: p.base.clone(), media, depth: 0, is_waiting: false }
-    p.loading.next += 1
-    let serial = file.serial
-    if p.doc.is(node, "style") {
-        p.loading.sheets.push(file)
-        p.loading.parsed.push(Engine.sheet("", .Page, mut p.doc.names))
-        let source = text_in(p.doc, node)
-        p.sheet_came(serial, source)
-        return
-    }
-    let .Some(url) = join(p.base, attribute(p.doc, node, "href")) else { return }
-    file.url = url.clone()
-    p.loading.sheets.push(file)
-    p.loading.parsed.push(Engine.sheet("", .Page, mut p.doc.names))
-    p.fetch_sheet(serial, url)
-}
-
-priv fn Page.fetch_sheet(mut p: Page, serial: u64, url: str) needs { Wire, Engine } {
-    if data_of(url) is .Some(data) { p.sheet_came(serial, std.text.from_utf8_lossy(data.1)); return }
-    let is_asked = p.ask(url, .Style, .Sheet { serial })
-    if p.loading.sheets.find_index({ s => s.serial == serial }) is .Some(at) { p.loading.sheets[at].is_waiting = is_asked }
-}
-
-/// Puts a sheet in its place, and what it imports before it.
-priv fn Page.sheet_came(mut p: Page, serial: u64, source: str) needs { Wire, Engine } {
-    let .Some(at) = p.loading.sheets.find_index({ s => s.serial == serial }) else { return }
-    let url = p.loading.sheets[at].url.clone()
-    let depth = p.loading.sheets[at].depth
-    let media = p.loading.sheets[at].media.trim()
-    let node = p.loading.sheets[at].node
-    let whole = absolute_css(source, url)
-    if !(media.is_empty() || std.text.eq_ignore_ascii_case(media, "all") || std.text.eq_ignore_ascii_case(media, "screen")) { whole = "@media $media {\n$whole\n}" }
-    let sheet = Engine.sheet(whole, .Page, mut p.doc.names)
-    let imports = sheet.imports.clone()
-    p.note_fonts(sheet.fonts)
-    p.loading.parsed[at] = move sheet
-    p.loading.sheets[at].is_waiting = false
-    p.mark(.Style)
-    if depth >= MAX_IMPORTS { return }
-    let place = at
-    for import in imports {
-        let .Some(from) = join(url, import) else { continue }
-        // One that imports itself, or that the same sheet names twice, comes once.
-        if p.loading.sheets.len() >= MAX_SHEETS || p.loading.sheets.any({ s => s.node == node && s.url == from }) { continue }
-        let next = p.loading.next
-        p.loading.next += 1
-        let empty = Engine.sheet("", .Page, mut p.doc.names)
-        let is_in = try {
-            p.loading.sheets.insert(place, SheetFile { serial: next, node, url: from.clone(), media: "", depth: depth + 1, is_waiting: false })?
-            p.loading.parsed.insert(place, move empty)?
-            true
-        } catch { std.NotFound { .. } => false }
-        if !is_in { return }
-        place += 1
-        p.fetch_sheet(next, from)
-        // Data comes at once, and may have put its own imports before it.
-        place = (p.loading.sheets.find_index({ s => s.serial == serial }) ?? place)
     }
 }
 
@@ -364,7 +278,7 @@ priv fn Page.place_picture(mut p: Page, node: dom.NodeId, density: f32, picture:
 /// Asks for the backgrounds of the present styles.
 fn Page.want_backgrounds(mut p: Page) needs { Wire, Engine } {
     let urls: Vec<str> = []
-    for c in p.styles.list {
+    for c in p.styles().list {
         for b in c.backgrounds { if b.image is .Url { href } && !p.loading.backgrounds.contains_str(href) { urls.push(href.clone()) } }
     }
     for href in urls {
@@ -385,12 +299,9 @@ fn Page.fetched(mut p: Page, id: u64, move reply: Option<ipc.Reply>) needs { Wir
     let good = reply is .Some(r) && r.status < 400
     match use_of {
         .Sheet { serial } => {
-            if p.loading.sheets.find_index({ s => s.serial == serial }) is .Some(at) {
-                p.loading.sheets[at].is_waiting = false
-                // Relative addresses in it start from where it was found in the end.
-                if good && reply is .Some(r) { p.loading.sheets[at].url = r.url.clone() }
-            }
-            if good && move reply is .Some(r) { p.sheet_came(serial, std.text.from_utf8_lossy(r.body)) }
+            // Relative addresses in it start from where it was found in the end.
+            if good && reply is .Some(r) && p.loading.sheet_at(serial) is .Some(at) { p.loading.sheets[at].url = r.url.clone() }
+            p.sheet_came(serial, if good && move reply is .Some(r) { .Some(std.text.from_utf8_lossy(r.body)) } else { .None })
         }
         .Picture { url } => if good && move reply is .Some(r) { p.picture_came(url, r.body) }
         .Background { url } => if good && move reply is .Some(r) {
@@ -445,7 +356,7 @@ fn Page.run_scripts(mut p: Page, now: u64) needs { Scripts } {
 fn Page.settle(mut p: Page) needs { Wire, Scripts } {
     if !p.has_started || p.loading.is_settled || p.loading.is_waiting() { return }
     // The pattern is never laid out and always has something new to show. Every other page is settled when all that has come is on the screen.
-    if p.pattern.is_none() && (p.url.is_empty() || p.stale != .Nothing || p.can_draw() && p.needs_drawing()) { return }
+    if p.pattern.is_none() && (p.url.is_empty() || p.is_stale() || p.can_draw() && p.needs_drawing()) { return }
     p.loading.is_settled = true
     let _ = Scripts.event(mut p.doc, dom.DOCUMENT, "load")
     Wire.send(.Settled)

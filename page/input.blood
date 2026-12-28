@@ -65,7 +65,7 @@ priv fn Page.point_at(mut p: Page, link: dom.NodeId, shape: ipc.Pointer) needs {
 
 priv fn Page.shape_of(p: Page, h: paint.Hit, link: dom.NodeId) -> ipc.Pointer {
     let at = p.tree.fragments[h.fragment.to_u64()].style.to_u64()
-    let style = if at < p.styles.list.len() { p.styles.list[at].text.cursor } else { css.Cursor.Auto }
+    let style = if at < p.styles().list.len() { p.styles().list[at].text.cursor } else { css.Cursor.Auto }
     match style {
         .Pointer | .Grab => .Pointer,
         .Text => .Text,
@@ -81,7 +81,7 @@ priv fn Page.link_of(p: Page, node: dom.NodeId) -> dom.NodeId {
     let at = node
     while !at.is_none() {
         if (p.doc.is(at, "a") || p.doc.is(at, "area")) && p.doc.attr(at, "href").is_some() { return at }
-        at = p.doc.node(at).parent
+        at = p.doc.flat_parent(at)
     }
     dom.NONE
 }
@@ -92,7 +92,7 @@ priv fn Page.target_of(p: Page, node: dom.NodeId) -> dom.NodeId {
     while !at.is_none() {
         if (p.doc.is(at, "a") || p.doc.is(at, "area")) && p.doc.attr(at, "href").is_some() { return at }
         for name in ["input", "button", "select", "textarea", "label", "summary"] { if p.doc.is(at, name) { return at } }
-        at = p.doc.node(at).parent
+        at = p.doc.flat_parent(at)
     }
     dom.NONE
 }
@@ -177,7 +177,7 @@ fn Page.click(mut p: Page, node: dom.NodeId, keys: ipc.Keys) needs { Wire, Engin
         if details.is_none() || !p.doc.is(details, "details") { return }
         let is_open = p.doc.attr(details, "open").is_some()
         set_flag(mut p.doc, details, "open", !is_open)
-        p.edited()
+        p.edited(details)
         return
     }
     if p.doc.is(node, "select") { p.choose(node, 1, true); return }
@@ -191,7 +191,7 @@ fn Page.click(mut p: Page, node: dom.NodeId, keys: ipc.Keys) needs { Wire, Engin
             p.keep_default(node)
             let on = p.doc.attr(node, "checked").is_none()
             set_flag(mut p.doc, node, "checked", on)
-            p.edited()
+            p.edited(node)
             let _ = Scripts.event(mut p.doc, node, "change")
         }
         "radio" => p.choose_radio(node)
@@ -229,10 +229,11 @@ priv fn Page.choose_radio(mut p: Page, node: dom.NodeId) needs { Scripts } {
     for c in others {
         p.keep_default(c)
         set_flag(mut p.doc, c, "checked", false)
+        p.edited(c)
     }
     p.keep_default(node)
     set_flag(mut p.doc, node, "checked", true)
-    p.edited()
+    p.edited(node)
     let _ = Scripts.event(mut p.doc, node, "change")
 }
 
@@ -250,7 +251,7 @@ priv fn Page.choose(mut p: Page, select: dom.NodeId, step: i64, goes_round: bool
         set_flag(mut p.doc, o.0, "selected", false)
     }
     set_flag(mut p.doc, options[next.to_u64()].0, "selected", true)
-    p.edited()
+    p.edited(select)
     let _ = Scripts.event(mut p.doc, select, "change")
 }
 
@@ -349,11 +350,11 @@ priv fn tab_index(doc: dom.Document, node: dom.NodeId) -> Option<i64> {
 /// Moves the focus to the next element that can have it, and after the last to the first (HTML, "sequential focus navigation").
 priv fn Page.tab(mut p: Page, back: bool) needs { Wire, Scripts } {
     let stops: Vec<(i64, dom.NodeId)> = []
-    let at = p.doc.following(dom.DOCUMENT, dom.DOCUMENT)
+    let at = p.doc.flat_following(dom.DOCUMENT, dom.DOCUMENT)
     while !at.is_none() {
         let n = tab_index(p.doc, at) ?? 0
         if n >= 0 && p.can_focus(at) { stops.push((if n == 0 { std.i64.MAX } else { n }, at)) }
-        at = p.doc.following(at, dom.DOCUMENT)
+        at = p.doc.flat_following(at, dom.DOCUMENT)
     }
     if stops.is_empty() { return }
     // Those with a number of their own come first, in its order. The order of the document decides between equal ones.
