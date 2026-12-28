@@ -11,9 +11,9 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 
 - [ ] The window opens in the `classic` style, light and dark: tabs in the title bar, back, forward, reload, bookmark, address bar, menu, new tab page. `side` works too, and changing between them loses nothing. *Built and tested; a person hasn't tried it yet.*
 - [ ] Tabs open, close, change and move. An address loads, and words search with DuckDuckGo. The usual macOS shortcuts work. *Built. A test goes through a first session with real pages; a person hasn't tried it yet.*
-- [ ] Pages come over HTTPS with redirects, compression and cookies. A bad certificate is refused with a page that says why. *Works, also with servers that only speak TLS 1.2. The start of a connection to MDN still fails about every other time. Revoked certificates are accepted.*
+- [ ] Pages come over HTTPS with redirects, compression and cookies. A bad certificate is refused with a page that says why. *Works, also with servers that only speak TLS 1.2. The start of a connection to MDN failed twice on a busy machine and then worked 14 times in a row; the cause isn't known. Revoked certificates are accepted.*
 - [x] Each page runs in a process that can't open files or sockets, which tests prove. Killing it leaves the window working.
-- [ ] example.com, Hacker News, a long Wikipedia article, the DuckDuckGo results, a GitHub repository page, a BBC article and MDN are readable. *All seven load live and read well, with their fonts, pictures and icons; MDN not every time.*
+- [ ] example.com, Hacker News, a long Wikipedia article, the DuckDuckGo results, a GitHub repository page, a BBC article and MDN are readable. *All seven load live and read well, with their fonts, pictures and icons.*
 - [ ] Links, scrolling, text fields, buttons and forms work with mouse and keyboard. Text can be selected and copied. *Built in `page`; to be tried live, and to be moved to the models in `page/edit*.blood`.*
 - [ ] Scripts run: the language, the DOM, events, timers and fetch, well enough for simple interactive pages and for sites that need a little script. *The language runs (`js`); nothing connects it to pages yet.*
 - [ ] It is an app that opens from Finder. *`blood run app.bundle.main` builds it.*
@@ -64,6 +64,8 @@ The suites are in `third_party/`, which isn't in Git: `html5lib-tests` c5495c5 (
 Nothing yet.
 
 ## Notes for the next session
+
+- Not guarded yet: a page from the internet can ask for local and private addresses. That has to be closed before scripts can fetch.
 
 - `blood build --release wpt.main -o build/wpt && build/wpt css` runs 13,865 CSS tests in about 11 s and compares with the lists in `tests/expected/wpt`; `--update` writes them. 4,285 more need scripts and 436 are left out for other reasons, both counted apart. The runner draws glyphs without the thickening of macOS, which had failed 590 tests for no fault of the engine. Weakest: grid 35% (62% without the draft `grid-lanes`), position 37%, overflow 38%, text 47%. `docs/CSS-GAPS.md` groups the failures by cause. 108 passes compare pages of a single colour.
 - `blood build --release test262.main -o build/test262 && build/test262` takes about 40 s. 9,256 of the 13,014 failures are `Temporal`, 796 `Atomics`.
