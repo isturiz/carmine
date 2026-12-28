@@ -36,6 +36,8 @@ struct Frag {
     firm: bool = false
     /// Whether another height would lay out the content differently.
     leans: bool = false
+    /// Its lines in `Out.grids`, if it's a grid that absolutely positioned boxes count from.
+    grid: u32 = NIL
 }
 
 @derive(Copy, Eq, Show) enum Edge { Start, Center, End }
@@ -100,9 +102,10 @@ struct Out {
     rules: Vec<TableRule> = []
     /// What the columns of each table want.
     columns: Map<u32, Vec<Column>> = Map.new<u32, Vec<Column>>()
-    /// Where the items of grids go, by container, and the areas of their absolutely positioned children, by box and from the corner of the container.
+    /// Where the items of grids go, by container.
     plans: Map<u32, GridPlan> = Map.new<u32, GridPlan>()
-    areas: Map<u32, base.Rect> = Map.new<u32, base.Rect>()
+    /// The lines of grids that hold absolutely positioned boxes, by `Frag.grid`.
+    grids: Vec<GridLines> = []
     /// Kept from line to line, so that not every one allocates.
     bits: Vec<Bit> = []
     carried: Vec<f32> = []
@@ -185,8 +188,8 @@ priv fn layout(e: Env, mut o: Out, b: u32, space: Space) -> u32 {
     let leaned = o.leaned
     o.leaned = false
     let frag = match e.box(b).kind {
-        .Flex => layout_flex(e, mut o, b, s)
-        .Grid => layout_grid(e, mut o, b, s)
+        .Flex => { let f = layout_flex(e, mut o, b, s); if o.outgrows(e, f, s) is .Some(h) { layout_flex(e, mut o, b, Space { set_h: .Some(h), ..s }) } else { f } }
+        .Grid => { let f = layout_grid(e, mut o, b, s); if o.outgrows(e, f, s) is .Some(h) { layout_grid(e, mut o, b, Space { set_h: .Some(h), ..s }) } else { f } }
         .Table => layout_table(e, mut o, b, s)
         .Replaced => layout_replaced(e, mut o, b, s)
         _ => layout_block(e, mut o, b, s)
@@ -196,4 +199,15 @@ priv fn layout(e: Env, mut o: Out, b: u32, space: Space) -> u32 {
     o.kept.push(Kept { space: s, frag, next: o.last[b.to_u64()] })
     o.last[b.to_u64()] = id
     frag
+}
+
+/// The height of the content, if the one from `aspect-ratio` is less than that: it's the least one then (CSS Sizing 4, 5.1).
+fn Out.outgrows(o: Out, e: Env, f: u32, s: Space) -> Option<f32> {
+    let g = o.frag(f)
+    let st = e.style(g.box)
+    if st.aspect_ratio.is_none() || s.set_h.is_some() || st.min_height != .Auto || scrolls_in(st, false) || g.natural <= g.h { return .None }
+    let fr = frame_of(st, s.base_w)
+    if set_height(st, fr, s.base_h).is_some() { return .None }
+    let h = g.natural.min(most_height(st, fr, s.base_h))
+    if h > g.h { .Some(h) } else { .None }
 }

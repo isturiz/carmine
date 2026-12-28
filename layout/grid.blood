@@ -11,7 +11,8 @@ priv fn area_align(own: css.Align, items: css.Align, shaped: bool, x: AlignAxis)
 priv fn columns_axis(st: css.Computed) -> AlignAxis { AlignAxis { agrees: true, from_left: .Some(st.text.direction == .Ltr) } }
 priv const ROWS_AXIS: AlignAxis = AlignAxis { agrees: true, from_left: .None }
 
-priv fn is_shaped(e: Env, b: u32) -> bool { e.box(b).kind == .Replaced || e.style(b).aspect_ratio.is_some() }
+/// Whether a box has a size or shape of its own. A slider hasn't: it's as long as there's room.
+priv fn is_shaped(e: Env, b: u32) -> bool { (e.box(b).kind == .Replaced && !(e.box(b).control is .Range | .Meter)) || e.style(b).aspect_ratio.is_some() }
 
 /// The size of the tracks `from` to `to` with the gaps between them.
 priv fn track_span(t: Vec<TrackSize>, from: u32, to: u32, gap: f32) -> f32 {
@@ -93,9 +94,9 @@ priv fn grid_columns(e: Env, mut o: Out, b: u32, plan: GridPlan, explicit: Expli
         let frame = e.frame(it.box, 0.0).across()
         let least = own.min
         if c.width is .Auto || needs_base(c.width) {
-            if c.min_width != .Auto { least = (simple(e, mut o, it.box, c.min_width, frame) ?? frame) + sides } else if scrolls_in(c, true) || (it.cols > 1 && spans_flex(tracks, Need { from: it.col, to: it.col + it.cols, least: 0.0, min: 0.0, max: 0.0 })) { least = frame + sides } else if fixed_limit(tracks, it.col, it.col + it.cols, gap) is .Some(most) { least = least.min(most.max(frame + sides)) }
+            if c.min_width != .Auto { least = (simple(e, mut o, it.box, c.min_width, frame) ?? frame) + sides } else if scrolls_in(c, true) || (it.cols > 1 && spans_flex(tracks, Need { from: it.col, to: it.col + it.cols, least: 0.0, min: 0.0, max: 0.0, tight: 0.0 })) { least = frame + sides } else if fixed_limit(tracks, it.col, it.col + it.cols, gap) is .Some(most) { least = least.min(most.max(frame + sides)) }
         }
-        needs.push(Need { from: it.col, to: it.col + it.cols, least, min: own.min, max: own.max })
+        needs.push(Need { from: it.col, to: it.col + it.cols, least, min: own.min, max: own.max, tight: own.min.min(fixed_limit(tracks, it.col, it.col + it.cols, gap) ?? own.min) })
     }
     o.base_h = base_h
     o.set_h = set_h
@@ -160,7 +161,7 @@ priv fn layout_grid(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     let cols = grid_columns(e, mut o, b, plan, own_cols, heights, Room.Definite { px: inner_w }, .Some(inner_w), col_gap)
     let justify = on_axis(st.justify_content, columns_axis(st))
     let xs = track_starts(cols, col_gap, justify, inner_w)
-    let widths = area_widths(plan, cols, xs, col_gap)
+    let widths = area_widths(plan, cols, xs)
     let shared = Shared { up: [], down: [] }
     let limits = (at_least(least_height(st, fr, s.base_h) - fr.along(), 0.0), at_least(most_height(st, fr, s.base_h) - fr.along(), 0.0))
     let sized = size_rows(e, mut o, st, plan, own_rows, widths, inner_h, limits, mut shared)
@@ -173,7 +174,7 @@ priv fn layout_grid(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
         if other != cols {
             cols = move other
             xs = track_starts(cols, col_gap, justify, inner_w)
-            widths = area_widths(plan, cols, xs, col_gap)
+            widths = area_widths(plan, cols, xs)
             sized = size_rows(e, mut o, st, plan, own_rows, widths, inner_h, limits, mut shared)
         }
     }
@@ -184,38 +185,35 @@ priv fn layout_grid(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     let ys = track_starts(rows, row_gap, on_axis(st.align_content, ROWS_AXIS), h - fr.along())
     let mark = o.stack.len()
     let rtl = st.text.direction == .Rtl
-    let lines = Baselines {}
     for i in 0..plan.items.len() {
         let it = plan.items[i]
-        let area = base.Rect { x: xs[it.col.to_u64()], y: ys[it.row.to_u64()], w: widths[i], h: track_span(rows, it.row, it.row + it.rows, row_gap) + spread_between(ys, rows, it.row, it.rows, row_gap) }
+        let area = base.Rect { x: snap(xs[it.col.to_u64()]), y: snap(ys[it.row.to_u64()]), w: widths[i], h: span_between(ys, rows, it.row, it.rows) }
         let l = place_in_area(e, mut o, st, it, area, rtl, shared)
         if rtl { l.x = inner_w - area.x - area.w + (l.x - area.x) }
         l.x = snap(l.x) + fr.left()
         l.y = snap(l.y) + fr.top()
         o.stack.push(l)
-        if it.row == 0 && lines.first.is_none() { lines.first = .Some(l.y + baseline_of(o.frag(l.frag))) }
-        lines.last = .Some(l.y + baseline_of(o.frag(l.frag)))
     }
+    let lines = grid_baselines(e, o, st, plan, mark)
+    // The lines count for absolutely positioned boxes only if this is their containing block (9). Else a child would be the only item in the content box.
+    let own_lines = GridLines { xs: move xs, ys: move ys, cols: move cols, rows: move rows, explicit: (plan.explicit_cols, plan.explicit_rows), before: (plan.cols_before, plan.rows_before), corner: base.Point { x: fr.left(), y: fr.top() }, inner: base.Rect { x: fr.border.left, y: fr.border.top, w: at_least(w - across(fr.border), 0.0), h: at_least(h - along(fr.border), 0.0) }, mirror: if rtl { .Some(inner_w) } else { .None } }
     for a in plan.absent {
         let own = e.style(a)
-        // Its lines count only if this is its containing block (9). Then `auto` is the edge of the padding box, else it would be the only item in the content box.
-        let mine = holds(e, b, e.box(a).place == .Fixed)
-        let area = if mine { grid_area(e, a) } else { [css.GridLine.Auto; 4] }
-        let (left, right) = absent_lines(area[1], area[3], plan.explicit_cols, plan.cols_before, plan.cols)
-        let (top, bottom) = absent_lines(area[0], area[2], plan.explicit_rows, plan.rows_before, plan.rows)
-        let (x0, x1) = area_edges(left, right, xs, cols, fr.left(), fr.border.left, w - fr.border.right, if rtl { .Some(inner_w) } else { .None })
-        let (y0, y1) = area_edges(top, bottom, ys, rows, fr.top(), fr.border.top, h - fr.border.bottom, .None)
-        let r = if mine { base.Rect { x: x0, y: y0, w: at_least(x1 - x0, 0.0), h: at_least(y1 - y0, 0.0) } } else { base.Rect { x: fr.left(), y: fr.top(), w: inner_w, h: at_least(h - fr.along(), 0.0) } }
-        if mine { o.areas.insert(a, r) }
+        let r = if holds(e, b, e.box(a).place == .Fixed) { own_lines.area(grid_area(e, a)) } else { base.Rect { x: fr.left(), y: fr.top(), w: inner_w, h: at_least(h - fr.along(), 0.0) } }
         let (across_edge, along_edge) = (edge_of(area_align(own.justify_self, st.justify_items, true, columns_axis(st)), rtl), edge_of(area_align(own.align_self, st.align_items, true, ROWS_AXIS), false))
         o.stack.push(Link { frag: a, x: r.x, y: r.y, how: How.Out { w: r.w, h: r.h, across: across_edge, along: along_edge } })
     }
+    let grid = NIL
+    if holds(e, b, false) {
+        grid = o.grids.len().to_u32()
+        o.grids.push(move own_lines)
+    }
     o.keep_plan(b, move plan)
-    o.close(mark, 0.0, 0.0, Frag { box: b, w, h, border: fr.border, padding: fr.padding, natural: used_h + fr.along(), baseline: lines.first, last_baseline: lines.last, firm: base_h.is_some(), leans: true })
+    o.close(mark, 0.0, 0.0, Frag { box: b, w, h, border: fr.border, padding: fr.padding, natural: used_h + fr.along(), baseline: lines.first, last_baseline: lines.last, firm: base_h.is_some(), leans: true, grid })
 }
 
 /// The width of every item's area, with what aligning the columns adds.
-priv fn area_widths(plan: GridPlan, cols: Vec<TrackSize>, xs: Vec<f32>, gap: f32) -> Vec<f32> { [track_span(cols, it.col, it.col + it.cols, gap) + spread_between(xs, cols, it.col, it.cols, gap) for it in plan.items] }
+priv fn area_widths(plan: GridPlan, cols: Vec<TrackSize>, xs: Vec<f32>) -> Vec<f32> { [span_between(xs, cols, it.col, it.cols) for it in plan.items] }
 
 /// Rows with their sizes, the gap between them, and the height of the content box that they are in.
 struct SizedRows { rows: Vec<TrackSize>, gap: f32, held: f32 }
@@ -279,7 +277,7 @@ priv fn row_needs(e: Env, mut o: Out, st: css.Computed, plan: GridPlan, widths: 
             let frame = frame_of(c, base).along() + along(m) + shim
             if c.min_height != .Auto { least = h.min(least_height(c, frame_of(c, base), .None) + along(m) + shim) } else if scrolls_in(c, false) { least = frame } else if fixed_limit(rows, it.row, it.row + it.rows, row_gap) is .Some(most) { least = least.min(most.max(frame)) }
         }
-        needs.push(Need { from: it.row, to: it.row + it.rows, least, min: h, max: h })
+        needs.push(Need { from: it.row, to: it.row + it.rows, least, min: h, max: h, tight: h })
     }
     needs
 }
@@ -293,25 +291,33 @@ priv fn needs_height(st: css.Computed, explicit: Explicit) -> bool {
 
 priv fn track_leans(t: css.Track) -> bool { track_sizes(t, .None) != track_sizes(t, .Some(1000.0)) }
 
-/// The two edges of an area between lines, where a missing line is an edge of the padding box. `mirror` is the width of a grid from right to left.
-priv fn area_edges(from: Option<u32>, to: Option<u32>, starts: Vec<f32>, t: Vec<TrackSize>, origin: f32, first: f32, last: f32, mirror: Option<f32>) -> (f32, f32) {
-    let count = t.len()
-    let start_of: Option<f32> = .None
-    let end_of: Option<f32> = .None
-    if from is .Some(l) {
-        // The gap between tracks goes behind the lines of collapsed ones.
-        let at = l.to_u64()
-        while at < count && t[at].gone { at += 1 }
-        start_of = .Some(if at < count { starts[at] } else if count > 0 { starts[count - 1] + t[count - 1].base } else { 0.0 })
-    }
-    if to is .Some(l) { end_of = .Some(if l > 0 { starts[l.to_u64() - 1] + t[l.to_u64() - 1].base } else { 0.0 }) }
-    if mirror is .Some(w) { return (if end_of is .Some(x) { snap(origin + w - x) } else { first }, if start_of is .Some(x) { snap(origin + w - x) } else { last }) }
-    (if start_of is .Some(x) { snap(origin + x) } else { first }, if end_of is .Some(x) { snap(origin + x) } else { last })
-}
-
 priv fn baseline_of(g: Frag) -> f32 { g.baseline ?? g.h }
 
 priv fn last_baseline_of(g: Frag) -> f32 { g.last_baseline ?? g.h }
+
+/// The baselines of a grid container (11.6 of level 2): those that items of the first and the last row share, or else that of the first or the last item there that has one. The links of the items begin at `mark`.
+priv fn grid_baselines(e: Env, o: Out, st: css.Computed, plan: GridPlan, mark: u64) -> Baselines {
+    let lines = Baselines {}
+    // The best item so far: whether it shares its baseline, whether it has one, and its column.
+    let (first, last) = ((-1i32, 0u32), (-1i32, 0u32))
+    for i in 0..plan.items.len() {
+        let it = plan.items[i]
+        let l = o.stack[mark + i]
+        let g = o.frag(l.frag)
+        let a = row_baseline(e, st, it)
+        let rank = if a == .Baseline { 2 } else if g.baseline.is_some() { 1 } else { 0 }
+        if it.row == 0 && (rank > first.0 || (rank == first.0 && it.col < first.1)) {
+            first = (rank, it.col)
+            lines.first = .Some(l.y + baseline_of(g))
+        }
+        let back = if a == .LastBaseline { 2 } else if g.last_baseline.is_some() { 1 } else { 0 }
+        if it.row + it.rows == plan.rows && (back > last.0 || (back == last.0 && it.col >= last.1)) {
+            last = (back, it.col)
+            lines.last = .Some(l.y + last_baseline_of(g))
+        }
+    }
+    lines
+}
 
 /// Which baseline an item shares with others of its row, or `Normal` for none.
 priv fn row_baseline(e: Env, container: css.Computed, it: GridItem) -> css.Align {
@@ -343,11 +349,10 @@ priv fn track_starts(t: Vec<TrackSize>, gap: f32, align: css.Align, space: f32) 
     out
 }
 
-/// What `space-between` and the like add inside an area of several tracks.
-priv fn spread_between(starts: Vec<f32>, t: Vec<TrackSize>, from: u32, count: u32, gap: f32) -> f32 {
-    if count < 2 { return 0.0 }
+/// How far it is from the start of a track to the end of another one behind it. Both are where they're drawn, so that areas side by side don't leave a crack between them.
+priv fn span_between(starts: Vec<f32>, t: Vec<TrackSize>, from: u32, count: u32) -> f32 {
     let last = (from + count - 1).to_u64()
-    starts[last] + t[last].base - starts[from.to_u64()] - track_span(t, from, from + count, gap)
+    snap(starts[last] + t[last].base) - snap(starts[from.to_u64()])
 }
 
 /// Lays an item out in its area and aligns it there (11.1, step 5, and CSS Box Alignment 3, 6).
@@ -376,9 +381,13 @@ priv fn grid_range(e: Env, mut o: Out, b: u32) -> Range {
     let st = e.style(b)
     let gap = at_least(px(st.column_gap, 0.0), 0.0)
     let hi = fixed(st, st.max_width, .None, 0.0)
-    let own_cols = explicit_tracks(st, true, hi, fixed(st, st.min_width, .None, 0.0) ?? 0.0, gap)
+    let fr = frame_of(st, 0.0)
+    let least_w = fixed(st, st.min_width, .None, 0.0) ?? 0.0
+    // A least height makes a least width through `aspect-ratio` (CSS Sizing 4, 5.1).
+    if st.aspect_ratio is .Some(r) && r > 0.0 { least_w = least_w.max((least_height(st, fr, o.base_h) - fr.along()) * r) }
+    let own_cols = explicit_tracks(st, true, hi, least_w, gap)
     let row_gap = at_least(px(st.row_gap, o.base_h ?? 0.0), 0.0)
-    let own_rows = explicit_rows(st, frame_of(st, 0.0), o.set_h, o.base_h, row_gap)
+    let own_rows = explicit_rows(st, fr, o.set_h, o.base_h, row_gap)
     let plan = o.take_plan(e, b, own_rows.tracks.len(), own_cols.tracks.len())
     fit_tracks(st.column_repeat, plan, true, mut own_cols)
     fit_tracks(st.row_repeat, plan, false, mut own_rows)

@@ -284,10 +284,11 @@ priv fn side(l: Option<css.Length>, base: f32) -> Option<f32> { if l is .Some(v)
 /// Sizes and places an absolutely positioned box, now that its containing block is there.
 fn Finish.position(mut t: Finish, e: Env, mut o: Out, a: Absent) {
     let (parent, cb) = t.containing(e, a.box)
-    if o.areas.get_cloned(a.box) is .Some(area) && t.place[e.box(a.box).parent.to_u64()].first == parent {
-        // The container is the parent's grid: the area takes the place of its padding box.
+    let grid = o.frag(t.pieces[parent.to_u64()]).grid
+    if grid != NIL {
+        // An area of the grid takes the place of its padding box, also for boxes deeper inside (CSS Grid Layout 1, 9).
         let corner = t.fragments[parent.to_u64()].rect
-        cb = area.moved(corner.x, corner.y)
+        cb = o.grids[grid.to_u64()].area(grid_area(e, a.box)).moved(corner.x, corner.y)
     }
     let st = e.style(a.box)
     let x = e.box(a.box)

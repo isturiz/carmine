@@ -160,9 +160,10 @@ priv fn row_heights(e: Env, o: Out, t: TableGrid, pieces: Vec<u32>, gap: f32, in
     (move heights, move baselines)
 }
 
-/// A table higher than its rows: rows without a height of their own take what's left, else all do.
+/// A table higher than its rows: rows without a height of their own, or of one of their cells, take what's left, else all do.
 priv fn fill_rows(e: Env, t: TableGrid, mut heights: Vec<f32>, more: f32) {
     let open: Vec<bool> = [e.style(r.box).height == .Auto for r in t.rows]
+    for c in t.cells { if c.rows == 1 && e.style(c.box).height is .Set { .. } { open[c.row.to_u64()] = false } }
     let any = open.contains(true)
     let sum: f32 = 0.0
     let count: f32 = 0.0
