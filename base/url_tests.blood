@@ -1,0 +1,90 @@
+namespace base
+
+priv fn joined(on: str, text: str) -> str {
+    let Option.Some(b) = Url.parse(on) else { return "bad base" }
+    if b.join(text) is .Some(u) { u.href().to_owned() } else { "none" }
+}
+
+test "links are read against the page's address" {
+    let page = "https://example.com:443/a/b/c?q#f"
+    assert joined(page, "d") == "https://example.com/a/b/d"
+    assert joined(page, "../x/./y") == "https://example.com/a/x/y"
+    assert joined(page, "//other.org\\z") == "https://other.org/z"
+    assert joined(page, "?r=ü") == "https://example.com/a/b/c?r=%C3%BC"
+    assert joined(page, "") == "https://example.com/a/b/c?q"
+    assert joined(page, " java\nscript:alert(1) ") == "javascript:alert(1)"
+    assert joined("mailto:a@b", "x") == "none"
+    assert joined(page, "http://a b/") == "none"
+}
+
+test "hosts take their one written form" {
+    assert joined("http://x/", "http://0x7F.1/") == "http://127.0.0.1/"
+    assert joined("http://x/", "http://[::1:0:0]:80/") == "http://[::1:0:0]/"
+    assert joined("http://x/", "http://BÜCHER.example/") == "http://xn--bcher-kva.example/"
+    assert joined("http://x/", "http://1.2.3.256/") == "none"
+}
+
+test "no host and an empty host differ" {
+    let Option.Some(f) = Url.parse("file:///tmp/x") else { assert false; return }
+    assert f.host() is .Some(h) && h == ""
+    let Option.Some(m) = Url.parse("mailto:a@b") else { assert false; return }
+    assert m.host().is_none() && m.is_opaque_path()
+    let Option.Some(p) = Url.parse("foo:/.//x") else { assert false; return }
+    assert p.host().is_none() && !p.is_opaque_path() && p.path() == "//x"
+}
+
+priv fn same(a: str, b: str) -> bool {
+    let Option.Some(x) = Url.parse(a) else { return false }
+    let Option.Some(y) = Url.parse(b) else { return false }
+    x.origin().same(y.origin())
+}
+
+test "origins" {
+    assert same("https://a.example/x", "https://a.example:443/y")
+    assert !same("https://a.example/", "http://a.example/")
+    assert !same("https://a.example/", "https://b.example/")
+    assert !same("data:,x", "data:,x")
+    assert same("blob:https://a.example/uuid", "https://a.example/")
+    let Option.Some(u) = Url.parse("wss://a.example:8443/s") else { assert false; return }
+    assert u.origin().serialize() == "wss://a.example:8443"
+    assert u.port_or_default() == .Some(8443)
+}
+
+test "a refused value changes nothing" {
+    let Option.Some(u) = Url.parse("https://user:pw@example.com:8080/p?q#f") else { assert false; return }
+    let before = u.href().to_owned()
+    u.set_host("a@b"); u.set_host(""); u.set_host(":90"); u.set_host("a b:90")
+    u.set_hostname("x:90"); u.set_port("x"); u.set_port("99999"); u.set_protocol("mailto"); u.set_protocol("1")
+    assert u.href() == before
+    u.set_host("example.com:9090/ignored")
+    assert u.href() == "https://user:pw@example.com:9090/p?q#f"
+    u.set_username("a:b@c"); u.set_password("")
+    assert u.href() == "https://a%3Ab%40c@example.com:9090/p?q#f"
+    u.set_search("?#? "); u.set_hash("# x"); u.set_pathname("a?b#c ")
+    assert u.href() == "https://a%3Ab%40c@example.com:9090/a%3Fb%23c%20?%23?%20#%20x"
+    assert u.without_fragment() == "https://a%3Ab%40c@example.com:9090/a%3Fb%23c%20?%23?%20"
+}
+
+priv const PIECES: [str; 30] = ["http", "file", "foo", ":", "/", "//", "\\", "@", "?", "#", "[", "]", "::1", ".", "..", "%", "%2e", "C|", "x", "é", " ", "\t", "1", "0x", "99999", "\u{0}", "xn--", "ß", "\u{ad}", "\u{202e}"]
+
+priv fn random_text(mut r: std.rand.Rng) -> str {
+    let s = ""
+    for _ in 0..r.below(9) { s.push(PIECES[r.below(30)]) }
+    s
+}
+
+/// Any text and any setter give a URL that reads back as itself.
+test "a URL is its own normal form" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..500 {
+        let Option.Some(u) = Url.parse("http://h/p") else { assert false; return }
+        if u.join(random_text(mut rng)) is .Some(v) { u = v.clone() }
+        let value = random_text(mut rng)
+        match rng.below(9) {
+            0 => u.set_protocol(value), 1 => u.set_username(value), 2 => u.set_password(value),
+            3 => u.set_host(value), 4 => u.set_hostname(value), 5 => u.set_port(value),
+            6 => u.set_pathname(value), 7 => u.set_search(value), _ => u.set_hash(value),
+        }
+        assert Url.parse(u.href()) is .Some(again) && again == u
+    }
+}

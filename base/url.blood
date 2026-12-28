@@ -1,0 +1,294 @@
+/// URLs after the WHATWG standard (https://url.spec.whatwg.org/). `std.url` does the parsing and passes all of WPT's `urltestdata.json`; what it leaves to us is here: origins, the encoding of a page's queries, and the setters of the `URL` interface.
+namespace base
+
+/// Longer input isn't a URL. Pictures in `data:` URLs reach several megabytes.
+pub const MAX_URL: u64 = 33554432
+
+/// An absolute URL, already in its normal form.
+@derive(Eq, Show)
+pub struct Url { priv inner: std.url.Url }
+
+/// Who a page belongs to (HTML, "7.1.1 Origins").
+@derive(Show)
+pub enum Origin {
+    /// Equal to nothing, not even to another `Opaque`: whoever needs "the same opaque origin" has to compare what it belongs to.
+    Opaque
+    Tuple { scheme: str, host: str, port: Option<u16> }
+}
+
+/// "Same origin" of two origins.
+pub fn Origin.same(a: Origin, b: Origin) -> bool {
+    match (a, b) {
+        (.Tuple { scheme: s, host: h, port: p }, .Tuple { scheme: t, host: i, port: q }) => s == t && h == i && p == q,
+        _ => false,
+    }
+}
+
+/// `https://example.com:8443`, or `null`.
+pub fn Origin.serialize(o: Origin) -> str {
+    match o {
+        .Opaque => "null",
+        .Tuple { scheme, host, port } => if port is .Some(p) { "${scheme}://${host}:${p}" } else { "${scheme}://${host}" },
+    }
+}
+
+/// Reads an absolute URL.
+pub fn Url.parse(text: str) -> Option<Url> {
+    if text.len() > MAX_URL { return .None }
+    try { .Some(Url { inner: std.url.parse(text)? }) } catch { std.Malformed { .. } => .None }
+}
+
+/// Reads `text` as a link in a document whose base URL is `u`.
+pub fn Url.join(u: Url, text: str) -> Option<Url> {
+    if text.len() > MAX_URL { return .None }
+    try { .Some(Url { inner: u.inner.resolve(text)? }) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn Url.href(u: Url) -> view str { u.inner.text }
+/// Lower case, without the colon.
+pub fn Url.scheme(u: Url) -> view str { u.inner.scheme }
+pub fn Url.username(u: Url) -> view str { u.inner.username() }
+pub fn Url.password(u: Url) -> view str { u.inner.password() }
+/// As it goes into a `Host` header or a DNS query: ASCII, IPv6 in brackets. `None` for URLs like `mailto:`; empty for `file:///`.
+pub fn Url.host(u: Url) -> Option<view str> { if u.has_host() { .Some(u.inner.host) } else { .None } }
+/// `None` also when the URL names the default port of its scheme.
+pub fn Url.port(u: Url) -> Option<u16> { u.inner.port }
+/// The port to connect to.
+pub fn Url.port_or_default(u: Url) -> Option<u16> {
+    if u.inner.port.is_some() { return u.inner.port }
+    match u.inner.scheme { "http" | "ws" => .Some(80), "https" | "wss" => .Some(443), "ftp" => .Some(21), _ => .None }
+}
+pub fn Url.path(u: Url) -> view str { u.inner.path }
+/// Without its `?`. A URL that ends in `?` has an empty query, not none.
+pub fn Url.query(u: Url) -> Option<view str> { if u.inner.query is .Some(q) { .Some(q) } else { .None } }
+/// Without its `#`, still percent-encoded.
+pub fn Url.fragment(u: Url) -> Option<view str> { if u.inner.fragment is .Some(f) { .Some(f) } else { .None } }
+
+/// "Special" schemes always have a host, except `file`, and take `\` for `/`.
+pub fn Url.is_special(u: Url) -> bool { is_special_scheme(u.inner.scheme) }
+/// "Has an opaque path": `mailto:x` and `data:,x` do, and nothing but a fragment can be joined to them.
+pub fn Url.is_opaque_path(u: Url) -> bool { !u.has_host() && !u.inner.path.starts_with("/") }
+
+priv fn is_special_scheme(s: str) -> bool {
+    match s { "http" | "https" | "file" | "ws" | "wss" | "ftp" => true, _ => false }
+}
+
+/// `inner.host` is empty both for no host and for an empty one; only the text tells them apart.
+priv fn Url.has_host(u: Url) -> bool {
+    let t: [u8] = u.inner.text
+    let at = u.inner.scheme.len()
+    t.len() >= at + 3 && t[at + 1] == '/' && t[at + 2] == '/'
+}
+
+pub fn Url.origin(u: Url) -> Origin {
+    match u.inner.scheme {
+        "http" | "https" | "ws" | "wss" | "ftp" => .Tuple { scheme: u.inner.scheme.clone(), host: u.inner.host.clone(), port: u.inner.port },
+        "blob" => {
+            let Option.Some(of) = Url.parse(u.inner.path) else { return .Opaque }
+            if of.inner.scheme == "http" || of.inner.scheme == "https" { of.origin() } else { .Opaque }
+        }
+        _ => .Opaque,
+    }
+}
+
+/// The URL without its fragment, as it's sent in a request.
+pub fn Url.without_fragment(u: Url) -> view str {
+    if u.inner.fragment is .Some(f) { u.inner.text[0..u.inner.text.len() - f.len() - 1] } else { u.inner.text }
+}
+
+// The attributes of the `URL` interface that differ from the parts above (section 6.1).
+
+/// With the colon.
+pub fn Url.protocol(u: Url) -> str { "${u.inner.scheme}:" }
+/// The host, and the port when it isn't the default one.
+pub fn Url.host_and_port(u: Url) -> str { if u.inner.port is .Some(p) { "${u.inner.host}:${p}" } else { u.inner.host.clone() } }
+/// The query with its `?`, or nothing when it's empty.
+pub fn Url.search(u: Url) -> str { with_mark("?", u.inner.query) }
+/// The fragment with its `#`, or nothing when it's empty.
+pub fn Url.hash(u: Url) -> str { with_mark("#", u.inner.fragment) }
+
+priv fn with_mark(mark: str, part: Option<str>) -> str {
+    if part is .Some(p) && !p.is_empty() { "$mark$p" } else { "" }
+}
+
+// The setters (section 6.1). In the standard they run the parser from a state in its middle. Here each one cuts its value where that state would stop, puts the URL together again and parses it whole. A value that the standard refuses leaves the URL as it was.
+
+/// The pieces a setter changes. `host` is `None` for no host.
+priv struct Parts {
+    scheme: str
+    userinfo: str
+    host: Option<str>
+    port: Option<u16>
+    path: str
+    query: Option<str>
+    fragment: Option<str>
+}
+
+priv fn Url.parts(u: Url) -> Parts {
+    let i = u.inner
+    Parts {
+        scheme: i.scheme.clone(), userinfo: i.userinfo.clone(), host: if u.has_host() { .Some(i.host.clone()) } else { .None },
+        port: i.port, path: i.path.clone(), query: i.query.clone(), fragment: i.fragment.clone(),
+    }
+}
+
+/// Whether the new URL is a valid one. If not, `u` stays as it was.
+priv fn Url.become(mut u: Url, p: Parts) -> bool {
+    let s = "${p.scheme}:"
+    if p.host is .Some(h) {
+        s.push("//")
+        if !p.userinfo.is_empty() { s.push(p.userinfo); s.push("@") }
+        s.push(h)
+        if p.port is .Some(n) { s.push(":$n") }
+    } else if p.path.starts_with("//") {
+        s.push("/.")
+    }
+    s.push(p.path)
+    if p.query is .Some(q) { s.push("?"); s.push(q) }
+    if p.fragment is .Some(f) { s.push("#"); s.push(f) }
+    let Option.Some(new) = Url.parse(s) else { return false }
+    u = move new
+    true
+}
+
+/// What is left of a setter's value once the parser has dropped tabs and newlines.
+priv fn cleaned(value: str) -> str from {} {
+    if value.len() > MAX_URL { return "" }
+    value.replace("\t", "").replace("\n", "").replace("\r", "")
+}
+
+/// Percent-encodes controls, spaces and the bytes in `also`. The parser would trim or cut at them; everything else it encodes itself.
+priv fn shielded(value: str, also: str) -> str from {} {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let marks: [u8] = also
+    let bytes: [u8] = value
+    for b in bytes {
+        if b <= ' ' || std.bytes.find_byte(marks, 0, marks.len(), b) < marks.len() {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv const USERINFO_MARKS: str = "\"#<>?^`{}/:;=@[\\]|"
+
+/// "Cannot have a username/password/port".
+priv fn Url.is_bare(u: Url) -> bool { u.inner.host.is_empty() || u.inner.scheme == "file" }
+
+pub fn Url.set_protocol(mut u: Url, value: str) {
+    let v = cleaned(value)
+    let bytes: [u8] = v
+    if bytes.is_empty() || !std.text.is_ascii_alpha(bytes[0]) { return }
+    let n: u64 = 0
+    while n < bytes.len() && (std.text.is_ascii_alnum(bytes[n]) || bytes[n] == '+' || bytes[n] == '-' || bytes[n] == '.') { n += 1 }
+    if n < bytes.len() && bytes[n] != ':' { return }
+    let scheme = std.text.ascii_lower_str(v[0..n].clone())
+    if is_special_scheme(scheme) != u.is_special() { return }
+    if scheme == "file" && (!u.inner.userinfo.is_empty() || u.inner.port.is_some()) { return }
+    if u.inner.scheme == "file" && u.inner.host.is_empty() { return }
+    let p = u.parts()
+    p.scheme = scheme
+    let _ = u.become(p)
+}
+
+pub fn Url.set_username(mut u: Url, value: str) {
+    if u.is_bare() { return }
+    let p = u.parts()
+    let password = u.password().to_owned()
+    p.userinfo = shielded(value, USERINFO_MARKS)
+    if !password.is_empty() { p.userinfo.push(":"); p.userinfo.push(password) }
+    let _ = u.become(p)
+}
+
+pub fn Url.set_password(mut u: Url, value: str) {
+    if u.is_bare() { return }
+    let p = u.parts()
+    p.userinfo = u.username().to_owned()
+    if !value.is_empty() { p.userinfo.push(":"); p.userinfo.push(shielded(value, USERINFO_MARKS)) }
+    let _ = u.become(p)
+}
+
+/// Sets the host, and the port when `value` has one.
+pub fn Url.set_host(mut u: Url, value: str) { u.set_host_part(value, true) }
+/// Sets the host alone. A value with a port is refused.
+pub fn Url.set_hostname(mut u: Url, value: str) { u.set_host_part(value, false) }
+
+/// "Host state" and "file host state" with a state override.
+priv fn Url.set_host_part(mut u: Url, value: str, with_port: bool) {
+    if u.is_opaque_path() { return }
+    let v = cleaned(value)
+    let bytes: [u8] = v
+    let is_file = u.inner.scheme == "file"
+    let is_special = u.is_special()
+    let brackets = false
+    let end: u64 = 0
+    while end < bytes.len() {
+        let b = bytes[end]
+        if b == '/' || b == '?' || b == '#' || (b == '\\' && is_special) || (b == ':' && !brackets && !is_file) { break }
+        if b == '[' { brackets = true }
+        if b == ']' { brackets = false }
+        // The parser forbids it in a host, and would take what is before it for a username.
+        if b == '@' || b <= ' ' { return }
+        end += 1
+    }
+    let has_port = end < bytes.len() && bytes[end] == ':'
+    if has_port && (end == 0 || !with_port) { return }
+    if end == 0 && !is_file && (is_special || !u.inner.userinfo.is_empty() || u.inner.port.is_some()) { return }
+    let p = u.parts()
+    p.host = .Some(v[0..end].clone())
+    // A host that is refused takes its port with it.
+    if !u.become(p) || !has_port { return }
+    if end + 1 < bytes.len() && std.text.is_ascii_digit(bytes[end + 1]) { u.set_port(v[end + 1..]) }
+}
+
+pub fn Url.set_port(mut u: Url, value: str) {
+    if u.is_bare() { return }
+    let p = u.parts()
+    if value.is_empty() {
+        p.port = .None
+        let _ = u.become(p)
+        return
+    }
+    let v = cleaned(value)
+    let bytes: [u8] = v
+    let port: u32 = 0
+    let n: u64 = 0
+    while n < bytes.len() && std.text.is_ascii_digit(bytes[n]) {
+        port = port * 10 + (bytes[n] - '0').to_u32()
+        if port > 65535 { return }
+        n += 1
+    }
+    if n == 0 { return }
+    p.port = .Some(port.to_u16())
+    let _ = u.become(p)
+}
+
+pub fn Url.set_pathname(mut u: Url, value: str) {
+    if u.is_opaque_path() { return }
+    let p = u.parts()
+    p.path = shielded(cleaned(value), "?#")
+    let rooted = p.path.starts_with("/") || (u.is_special() && p.path.starts_with("\\"))
+    if !rooted && (!p.path.is_empty() || !u.has_host()) { p.path = "/${p.path}" }
+    let _ = u.become(p)
+}
+
+/// An empty value takes the query away.
+pub fn Url.set_search(mut u: Url, value: str) {
+    let p = u.parts()
+    let text = cleaned(without_mark(value, "?"))
+    p.query = if value.is_empty() { .None } else { .Some(shielded(text, "#")) }
+    let _ = u.become(p)
+}
+
+/// An empty value takes the fragment away.
+pub fn Url.set_hash(mut u: Url, value: str) {
+    let p = u.parts()
+    let text = cleaned(without_mark(value, "#"))
+    p.fragment = if value.is_empty() { .None } else { .Some(shielded(text, "")) }
+    let _ = u.become(p)
+}
+
+priv fn without_mark(value: str, mark: str) -> str from {} { if value.starts_with(mark) { value[1..].clone() } else { value.clone() } }
