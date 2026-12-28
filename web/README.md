@@ -7,7 +7,7 @@ What a page's scripts see besides the language: the document as objects, events,
 The interfaces come from the standards, in Web IDL. `web/idl` reads them and writes `tables.blood`, `names.blood` and `dispatch.blood`; nobody edits these three. From the tables, `faces.blood` builds a prototype and a constructor for each interface when a document gets its scripts. A call then goes this way:
 
 1. `bind.blood` looks up the member, checks that `this` is an object of its interface, and has `convert.blood` turn the arguments into the types that the IDL asks for, with their defaults.
-2. What needs no code of its own is answered from the tables: attributes that reflect a content attribute (`[Reflect]`, about 280 of them) and constants. `on...` handlers and the attributes that an event gets from its constructor are in the tables too, and will be answered from there once there are events.
+2. What needs no code of its own is answered from the tables: attributes that reflect a content attribute (`[Reflect]`, about 280 of them), `on...` handlers, the attributes that an event gets from its constructor, and constants. A class of events whose members all come from its constructor needs no code at all.
 3. Everything else goes to an arm in a function `impl_...`.
 
 A member without an arm **isn't there**: `'foo' in element` is false, as in a browser that lacks it. Pages test for that, so never add an arm that only pretends. The generator prints what an interface still lacks.
@@ -35,6 +35,7 @@ An interface exists as soon as it has an arm, or when the code names it (`I_HTML
 - `wrap(vm, node)` gives the object of a node, always the same one; `vm.string(s)` a string.
 - `fail dom_error(mut vm, "NotFoundError", "...")` throws a `DOMException`, `fail vm.type_error("...")` a `TypeError`.
 - `world(vm) { w => ... }` opens the state: the document and all that belongs to it. Keep it short, and never call a script, `wrap` or anything else with `vm` inside. A script can do anything in between, so look again at what you knew before you called one.
+- `fire(mut vm, spot, I_EVENT, "change", bubbles, cancelable, composed)?` fires an event of the browser's own and is false when a listener called `preventDefault`; `node_spot(n)` is the target. For one with fields: `own_event`, put them in, `dispatch`.
 - What a script can't do by itself asks the page around it, through the service `Page`.
 - Changes of the tree go through `tree.blood`, those of attributes through `change_attr`, never straight to `dom.Document`: what mutation observers are told depends on it, and custom elements will.
 

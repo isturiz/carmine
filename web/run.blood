@@ -5,10 +5,11 @@ namespace web
 pub struct Scripts { vm: js.Vm }
 
 /// Gives a document its scripts. The document stays with them until `close`; `document` lends it out. `page` is a number that `Page` gets back, `key` and `random` are drawn by the caller.
-pub fn open(move doc: dom.Document, page: u64, url: str, key: std.crypto.SipKey, random: u64) -> Scripts {
+pub fn open(move doc: dom.Document, page: u64, url: str, key: std.crypto.SipKey, random: u64) -> Scripts needs { Page } {
     let vm = js.Vm.new(js.VmOptions { key, random })
     vm.host_data = std.hot.box_new<World>(World.new(move doc, page, url))
     build_faces(mut vm)
+    world(vm) { w => w.start = Page.now(page) }
     Scripts { vm: move vm }
 }
 
@@ -69,6 +70,9 @@ fn checkpoint(mut vm: js.Vm) needs { js.Host, Page } {
         Page.console(page_of(vm.host_data), "error", "Uncaught (in promise) ${text.replace("Uncaught ", "")}")
     }
 }
+
+/// "Clean up after running script": jobs run as soon as no script does.
+fn after_callback(mut vm: js.Vm) needs { js.Host, Page } { if vm.frames.is_empty() { checkpoint(mut vm) } }
 
 /// "Report an exception": the one in `vm.thrown`.
 fn report(mut vm: js.Vm) needs { js.Host, Page } {

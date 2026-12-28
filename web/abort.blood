@@ -1,0 +1,107 @@
+/// `AbortController` and `AbortSignal`, DOM section 3.
+namespace web
+
+struct Signal { object: js.Value, is_aborted: bool, reason: js.Value, drops: Vec<Drop>, followers: Vec<u32> }
+
+/// A listener that goes when a signal is aborted.
+struct Drop { key: u64, kind: str, callback: js.Value, capture: bool }
+
+impl std.Default for Signal { fn default() -> Signal { Signal { object: js.UNDEFINED, is_aborted: false, reason: js.UNDEFINED, drops: [], followers: [] } } }
+
+fn new_signal(mut vm: js.Vm) -> js.Value {
+    let slot = world(vm) { w => w.signals.put(std.Default.default<Signal>()) }
+    let v = new_thing(mut vm, I_ABORT_SIGNAL, slot.to_u64())
+    world(vm) { w => w.signals.items[slot.to_u64()].object = v }
+    v
+}
+
+fn signal_slot(vm: js.Vm, v: js.Value) -> u64 { if vm.host_of(v) is .Some(h) { h.slot } else { 0 } }
+
+fn is_aborted(vm: js.Vm, signal: js.Value) -> bool { let s = signal_slot(vm, signal); world(vm) { w => w.signals.items[s].is_aborted } }
+
+fn on_abort_drop(mut vm: js.Vm, signal: js.Value, key: u64, kind: str, f: js.Value, capture: bool) {
+    let s = signal_slot(vm, signal)
+    world(vm) { w => w.signals.items[s].drops.push(Drop { key, kind: kind.clone(), callback: f, capture }) }
+}
+
+/// "Signal abort". Without a reason it is an `AbortError`.
+fn abort(mut vm: js.Vm, slot: u64, given: js.Value) needs { js.Host, Page } fails { js.Throw } {
+    let was = world(vm) { w => w.signals.items[slot].is_aborted }
+    if was { return }
+    let reason = if given.is_undefined() { abort_error(mut vm, "AbortError", "The operation was aborted.") } else { given }
+    // All that follow are marked before the first listener runs.
+    let (all, objects) = world(vm) { w =>
+        let all: Vec<u64> = [slot]
+        for f in w.signals.items[slot].followers.clone() { if !w.signals.items[f.to_u64()].is_aborted { all.push(f.to_u64()) } }
+        let objects: Vec<js.Value> = []
+        for s in all {
+            w.signals.items[s].is_aborted = true
+            w.signals.items[s].reason = reason
+            objects.push(w.signals.items[s].object)
+        }
+        (all, objects)
+    }
+    for v in objects { vm.heap.keep(v) }
+    for i in 0..all.len() {
+        world(vm) { w =>
+            let drops = std.mem.take(mut w.signals.items[all[i]].drops)
+            for d in drops { w.drop_same(d.key, d.kind, d.callback, d.capture) }
+        }
+        let e = own_event(mut vm, I_EVENT, "abort", false, false, false)
+        let _ = dispatch(mut vm, e, Spot { node: dom.NONE, object: objects[i] })?
+    }
+}
+
+fn abort_error(mut vm: js.Vm, name: str, message: str) -> js.Value {
+    let proto = world(vm) { w => w.protos[I_DOM_EXCEPTION.to_u64()] }
+    new_dom_error(mut vm, proto, name, message)
+}
+
+fn impl_abort(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let slot = me & 0xffff_ffff
+    match op {
+        NEW_ABORT_CONTROLLER => {
+            let proto = proto_for(mut vm, a.target, I_ABORT_CONTROLLER)?
+            let s = new_signal(mut vm)
+            // The controller has the number of its signal.
+            vm.new_host_object(proto, I_ABORT_CONTROLLER, signal_slot(vm, s), false)
+        }
+        ABORT_CONTROLLER_SIGNAL => world(vm) { w => w.signals.items[slot].object },
+        ABORT_CONTROLLER_ABORT => { abort(mut vm, slot, vm.arg(a, 0))?; js.UNDEFINED }
+        ABORT_SIGNAL_ABORT => {
+            let v = new_signal(mut vm)
+            let reason = if vm.arg(a, 0).is_undefined() { abort_error(mut vm, "AbortError", "The operation was aborted.") } else { vm.arg(a, 0) }
+            let s = signal_slot(vm, v)
+            world(vm) { w => w.signals.items[s].is_aborted = true; w.signals.items[s].reason = reason }
+            v
+        }
+        ABORT_SIGNAL_ANY => {
+            let sources = read_sequence(mut vm, vm.arg(a, 0))?
+            for x in sources { if !(vm.host_of(x) is .Some(h) && h.class == I_ABORT_SIGNAL) { fail vm.type_error("Failed to execute 'any' on 'AbortSignal': a value is not of type AbortSignal") } }
+            let v = new_signal(mut vm)
+            let to = signal_slot(vm, v)
+            for x in sources {
+                let s = signal_slot(vm, x)
+                let is_over = world(vm) { w =>
+                    if w.signals.items[s].is_aborted {
+                        w.signals.items[to].is_aborted = true
+                        w.signals.items[to].reason = w.signals.items[s].reason
+                        return true
+                    }
+                    w.signals.items[s].followers.push(to.to_u32())
+                    false
+                }
+                if is_over { break }
+            }
+            v
+        }
+        ABORT_SIGNAL_ABORTED => js.Value.bool(world(vm) { w => w.signals.items[slot].is_aborted }),
+        ABORT_SIGNAL_REASON => world(vm) { w => w.signals.items[slot].reason },
+        ABORT_SIGNAL_THROW_IF_ABORTED => {
+            let (is_over, reason) = world(vm) { w => (w.signals.items[slot].is_aborted, w.signals.items[slot].reason) }
+            if is_over { fail vm.throw(reason) }
+            js.UNDEFINED
+        }
+        _ => js.UNDEFINED,
+    }
+}

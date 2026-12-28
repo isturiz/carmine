@@ -41,6 +41,7 @@ fn change_attr_ns(mut vm: js.Vm, node: dom.NodeId, name: str, space: dom.AttrSpa
             let _ = w.doc.nodes[i].attrs.try_remove(k)
         }
         w.doc.revision += 1
+        if space == .None && name.starts_with("on") && w.doc.node(node).kind == .Element { w.handler_changed(node, name, value) }
     }
     notify_soon(mut vm)
 }

@@ -43,6 +43,8 @@ fn call(mut vm: js.Vm, id: u32, a: js.Args) -> js.Value needs { js.Host, Page } 
             if SIGS[s] == R_TOKENS { return token_list(mut vm, node_in(me), TEXTS[SIGS[s + 2].to_u64()]) }
             reflect_get(mut vm, me, row_extra(row))
         }
+        K_HANDLER => handler_get(mut vm, TEXTS[row_extra(row).to_u64()], a)?,
+        K_FIELD => event_field(mut vm, me & 0xffff_ffff, row_extra(row)),
         _ => js.UNDEFINED,
     }
 }
@@ -97,6 +99,7 @@ priv fn set_member(mut vm: js.Vm, row: u64, f: u32, me: u64, a: js.Args) -> js.V
             reflect_set(mut vm, me, row_extra(row), vm.arg(a, 0))?
             js.UNDEFINED
         }
+        K_HANDLER => { handler_set(mut vm, TEXTS[row_extra(row).to_u64()], a); js.UNDEFINED }
         _ => js.UNDEFINED,
     }
 }
@@ -104,6 +107,13 @@ priv fn set_member(mut vm: js.Vm, row: u64, f: u32, me: u64, a: js.Args) -> js.V
 priv fn call_maker(mut vm: js.Vm, f: u32, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
     let name = face_name(f)
     let make = face(f, FACE_MAKE)
+    if make == 0 && (face(f, FACE_FLAGS) & FF_EVENT) != 0 && a.target.is_object() {
+        let b = settle(mut vm, a, face(f, FACE_MAKE_SIG), f, "constructor")?
+        let kind = text_of(mut vm, vm.arg(b, 0))
+        let init = read_dict(mut vm, vm.arg(b, 1), face(f, FACE_INIT) - 1)?
+        let proto = proto_for(mut vm, a.target, f)?
+        return new_event(mut vm, proto, f, kind, move init, false)
+    }
     if make == 0 { fail vm.type_error("Illegal constructor") }
     if a.target.is_undefined() { fail vm.type_error("Failed to construct '$name': please use the 'new' operator") }
     let b = settle(mut vm, a, face(f, FACE_MAKE_SIG), f, "constructor")?

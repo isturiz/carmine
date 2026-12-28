@@ -81,11 +81,11 @@ fn insert(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId, child: dom.NodeId
 
 /// "Insert": a fragment gives its children.
 fn insert_unchecked(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId, before: dom.NodeId) needs { js.Host, Page } {
-    let added: Vec<dom.NodeId> = world(vm) { w =>
+    world(vm) { w =>
         let nodes: Vec<dom.NodeId> = []
         if w.doc.node(node).kind == .Fragment {
             nodes = w.children_of(node)
-            if nodes.is_empty() { return [] }
+            if nodes.is_empty() { return }
             if w.is_watched() { w.record_tree(node, [], nodes, dom.NONE, dom.NONE) }
         } else {
             nodes.push(node)
@@ -94,7 +94,6 @@ fn insert_unchecked(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId, before:
         let prev = if before.is_none() { w.doc.node(parent).last } else { w.doc.node(before).prev }
         for n in nodes { w.doc.insert(parent, n, before) }
         if w.is_watched() { w.record_tree(parent, nodes, [], prev, before) }
-        nodes
     }
     notify_soon(mut vm)
 }

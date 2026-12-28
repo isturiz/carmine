@@ -1,0 +1,319 @@
+/// Who listens: `EventTarget`, DOM section 2.7, and the handlers of `on...` attributes, HTML section 8.1.8.1.
+namespace web
+
+struct Listener {
+    /// Tells listeners apart that look the same.
+    id: u64
+    kind: str
+    /// A function, an object with `handleEvent`, or null for a handler that was taken away.
+    callback: js.Value
+    capture: bool
+    once: bool
+    passive: bool
+    /// From an `on...` attribute. There is at most one for a type.
+    is_handler: bool
+    /// The text of a content attribute that hasn't been compiled yet.
+    source: Option<str>
+}
+
+/// The number under which the listeners of a target are kept: the index of a node, or class and place of another object.
+fn key_of(vm: js.Vm, s: Spot) -> u64 {
+    if !s.node.is_none() { return s.node.ix.to_u64() }
+    if vm.host_of(s.object) is .Some(h) { return me_of(h.class, h.slot) }
+    WINDOW_KEY
+}
+
+const WINDOW_KEY: u64 = 0xffff_0000_0000_0000
+
+fn spot_in(vm: js.Vm, me: u64) -> Spot {
+    if is_tree_node(class_in(me)) { return node_spot(node_in(me)) }
+    Spot { node: dom.NONE, object: window_value(vm) }
+}
+
+fn World.add_listener(mut w: World, key: u64, l: Listener) {
+    let list = w.listeners.take_or_default(key)
+    if !l.is_handler && list.any({ x => !x.is_handler && x.kind == l.kind && x.callback == l.callback && x.capture == l.capture }) {
+        w.listeners.insert(key, move list)
+        return
+    }
+    w.last_listener += 1
+    list.push(Listener { id: w.last_listener, ..l.clone() })
+    w.listeners.insert(key, move list)
+    if key <= 0xffff_ffff {
+        w.reach_node(key)
+        w.bits[key] |= NB_LISTENERS
+    }
+}
+
+fn World.drop_listener(mut w: World, key: u64, id: u64) {
+    let list = w.listeners.take_or_default(key)
+    list.retain({ x => x.id != id })
+    if !list.is_empty() { w.listeners.insert(key, move list) } else if key < w.bits.len() { w.bits[key] &= ~NB_LISTENERS }
+}
+
+fn impl_listeners(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    match op {
+        NEW_EVENT_TARGET => {
+            let proto = proto_for(mut vm, a.target, I_EVENT_TARGET)?
+            let n = world(vm) { w => w.last_target += 1; w.last_target }
+            vm.new_host_object(proto, I_EVENT_TARGET, n, false)
+        }
+        EVENT_TARGET_ADD_EVENT_LISTENER => {
+            let kind = text_of(mut vm, vm.arg(a, 0))
+            let f = vm.arg(a, 1)
+            let o = vm.arg(a, 2)
+            let l = Listener { id: 0, kind: kind.clone(), callback: f, capture: false, once: false, passive: false, is_handler: false, source: .None }
+            let passive = js.UNDEFINED
+            let signal = js.UNDEFINED
+            if o.is_object() {
+                l.capture = option(mut vm, o, "capture")? == js.TRUE
+                l.once = option(mut vm, o, "once")? == js.TRUE
+                passive = option(mut vm, o, "passive")?
+                let k = vm.heap.key("signal")
+                signal = vm.get(o, k)?
+                if !signal.is_undefined() && !(vm.host_of(signal) is .Some(h) && h.class == I_ABORT_SIGNAL) { fail vm.type_error("Failed to execute 'addEventListener' on 'EventTarget': member signal is not of type AbortSignal") }
+            } else { l.capture = vm.to_bool(o) }
+            let spot = this_spot(vm, a)
+            l.passive = if passive.is_undefined() { is_passive_anyway(vm, spot, kind) } else { passive == js.TRUE }
+            if f.is_null() || !signal.is_undefined() && is_aborted(vm, signal) { return js.UNDEFINED }
+            let key = key_of(vm, spot)
+            world(vm) { w => w.add_listener(key, l) }
+            if !signal.is_undefined() { on_abort_drop(mut vm, signal, key, kind, f, l.capture) }
+            js.UNDEFINED
+        }
+        EVENT_TARGET_REMOVE_EVENT_LISTENER => {
+            let kind = text_of(mut vm, vm.arg(a, 0))
+            let f = vm.arg(a, 1)
+            let o = vm.arg(a, 2)
+            let capture = if o.is_object() { option(mut vm, o, "capture")? == js.TRUE } else { vm.to_bool(o) }
+            let key = key_of(vm, this_spot(vm, a))
+            world(vm) { w => w.drop_same(key, kind, f, capture) }
+            js.UNDEFINED
+        }
+        EVENT_TARGET_DISPATCH_EVENT => {
+            let v = vm.arg(a, 0)
+            let slot = event_slot(vm, v)
+            let is_bad = world(vm) { w => w.events.items[slot].is_running || !w.events.items[slot].is_ready }
+            if is_bad { fail dom_error(mut vm, "InvalidStateError", "The event is already being dispatched") }
+            world(vm) { w => w.events.items[slot].is_trusted = false }
+            js.Value.bool(dispatch(mut vm, v, this_spot(vm, a))?)
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+fn World.drop_same(mut w: World, key: u64, kind: str, f: js.Value, capture: bool) {
+    let id: u64 = 0
+    if w.listeners.get_view(key) is .Some(list) { for x in list { if !x.is_handler && x.kind == kind && x.callback == f && x.capture == capture { id = x.id } } }
+    if id != 0 { w.drop_listener(key, id) }
+}
+
+/// The target that a method was called on.
+fn this_spot(vm: js.Vm, a: js.Args) -> Spot {
+    let v = vm.this(a)
+    if v.is_object() { spot_of(vm, v) } else { Spot { node: dom.NONE, object: window_value(vm) } }
+}
+
+priv fn option(mut vm: js.Vm, o: js.Value, name: str) -> js.Value needs { js.Host } fails { js.Throw } {
+    let k = vm.heap.key(name)
+    let v = vm.get(o, k)?
+    if v.is_undefined() { v } else { js.Value.bool(vm.to_bool(v)) }
+}
+
+/// "Default passive value"
+priv fn is_passive_anyway(vm: js.Vm, s: Spot, kind: str) -> bool {
+    if kind != "touchstart" && kind != "touchmove" && kind != "wheel" && kind != "mousewheel" { return false }
+    if s.node.is_none() { return s.object == window_value(vm) }
+    world(vm) { w => s.node == dom.DOCUMENT || s.node == w.root(dom.DOCUMENT) || s.node == w.body(dom.DOCUMENT) }
+}
+
+/// "Inner invoke": calls the listeners of a target for one phase.
+fn run_listeners(mut vm: js.Vm, v: js.Value, slot: u64, at: Spot, key: u64, kind: str, capturing: bool, in_shadow: bool) needs { js.Host, Page } fails { js.Throw } {
+    // Those that are added meanwhile don't count, those that are taken away don't run any more.
+    let ids: Vec<u64> = world(vm) { w =>
+        let out: Vec<u64> = []
+        if w.listeners.get_view(key) is .Some(list) { for x in list { if x.kind == kind && x.capture == capturing && !x.callback.is_null() { out.push(x.id) } } }
+        out
+    }
+    for id in ids {
+        let l: Option<Listener> = world(vm) { w => if w.listeners.get_view(key) is .Some(list) && list.find_index({ x => x.id == id }) is .Some(i) { .Some(list[i].clone()) } else { .None } }
+        let Option.Some(x) = l else { continue }
+        if x.once { world(vm) { w => w.drop_listener(key, id) } }
+        let f = if x.source.is_some() { compile_handler(mut vm, at, key, id)? } else { x.callback }
+        if f.is_null() { continue }
+        let before = world(vm) { w =>
+            let old = w.event_now
+            if !in_shadow { w.event_now = v }
+            w.events.items[slot].is_passive = x.passive
+            old
+        }
+        vm.heap.keep(before)
+        let me = spot_value(mut vm, at)
+        let r = if x.is_handler { call_handler(mut vm, f, me, v, slot, kind) } else { call_listener(mut vm, f, me, v) }
+        world(vm) { w =>
+            w.event_now = before
+            w.events.items[slot].is_passive = false
+        }
+        if !r {
+            if vm.stopped { fail js.Throw {} }
+            report(mut vm)
+        }
+        after_callback(mut vm)
+        let is_over = world(vm) { w => w.events.items[slot].is_stopped_now }
+        if is_over { return }
+    }
+}
+
+/// "Call a user object's operation" with an `EventListener`. False if it threw.
+priv fn call_listener(mut vm: js.Vm, f: js.Value, me: js.Value, v: js.Value) -> bool needs { js.Host, Page } {
+    if vm.is_callable(f) { return (try vm.call(f, me, [v])).is_ok() }
+    let k = vm.heap.key("handleEvent")
+    let .Ok(g) = try vm.get(f, k) else { return false }
+    if !vm.is_callable(g) {
+        // It is thrown to be reported like any other.
+        let _ = vm.type_error("EventListener.handleEvent is not a function")
+        return false
+    }
+    (try vm.call(g, f, [v])).is_ok()
+}
+
+/// "The event handler processing algorithm"
+priv fn call_handler(mut vm: js.Vm, f: js.Value, me: js.Value, v: js.Value, slot: u64, kind: str) -> bool needs { js.Host, Page } {
+    let face = world(vm) { w => w.events.items[slot].face }
+    let is_error = kind == "error" && face == I_ERROR_EVENT && me == window_value(vm)
+    let args: Vec<js.Value> = [v]
+    if is_error {
+        let e = world(vm) { w => w.events.items[slot].fields.clone() }
+        args = [e[ERROR_EVENT_INIT_MESSAGE.to_u64()], e[ERROR_EVENT_INIT_FILENAME.to_u64()], e[ERROR_EVENT_INIT_LINENO.to_u64()], e[ERROR_EVENT_INIT_COLNO.to_u64()], e[ERROR_EVENT_INIT_ERROR.to_u64()]]
+    }
+    let .Ok(r) = try vm.call(f, me, args) else { return false }
+    if face == I_BEFORE_UNLOAD_EVENT && kind == "beforeunload" {
+        if !r.is_nullish() {
+            let .Ok(s) = try vm.to_text(r) else { return false }
+            world(vm) { w => let e = std.mem.take(mut w.events.items[slot]); e.cancel(); w.events.items[slot] = move e; if w.unload_text.is_empty() { w.unload_text = s.clone() } }
+        }
+    } else if is_error && r == js.TRUE || !is_error && r == js.FALSE { world(vm) { w => let e = std.mem.take(mut w.events.items[slot]); e.cancel(); w.events.items[slot] = move e } }
+    true
+}
+
+/// "Set the canceled flag"
+fn Event.cancel(mut e: Event) { if e.cancelable && !e.is_passive { e.is_canceled = true } }
+
+// Handlers
+
+/// Events whose handlers on `<body>` and `<frameset>` are those of the window, 8.1.8.2.
+priv const WINDOW_EVENTS: [str; 24] = [
+    "blur", "error", "focus", "load", "resize", "scroll", "afterprint", "beforeprint", "beforeunload", "hashchange", "languagechange", "message", "messageerror", "offline", "online", "pagehide", "pageshow", "pagereveal", "pageswap", "popstate"
+    "rejectionhandled", "storage", "unhandledrejection", "unload",
+]
+
+/// Where the handler of an element is kept: some of `<body>` belong to the window.
+priv fn handler_spot(vm: js.Vm, s: Spot, kind: str) -> Spot {
+    if s.node.is_none() || !WINDOW_EVENTS.any({ x => x == kind }) { return s }
+    let is_body = world(vm) { w => w.doc.is(s.node, "body") || w.doc.is(s.node, "frameset") }
+    if is_body { Spot { node: dom.NONE, object: window_value(vm) } } else { s }
+}
+
+/// Notices a handler that only stands in the markup so far, before an event of its type runs.
+fn find_handler(mut vm: js.Vm, s: Spot, key: u64, kind: str) {
+    world(vm) { w =>
+        let name = "on$kind"
+        if w.doc.names.find(name).is_none() { return }
+        // The window's may stand on the body; what stands there for the window isn't the body's own.
+        let is_window = s.node.is_none()
+        let n = if is_window { w.body(dom.DOCUMENT) } else { s.node }
+        if n.is_none() || w.doc.node(n).kind != .Element || is_window && !WINDOW_EVENTS.any({ x => x == kind }) { return }
+        if !is_window && (w.doc.is(n, "body") || w.doc.is(n, "frameset")) && WINDOW_EVENTS.any({ x => x == kind }) { return }
+        if w.has_handler(key, kind) { return }
+        let Option.Some(text) = w.doc.attr(n, name) else { return }
+        w.add_listener(key, Listener { id: 0, kind: kind.clone(), callback: js.UNDEFINED, capture: false, once: false, passive: false, is_handler: true, source: .Some(text.to_owned()) })
+    }
+}
+
+priv fn World.has_handler(w: World, key: u64, kind: str) -> bool { if w.listeners.get_view(key) is .Some(list) { list.any({ x => x.is_handler && x.kind == kind }) } else { false } }
+
+/// Getting `element.onclick`.
+fn handler_get(mut vm: js.Vm, kind: str, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let s = handler_spot(vm, this_spot(vm, a), kind)
+    let key = key_of(vm, s)
+    find_handler(mut vm, s, key, kind)
+    let l: Option<Listener> = world(vm) { w => if w.listeners.get_view(key) is .Some(list) && list.find_index({ x => x.is_handler && x.kind == kind }) is .Some(i) { .Some(list[i].clone()) } else { .None } }
+    let Option.Some(x) = l else { return js.NULL }
+    if x.source.is_some() { compile_handler(mut vm, s, key, x.id)? } else { x.callback }
+}
+
+/// Setting `element.onclick`. What isn't an object counts as null.
+fn handler_set(mut vm: js.Vm, kind: str, a: js.Args) {
+    let s = handler_spot(vm, this_spot(vm, a), kind)
+    let f = if vm.arg(a, 0).is_object() { vm.arg(a, 0) } else { js.NULL }
+    let key = key_of(vm, s)
+    world(vm) { w => w.put_handler(key, kind, f, .None) }
+}
+
+/// The content attribute of a handler has changed.
+fn World.handler_changed(mut w: World, node: dom.NodeId, name: str, value: Option<str>) {
+    let kind = name[2..name.len()].clone()
+    let is_window = (w.doc.is(node, "body") || w.doc.is(node, "frameset")) && WINDOW_EVENTS.any({ x => x == kind })
+    let key = if is_window { WINDOW_KEY } else { node.ix.to_u64() }
+    if value is .Some(text) { w.put_handler(key, kind, js.UNDEFINED, .Some(text.clone())) } else { w.put_handler(key, kind, js.NULL, .None) }
+}
+
+/// A handler keeps its place among the listeners as long as it isn't null in between.
+priv fn World.put_handler(mut w: World, key: u64, kind: str, f: js.Value, source: Option<str>) {
+    let list = w.listeners.take_or_default(key)
+    let at = list.find_index({ x => x.is_handler && x.kind == kind })
+    if at is .Some(i) && !(list[i].callback.is_null() && !f.is_null()) {
+        list[i].callback = f
+        list[i].source = source.clone()
+        w.listeners.insert(key, move list)
+        return
+    }
+    list.retain({ x => !(x.is_handler && x.kind == kind) })
+    w.listeners.insert(key, move list)
+    w.add_listener(key, Listener { id: 0, kind: kind.clone(), callback: f, capture: false, once: false, passive: false, is_handler: true, source: source.clone() })
+}
+
+/// "Get the current value of the event handler": compiles the text of a content attribute, which sees the element, its form and the document around it. Text that doesn't parse is reported and becomes null.
+priv fn compile_handler(mut vm: js.Vm, at: Spot, key: u64, id: u64) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let (kind, body, url, form, node) = world(vm) { w =>
+        let list = w.listeners.take_or_default(key)
+        let (kind, body) = if list.find_index({ x => x.id == id }) is .Some(i) { (list[i].kind.clone(), list[i].source.clone() ?? "") } else { ("", "") }
+        w.listeners.insert(key, move list)
+        let n = if at.node.is_none() { w.body(dom.DOCUMENT) } else { at.node }
+        (kind, body, w.url.clone(), if at.node.is_none() { dom.NONE } else { w.form_of(at.node) }, n)
+    }
+    let params = if at.node.is_none() && kind == "error" { "event, source, lineno, colno, error" } else { "event" }
+    // By itself first: a text that closes the function early must not get around it.
+    let f = js.NULL
+    match try vm.compile_handler("on$kind", params, body, url, 1) {
+        .Ok(plain) => {
+            f = plain
+            if !at.node.is_none() {
+                let outer = vm.compile_handler("", "d, f, e", "with (d) { with (f || {}) { with (e) { return function on$kind($params) {\n$body\n} } } }", url, 1)?
+                let around: Vec<js.Value> = [wrap(mut vm, dom.DOCUMENT), wrap(mut vm, form), wrap(mut vm, node)]
+                f = vm.call(outer, js.UNDEFINED, around)?
+            }
+        }
+        .Err(_) => { if vm.stopped { fail js.Throw {} }; report(mut vm) }
+    }
+    world(vm) { w =>
+        let list = w.listeners.take_or_default(key)
+        if list.find_index({ x => x.id == id }) is .Some(i) { list[i].callback = f; list[i].source = .None }
+        w.listeners.insert(key, move list)
+    }
+    f
+}
+
+/// The form that an element belongs to: the one that `form` names, or the nearest around it.
+fn World.form_of(w: World, node: dom.NodeId) -> dom.NodeId {
+    let n = w.doc.node(node)
+    if n.kind != .Element || n.space != .Html { return dom.NONE }
+    match w.doc.names.text(n.name) { "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea" | "img" | "label" | "option" => {}, _ => return dom.NONE }
+    if w.doc.attr(node, "form") is .Some(id) && w.doc.is_connected(node) {
+        let f = w.element_by_id(w.doc.tree_root(node), id)
+        return if !f.is_none() && w.doc.is(f, "form") { f } else { dom.NONE }
+    }
+    let at = n.parent
+    while !at.is_none() && !w.doc.is(at, "form") { at = w.doc.node(at).parent }
+    at
+}

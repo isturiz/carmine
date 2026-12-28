@@ -1,0 +1,212 @@
+/// What a click does by itself: "activation behaviour", DOM section 2.9 and the elements of HTML.
+namespace web
+
+/// What a checkbox or a group of radio buttons was before a click, in case a listener forbids it.
+struct Undo { node: dom.NodeId, was_checked: bool, was_mixed: bool, other: dom.NodeId }
+
+/// The first stop whose element does something when it is clicked. A checkbox changes at once.
+fn before_dispatch(vm: js.Vm, slot: u64, path: Vec<Step>) -> Spot {
+    world(vm) { w =>
+        let e = w.events.items[slot]
+        if e.kind != "click" || !is_a(e.face, I_MOUSE_EVENT) { return NO_SPOT }
+        let bubbles = e.bubbles
+        for i in 0..path.len() {
+            // Without bubbling only the target itself counts.
+            if i > 0 && !bubbles && path[i].target.is_none() { break }
+            if path[i].at.node.is_none() || !w.is_active(path[i].at.node) { continue }
+            w.press(path[i].at.node)
+            return path[i].at
+        }
+        NO_SPOT
+    }
+}
+
+/// The type of an `<input>`, or nothing for another element.
+fn World.input_type(w: World, n: dom.NodeId) -> str {
+    if !w.doc.is(n, "input") { return "" }
+    let t = std.text.ascii_lower_str(if w.doc.attr(n, "type") is .Some(v) { v.to_owned() } else { "text" })
+    match t {
+        "hidden" | "search" | "tel" | "url" | "email" | "password" | "date" | "month" | "week" | "time" | "datetime-local" | "number" | "range" | "color" | "checkbox" | "radio" | "file" | "submit" | "image" | "reset" | "button" => t,
+        _ => "text",
+    }
+}
+
+/// Whether an element has activation behaviour.
+priv fn World.is_active(w: World, n: dom.NodeId) -> bool {
+    let x = w.doc.node(n)
+    if x.kind != .Element || x.space != .Html { return false }
+    match w.doc.names.text(x.name) {
+        "a" | "area" => w.doc.attr(n, "href").is_some(),
+        "button" | "label" => true,
+        "input" => match w.input_type(n) { "checkbox" | "radio" | "submit" | "image" | "reset" => true, _ => false },
+        "summary" => !w.details_of(n).is_none(),
+        _ => false,
+    }
+}
+
+/// The `<details>` that a `<summary>` opens: it must be the first one in it.
+priv fn World.details_of(w: World, n: dom.NodeId) -> dom.NodeId {
+    let p = w.doc.node(n).parent
+    if p.is_none() || !w.doc.is(p, "details") { return dom.NONE }
+    let at = w.doc.node(p).first
+    while !at.is_none() && !w.doc.is(at, "summary") { at = w.doc.node(at).next }
+    if at == n { p } else { dom.NONE }
+}
+
+/// "Disabled", HTML section 4.10.18.5: by itself or by a `<fieldset>` around it, except in its first `<legend>`.
+fn World.is_disabled(w: World, n: dom.NodeId) -> bool {
+    match w.doc.names.text(w.doc.node(n).name) { "button" | "input" | "select" | "textarea" | "fieldset" | "option" | "optgroup" => {}, _ => return false }
+    if w.doc.attr(n, "disabled").is_some() { return true }
+    let inner = n
+    let at = w.doc.node(n).parent
+    while !at.is_none() {
+        if w.doc.is(at, "fieldset") && w.doc.attr(at, "disabled").is_some() {
+            let first = w.doc.node(at).first
+            while !first.is_none() && !w.doc.is(first, "legend") { first = w.doc.node(first).next }
+            if first.is_none() || first != inner { return true }
+        }
+        inner = at
+        at = w.doc.node(at).parent
+    }
+    false
+}
+
+/// "Legacy-pre-activation behaviour"
+priv fn World.press(mut w: World, n: dom.NodeId) {
+    let t = w.input_type(n)
+    if t != "checkbox" && t != "radio" { return }
+    let was = w.is_checked(n)
+    let mixed = w.is_mixed(n)
+    let other = if t == "radio" { w.checked_in_group(n) } else { dom.NONE }
+    w.undo.push(Undo { node: n, was_checked: was, was_mixed: mixed, other })
+    w.set_checked(n, if t == "radio" { true } else { !was })
+    w.set_mixed(n, false)
+}
+
+/// "Activation behaviour", or for a canceled event the way back.
+fn after_dispatch(mut vm: js.Vm, slot: u64, active: Spot, is_canceled: bool) needs { js.Host, Page } fails { js.Throw } {
+    let n = active.node
+    if n.is_none() { return }
+    let (page, tag, kind, is_off, is_connected) = world(vm) { w => (w.page, w.doc.names.text(w.doc.node(n).name).to_owned(), w.input_type(n), w.is_disabled(n), w.doc.is_connected(n)) }
+    if kind == "checkbox" || kind == "radio" {
+        let changed = world(vm) { w =>
+            let .Some(u) = w.undo.try_pop() else { return false }
+            if !is_canceled { return is_connected && w.is_checked(n) != u.was_checked || is_connected && kind == "checkbox" }
+            w.set_checked(n, u.was_checked)
+            w.set_mixed(n, u.was_mixed)
+            if !u.other.is_none() && u.other != n { w.set_checked(u.other, true) }
+            false
+        }
+        if changed {
+            fire(mut vm, active, I_EVENT, "input", true, false, true)?
+            fire(mut vm, active, I_EVENT, "change", true, false, false)?
+        }
+        return
+    }
+    if is_canceled || is_off { return }
+    match tag {
+        "a" | "area" => Page.follow(page, n),
+        "button" | "input" => {
+            let what = if tag == "input" { kind } else { std.text.ascii_lower_str(attr_of(vm, n, "type") ?? "submit") }
+            let form = world(vm) { w => w.form_of(n) }
+            if form.is_none() || what == "button" { return }
+            if what == "reset" { reset_form(mut vm, form)? } else { request_submit(mut vm, form, n)? }
+        }
+        "label" => {
+            let target = world(vm) { w => w.events.items[slot].target.node }
+            let control = world(vm) { w => if w.is_in_control(target, n) { dom.NONE } else { w.labeled(n) } }
+            if !control.is_none() { click(mut vm, control, true)? }
+        }
+        "summary" => {
+            let d = world(vm) { w => w.details_of(n) }
+            let open = attr_of(vm, d, "open").is_some()
+            change_attr(mut vm, d, "open", if open { .None } else { .Some("") })
+        }
+        _ => {}
+    }
+}
+
+/// Fires an event of the browser's own. False if a listener called `preventDefault`.
+fn fire(mut vm: js.Vm, at: Spot, f: u32, kind: str, bubbles: bool, cancelable: bool, composed: bool) -> bool needs { js.Host, Page } fails { js.Throw } {
+    let e = own_event(mut vm, f, kind, bubbles, cancelable, composed)
+    dispatch(mut vm, e, at)?
+}
+
+/// "Fire a synthetic pointer event" named `click`, as `element.click()` does.
+fn click(mut vm: js.Vm, n: dom.NodeId, trusted: bool) needs { js.Host, Page } fails { js.Throw } {
+    let is_blocked = world(vm) { w => w.is_disabled(n) || w.clicking.contains(n) }
+    if is_blocked { return }
+    world(vm) { w => w.clicking.push(n) }
+    let e = own_event(mut vm, I_POINTER_EVENT, "click", true, true, true)
+    let s = event_slot(vm, e)
+    let window = window_value(vm)
+    world(vm) { w =>
+        w.events.items[s].is_trusted = trusted
+        w.events.items[s].fields[MOUSE_EVENT_INIT_VIEW.to_u64()] = window
+    }
+    let r = try dispatch(mut vm, e, node_spot(n))
+    world(vm) { w => w.clicking.retain({ x => x != n }) }
+    let _ = r?
+}
+
+/// Whether a click inside a `<label>` hit something that handles clicks itself.
+priv fn World.is_in_control(w: World, target: dom.NodeId, label: dom.NodeId) -> bool {
+    let at = target
+    while !at.is_none() && at != label {
+        match w.doc.names.text(w.doc.node(at).name) {
+            "button" | "input" | "select" | "textarea" | "label" | "iframe" | "embed" | "details" | "audio" | "video" => return true,
+            "a" => if w.doc.attr(at, "href").is_some() { return true },
+            _ => {}
+        }
+        at = w.doc.node(at).parent
+    }
+    false
+}
+
+/// "Labeled control"
+fn World.labeled(w: World, label: dom.NodeId) -> dom.NodeId {
+    if w.doc.attr(label, "for") is .Some(id) {
+        let n = w.element_by_id(w.doc.tree_root(label), id)
+        return if !n.is_none() && w.is_labelable(n) { n } else { dom.NONE }
+    }
+    let at = w.doc.following(label, label)
+    while !at.is_none() && !w.is_labelable(at) { at = w.doc.following(at, label) }
+    at
+}
+
+fn World.is_labelable(w: World, n: dom.NodeId) -> bool {
+    let x = w.doc.node(n)
+    if x.kind != .Element || x.space != .Html { return false }
+    match w.doc.names.text(x.name) { "button" | "meter" | "output" | "progress" | "select" | "textarea" => true, "input" => w.input_type(n) != "hidden", _ => false }
+}
+
+// Forms
+
+/// `form.requestSubmit()` and what a submit button does.
+fn request_submit(mut vm: js.Vm, form: dom.NodeId, button: dom.NodeId) needs { js.Host, Page } fails { js.Throw } {
+    let (page, is_ready) = world(vm) { w => (w.page, w.doc.is_connected(form) && !w.submitting.contains(form)) }
+    if !is_ready { return }
+    world(vm) { w => w.submitting.push(form) }
+    let r = try {
+        let e = own_event(mut vm, I_SUBMIT_EVENT, "submit", true, true, false)
+        let s = event_slot(vm, e)
+        let b = if button.is_none() { js.NULL } else { wrap(mut vm, button) }
+        world(vm) { w => w.events.items[s].fields[SUBMIT_EVENT_INIT_SUBMITTER.to_u64()] = b }
+        dispatch(mut vm, e, node_spot(form))?
+    } catch {
+        js.Throw { .. } => {
+            world(vm) { w => w.submitting.retain({ x => x != form }) }
+            fail js.Throw {}
+        }
+    }
+    let is_there = world(vm) { w => w.submitting.retain({ x => x != form }); w.doc.is_connected(form) }
+    if r && is_there { Page.submit(page, form, button) }
+}
+
+/// "Reset a form"
+fn reset_form(mut vm: js.Vm, form: dom.NodeId) needs { js.Host, Page } fails { js.Throw } {
+    if !fire(mut vm, node_spot(form), I_EVENT, "reset", true, true, false)? { return }
+    world(vm) { w =>
+        for n in w.controls.keys() { let id = dom.NodeId { ix: n }; if w.form_of(id) == form { let _ = w.controls.remove(n); w.doc.revision += 1 } }
+    }
+}
