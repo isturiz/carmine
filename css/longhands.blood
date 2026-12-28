@@ -100,18 +100,18 @@ pub fn Store.longhand(mut s: Store, p: Prop, mut i: In) -> Option<Val> {
         }
         .RowGap | .ColumnGap => s.word_or_size(mut i, .Normal, .NotNegative)
         .LetterSpacing | .WordSpacing => s.word_or_size(mut i, .Normal, .Any)
-        .TextIndent => { let d = s.size(mut i, .Any, true)?; while i.word() is .Some(.Hanging | .EachLine) { i.bump() }; .Some(.Dim { d }) }
+        .TextIndent => { while i.word() is .Some(.Hanging | .EachLine) { i.bump() }; let d = s.size(mut i, .Any, true)?; while i.word() is .Some(.Hanging | .EachLine) { i.bump() }; .Some(.Dim { d }) }
         .ZIndex => { if i.eat(.Auto) { .Some(.Word { w: .Auto }) } else { .Some(.Int { v: s.integer(mut i)? }) } }
         .Order => .Some(.Int { v: s.integer(mut i)? })
         .ColumnCount => { if i.eat(.Auto) { return .Some(.Word { w: .Auto }) }; let v = s.integer(mut i)?; if v < 1 { .None } else { .Some(.Int { v }) } }
         .LineClamp => { if i.eat(.None) { return .Some(.Word { w: .None }) }; let v = s.integer(mut i)?; if v < 1 { .None } else { .Some(.Int { v }) } }
         .ColumnWidth => { if i.eat(.Auto) { .Some(.Word { w: .Auto }) } else { .Some(.Dim { d: s.size(mut i, .NotNegative, false)? }) } }
-        .FlexGrow | .FlexShrink => { let v = s.plain_number(mut i)?; if v < 0.0 { .None } else { .Some(.Num { v }) } }
+        .FlexGrow | .FlexShrink => { let math = i.kind() == .Function; let v = s.plain_number(mut i)?; if v < 0.0 && !math { .None } else { .Some(.Num { v: std.f32.max(v, 0.0) }) } }
         .Opacity => .Some(.Num { v: std.f32.clamp(s.number_or_share(mut i)?, 0.0, 1.0) })
         .AspectRatio => s.ratio(mut i)
         .VerticalAlign => { if i.word() is .Some(w) && vertical_align_of(w).is_some() { i.bump(); .Some(.Word { w }) } else { .Some(.Dim { d: s.size(mut i, .Any, true)? }) } }
         .JustifyContent | .JustifyItems | .JustifySelf | .AlignContent | .AlignItems | .AlignSelf => alignment(p, mut i)
-        .TextTransform => { let found: Option<Word> = .None; while i.word() is .Some(w) && transform_case_of(w).is_some() { if found.is_none() || found is .Some(.FullWidth) { found = .Some(w) }; i.bump() }; .Some(.Word { w: found? }) }
+        .TextTransform => text_case(mut i)
         .TabSize => { let j = i.until(i.end); if s.plain_number(mut j) is .Some(v) { i.at = j.at; return if v < 0.0 { .None } else { .Some(.Num { v }) } }; .Some(.Dim { d: s.size(mut i, .NotNegative, false)? }) }
         .TextDecorationLine => words(mut i) { w => w is .None | .Underline | .Overline | .LineThrough | .Blink }.map { move of => s.put(.Words { of }) }
         .TextDecorationThickness => { if i.eat(.FromFont) { .Some(.Word { w: .Auto }) } else { s.word_or_size(mut i, .Auto, .NotNegative) } }
@@ -139,7 +139,7 @@ pub fn Store.longhand(mut s: Store, p: Prop, mut i: In) -> Option<Val> {
         .Transform => s.transform(mut i)
         .Translate => { if i.eat(.None) { return .Some(.Word { w: .None }) }; let x = s.size(mut i, .Any, true)?; let y = s.size(mut i, .Any, true) ?? Dim.px(0.0); let _ = s.size(mut i, .Any, false); .Some(s.put(.Moves { of: [Move.Translate { x, y }] })) }
         .Scale => { if i.eat(.None) { return .Some(.Word { w: .None }) }; let x = s.number_or_share(mut i)?; let y = s.number_or_share(mut i) ?? x; let _ = s.number_or_share(mut i); .Some(s.put(.Moves { of: [Move.Scale { x, y }] })) }
-        .Rotate => { if i.eat(.None) { return .Some(.Word { w: .None }) }; let _ = i.eat(.Z); let v = s.degrees(mut i)?; .Some(s.put(.Moves { of: [Move.Turn { degrees: v }] })) }
+        .Rotate => { if i.eat(.None) { return .Some(.Word { w: .None }) }; let m = s.turn(mut i)?; .Some(s.put(.Moves { of: [m] })) }
         .Filter | .BackdropFilter => s.filters(mut i)
         .Clip | .ClipPath => s.clip(p, mut i)
         .GridTemplateColumns | .GridTemplateRows | .GridAutoColumns | .GridAutoRows => s.tracks(p, mut i)
@@ -154,6 +154,31 @@ pub fn Store.longhand(mut s: Store, p: Prop, mut i: In) -> Option<Val> {
         .AnimationIterationCount => { let of: Vec<bool> = []; while true { if i.eat(.Infinite) { of.push(false) } else { let _ = s.plain_number(mut i)?; of.push(true) }; if !i.eat_kind(.Comma) { break } }; .Some(s.put(.Flags { of })) }
         _ => .None
     }
+}
+
+/// `none`, or one of the three cases with or without the two words for width.
+priv fn text_case(mut i: In) -> Option<Val> {
+    if i.word() is .Some(.None | .MathAuto) { let w = i.word() ?? .None; i.bump(); return .Some(.Word { w }) }
+    let case: Word = .None
+    let (wide, kana, any) = (false, false, false)
+    while i.word() is .Some(w) {
+        if w is .Uppercase | .Lowercase | .Capitalize && case == .None { case = w } else if w == .FullWidth && !wide { wide = true } else if w == .FullSizeKana && !kana { kana = true } else { return .None }
+        any = true
+        i.bump()
+    }
+    if any { .Some(.Word { w: case }) } else { .None }
+}
+
+/// `rotate`: an angle, with an axis before or after it.
+pub fn Store.turn(mut s: Store, mut i: In) -> Option<Move> {
+    let axis: [f32; 3] = [0.0, 0.0, 1.0]
+    // A plain number is part of the axis: `rotate` takes no angle without a unit.
+    let angle = if i.kind() == .Number { Option<f32>.None } else { s.degrees(mut i) }
+    if i.eat(.X) { axis = [1.0, 0.0, 0.0] } else if i.eat(.Y) { axis = [0.0, 1.0, 0.0] } else if !i.eat(.Z) && !i.done() && i.kind() is .Number | .Function {
+        for n in 0..3 { axis[n] = s.plain_number(mut i)? }
+    }
+    if angle.is_none() { angle = s.degrees(mut i) }
+    .Some(turned_around(axis, angle?))
 }
 
 /// One keyword or a length.

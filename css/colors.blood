@@ -155,6 +155,12 @@ pub fn Store.color_function(mut s: Store, name: str, mut i: In, depth: u32) -> O
     let low = std.text.ascii_lower_str(name)
     match low {
         "color-mix" => return s.color_mix(mut i, depth)
+        // The one of black and white that is easier to read on a colour (css-color-5, 7).
+        "contrast-color" => {
+            let Tint.Of { shade } = s.tint(mut i, depth)? else { return .None }
+            let l = shade.to(.XyzD65).c[1]
+            return .Some(.Of { shade: Shade.of(if (l + 0.05) * (l + 0.05) > 0.0525 { base.BLACK } else { base.WHITE }) })
+        }
         "light-dark" => {
             let a = s.tint(mut i, depth)?
             if !i.eat_kind(.Comma) { return .None }

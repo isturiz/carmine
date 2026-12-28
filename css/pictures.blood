@@ -101,7 +101,7 @@ pub fn Store.radial(mut s: Store, mut i: In, repeating: bool) -> Option<ImageSpe
                 if reach.is_some() { break }
                 let .Some(rx) = s.size(mut i, .NotNegative, true) else { break }
                 let ry = s.size(mut i, .NotNegative, true)
-                if ry.is_none() { if circle == .Some(false) { return .None }; circle = .Some(true) }
+                if ry.is_none() { if circle == .Some(false) || !(rx is .Of { unit, .. } && unit != .Percent) && !(rx is .Calc) { return .None }; circle = .Some(true) } else if circle == .Some(true) { return .None }
                 reach = .Some(.Set { rx, ry: ry ?? rx })
             }
         }
@@ -153,6 +153,8 @@ pub fn Store.place(mut s: Store, mut i: In) -> Option<(Dim, Dim)> {
     let parts: u64 = 0
     while parts < 4 {
         if i.word() is .Some(w) && w is .Left | .Right | .Top | .Bottom | .Center | .XStart | .XEnd | .YStart | .YEnd {
+            // After a length only the other axis may follow, and that comes second.
+            if bare && w is .Left | .Right | .XStart | .XEnd { return .None }
             i.bump()
             parts += 1
             if w == .Center { loose.push(Dim.percent(50.0)); continue }
@@ -164,7 +166,7 @@ pub fn Store.place(mut s: Store, mut i: In) -> Option<(Dim, Dim)> {
             if w is .Left | .Right | .XStart | .XEnd { if x.is_some() { return .None }; x = .Some(own) } else { if y.is_some() { return .None }; y = .Some(own) }
             if d is .Some(v) && !more {
                 parts += 1
-                if parts == 2 { loose.push(v) } else {
+                if parts == 2 { if w is .Top | .Bottom | .YStart | .YEnd { return .None }; loose.push(v) } else {
                     // The second side of a pair keeps its own length.
                     let kept = if w is .Right | .Bottom | .XEnd | .YEnd { s.from_end(v) } else { v }
                     if w is .Left | .Right | .XStart | .XEnd { x = .Some(kept) } else { y = .Some(kept) }
@@ -259,6 +261,13 @@ pub fn Store.numbers(mut s: Store, mut i: In, most: u64) -> Option<Vec<f32>> {
 /// What a turn away from the viewer leaves of a width.
 priv fn narrower(degrees: f32) -> f32 { std.f32.cos(degrees * std.f32.PI / 180.0) }
 
+/// A turn around any axis, as a flat page shows it.
+priv fn turned_around(axis: [f32; 3], d: f32) -> Move {
+    let (x, y, z) = (axis[0], axis[1], axis[2])
+    if x == 0.0 && y == 0.0 { if z == 0.0 { .Scale { x: 1.0, y: 1.0 } } else { .Turn { degrees: if z < 0.0 { -d } else { d } } } }
+    else if y == 0.0 && z == 0.0 { .Scale { x: 1.0, y: narrower(d) } } else if x == 0.0 && z == 0.0 { .Scale { x: narrower(d), y: 1.0 } } else { .Scale { x: 1.0, y: 1.0 } }
+}
+
 /// Transform functions. Those in space keep what a flat page shows of them: `rotateY()` makes narrower, `translateZ()` nothing.
 pub fn Store.transform(mut s: Store, mut i: In) -> Option<Val> {
     if i.eat(.None) { return .Some(.Word { w: .None }) }
@@ -289,8 +298,7 @@ pub fn Store.move_of(mut s: Store, name: str, mut i: In) -> Option<Move> {
         "rotate3d" => {
             let v: Vec<f32> = []
             for _ in 0..3 { v.push(s.plain_number(mut i)?); if !i.eat_kind(.Comma) { return .None } }
-            let d = s.degrees(mut i)?
-            if v[0] == 0.0 && v[1] == 0.0 { .Turn { degrees: if v[2] < 0.0 { -d } else { d } } } else if v[1] == 0.0 && v[2] == 0.0 { .Scale { x: 1.0, y: narrower(d) } } else if v[0] == 0.0 && v[2] == 0.0 { .Scale { x: narrower(d), y: 1.0 } } else { .Scale { x: 1.0, y: 1.0 } }
+            turned_around([v[0], v[1], v[2]], s.degrees(mut i)?)
         }
         "skew" => { let x = s.degrees(mut i)?; .Skew { x, y: if i.eat_kind(.Comma) { s.degrees(mut i)? } else { 0.0 } } }
         "skewx" => .Skew { x: s.degrees(mut i)?, y: 0.0 }, "skewy" => .Skew { x: 0.0, y: s.degrees(mut i)? }

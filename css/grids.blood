@@ -29,9 +29,12 @@ pub fn Store.track(mut s: Store, mut i: In) -> Option<TrackSpec> {
     .Some(t)
 }
 
+/// Whether the size is a length or has one on one side, as every track must beside `auto-fill` (css-grid-2, 7.2.3).
+priv fn is_fixed_track(t: TrackSpec) -> bool { match t { .One { of } => of is .Set, .MinMax { min, max } => min is .Set || max is .Set, .Fit => false } }
+
 /// `[a b]`: names for the line after `before` tracks.
 priv fn line_names(mut i: In, before: u64, mut out: Vec<(str, u32)>) -> Option<()> {
-    while i.kind() == .OpenSquare {
+    if i.kind() == .OpenSquare {
         let sub = i.inside()
         while sub.kind() == .Ident { if out.len() < MAX_TRACKS { out.push((sub.text(sub.token()).to_owned(), before.to_u32() + 1)) }; sub.bump() }
         if !sub.done() { return .None }
@@ -54,6 +57,7 @@ pub fn Store.tracks(mut s: Store, p: Prop, mut i: In) -> Option<Val> {
         if template { line_names(mut i, t.tracks.len(), mut t.lines)? }
     }
     if t.tracks.is_empty() && t.repeat.is_empty() { return .None }
+    if t.repeat_at.is_some() && (t.tracks.any({ x => !is_fixed_track(x) }) || t.repeat.any({ x => !is_fixed_track(x) })) { return .None }
     .Some(s.put(.Tracks { of: t }))
 }
 
@@ -130,9 +134,9 @@ pub fn Store.grid_line(mut s: Store, mut i: In) -> Option<LineSpec> {
     for _ in 0..3 {
         if i.word() == .Some(.Span) && !l.span { l.span = true; i.bump() }
         else if i.kind() is .Number | .Function && l.number == 0 { l.number = s.integer(mut i)?; if l.number == 0 { return .None }; any = true }
-        else if i.kind() == .Ident && l.name.is_empty() { l.name = i.name().to_owned(); i.bump(); any = true }
+        else if i.kind() == .Ident && l.name.is_empty() && !(i.word() is .Some(.Auto | .Span | .Initial | .Inherit | .Unset | .Revert | .RevertLayer)) { l.name = i.name().to_owned(); i.bump(); any = true }
         else { break }
     }
-    if !any || (l.span && l.number < 0) { return .None }
+    if !any || (l.span && l.number < 0) || i.word() is .Some(.Auto | .Span) { return .None }
     .Some(l)
 }

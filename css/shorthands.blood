@@ -193,7 +193,13 @@ pub fn Store.shorthand(mut s: Store, p: Prop, mut i: In) -> Option<()> {
         .TextWrap => {
             let mode: Word = .Wrap
             if !(i.word() is .Some(.Wrap | .Nowrap | .Balance | .Pretty | .Stable | .Auto)) { return .None }
-            while i.word() is .Some(.Wrap | .Nowrap | .Balance | .Pretty | .Stable | .Auto) { if i.word() == .Some(.Nowrap) { mode = .Nowrap }; i.bump() }
+            let (modes, styles): (u32, u32) = (0, 0)
+            while i.word() is .Some(.Wrap | .Nowrap | .Balance | .Pretty | .Stable | .Auto) {
+                if i.word() is .Some(.Wrap | .Nowrap) { modes += 1 } else { styles += 1 }
+                if i.word() == .Some(.Nowrap) { mode = .Nowrap }
+                i.bump()
+            }
+            if modes > 1 || styles > 1 { return .None }
             s.add(.TextWrapMode, .Word { w: mode })
             .Some(())
         }
@@ -412,6 +418,8 @@ pub fn Store.drawn(mut s: Store, mut i: In, mut rows: Val, mut areas: Val) -> Op
     let j = i.until(i.end)
     while true {
         line_names(mut j, t.tracks.len(), mut t.lines)?
+        // Between two rows both may name the line.
+        if n > 0 && j.kind() == .OpenSquare { line_names(mut j, t.tracks.len(), mut t.lines)?; if j.kind() != .Str { return .None } }
         if j.kind() != .Str { break }
         if !area_row(j.text(j.token()), n, mut columns, mut of) || n.to_u64() > MAX_TRACKS { return .None }
         n += 1
