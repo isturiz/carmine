@@ -137,7 +137,7 @@ pub fn list(doc: dom.Document, styles: css.Styles, tree: layout.Tree) -> List {
     let ends = line_ends(styles, tree)
     while s.stack.try_pop() is .Some(v) { sort_one(mut s, mut l, styles, tree, v, canvas, root, ends) }
     settle(mut s, doc, tree)
-    emit(mut l, s, styles, tree, canvas)
+    emit(mut l, s, doc, styles, tree, canvas)
     l.count = l.items.len()
     move l
 }
@@ -373,8 +373,9 @@ priv fn List.stick(mut l: List, tree: layout.Tree, k: layout.Sticky, place: Plac
 }
 
 /// Second pass: the layers one after the other, each in the steps of appendix E.
-priv fn emit(mut l: List, s: Sorter, styles: css.Styles, tree: layout.Tree, canvas: dom.NodeId) {
+priv fn emit(mut l: List, s: Sorter, doc: dom.Document, styles: css.Styles, tree: layout.Tree, canvas: dom.NodeId) {
     let steps: Vec<Step> = [Step.Open { at: 0 }]
+    let shapes = Shapes.new()
     // Layers that are fully transparent are still under the pointer, but not drawn.
     let mute: u32 = 0
     while steps.try_pop() is .Some(step) {
@@ -385,7 +386,7 @@ priv fn emit(mut l: List, s: Sorter, styles: css.Styles, tree: layout.Tree, canv
                 let f = tree.fragments[y.f.to_u64()]
                 if (y.opacity < 1.0 || y.veil != 0u32) && mute == 0 { l.add(What.Open { opacity: y.opacity, lone: false, veil: y.veil }, f.rect, s.own[y.f.to_u64()].place, f.node, y.f) }
                 l.draw_fragment(s, styles, tree, y.f, canvas, mute > 0)
-                l.draw_body(s, styles, tree, y.f, mute > 0)
+                l.draw_body(s, doc, styles, tree, y.f, mute > 0, mut shapes)
                 steps.push(Step.Close { at })
                 steps.push(Step.Above { at, next: 0 })
                 steps.push(Step.Lines { at, next: 0 })
@@ -412,8 +413,8 @@ priv fn emit(mut l: List, s: Sorter, styles: css.Styles, tree: layout.Tree, canv
                 let k = next
                 while k < v.len() {
                     match v[k] {
-                        .Box { f } => { l.draw_fragment(s, styles, tree, f, canvas, mute > 0); l.draw_body(s, styles, tree, f, mute > 0) }
-                        .Body { f } => l.draw_body(s, styles, tree, f, mute > 0)
+                        .Box { f } => { l.draw_fragment(s, styles, tree, f, canvas, mute > 0); l.draw_body(s, doc, styles, tree, f, mute > 0, mut shapes) }
+                        .Body { f } => l.draw_body(s, doc, styles, tree, f, mute > 0, mut shapes)
                         .Layer { at: inner } => { steps.push(Step.Lines { at, next: k + 1 }); steps.push(Step.Open { at: inner }); break }
                     }
                     k += 1
@@ -501,7 +502,7 @@ priv fn List.draw_fragment(mut l: List, s: Sorter, styles: css.Styles, tree: lay
 }
 
 /// The picture of a replaced fragment, clipped to the inside of its box.
-priv fn List.draw_body(mut l: List, s: Sorter, styles: css.Styles, tree: layout.Tree, ix: u32, mute: bool) {
+priv fn List.draw_body(mut l: List, s: Sorter, doc: dom.Document, styles: css.Styles, tree: layout.Tree, ix: u32, mute: bool, mut shapes: Shapes) {
     let f = tree.fragments[ix.to_u64()]
     let .Replaced { rect } = f.content else { return }
     if mute || !(styles.list[f.style.to_u64()].text.visibility is .Visible) { return }
@@ -515,6 +516,8 @@ priv fn List.draw_body(mut l: List, s: Sorter, styles: css.Styles, tree: layout.
         l.clips.push(Clip { parent: place.clip, space: place.space, rect: room, corners })
         place.clip = (l.clips.len() - 1).to_u32()
     }
+    let n = doc.node(f.node)
+    if n.kind is .Element && n.space == .Svg { l.add(What.Drawing { at: l.drawing_of(doc, styles, f.node, mut shapes) }, rect, place, f.node, ix); return }
     l.add(What.Picture { sharp: styles.list[f.style.to_u64()].text.pixelated }, rect, place, f.node, ix)
 }
 

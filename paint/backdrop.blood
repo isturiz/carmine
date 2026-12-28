@@ -94,7 +94,7 @@ fn Drawing.draw_backdrop(mut d: Drawing, mut p: Painter, l: List, b: Backdrop, i
     }
 }
 
-priv const NOBODY: u32 = 0xffffffff
+const NOBODY: u32 = 0xffffffff
 
 fn floor_div(a: i32, b: i32) -> i32 { let q = a / b; if a % b < 0 { q - 1 } else { q } }
 
@@ -123,8 +123,8 @@ priv fn Frame.tile_of(mut f: Frame, of: css.Background, w: i32, h: i32, width: f
     .Some((f.tiles.len() - 1).to_u32())
 }
 
-/// Which picture to look for: that of a node, or one with an address.
-struct PictureOf { node: u32, href: Option<str>, sharp: bool = false }
+/// Which picture to look for: that of a node, one with an address, or an `<svg>` of the document.
+struct PictureOf { node: u32, href: Option<str> = .None, sharp: bool = false, drawn: Option<view Drawn> = .None }
 
 /// The ink of a picture that fills `tile` and repeats from there.
 fn Drawing.picture_ink(mut d: Drawing, mut p: Painter, of: PictureOf, tile: Pixels, pictures: Pictures) -> Option<Ink> {
@@ -141,6 +141,7 @@ fn Drawing.picture_ink(mut d: Drawing, mut p: Painter, of: PictureOf, tile: Pixe
 
 /// `unit` is how many of the `w` by `h` device pixels make a CSS pixel.
 fn Album.find(mut a: Album, of: PictureOf, pictures: Pictures, w: u32, h: u32, unit: f64) -> Option<u32> {
+    if of.drawn is .Some(d) { return a.vector(NOBODY, d.name, d.bytes, w, h, unit) }
     if of.href is .Some(href) {
         if pictures.by_url.get_view(href) is .Some(i) { return a.sized(NOBODY, href, i, w, h, of.sharp) }
         if pictures.vectors_by_url.get_view(href) is .Some(bytes) { return a.vector(NOBODY, href, bytes, w, h, unit) }
@@ -152,17 +153,17 @@ fn Album.find(mut a: Album, of: PictureOf, pictures: Pictures, w: u32, h: u32, u
 }
 
 /// The picture of an element in its place.
-fn Drawing.draw_picture(mut d: Drawing, mut p: Painter, node: u32, sharp: bool, r: base.Rect, m: Matrix, pictures: Pictures, seen: Seen) {
+fn Drawing.draw_picture(mut d: Drawing, mut p: Painter, of: PictureOf, r: base.Rect, m: Matrix, pictures: Pictures, seen: Seen) {
     if m.is_upright() {
         let px = snapped(m.around(Span2.of(r)))
         if px.meet(seen.bounds).is_empty() { return }
-        if d.picture_ink(mut p, PictureOf { node, href: .None, sharp }, px, pictures) is .Some(ink) { d.frame.shape(Form.Box, ink, px, seen) }
+        if d.picture_ink(mut p, of, px, pictures) is .Some(ink) { d.frame.shape(Form.Box, ink, px, seen) }
         return
     }
     let bounds = touched(m.around(Span2.of(r)))
     if bounds.meet(seen.bounds).is_empty() { return }
     let s = Span2.of(r)
-    if d.turned_ink(mut p, PictureOf { node, href: .None, sharp }, s, m, pictures, false) is .Some(ink) {
+    if d.turned_ink(mut p, of, s, m, pictures, false) is .Some(ink) {
         let form = d.path_of(Round { x0: s.x0, y0: s.y0, x1: s.x1, y1: s.y1 }, m)
         d.frame.shape(form, ink, bounds, seen)
     }

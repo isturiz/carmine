@@ -96,9 +96,10 @@ priv fn Drawing.draw_item<G: Glyphs>(mut d: Drawing, mut p: Painter, look: Look,
         .Border { at, corners } | .Outline { at, corners } => if d.near(m, item.rect, 1.0, seen) { d.draw_frame(l, l.frames[at.to_u64()], item.rect, corners, m, seen) }
         .Shadow { at, corners } => d.draw_shadow(mut p, l, l.shadows[at.to_u64()], item.rect, corners, m, seen)
         .Picture { sharp } => if d.near(m, item.rect, 1.0, seen) {
-            d.draw_picture(mut p, item.node, sharp, item.rect, m, pictures, seen)
+            d.draw_picture(mut p, PictureOf { node: item.node, sharp }, item.rect, m, pictures, seen)
             if marks.selected.contains(item.node) { d.fill(l, item.rect, 0, m, Ink.Flat { color: dim(premultiplied(marks.selection), 128u32) }, seen, false) }
         }
+        .Drawing { at } => if d.near(m, item.rect, 1.0, seen) { d.draw_picture(mut p, PictureOf { node: NOBODY, drawn: .Some(l.drawings[at.to_u64()]) }, item.rect, m, pictures, seen) }
         .Text { line } => { let t = l.lines[line.to_u64()]; if d.near(m, t.ink, 1.0, seen) { d.draw_words(mut p, l, t, item, m, mut g, marks, seen) } }
         .Bullet { kind, color } => if d.near(m, item.rect, 1.0, seen) { d.draw_bullet(kind, item.rect, m, premultiplied(color), seen) }
         .Bars { at } => { let s = l.scrollers[at.to_u64()]; if marks.bars.get_cloned(s.fragment) is .Some(b) { d.draw_bars(s, b, scrolls.offset(s.fragment, d.scale), m, seen) } }
