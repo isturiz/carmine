@@ -51,13 +51,13 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 | WPT tree construction, scripts on and off | 66e15b9a | 3,890 / 3,898 | 2026-12-27 |
 | WPT tree construction, `scripted_*` | 66e15b9a | 0 / 6 | 2026-12-27 |
 | WPT URL data | 66e15b9a | 3,851 / 4,051 | 2026-12-27 |
-| WPT `css/` tests that need no scripts, of the folders in the checkout | 66e15b9a | 9,481 / 13,865 | 2026-12-27 |
+| WPT `css/` tests that need no scripts, of the folders in the checkout | 66e15b9a | 9,561 / 13,865 | 2026-12-27 |
 | test262 without `intl402` and `staging`, both modes | 3bdf15a6 | 81,293 / 94,307 | 2026-12-27 |
 | Unicode LineBreakTest | 18.0.0 | 19,346 / 19,346 | 2026-12-27 |
 | Unicode BidiCharacterTest | 18.0.0 | 91,707 / 91,707 | 2026-12-27 |
 | WPT and html5lib encodings | 66e15b9a, c5495c5 | 493 / 499 | 2026-12-27 |
 
-The suites are in `third_party/`, which isn't in Git: `html5lib-tests` c5495c5 (tokenizer; its tree construction tests moved to WPT, `html/syntax/parsing/resources`), `test262` 3bdf15a6, `wpt` 66e15b9a (a sparse checkout: `css`, `dom`, `html/syntax`, `html/dom`, `url`, `encoding`). A Blood program that fetches them at these revisions is still to be written.
+The suites are in `third_party/`, which isn't in Git: `html5lib-tests` c5495c5 (tokenizer; its tree construction tests moved to WPT, `html/syntax/parsing/resources`), `test262` 3bdf15a6, `wpt` 66e15b9a (a sparse checkout: `css`, `dom`, `html/syntax`, `html/dom`, `url`, `encoding`, `interfaces`). A Blood program that fetches them at these revisions is still to be written.
 
 ## Blocked or refused
 
