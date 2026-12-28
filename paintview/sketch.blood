@@ -91,10 +91,12 @@ pub fn Sketch.node(s: Sketch, f: u32) -> dom.NodeId { s.fragments[f.to_u64()].no
 
 pub fn Sketch.tree(s: Sketch) -> layout.Tree { layout.Tree { fragments: s.fragments.clone(), size: s.size } }
 
-pub fn Sketch.list(s: Sketch) -> paint.List {
+pub fn Sketch.list(s: Sketch) -> paint.List { paint.list(s.doc, s.computed(), s.tree()) }
+
+pub fn Sketch.computed(s: Sketch) -> css.Styles {
     let styles = css.Styles { list: s.styles.clone(), of: Vec.filled<u32>(s.doc.nodes.len(), 0), before: Map.new<u32, u32>(), after: Map.new<u32, u32>(), marker: Map.new<u32, u32>() }
     for f in s.fragments { styles.of[f.node.at()] = f.style }
-    paint.list(s.doc, styles, s.tree())
+    styles
 }
 
 pub fn no_pictures() -> paint.Pictures { paint.Pictures { by_node: Map.new<u32, image.Image>(), by_url: Map.new<str, image.Image>() } }

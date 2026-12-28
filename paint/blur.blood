@@ -5,6 +5,8 @@ namespace paint
 priv const WIDEST: f64 = 500.0
 /// Above this, a blur is computed on a smaller picture: it has no detail that would be lost.
 priv const FINE: f64 = 6.0
+/// Samples in one mask at most. Only boxes with radii of a thousand pixels and more reach that; their shadows get a little softer.
+priv const SAMPLES: f64 = 1_000_000.0
 /// Masks kept at most.
 priv const KEPT: u64 = 256
 
@@ -14,7 +16,15 @@ struct BlurKey { w: i32, h: i32, sigma: i32, rx: [i32; 4], ry: [i32; 4] }
 
 /// Coverage of a blurred shape that is `w` by `h` device pixels with its margins, in `mw` by `mh` samples.
 @derive(Eq, Show)
-struct BlurMask { w: i32, h: i32, mw: u64, mh: u64, cover: Vec<u8> }
+struct BlurMask {
+    w: i32
+    h: i32
+    mw: u64
+    mh: u64
+    cover: Vec<u8>
+    /// For each of the `w` columns, the sample at its left, and in the upper 16 bits how many 256ths of the next one to take.
+    columns: Vec<u32>
+}
 
 struct Blurs { masks: Vec<BlurMask> = [], places: std.BTreeMap<BlurKey, u32> }
 
@@ -37,14 +47,16 @@ fn Blurs.get(mut b: Blurs, shape: Round, sigma: f64) -> u32 {
     if b.places.get_cloned(key) is .Some(at) { return at }
     let full_w = limited(std.f64.ceil(w)) + 2 * ext
     let full_h = limited(std.f64.ceil(h)) + 2 * ext
-    let shrink = std.f64.max(sigma / FINE, 1.0)
+    let (long_w, long_h) = (full_w.to_f64(), full_h.to_f64())
+    let shrink = std.f64.max(std.f64.max(sigma / FINE, 1.0), std.f64.max(std.f64.sqrt(long_w * long_h / SAMPLES), std.f64.max(long_w, long_h) / 8192.0))
     let mw = std.f64.ceil(full_w.to_f64() / shrink).to_u64()
     let mh = std.f64.ceil(full_h.to_f64() / shrink).to_u64()
     let (sx, sy) = (mw.to_f64() / full_w.to_f64(), mh.to_f64() / full_h.to_f64())
     let small = Round { x0: ext.to_f64() * sx, y0: ext.to_f64() * sy, x1: (ext.to_f64() + w) * sx, y1: (ext.to_f64() + h) * sy }
     for i in 0..4 { small.rx[i] = shape.rx[i] * sx; small.ry[i] = shape.ry[i] * sy }
     let cover = blurred(small, mw, mh, sigma * sx, sigma * sy)
-    b.masks.push(BlurMask { w: full_w, h: full_h, mw, mh, cover })
+    let columns = [{ let (c, _, part) = between(x, full_w, mw); c.to_u32() | (part << 16u32) } for x in 0i32..full_w]
+    b.masks.push(BlurMask { w: full_w, h: full_h, mw, mh, cover, columns })
     let at = (b.masks.len() - 1).to_u32()
     b.places.insert(key, at)
     at
@@ -70,7 +82,7 @@ priv fn kernel(sigma: f64) -> Vec<f32> {
 
 /// A Gaussian blur, first along the rows and then along the columns.
 priv fn blurred(shape: Round, w: u64, h: u64, sx: f64, sy: f64) -> Vec<u8> {
-    let row = Row.new(w.to_i32())
+    let row = Row.new(0, w.to_i32())
     let kx = kernel(sx)
     let ky = kernel(sy)
     let rx = kx.len() / 2
@@ -148,28 +160,63 @@ fn BlurMask.density(m: BlurMask, x: f64, y: f64, w: f64, h: f64) -> u32 {
 
 /// Coverage of the pixels `x0..x1` of row `y`, put in `out` from its start.
 @overflow(wrap)
-fn BlurMask.row(m: BlurMask, b: Blur, y: i32, x0: i32, x1: i32, mut out: [u8]) {
-    let n = (x1 - x0).to_u64()
-    if y < b.y || y >= b.y + b.h || out.len < n { for i in 0..std.num.min(n, out.len) { out[i] = 0u8 }; return }
-    let (r0, r1, fy) = between(folded(y - b.y, b.h, m.h), m.h, m.mh)
-    let (top, low) = (m.cover.view_of()[r0 * m.mw..(r0 + 1) * m.mw], m.cover.view_of()[r1 * m.mw..(r1 + 1) * m.mw])
-    let one_to_one = m.mw.to_i32() == m.w
-    // Between the two halves of the mask all pixels are the same.
+fn BlurMask.row(m: BlurMask, b: Blur, y: i32, x0: i32, x1: i32, mut mixed: Mixed, mut out: [u8]) {
+    let n = std.num.min((x1 - x0).to_u64(), out.len)
+    if y < b.y || y >= b.y + b.h { for i in 0..n { out[i] = 0u8 }; return }
+    m.mix_rows(b.mask, folded(y - b.y, b.h, m.h), mut mixed)
+    let samples = mixed.samples.view_of()
+    // The left half of the mask, its middle column as often as needed, and the right half.
     let half = m.w / 2
-    let (flat_from, flat_to): (i32, i32) = if b.w > m.w { (b.x + half, b.x + b.w - (m.w - half)) } else { (0, 0) }
+    let flat_to = if b.w > m.w { b.x + b.w - (m.w - half) } else { b.x + half }
+    let shift = b.w - m.w
     let x = x0
     while x < x1 {
         let o = (x - x0).to_u64()
         if x < b.x || x >= b.x + b.w { out[o] = 0u8; x += 1; continue }
-        let (c0, c1, fx) = if one_to_one { let c = folded(x - b.x, b.w, m.w).to_u64(); (c, c, 0u32) } else { between(folded(x - b.x, b.w, m.w), m.w, m.mw) }
-        let a = top[c0].to_u32() * (256u32 - fx) + top[c1].to_u32() * fx
-        let c = low[c0].to_u32() * (256u32 - fx) + low[c1].to_u32() * fx
-        let v = ((a * (256u32 - fy) + c * fy + 32768u32) >> 16u32).to_u8()
-        out[o] = v
-        x += 1
-        if x > flat_from && x < flat_to {
+        if x < b.x + half {
+            let end = std.num.min(b.x + half, x1)
+            let from = (x - b.x).to_u64()
+            m.expand(samples, from, mut out[o..o + (end - x).to_u64()])
+            x = end
+        } else if x < flat_to {
             let end = std.num.min(flat_to, x1)
-            while x < end { out[(x - x0).to_u64()] = v; x += 1 }
+            m.expand(samples, half.to_u64(), mut out[o..o + 1])
+            let v = out[o]
+            for i in o..o + (end - x).to_u64() { out[i] = v }
+            x = end
+        } else {
+            let end = std.num.min(b.x + b.w, x1)
+            let from = (x - b.x - (if shift > 0 { shift } else { 0i32 })).to_u64()
+            m.expand(samples, from, mut out[o..o + (end - x).to_u64()])
+            x = end
         }
+    }
+}
+
+/// The two rows of a mask around a pixel row, mixed. The parts of one pixel row that a box leaves over share it.
+struct Mixed { mask: u32 = 0xffffffff, row: i32 = 0, samples: Vec<u32> = [] }
+
+@overflow(wrap)
+priv fn BlurMask.mix_rows(m: BlurMask, mask: u32, row: i32, mut to: Mixed) {
+    if to.mask == mask && to.row == row { return }
+    let (r0, r1, down) = between(row, m.h, m.mh)
+    let (top, low) = (m.cover.view_of()[r0 * m.mw..(r0 + 1) * m.mw], m.cover.view_of()[r1 * m.mw..(r1 + 1) * m.mw])
+    to.mask = mask
+    to.row = row
+    to.samples.clear()
+    for i in 0..top.len { to.samples.push(top[i].to_u32() * (256u32 - down) + low[i].to_u32() * down) }
+    // One more, so that the last sample has a right neighbour.
+    to.samples.push(to.samples[top.len - 1])
+}
+
+/// Neighbouring columns of the mask from `from` on, each mixed from the two samples around it.
+@overflow(wrap)
+priv fn BlurMask.expand(m: BlurMask, samples: [u32], from: u64, mut out: [u8]) {
+    let columns = m.columns.view_of()[from..from + out.len]
+    for i in 0..out.len {
+        let c = columns[i]
+        let a = (c & 0xffffu32).to_u64()
+        let part = c >> 16u32
+        out[i] = ((samples[a] * (256u32 - part) + samples[a + 1] * part + 32768u32) >> 16u32).to_u8()
     }
 }

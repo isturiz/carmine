@@ -4,17 +4,17 @@ namespace paint
 /// A gradient over device pixels. `u` and `v` are linear in x and y; a linear gradient is at `u`, a radial one at the length of (u, v).
 /// `ramps[from..from + n]` has the colours along it. Unless it repeats, the first entry is what comes before the first stop and the last
 /// what comes after the last one.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 struct Slope {
     radial: bool
     repeat: bool
     opaque: bool
     from: u32
     n: u32
-    ux: f32, uy: f32, u0: f64
-    vx: f32, vy: f32, v0: f64
-    lo: f32
-    per: f32
+    ux: f64, uy: f64, u0: f64
+    vx: f64, vy: f64, v0: f64
+    lo: f64
+    per: f64
 }
 
 /// A colour stop with its place, premultiplied, as the specification asks for mixing.
@@ -145,31 +145,40 @@ priv fn Frame.ramp(mut f: Frame, stops: Vec<Shade>, repeat: bool, radial: bool, 
         all = std.num.min(all, px >> 24u32)
         f.ramps.push_u32_le(px)
     }
-    f.slopes.push(Slope { radial, repeat, opaque: all == 255, from: from.to_u32(), n: count.to_u32(), ux: u.0.to_f32(), uy: u.1.to_f32(), u0: u.2, vx: v.0.to_f32(), vy: v.1.to_f32(), v0: v.2, lo: lo.to_f32(), per: (1.0 / (hi - lo)).to_f32() })
+    f.slopes.push(Slope { radial, repeat, opaque: all == 255, from: from.to_u32(), n: count.to_u32(), ux: u.0, uy: u.1, u0: u.2, vx: v.0, vy: v.1, v0: v.2, lo, per: 1.0 / (hi - lo) })
     .Some(Ink.Slope { at: (f.slopes.len() - 1).to_u32() })
 }
 
 /// Whether the row has one colour, and which.
 fn Slope.flat_row(s: Slope, ramps: [u8], y: i32) -> Option<u32> {
     if s.radial || s.ux != 0.0 { return .None }
-    let place = s.place(s.at(0, y), s.scale())
-    .Some(std.bytes.load_u32_le(ramps, (s.from.to_u64() + place) * 4))
+    .Some(std.bytes.load_u32_le(ramps, (s.from.to_u64() + s.place(s.start(y))) * 4))
 }
 
-@inline
-priv fn Slope.at(s: Slope, x: i32, y: i32) -> f32 {
-    ((s.u0 + s.ux.to_f64() * (x.to_f64() + 0.5) + s.uy.to_f64() * (y.to_f64() + 0.5) - s.lo.to_f64()) * s.per.to_f64()).to_f32()
-}
+/// Entries of the ramp from its first to its last stop.
 @inline
 @overflow(wrap)
-priv fn Slope.scale(s: Slope) -> f32 { if s.repeat { s.n.to_f32() } else { (s.n - 2).to_f32() } }
+priv fn Slope.scale(s: Slope) -> f64 { if s.repeat { s.n.to_f64() } else { (s.n - 2).to_f64() } }
 
-/// The place in the ramp for `t`, which goes from 0 to 1 along it.
+/// Places in the ramp are counted in 2^20ths, as whole numbers: a pixel gets the same colour wherever its row is begun.
+priv const FINER: f64 = 1048576.0
+
+@inline
+priv fn grid(v: f64) -> i64 { std.f64.clamp(v * FINER, -4.0e18, 4.0e18).to_i64() }
+
+/// The place for the pixel 0 of a row.
+@inline
+priv fn Slope.start(s: Slope, y: i32) -> i64 {
+    let t = (s.u0 + s.ux * 0.5 + s.uy * (y.to_f64() + 0.5) - s.lo) * s.per
+    grid(t * s.scale() + (if s.repeat { 0.0 } else { 1.0 }))
+}
+
 @inline(always)
-priv fn Slope.place(s: Slope, t: f32, scale: f32) -> u64 {
-    if s.repeat { return std.num.min((std.f32.fract(t) * scale).to_u64(), (s.n - 1).to_u64()) }
-    // Conversion stops at 0 for what is negative and for NaN.
-    std.num.min((t * scale + 1.0).to_u64(), (s.n - 1).to_u64())
+@overflow(wrap)
+priv fn Slope.place(s: Slope, at: i64) -> u64 {
+    let k = at >> 20i64
+    let n = s.n.to_i64()
+    if s.repeat { let r = k % n; (if r < 0 { r + n } else { r }).to_u64() } else if k < 0 { 0u64 } else if k >= n { (n - 1).to_u64() } else { k.to_u64() }
 }
 
 /// Colours for the pixels of a row from `x` on.
@@ -177,45 +186,63 @@ priv fn Slope.place(s: Slope, t: f32, scale: f32) -> u64 {
 fn Slope.row(s: Slope, ramps: [u8], x: i32, y: i32, mut out: [u8]) {
     let n = out.len >> 2u32
     let ramp = ramps[s.from.to_u64() * 4..(s.from.to_u64() + s.n.to_u64()) * 4]
-    let scale = s.scale()
-    let last = (s.n - 1).to_u64()
     if !s.radial {
-        let t = s.at(x, y)
-        let dt = s.ux * s.per
+        let step = grid(s.ux * s.per * s.scale())
+        let at = s.start(y) + step * x.to_i64()
+        let end = at + step * n.to_i64()
+        let top = (s.n.to_i64() << 20i64) - 1i64
+        if !s.repeat && std.num.min(at, end) >= 0i64 && std.num.max(at, end) <= top {
+            // All of the row is inside the ramp.
+            let four = n & ~3u64
+            let i: u64 = 0
+            while i < four {
+                let (a, b, c, d) = ((at >> 20i64).to_u64(), ((at + step) >> 20i64).to_u64(), ((at + 2i64 * step) >> 20i64).to_u64(), ((at + 3i64 * step) >> 20i64).to_u64())
+                std.simd.u32x4.store(std.simd.u32x4.from_array([std.bytes.load_u32_le(ramp, a << 2u32), std.bytes.load_u32_le(ramp, b << 2u32), std.bytes.load_u32_le(ramp, c << 2u32), std.bytes.load_u32_le(ramp, d << 2u32)]), mut out, i << 2u32)
+                at += 4i64 * step
+                i += 4
+            }
+            for j in four..n { std.bytes.store_u32_le_slice(mut out, j << 2u32, std.bytes.load_u32_le(ramp, (at >> 20i64).to_u64() << 2u32)); at += step }
+            return
+        }
         for i in 0..n {
-            let at = s.place(t + dt * i.to_f32(), scale)
-            std.bytes.store_u32_le_slice(mut out, i << 2u32, std.bytes.load_u32_le(ramp, at << 2u32))
+            std.bytes.store_u32_le_slice(mut out, i << 2u32, std.bytes.load_u32_le(ramp, s.place(at) << 2u32))
+            at += step
         }
         return
     }
-    let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
-    let u = (s.u0 + s.ux.to_f64() * px + s.uy.to_f64() * py).to_f32()
-    let v = (s.v0 + s.vx.to_f64() * px + s.vy.to_f64() * py).to_f32()
-    let i: u64 = 0
-    if !s.repeat {
-        let four = std.simd.f32x4.from_array([0.0f32, 1.0f32, 2.0f32, 3.0f32])
-        let (dux, dvx) = (std.simd.f32x4.splat(s.ux), std.simd.f32x4.splat(s.vx))
-        let k = std.simd.f32x4.splat(s.per * scale)
-        let off = std.simd.f32x4.splat(1.0f32 - s.lo * s.per * scale)
-        let top = std.simd.f32x4.splat(last.to_f32())
-        while n - i >= 4 {
-            let xs = std.simd.f32x4.splat(i.to_f32()) + four
-            let us = std.simd.f32x4.splat(u) + dux * xs
-            let vs = std.simd.f32x4.splat(v) + dvx * xs
-            let t = std.simd.f32x4.sqrt(us * us + vs * vs) * k + off
-            let at = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(std.simd.f32x4.min(t, top)))
-            let o = i << 2u32
-            std.bytes.store_u32_le_slice(mut out, o, std.bytes.load_u32_le(ramp, at[0].to_u64() << 2u32))
-            std.bytes.store_u32_le_slice(mut out, o + 4, std.bytes.load_u32_le(ramp, at[1].to_u64() << 2u32))
-            std.bytes.store_u32_le_slice(mut out, o + 8, std.bytes.load_u32_le(ramp, at[2].to_u64() << 2u32))
-            std.bytes.store_u32_le_slice(mut out, o + 12, std.bytes.load_u32_le(ramp, at[3].to_u64() << 2u32))
-            i += 4
-        }
+    // In blocks that begin at multiples of 256, for the same reason.
+    let done: u64 = 0
+    while done < n {
+        let here = x + done.to_i32()
+        let block = here & ~255i32
+        let skip = (here - block).to_u64()
+        let count = std.num.min(256 - skip, n - done)
+        s.radial_block(ramp, block, y, skip, mut out[done * 4..(done + count) * 4])
+        done += count
     }
+}
+
+@overflow(wrap)
+priv fn Slope.radial_block(s: Slope, ramp: [u8], block: i32, y: i32, skip: u64, mut out: [u8]) {
+    let (px, py) = (block.to_f64() + 0.5, y.to_f64() + 0.5)
+    let u = (s.u0 + s.ux * px + s.uy * py).to_f32()
+    let v = (s.v0 + s.vx * px + s.vy * py).to_f32()
+    let (ux, vx) = (s.ux.to_f32(), s.vx.to_f32())
+    let scale = s.scale()
+    let k = (s.per * scale).to_f32()
+    let off = (-s.lo * s.per * scale + (if s.repeat { 0.0 } else { 1.0 })).to_f32()
+    let n = out.len >> 2u32
+    let i: u64 = 0
+    let four = std.simd.f32x4.from_array([0.0f32, 1.0f32, 2.0f32, 3.0f32])
+    // Far enough for any ramp, and still a place that fits in 32 bits.
+    let top = std.simd.f32x4.splat(1.0e9f32)
     while i < n {
-        let (a, b) = (u + s.ux * i.to_f32(), v + s.vx * i.to_f32())
-        let at = s.place((std.f32.sqrt(a * a + b * b) - s.lo) * s.per, scale)
-        std.bytes.store_u32_le_slice(mut out, i << 2u32, std.bytes.load_u32_le(ramp, at << 2u32))
-        i += 1
+        let xs = std.simd.f32x4.splat((skip + i).to_f32()) + four
+        let us = std.simd.f32x4.splat(u) + std.simd.f32x4.splat(ux) * xs
+        let vs = std.simd.f32x4.splat(v) + std.simd.f32x4.splat(vx) * xs
+        let t = std.simd.f32x4.sqrt(us * us + vs * vs) * std.simd.f32x4.splat(k) + std.simd.f32x4.splat(off)
+        let at = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(std.simd.f32x4.min(t, top)))
+        for j in 0..std.num.min(n - i, 4) { std.bytes.store_u32_le_slice(mut out, (i + j) << 2u32, std.bytes.load_u32_le(ramp, s.place(at[j].to_i64() << 20i64) << 2u32)) }
+        i += 4
     }
 }

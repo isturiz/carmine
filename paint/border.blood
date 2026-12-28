@@ -5,9 +5,12 @@ namespace paint
 priv fn line_width(w: f64) -> f64 { if !(w > 0.0) { 0.0 } else { std.f64.max(std.f64.floor(std.f64.min(w, 1.0e6) + 0.01), 1.0) } }
 
 /// Dashes on one side at most. A side with more is off the screen for the most part, and what can be seen has far fewer.
-priv const DASHES: i64 = 20_000
+priv const DASHES: i64 = 8_000
 
 priv fn dark(v: u8) -> u8 { (v.to_u32() * 2u32 / 3u32).to_u8() }
+
+/// Edges in a frame after which no more dashes are added.
+priv const EDGES: u64 = 2_000_000
 
 /// The two tones of `groove`, `ridge`, `inset` and `outset`: the dark one is made from the colour, unless that is nearly black.
 priv fn tones(c: base.Color) -> (base.Color, base.Color) {
@@ -238,6 +241,7 @@ priv fn Drawing.dash_side(mut d: Drawing, style: css.LineStyle, r: Round, w: [f6
     let hint: u64 = 0
     // Straight sides can be very long. Only what can be seen of them is drawn.
     let (first, last) = visible(t, from, step, n, side, seen, dash + w[side])
+    if d.frame.edges.len() > EDGES { return }
     // On a straight side, what is not round has its ends on whole pixels.
     let straight = t.at.len() == 2
     let small_dots = dotted && half <= 1.0

@@ -1,0 +1,196 @@
+/// Painting order, clips and opacity, by looking at single pixels.
+namespace paintview
+
+/// A page drawn at one device pixel to a CSS pixel.
+priv struct Shot { w: u32, pixels: Vec<u8> }
+
+priv fn shoot(s: Scene) -> Shot { let out = s.draw(1.0); Shot { w: out.w, pixels: std.mem.take(mut out.pixels) } }
+priv fn shot(p: Sketch) -> Shot { shoot(Scene { name: "", page: p.clone(), pictures: no_pictures(), scrolls: no_scrolls(), marks: paint.Marks.new() }) }
+priv fn Shot.at(s: Shot, x: u32, y: u32) -> u32 {
+    let i = (y.to_u64() * s.w.to_u64() + x.to_u64()) * 4
+    (s.pixels[i + 2].to_u32() << 16u32) | (s.pixels[i + 1].to_u32() << 8u32) | s.pixels[i].to_u32()
+}
+
+const RED: u32 = 0xff0000
+const LIME: u32 = 0x00ff00
+const BLUE: u32 = 0x0000ff
+const SKIN: u32 = 0xffffff
+
+test "blocks are under floats, floats under text, and text under positioned boxes" {
+    let p = Sketch.new(100.0, 40.0)
+    let place = plain(rgb(BLUE)); place.position = .Relative
+    let side = plain(rgb(LIME)); side.float = .Left
+    // In the tree the positioned box comes first and the block last.
+    let _ = p.block(1, rect(60.0, 0.0, 20.0, 40.0), move place)
+    let inline = css.Computed { background_color: rgb(0x123456) }
+    let _ = p.block(1, rect(30.0, 0.0, 50.0, 40.0), move inline)
+    let _ = p.block(1, rect(10.0, 0.0, 40.0, 40.0), move side)
+    let _ = p.block(1, rect(0.0, 0.0, 100.0, 40.0), plain(rgb(RED)))
+    let s = shot(p)
+    assert s.at(5, 20) == RED
+    assert s.at(20, 20) == LIME
+    assert s.at(40, 20) == 0x123456
+    assert s.at(70, 20) == BLUE
+    assert s.at(90, 20) == RED
+}
+
+test "z-index orders contexts, below and above what is in the flow" {
+    let p = Sketch.new(100.0, 20.0)
+    for (z, color, x) in [(Option.Some(5i32), RED, 0.0f32), (Option.Some(-1i32), LIME, 20.0f32), (Option<i32>.None, BLUE, 40.0f32), (Option.Some(0i32), 0x111111u32, 60.0f32)] {
+        let s = plain(rgb(color))
+        s.position = .Absolute
+        s.z_index = z
+        let _ = p.block(1, rect(x, 0.0, 40.0, 20.0), move s)
+    }
+    let _ = p.block(1, rect(0.0, 0.0, 100.0, 10.0), plain(rgb(0x888888)))
+    let s = shot(p)
+    assert s.at(30, 5) == RED
+    // The negative one is under the block, and over the page.
+    assert s.at(45, 15) == BLUE
+    assert s.at(42, 5) == BLUE
+    assert s.at(70, 5) == 0x111111
+    let q = Sketch.new(40.0, 20.0)
+    let low = plain(rgb(LIME)); low.position = .Absolute; low.z_index = .Some(-1i32)
+    let _ = q.block(1, rect(0.0, 0.0, 40.0, 20.0), move low)
+    let _ = q.block(1, rect(0.0, 0.0, 40.0, 10.0), plain(rgb(0x888888)))
+    assert shot(q).at(5, 5) == 0x888888 && shot(q).at(5, 15) == LIME
+}
+
+test "a positioned box without a z-index lets its children out to the context around it" {
+    let p = Sketch.new(60.0, 20.0)
+    let holder = css.Computed { display: .Block, position: .Relative }
+    let a = p.block(1, rect(0.0, 0.0, 30.0, 20.0), move holder)
+    let high = plain(rgb(RED)); high.position = .Absolute; high.z_index = .Some(2i32)
+    let _ = p.block(a, rect(0.0, 0.0, 30.0, 20.0), move high)
+    let late = plain(rgb(BLUE)); late.position = .Relative; late.z_index = .Some(1i32)
+    let b = p.block(1, rect(0.0, 0.0, 30.0, 20.0), late.clone())
+    assert shot(p).at(5, 5) == RED
+    // With a z-index, the holder keeps them in.
+    p.styles[p.fragments[a.to_u64()].style.to_u64()].z_index = .Some(0i32)
+    assert shot(p).at(5, 5) == BLUE
+    let _ = b
+}
+
+test "items of a flex box go by their order, and take a z-index without a position" {
+    let p = Sketch.new(40.0, 20.0)
+    let flex = p.block(1, rect(0.0, 0.0, 40.0, 20.0), css.Computed { display: .Flex })
+    let first = plain(rgb(RED)); first.order = 1
+    let _ = p.block(flex, rect(0.0, 0.0, 30.0, 20.0), move first)
+    let _ = p.block(flex, rect(0.0, 0.0, 30.0, 20.0), plain(rgb(BLUE)))
+    assert shot(p).at(5, 5) == RED
+    let top = plain(rgb(LIME)); top.order = -5; top.z_index = .Some(1i32)
+    let _ = p.block(flex, rect(0.0, 0.0, 30.0, 20.0), move top)
+    assert shot(p).at(5, 5) == LIME
+}
+
+test "overflow clips what is in the flow and not what is positioned further out" {
+    let p = Sketch.new(100.0, 40.0)
+    let clip = css.Computed { display: .Block, overflow_x: .Hidden, overflow_y: .Hidden }
+    let a = p.block(1, rect(10.0, 10.0, 20.0, 20.0), move clip)
+    let _ = p.block(a, rect(0.0, 0.0, 100.0, 40.0), plain(rgb(RED)))
+    let out = plain(rgb(BLUE)); out.position = .Absolute
+    let _ = p.block(a, rect(50.0, 0.0, 20.0, 20.0), move out)
+    let s = shot(p)
+    assert s.at(20, 20) == RED && s.at(5, 20) == SKIN && s.at(40, 20) == SKIN
+    assert s.at(60, 10) == BLUE
+    // A positioned scroller holds both.
+    p.styles[p.fragments[a.to_u64()].style.to_u64()].position = .Relative
+    assert shot(p).at(60, 10) == SKIN
+}
+
+test "the background of the body fills the window, and the root's comes first" {
+    let p = Sketch.new(50.0, 50.0)
+    let body = p.doc.create_element("body")
+    p.doc.insert(p.node(1), body)
+    p.styles.push(plain(rgb(LIME)))
+    p.fragments.push(layout.Fragment { node: body, style: 2, rect: rect(10.0, 10.0, 10.0, 10.0) })
+    p.fragments[1].children.push(2)
+    assert p.list().background == rgb(LIME) && shot(p).at(45, 45) == LIME
+    p.styles[1].background_color = rgb(BLUE)
+    assert shot(p).at(45, 45) == BLUE && shot(p).at(15, 15) == LIME
+}
+
+test "a group fades as one, and groups multiply" {
+    let p = Sketch.new(60.0, 20.0)
+    let g = p.block(1, rect(0.0, 0.0, 60.0, 20.0), css.Computed { display: .Block, opacity: 0.5 })
+    let _ = p.block(g, rect(0.0, 0.0, 40.0, 20.0), plain(rgb(0x000000)))
+    let _ = p.block(g, rect(20.0, 0.0, 40.0, 20.0), plain(rgb(0x000000)))
+    let s = shot(p)
+    assert s.at(5, 5) == 0x7f7f7f && s.at(30, 5) == 0x7f7f7f && s.at(50, 5) == 0x7f7f7f
+    let inner = plain(rgb(0x000000)); inner.opacity = 0.5
+    let q = Sketch.new(20.0, 20.0)
+    let a = q.block(1, rect(0.0, 0.0, 20.0, 20.0), css.Computed { display: .Block, opacity: 0.5 })
+    let _ = q.block(a, rect(0.0, 0.0, 20.0, 20.0), move inner)
+    let _ = q.block(a, rect(0.0, 0.0, 1.0, 1.0), plain(rgb(0x000000)))
+    let c = shot(q).at(10, 10) & 255u32
+    assert c >= 190 && c <= 192
+}
+
+test "hidden boxes leave no trace, but show what is visible in them" {
+    let p = Sketch.new(40.0, 20.0)
+    let hidden = plain(rgb(RED)); hidden.text.visibility = .Hidden
+    let a = p.block(1, rect(0.0, 0.0, 40.0, 20.0), move hidden)
+    let _ = p.block(a, rect(0.0, 0.0, 10.0, 20.0), plain(rgb(BLUE)))
+    let s = shot(p)
+    assert s.at(5, 5) == BLUE && s.at(20, 5) == SKIN
+}
+
+test "fixed boxes stay in the window, sticky ones stop at the edge and in their box" {
+    let p = Sketch.new(40.0, 40.0)
+    p.size = base.Size { w: 40.0, h: 400.0 }
+    p.fragments[1].rect.h = 400.0
+    let bar = plain(rgb(BLUE)); bar.position = .Fixed
+    let _ = p.block(1, rect(0.0, 0.0, 10.0, 10.0), move bar)
+    let holder = p.block(1, rect(20.0, 50.0, 20.0, 100.0), plain(rgb(0xdddddd)))
+    let head = plain(rgb(RED)); head.position = .Sticky; head.inset = [.Some(px(5.0)), .None, .None, .None]
+    let _ = p.block(holder, rect(20.0, 60.0, 20.0, 10.0), move head)
+    let l = p.list()
+    for (scroll, fixed_at, stuck_at) in [(0.0f32, 0u32, 60u32), (30.0f32, 30u32, 60u32), (80.0f32, 80u32, 85u32), (200.0f32, 200u32, 140u32)] {
+        let out = paint.Surface.new(40, 400)
+        let painter = paint.Painter.new()
+        let hand = Hand.new()
+        let scrolls = no_scrolls()
+        scrolls.by_fragment.insert(0, base.Point { y: scroll })
+        painter.draw(paint.Look { list: l, pictures: no_pictures(), scrolls, marks: paint.Marks.new() }, mut hand, rect(0.0, 0.0, 40.0, 400.0), 1.0, mut out)
+        let s = Shot { w: 40, pixels: std.mem.take(mut out.pixels) }
+        assert s.at(5, fixed_at) == BLUE && s.at(5, fixed_at + 9) == BLUE && s.at(5, fixed_at + 10) != BLUE
+        assert s.at(30, stuck_at) == RED && s.at(30, stuck_at + 9) == RED && s.at(30, stuck_at + 10) != RED
+        assert s.at(30, stuck_at - 1) != RED
+    }
+}
+
+test "a border has its colours on the right sides and nothing in the middle" {
+    let p = Sketch.new(60.0, 60.0)
+    let s = css.Computed { display: .Block, border: [css.Border { width: 10.0, style: .Solid, color: rgb(RED) }, css.Border { width: 10.0, style: .Solid, color: rgb(LIME) }, css.Border { width: 10.0, style: .Solid, color: rgb(BLUE) }, css.Border { width: 10.0, style: .Solid, color: rgb(0x000000) }] }
+    let _ = p.block(1, rect(5.0, 5.0, 50.0, 50.0), move s)
+    let t = shot(p)
+    assert t.at(30, 6) == RED && t.at(53, 30) == LIME && t.at(30, 53) == BLUE && t.at(6, 30) == 0x000000
+    assert t.at(30, 30) == SKIN
+    // On the line between two sides there is some of both, and nothing of what is behind.
+    let mid = t.at(10, 10)
+    assert (mid >> 16u32) > 100 && (mid >> 16u32) < 155 && (mid & 0xffff) == 0
+}
+
+test "shadows are outside of the box, even where it is transparent" {
+    let p = Sketch.new(80.0, 80.0)
+    let s = css.Computed { display: .Block, shadows: [css.Shadow { dx: 0.0, dy: 0.0, blur: 10.0, color: base.BLACK }] }
+    let _ = p.block(1, rect(20.0, 20.0, 40.0, 40.0), move s)
+    let t = shot(p)
+    assert t.at(40, 40) == SKIN && t.at(21, 40) == SKIN
+    // Half as dense at the edge, for a wide enough box.
+    let edge = t.at(19, 40) & 255u32
+    assert edge > 125 && edge < 150
+    assert t.at(2, 40) == SKIN
+}
+
+test "a blurred edge is a Gaussian with half the blur as its deviation" {
+    let p = Sketch.new(200.0, 120.0)
+    let s = css.Computed { display: .Block, shadows: [css.Shadow { dx: 0.0, dy: 0.0, blur: 20.0, color: base.BLACK }] }
+    let _ = p.block(1, rect(60.0, -200.0, 500.0, 600.0), move s)
+    let t = shot(p)
+    for x in 20u32..60u32 {
+        let far = 60.0 - (x.to_f64() + 0.5)
+        let want = 255.0 - 255.0 * 0.5 * std.f64.erfc(far / (10.0 * std.f64.sqrt(2.0)))
+        assert std.f64.abs((t.at(x, 60) & 255u32).to_f64() - want) <= 2.0
+    }
+}

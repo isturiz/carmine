@@ -1,0 +1,110 @@
+/// What is at a point, and where things are. Regions are tested from the last one painted to the first.
+namespace paint
+
+/// What is at a point of the page: the node on top, the fragment, and the byte of text when it is on text.
+@derive(Copy, Eq, Show)
+pub struct Hit { pub node: dom.NodeId, pub fragment: u32, pub byte: Option<u32> }
+
+/// The point in each space, and whether each clip lets it through.
+priv struct Probe { at: Vec<Option<(f64, f64)>>, open: Vec<bool> }
+
+priv fn List.probe(l: List, scrolls: Scrolls, x: f64, y: f64) -> Probe {
+    let p = Probe { at: [], open: [] }
+    for m in l.matrices(scrolls, 0.0) { p.at.push(if m.inverse() is .Some(back) { .Some(back.apply(x, y)) } else { .None }) }
+    for c in l.clips {
+        if p.open.is_empty() { p.open.push(true); continue }
+        let through = p.open[c.parent.to_u64()] && p.at[c.space.to_u64()] is .Some((u, v)) && l.corners[c.corners.to_u64()].round(c.rect).has(u, v)
+        p.open.push(through)
+    }
+    p
+}
+
+/// The node at `at`, with its fragment. Boxes count whether they paint something or not, as long as they are visible and take pointer events.
+pub fn hit(l: List, tree: layout.Tree, scrolls: Scrolls, at: base.Point) -> Option<Hit> {
+    let p = l.probe(scrolls, known(at.x), known(at.y))
+    let n = l.regions.len()
+    for i in 0..n {
+        let r = l.regions[n - 1 - i]
+        let .Some((x, y)) = p.at[r.space.to_u64()] else { continue }
+        let s = Span2.of(r.rect)
+        if !s.has(x, y) || !p.open[r.clip.to_u64()] || r.fragment.to_u64() >= tree.fragments.len() || (r.corners != 0 && !l.corners[r.corners.to_u64()].round(r.rect).has(x, y)) { continue }
+        let byte: Option<u32> = if r.line is .Some(line) { .Some(l.byte_at(l.lines[line.to_u64()], (x - s.x0).to_f32())) } else { .None }
+        return .Some(Hit { node: r.node, fragment: r.fragment, byte })
+    }
+    .None
+}
+
+/// The text nearest to a point, for a selection that is dragged past the end of a line or beside a paragraph.
+pub fn nearest_text(l: List, scrolls: Scrolls, at: base.Point) -> Option<Hit> {
+    let p = l.probe(scrolls, known(at.x), known(at.y))
+    let ms = l.matrices(scrolls, 0.0)
+    let seen = l.clip_bounds(ms)
+    let best: Option<(f64, f64, u64)> = .None
+    for i in 0..l.regions.len() {
+        let r = l.regions[i]
+        if r.line.is_none() || !ms[r.space.to_u64()].is_finite() { continue }
+        let .Some((x, y)) = p.at[r.space.to_u64()] else { continue }
+        // Text that is scrolled away can't be meant.
+        if ms[r.space.to_u64()].around(Span2.of(r.rect)).meet(seen[r.clip.to_u64()]).is_empty() { continue }
+        let s = Span2.of(r.rect)
+        let down = outside(y, s.y0, s.y1)
+        let side = outside(x, s.x0, s.x1)
+        if best is .Some((d, a, _)) && (down > d || (down == d && side >= a)) { continue }
+        best = .Some((down, side, i))
+    }
+    let .Some((_, _, i)) = best else { return .None }
+    let r = l.regions[i]
+    let (.Some(line), .Some((x, _))) = (r.line, p.at[r.space.to_u64()]) else { return .None }
+    .Some(Hit { node: r.node, fragment: r.fragment, byte: .Some(l.byte_at(l.lines[line.to_u64()], (x - known(r.rect.x)).to_f32())) })
+}
+
+priv fn outside(v: f64, lo: f64, hi: f64) -> f64 { if v < lo { lo - v } else if v > hi { v - hi } else { 0.0 } }
+
+/// For each clip, the upright rectangle around what it lets through, in the coordinates of the page.
+fn List.clip_bounds(l: List, ms: Vec<Matrix>) -> Vec<Span2> {
+    let far = 1.0e9
+    let out: Vec<Span2> = []
+    for c in l.clips {
+        if out.is_empty() { out.push(Span2 { x0: -far, y0: -far, x1: far, y1: far }); continue }
+        let m = ms[c.space.to_u64()]
+        out.push(if m.is_finite() { m.around(Span2.of(c.rect)).meet(out[c.parent.to_u64()]) } else { Span2 {} })
+    }
+    out
+}
+
+/// The byte whose beginning is nearest to `x`, which counts from the left edge of the line.
+fn List.byte_at(l: List, t: Line, x: f32) -> u32 {
+    if t.from == t.to { return t.start }
+    let origin = l.runs[t.from.to_u64()].start
+    let last = t.to - 1u32
+    for at in t.from..t.to {
+        let run = l.runs[at.to_u64()]
+        if x >= run.x + run.width && at != last { continue }
+        let (lo, hi) = (run.from.to_u64(), run.to.to_u64())
+        if lo == hi { return byte_of_cluster(t, origin, run.start) }
+        let left = run.x
+        let i = lo
+        while i < hi {
+            // Glyphs of one cluster belong together.
+            let c = l.glyphs[i].cluster
+            let first = i
+            let right = left
+            while i < hi && l.glyphs[i].cluster == c { right += l.glyphs[i].advance; i += 1 }
+            if x < right || i == hi {
+                // The byte after the cluster, which is at its right, or at its left in right-to-left text.
+                let after = if run.rtl { if first == lo { run.end } else { l.glyphs[first - 1].cluster } } else if i == hi { run.end } else { l.glyphs[i].cluster }
+                let near_left = x < (left + right) / 2.0
+                return byte_of_cluster(t, origin, if near_left != run.rtl { c } else { after })
+            }
+            left = right
+        }
+    }
+    t.end
+}
+
+/// Where the caret before a byte of a node is, in the coordinates of the page. For scrolling it into view.
+pub fn caret_rect(l: List, scrolls: Scrolls, node: dom.NodeId, byte: u32) -> Option<base.Rect> {
+    let .Some((r, at)) = l.caret_place(node, byte) else { return .None }
+    let m = l.matrices(scrolls, 0.0)[at.space.to_u64()]
+    if m.is_finite() { .Some(rect_of(m.around(Span2.of(r)))) } else { .None }
+}

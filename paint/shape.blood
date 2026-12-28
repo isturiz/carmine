@@ -10,16 +10,21 @@ priv const LINES: u64 = 16
 @derive(Copy, Eq, Show)
 struct Seg { x0: i32, x1: i32, cover: u32 }
 
-/// The covered pixels of one row, from left to right. `mask` starts at pixel 0.
-struct Row { segs: Vec<Seg>, mask: Vec<u8> }
+/// The covered pixels of one row, from left to right. `mask` starts at pixel `left`.
+struct Row { left: i32, segs: Vec<Seg>, mask: Vec<u8> }
 
-fn Row.new(w: i32) -> Row { Row { segs: Vec.with_capacity<Seg>(16), mask: Vec.filled<u8>(std.num.max(w, 0).to_u64(), 0u8) } }
+fn Row.new(left: i32, w: i32) -> Row { Row { left, segs: Vec.with_capacity<Seg>(16), mask: Vec.filled<u8>(std.num.max(w, 0).to_u64(), 0u8) } }
 
 fn Row.push(mut r: Row, x0: i32, x1: i32, cover: u32) {
-    let a = std.num.max(x0, 0)
-    let b = std.num.min(x1, r.mask.len().to_i32())
+    let a = std.num.max(x0, r.left)
+    let b = std.num.min(x1, r.right())
     if a < b && cover != 0u32 { r.segs.push(Seg { x0: a, x1: b, cover }) }
 }
+@inline
+fn Row.right(r: Row) -> i32 { r.left + r.mask.len().to_i32() }
+/// The place of pixel `x` in the mask.
+@inline
+fn Row.at(r: Row, x: i32) -> u64 { (x - r.left).to_u64() }
 
 /// A rectangle with elliptic corners, in device pixels. Corners go clockwise from the top left.
 @derive(Eq, Show)
@@ -150,10 +155,11 @@ fn Row.round(mut row: Row, r: Round, y: i32) {
 }
 
 priv fn Row.edge(mut row: Row, lines: Lines, from: i32, to: i32) {
-    let a = std.num.max(from, 0)
-    let b = std.num.min(to, row.mask.len().to_i32())
+    let a = std.num.max(from, row.left)
+    let b = std.num.min(to, row.right())
     if a >= b { return }
-    for x in a..b { row.mask[x.to_u64()] = byte_of(lines.at(x)) }
+    let at = row.at(a)
+    for x in a..b { row.mask[at + (x - a).to_u64()] = byte_of(lines.at(x)) }
     row.segs.push(Seg { x0: a, x1: b, cover: MASKED })
 }
 
@@ -179,16 +185,17 @@ fn Row.ring(mut row: Row, outer: Round, inner: Round, y: i32) {
 }
 
 priv fn Row.between(mut row: Row, outer: Lines, inner: Lines, from: i32, to: i32) {
-    let a = std.num.max(from, 0)
-    let b = std.num.min(to, row.mask.len().to_i32())
+    let a = std.num.max(from, row.left)
+    let b = std.num.min(to, row.right())
     if a >= b { return }
-    for x in a..b { row.mask[x.to_u64()] = byte_of(std.f64.max(outer.at(x) - inner.at(x), 0.0)) }
+    let at = row.at(a)
+    for x in a..b { row.mask[at + (x - a).to_u64()] = byte_of(std.f64.max(outer.at(x) - inner.at(x), 0.0)) }
     row.segs.push(Seg { x0: a, x1: b, cover: MASKED })
 }
 
 /// A side of a path, from its upper to its lower end. `dir` is 1 when the path went down and -1 when it went up.
 @derive(Copy, Eq, Show)
-struct Edge { x0: f32, y0: f32, x1: f32, y1: f32, dir: f32 }
+struct Edge { x0: f64, y0: f64, x1: f64, y1: f64, dir: i32 }
 
 /// Collects the edges of closed paths.
 struct Outline { edges: Vec<Edge> = [], start_x: f64 = 0.0, start_y: f64 = 0.0, x: f64 = 0.0, y: f64 = 0.0 }
@@ -200,10 +207,10 @@ fn Outline.line_to(mut o: Outline, x: f64, y: f64) {
     o.y = y
     if !std.f64.is_finite(ax + ay + x + y) || ay == y { return }
     let far = FAR.to_f64()
-    let (cx, cy) = (std.f64.clamp(ax, -far, far).to_f32(), std.f64.clamp(ay, -far, far).to_f32())
-    let (dx, dy) = (std.f64.clamp(x, -far, far).to_f32(), std.f64.clamp(y, -far, far).to_f32())
-    if cy < dy { o.edges.push(Edge { x0: cx, y0: cy, x1: dx, y1: dy, dir: 1.0 }) }
-    else if dy < cy { o.edges.push(Edge { x0: dx, y0: dy, x1: cx, y1: cy, dir: -1.0 }) }
+    let (cx, cy) = (std.f64.clamp(ax, -far, far), std.f64.clamp(ay, -far, far))
+    let (dx, dy) = (std.f64.clamp(x, -far, far), std.f64.clamp(y, -far, far))
+    if cy < dy { o.edges.push(Edge { x0: cx, y0: cy, x1: dx, y1: dy, dir: 1 }) }
+    else if dy < cy { o.edges.push(Edge { x0: dx, y0: dy, x1: cx, y1: cy, dir: -1 }) }
 }
 fn Outline.close(mut o: Outline) { if o.x != o.start_x || o.y != o.start_y { o.line_to(o.start_x, o.start_y) } }
 
@@ -237,80 +244,79 @@ fn Outline.round(mut o: Outline, r: Round, m: Matrix, back: bool) {
     o.close()
 }
 
+/// Coverage in 65536ths. Whole numbers add up to the same sum in any order and from any pixel on, so that tiles fit together exactly.
+priv const ONE: i32 = 65536
+
 /// Signed areas of the edges in some rows of pixels: a running sum along a row gives the coverage.
-struct Areas { w: u64 = 0, rows: u64 = 0, sums: Vec<f32> = [], lo: Vec<u32> = [], hi: Vec<u32> = [] }
+struct Areas { w: u64 = 0, rows: u64 = 0, sums: Vec<i32> = [], lo: Vec<u32> = [], hi: Vec<u32> = [] }
 
 /// Prepares for `rows` rows of `w` pixels. The sums are zero whenever no path is being drawn.
 fn Areas.fit(mut a: Areas, w: u64, rows: u64) {
     a.w = w
     a.rows = rows
     let need = (w + 2) * rows
-    if a.sums.len() < need { a.sums = Vec.filled<f32>(need, 0.0) }
+    if a.sums.len() < need { a.sums = Vec.filled<i32>(need, 0) }
     a.lo.clear()
     a.hi.clear()
     for _ in 0..rows { a.lo.push(0xffffffffu32); a.hi.push(0u32) }
 }
 
+@inline
+priv fn fixed(v: f64) -> i32 { std.f64.floor(v * 65536.0 + 0.5).to_i32() }
+
 /// Adds one edge. `left` and `top` are the pixel at which the rows begin.
-fn Areas.add(mut a: Areas, e: Edge, left: f32, top: f32) {
-    let (y0, y1) = (e.y0 - top, e.y1 - top)
-    let rows = a.rows.to_f32()
-    if !(y1 > 0.0) || !(y0 < rows) || !(y1 > y0) { return }
-    let slope = (e.x1 - e.x0) / (y1 - y0)
-    let from = std.f32.max(y0, 0.0)
-    let to = std.f32.min(y1, rows)
-    let row = from.to_u64()
-    let y = from
-    let (low, high) = (std.f32.min(e.x0, e.x1) - left, std.f32.max(e.x0, e.x1) - left)
-    while y < to && row < a.rows {
-        let next = std.f32.min((row + 1).to_f32(), to)
+fn Areas.add(mut a: Areas, e: Edge, left: i32, top: i32) {
+    let from = std.num.max(limited(std.f64.floor(e.y0)), top)
+    let to = std.num.min(limited(std.f64.ceil(e.y1)), top + a.rows.to_i32())
+    if from >= to { return }
+    let slope = (e.x1 - e.x0) / (e.y1 - e.y0)
+    let (low, high) = (std.f64.min(e.x0, e.x1), std.f64.max(e.x0, e.x1))
+    for y in from..to {
+        let row = y.to_f64()
+        let (ya, yb) = (std.f64.max(e.y0, row), std.f64.min(e.y1, row + 1.0))
+        // Edges that meet round their common end alike, so what they add beyond the shape cancels out.
+        let height = (fixed(yb - row) - fixed(ya - row)) * e.dir
+        if height == 0 { continue }
         // From the end each time, so that rounding doesn't add up, and never past the edge's own ends.
-        let xa = std.f32.min(std.f32.max(e.x0 - left + (y - y0) * slope, low), high)
-        let xb = std.f32.min(std.f32.max(e.x0 - left + (next - y0) * slope, low), high)
-        a.piece(row, xa, xb, (next - y) * e.dir)
-        y = next
-        row += 1
+        let xa = std.f64.min(std.f64.max(e.x0 + (ya - e.y0) * slope, low), high)
+        let xb = std.f64.min(std.f64.max(e.x0 + (yb - e.y0) * slope, low), high)
+        a.piece((y - top).to_u64(), std.f64.min(xa, xb), std.f64.max(xa, xb), height, left)
     }
 }
 
+/// Adds the part of an edge in one row, which goes from `lo` to `hi`.
 @overflow(wrap)
-priv fn Areas.piece(mut a: Areas, row: u64, xa: f32, xb: f32, height: f32) {
-    let w = a.w.to_f32()
-    let lo = std.f32.min(xa, xb)
-    let hi = std.f32.max(xa, xb)
-    let d = height
-    if lo >= w { return }
-    let base_at = row * (a.w + 2)
-    if hi <= 0.0 { a.sums[base_at] += d; a.mark(row, 0, 1); return }
-    if lo < 0.0 {
-        let part = d * (-lo / (hi - lo))
-        a.sums[base_at] += part
-        a.mark(row, 0, 1)
-        d -= part
-        lo = 0.0
-    }
-    if hi > w { d *= (w - lo) / (hi - lo); hi = w }
-    let first = lo.to_u64()
-    let last = hi.to_u64()
-    a.mark(row, first, last + 2)
+priv fn Areas.piece(mut a: Areas, row: u64, lo: f64, hi: f64, height: i32, left: i32) {
+    let begin = row * (a.w + 2)
+    let end = left + a.w.to_i32()
+    let (first, last) = (limited(std.f64.floor(lo)), limited(std.f64.floor(hi)))
+    if first >= end { return }
+    if last < left { a.sums[begin] += height; a.mark(row, 0, 1); return }
     if first == last {
-        let mid = (lo + hi) * 0.5 - first.to_f32()
-        a.sums[base_at + first] += d * (1.0 - mid)
-        a.sums[base_at + first + 1] += d * mid
+        let at = (first - left).to_u64()
+        let part = fixed(((lo + hi) * 0.5 - first.to_f64()) * height.to_f64() / 65536.0)
+        a.sums[begin + at] += height - part
+        a.sums[begin + at + 1] += part
+        a.mark(row, at, at + 2)
         return
     }
-    let per = d / (hi - lo)
-    let x = lo
-    let at = first
-    while at <= last {
-        let end = std.f32.min((at + 1).to_f32(), hi)
-        let part = (end - x) * per
-        let mid = (x + end) * 0.5 - at.to_f32()
-        a.sums[base_at + at] += part * (1.0 - mid)
-        a.sums[base_at + at + 1] += part * mid
-        x = end
-        at += 1
+    let per = height.to_f64() / (hi - lo)
+    let from = std.num.max(first, left)
+    // What lies left of the first pixel counts for all of them.
+    let done = if from > first { whole((from.to_f64() - lo) * per) } else { 0i32 }
+    if done != 0 { a.sums[begin] += done }
+    let to = std.num.min(last, end - 1)
+    for x in from..=to {
+        let (x0, x1) = (std.f64.max(x.to_f64(), lo), std.f64.min(x.to_f64() + 1.0, hi))
+        let up_to = if x == last { height } else { whole((x1 - lo) * per) }
+        let here = up_to - done
+        done = up_to
+        let part = fixed(((x0 + x1) * 0.5 - x.to_f64()) * here.to_f64() / 65536.0)
+        let at = begin + (x - left).to_u64()
+        a.sums[at] += here - part
+        a.sums[at + 1] += part
     }
+    a.mark(row, if done != 0 && from > first { 0u64 } else { (from - left).to_u64() }, (to - left).to_u64() + 2)
 }
 
 @inline
@@ -327,16 +333,17 @@ fn Row.path(mut row: Row, mut a: Areas, line: u64, left: i32) {
     let hi = std.num.min(a.hi[line].to_u64(), a.w + 2)
     if lo >= hi { return }
     let base_at = line * (a.w + 2)
-    let sum: f32 = 0.0
+    let sum: i32 = 0
     let end = std.num.min(hi, a.w)
     let from = lo
     // A run of pixels without any edge has one coverage.
     let quiet: u64 = 0
+    let shift = left - row.left
     let x = lo
     while x < end {
         let d = a.sums[base_at + x]
-        a.sums[base_at + x] = 0.0
-        if d == 0.0 { quiet += 1 } else {
+        if d == 0 { quiet += 1 } else {
+            a.sums[base_at + x] = 0
             if quiet >= 16 {
                 row.masked(left, from, x - quiet)
                 row.push(left + (x - quiet).to_i32(), left + x.to_i32(), winding(sum).to_u32())
@@ -345,12 +352,12 @@ fn Row.path(mut row: Row, mut a: Areas, line: u64, left: i32) {
             quiet = 0
             sum += d
         }
-        let at = left + x.to_i32()
+        let at = shift + x.to_i32()
         if at >= 0 && at.to_u64() < row.mask.len() { row.mask[at.to_u64()] = winding(sum) }
         x += 1
     }
     row.masked(left, from, end)
-    for i in end..hi { a.sums[base_at + i] = 0.0 }
+    for i in end..hi { a.sums[base_at + i] = 0 }
     let rest = winding(sum).to_u32()
     if end < a.w && rest != 0u32 { row.push(left + end.to_i32(), left + a.w.to_i32(), rest) }
 }
@@ -358,4 +365,8 @@ fn Row.path(mut row: Row, mut a: Areas, line: u64, left: i32) {
 priv fn Row.masked(mut row: Row, left: i32, from: u64, to: u64) { if from < to { row.push(left + from.to_i32(), left + to.to_i32(), MASKED) } }
 
 @inline
-priv fn winding(sum: f32) -> u8 { (std.f32.min(std.f32.abs(sum), 1.0) * 255.0 + 0.5).to_u8() }
+@overflow(wrap)
+priv fn winding(sum: i32) -> u8 {
+    let v = if sum < 0 { 0i32 - sum } else { sum }
+    if v >= ONE || v < 0 { 255u8 } else { ((v * 255 + 32768) >> 16i32).to_u8() }
+}

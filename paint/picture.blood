@@ -14,7 +14,7 @@ priv const PICTURE_BYTES: u64 = 256_000_000
 /// Pictures are enlarged once up to this many pixels, and beyond that each time they are drawn.
 priv const ENLARGED: u64 = 4_000_000
 /// A frame shows no more pictures when it has used this much.
-priv const FRAME_BYTES: u64 = 1_024_000_000
+priv const FRAME_BYTES: u64 = 512_000_000
 
 struct Album { pictures: Vec<Picture> = [], places: std.BTreeMap<PictureKey, u32>, sizes: std.BTreeMap<PictureKey, (f64, f64)>, bytes: u64 = 0, revision: u64 = 0 }
 
@@ -53,10 +53,11 @@ fn Album.sized(mut a: Album, node: u32, url: str, i: image.Image, w: u32, h: u32
     let key = PictureKey { node, url: url.clone(), w, h }
     if a.places.get_cloned(key) is .Some(at) { return .Some(at) }
     if a.bytes > FRAME_BYTES { return .None }
-    // First down, in each direction that needs it, with a filter that sees every pixel.
+    // First down, in each direction that needs it, with a filter that sees every pixel. Bicubic is as free of moire as Lanczos
+    // on a zone plate and takes a fifth less time; the faster ones aren't.
     let (sw, sh) = (std.num.min(w, i.w), std.num.min(h, i.h))
     let small = if sw == i.w && sh == i.h { converted(i) } else {
-        let less = try { image.resize(i, sw, sh)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+        let less = try { image.resample(i, sw, sh, .Bicubic)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
         converted(less)
     }
     if sw == w && sh == h { return .Some(a.keep(move key, move small)) }
@@ -115,20 +116,35 @@ priv fn bounded(v: i64, n: i64, repeat: bool) -> i64 {
     if repeat { let r = v % n; if r < 0 { r + n } else { r } } else if v < 0 { 0 } else { n - 1 }
 }
 
-/// Pixels of a row from `x` on, each mixed from the four around its place in the picture.
+/// Pixels of a row from `x` on, each mixed from the four around its place in the picture. Places are worked out anew every 256 pixels of the
+/// page, so that they don't depend on where the row is begun.
 @overflow(wrap)
 fn Picture.smooth_row(p: Picture, m: Matrix, repeat: bool, x: i32, y: i32, mut out: [u8]) {
     let n = out.len >> 2u32
+    let done: u64 = 0
+    while done < n {
+        let here = x + done.to_i32()
+        let block = here & ~255i32
+        let skip = here - block
+        let count = std.num.min((256 - skip).to_u64(), n - done)
+        p.smooth_block(m, repeat, block, y, skip.to_i64(), mut out[done * 4..(done + count) * 4])
+        done += count
+    }
+}
+
+@overflow(wrap)
+priv fn Picture.smooth_block(p: Picture, m: Matrix, repeat: bool, block: i32, y: i32, skip: i64, mut out: [u8]) {
+    let n = out.len >> 2u32
     let (w, h) = (p.w.to_i64(), p.h.to_i64())
     let px = p.pixels.view_of()
-    let (sx, sy) = m.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
+    let (sx, sy) = m.apply(block.to_f64() + 0.5, y.to_f64() + 0.5)
     // Places in 65536ths. A picture is at most 2^26 pixels wide, so the sums below have room.
     let one = 65536.0
     let limit = 4.0e15
-    let u = std.f64.clamp((sx - 0.5) * one, -limit, limit).to_i64()
-    let v = std.f64.clamp((sy - 0.5) * one, -limit, limit).to_i64()
     let du = std.f64.clamp(m.a * one, -1.0e10, 1.0e10).to_i64()
     let dv = std.f64.clamp(m.b * one, -1.0e10, 1.0e10).to_i64()
+    let u = std.f64.clamp((sx - 0.5) * one, -limit, limit).to_i64() + du * skip
+    let v = std.f64.clamp((sy - 0.5) * one, -limit, limit).to_i64() + dv * skip
     for i in 0..n {
         let (x0, y0) = (u >> 16i64, v >> 16i64)
         let (fx, fy) = (((u >> 8i64) & 255i64).to_u64(), ((v >> 8i64) & 255i64).to_u64())

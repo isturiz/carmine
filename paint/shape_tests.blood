@@ -3,11 +3,11 @@ namespace paint
 /// The coverage bytes of a row, written out.
 priv fn bytes_of(row: Row) -> Vec<u8> {
     let out = Vec.filled<u8>(row.mask.len(), 0u8)
-    let last: i32 = 0
+    let last = row.left
     for s in row.segs {
         assert s.x0 >= last && s.x1 > s.x0
         last = s.x1
-        for x in s.x0..s.x1 { out[x.to_u64()] = if s.cover == MASKED { row.mask[x.to_u64()] } else { s.cover.to_u8() } }
+        for x in s.x0..s.x1 { out[row.at(x)] = if s.cover == MASKED { row.mask[row.at(x)] } else { s.cover.to_u8() } }
     }
     out
 }
@@ -25,14 +25,14 @@ priv fn counted(outer: Round, inner: Option<Round>, x: i32, y: i32) -> f64 {
 }
 
 priv fn compare(outer: Round, inner: Option<Round>, w: i32, h: i32) {
-    let row = Row.new(w)
+    let row = Row.new(0, w)
     let o = Outline {}
     o.round(outer, IDENTITY, false)
     if inner is .Some(hole) { o.round(hole, IDENTITY, true) }
     let areas = Areas {}
     areas.fit(w.to_u64(), h.to_u64())
-    for e in o.edges { areas.add(e, 0.0, 0.0) }
-    let by_path = Row.new(w)
+    for e in o.edges { areas.add(e, 0, 0) }
+    let by_path = Row.new(0, w)
     for y in 0..h {
         if inner is .Some(hole) { row.ring(outer, hole, y) } else { row.round(outer, y) }
         by_path.path(mut areas, y.to_u64(), 0)
@@ -43,7 +43,7 @@ priv fn compare(outer: Round, inner: Option<Round>, w: i32, h: i32) {
             assert std.f64.abs(b[x.to_u64()].to_f64() - want) <= 8.0
         }
     }
-    for s in areas.sums { assert s == 0.0 }
+    for s in areas.sums { assert s == 0 }
 }
 
 test "a rounded rectangle covers what counting points says" {
@@ -74,8 +74,8 @@ test "a turned square has the area it should" {
     o.round(Round { x0: 0.0, y0: 0.0, x1: 20.0, y1: 20.0 }, turn, false)
     let areas = Areas {}
     areas.fit(48, 40)
-    for e in o.edges { areas.add(e, 0.0, 0.0) }
-    let row = Row.new(48)
+    for e in o.edges { areas.add(e, 0, 0) }
+    let row = Row.new(0, 48)
     let sum = 0.0
     for y in 0..40 { row.path(mut areas, y, 0); for b in bytes_of(row) { sum += b.to_f64() / 255.0 } }
     assert std.f64.abs(sum - 400.0) < 1.0
@@ -87,11 +87,35 @@ test "edges outside the rows count on the right side only" {
     o.round(Round { x0: 14.0, y0: 2.0, x1: 900.0, y1: 50.0 }, IDENTITY, false)
     let areas = Areas {}
     areas.fit(20, 4)
-    for e in o.edges { areas.add(e, 0.0, 0.0) }
-    let row = Row.new(20)
+    for e in o.edges { areas.add(e, 0, 0) }
+    let row = Row.new(0, 20)
     for y in 0..4 {
         row.path(mut areas, y, 0)
         let got = bytes_of(row)
         for x in 0..20 { assert got[x] == if x < 10 || (x >= 14 && y >= 2) { 255u8 } else { 0u8 } }
+    }
+}
+
+test "a path is the same from any pixel on" {
+    let d = Dice { at: 11 }
+    for _ in 0..200 {
+        let turn = Matrix { a: d.below(200).to_f64() / 100.0 - 1.0, b: d.below(200).to_f64() / 100.0 - 1.0, c: d.below(200).to_f64() / 100.0 - 1.0, d: 0.7, e: d.below(4000).to_f64() / 100.0, f: d.below(2000).to_f64() / 100.0 }
+        let o = Outline {}
+        o.round(Round { x0: 0.0, y0: 0.0, x1: 30.0, y1: 20.0, rx: [5.0; 4], ry: [7.0; 4] }, turn, false)
+        let (all, part) = (Areas {}, Areas {})
+        let (a, b) = (Row.new(-10, 90), Row.new(-10, 90))
+        all.fit(90, 60)
+        for e in o.edges { all.add(e, -10, -10) }
+        let (left, top) = (-10 + d.below(60).to_i32(), -10 + d.below(40).to_i32())
+        part.fit(17, 9)
+        for e in o.edges { part.add(e, left, top) }
+        for y in 0..60 {
+            a.path(mut all, y, -10)
+            let row = y.to_i32() - 10 - top
+            if row < 0 || row >= 9 { continue }
+            b.path(mut part, row.to_u64(), left)
+            let (want, got) = (bytes_of(a), bytes_of(b))
+            for x in left..std.num.min(left + 17, 80) { assert want[(x + 10).to_u64()] == got[(x + 10).to_u64()] }
+        }
     }
 }

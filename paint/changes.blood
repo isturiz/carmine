@@ -1,0 +1,202 @@
+/// Which parts of the page look different, so that only those are drawn again.
+namespace paint
+
+/// Everything that decides what a page looks like.
+@derive(Copy)
+pub struct Look { pub list: view List, pub pictures: view Pictures, pub scrolls: view Scrolls, pub marks: view Marks }
+
+/// Rectangles that `changes` returns at most.
+priv const PARTS: u64 = 8
+
+/// A number that differs when what went into it does, but for accidents of one in 2^64.
+@derive(Copy)
+struct Digest { h: u64 = 0x9e3779b97f4a7c15 }
+@overflow(wrap)
+fn Digest.add(mut d: Digest, v: u64) {
+    let x = (d.h ^ v) * 0xbf58476d1ce4e5b9u64
+    d.h = (x ^ (x >> 29u32)) * 0x94d049bb133111ebu64 + 0x9e3779b97f4a7c15u64
+}
+fn Digest.float(mut d: Digest, v: f32) { d.add(v.to_bits().to_u64()) }
+priv fn Digest.rect(mut d: Digest, r: base.Rect) { d.float(r.x); d.float(r.y); d.float(r.w); d.float(r.h) }
+priv fn Digest.color(mut d: Digest, c: base.Color) { d.add(premultiplied(base.Color { a: 255, ..c }).to_u64() | (c.a.to_u64() << 32u32)) }
+priv fn Digest.words(mut d: Digest, s: str) { d.h = std.hash.wyhash(s, d.h) }
+priv fn Digest.matrix(mut d: Digest, m: Matrix) { for v in [m.a, m.b, m.c, m.d, m.e, m.f] { d.add(v.to_bits()) } }
+priv fn Digest.corners(mut d: Digest, c: Corners) { for i in 0..4 { d.float(c.rx[i]); d.float(c.ry[i]) } }
+priv fn Digest.length(mut d: Digest, l: css.Length) { d.float(l.px); d.float(l.percent) }
+
+/// Something that is drawn: what it looks like, and where.
+@derive(Copy)
+priv struct Trace { h: u64, x0: f32, y0: f32, x1: f32, y1: f32 }
+
+/// The parts of the page, in CSS pixels, outside of which both looks have the same pixels. There can be more in them than what changed, but never less.
+pub fn changes(before: Look, after: Look) -> Vec<base.Rect> {
+    let (a, b) = (before.list, after.list)
+    let far = base.Rect { x: -4_000_000.0, y: -4_000_000.0, w: 8_000_000.0, h: 8_000_000.0 }
+    if a.background != b.background { return [far] }
+    let (old, new) = (traces(before), traces(after))
+    // Most changes leave the beginning and the end alone.
+    let from: u64 = 0
+    while from < old.len() && from < new.len() && old[from].h == new[from].h { from += 1 }
+    let (end_a, end_b) = (old.len(), new.len())
+    while end_a > from && end_b > from && old[end_a - 1].h == new[end_b - 1].h { end_a -= 1; end_b -= 1 }
+    // In between, what is in both in the same order is drawn the same: a pixel that nothing else touches sees equal things in equal order.
+    let places = std.BTreeMap.new<u64, u32>()
+    let next = Vec.filled<u32>(end_a - from, FLAT)
+    let k = end_a
+    while k > from { k -= 1; if places.get_cloned(old[k].h) is .Some(later) { next[k - from] = later }; places.insert(old[k].h, k.to_u32()) }
+    let out: Vec<Span2> = []
+    let last = from
+    for i in from..end_b {
+        let found = places.get_cloned(new[i].h)
+        while found is .Some(at) && at.to_u64() < last { found = if next[at.to_u64() - from] == FLAT { .None } else { .Some(next[at.to_u64() - from]) } }
+        if found is .Some(at) {
+            for j in last..at.to_u64() { gather(mut out, old[j]) }
+            last = at.to_u64() + 1
+        } else { gather(mut out, new[i]) }
+    }
+    for j in last..end_a { gather(mut out, old[j]) }
+    [rect_of(s) for s in out]
+}
+
+/// Adds a rectangle, and joins the two that lose least by it when there are too many.
+priv fn gather(mut to: Vec<Span2>, t: Trace) {
+    let s = Span2 { x0: t.x0.to_f64(), y0: t.y0.to_f64(), x1: t.x1.to_f64(), y1: t.y1.to_f64() }
+    if s.is_empty() { return }
+    for r in mut to {
+        if s.x0 >= r.x0 && s.y0 >= r.y0 && s.x1 <= r.x1 && s.y1 <= r.y1 { return }
+        // Neighbours that make a rectangle together, such as lines of text.
+        if size_of(r.join(s)) <= size_of(r) + size_of(s) { r = r.join(s); return }
+    }
+    to.push(s)
+    if to.len() <= PARTS { return }
+    let best = (0u64, 1u64, std.f64.INFINITY)
+    for i in 0..to.len() { for j in i + 1..to.len() {
+        let loss = size_of(to[i].join(to[j])) - size_of(to[i]) - size_of(to[j])
+        if loss < best.2 { best = (i, j, loss) }
+    } }
+    let joined = to[best.0].join(to[best.1])
+    to[best.0] = joined
+    let end = to.len() - 1
+    to[best.1] = to[end]
+    to.truncate(end)
+}
+priv fn size_of(s: Span2) -> f64 { (s.x1 - s.x0) * (s.y1 - s.y0) }
+
+/// One trace for each item that draws something, and one for the caret.
+priv fn traces(look: Look) -> Vec<Trace> {
+    let l = look.list
+    let ms = l.matrices(look.scrolls, 0.0)
+    let bounds = l.clip_bounds(ms)
+    // A clip changes everything in it.
+    let clips: Vec<u64> = []
+    for c in l.clips {
+        let d = Digest {}
+        if !clips.is_empty() { d.add(clips[c.parent.to_u64()]); d.matrix(ms[c.space.to_u64()]); d.rect(c.rect); d.corners(l.corners[c.corners.to_u64()]) }
+        clips.push(d.h)
+    }
+    let out: Vec<Trace> = Vec.with_capacity<Trace>(l.items.len())
+    // So does the fading of a group.
+    let groups: Vec<u64> = [0u64]
+    for it in l.items {
+        if it.what is .Open { opacity, .. } { let d = Digest { h: groups[groups.len() - 1] }; d.float(opacity); d.add(it.fragment.to_u64()); groups.push(d.h); continue }
+        if it.what is .Close { let _ = groups.try_pop(); continue }
+        let m = ms[it.space.to_u64()]
+        let d = Digest {}
+        d.add(groups[groups.len() - 1])
+        d.add(clips[it.clip.to_u64()])
+        d.matrix(m)
+        d.rect(it.rect)
+        let .Some(ink) = l.describe(it, look, mut d) else { continue }
+        if !m.is_finite() { continue }
+        // Smooth edges and snapping reach a pixel further.
+        let s = m.around(ink).grown(1.0).meet(bounds[it.clip.to_u64()].grown(1.0))
+        out.push(Trace { h: d.h, x0: s.x0.to_f32(), y0: s.y0.to_f32(), x1: s.x1.to_f32(), y1: s.y1.to_f32() })
+    }
+    if look.marks.caret is .Some(c) && caret_rect(l, look.scrolls, c.node, c.byte) is .Some(r) {
+        let d = Digest {}
+        d.rect(r)
+        d.color(c.color)
+        let s = Span2.of(r).grown(1.0)
+        out.push(Trace { h: d.h, x0: s.x0.to_f32(), y0: s.y0.to_f32(), x1: s.x1.to_f32(), y1: s.y1.to_f32() })
+    }
+    out
+}
+
+/// Adds what an item looks like to `d`, and returns where it can draw. `None` when it draws nothing.
+priv fn List.describe(l: List, it: Item, look: Look, mut d: Digest) -> Option<Span2> {
+    let all = Span2.of(it.rect)
+    match it.what {
+        .Fill { color, corners, shy } => { d.add(1); d.color(color); d.corners(l.corners[corners.to_u64()]); d.add(if shy { 1u64 } else { 0u64 }) }
+        .Image { at, corners, .. } => {
+            let b = l.backdrops[at.to_u64()]
+            d.add(2)
+            d.corners(l.corners[corners.to_u64()])
+            d.rect(b.origin)
+            d.backdrop(b.image, look.pictures)
+        }
+        .Border { at, corners } | .Outline { at, corners } => {
+            let f = l.frames[at.to_u64()]
+            d.add(3)
+            d.corners(l.corners[corners.to_u64()])
+            d.float(f.widths.top); d.float(f.widths.right); d.float(f.widths.bottom); d.float(f.widths.left)
+            for i in 0..4 { d.color(f.colors[i]); d.words("${f.styles[i]}") }
+        }
+        .Shadow { at, corners } => {
+            let s = l.shadows[at.to_u64()]
+            d.add(4)
+            d.corners(l.corners[corners.to_u64()])
+            d.float(s.dx); d.float(s.dy); d.float(s.blur); d.float(s.spread); d.color(s.color); d.add(if s.inset { 1u64 } else { 0u64 })
+            if s.inset { return .Some(all) }
+            let by = std.f64.min(std.f64.max(known(s.blur), 0.0) * 1.5, 3.0 * WIDEST) + std.f64.max(known(s.spread), 0.0) + 2.0
+            return .Some(all.grown(by).moved(known(s.dx), known(s.dy)))
+        }
+        .Picture => {
+            d.add(5)
+            d.picture(look.pictures.by_node.get_view(it.node), look.pictures.vectors_by_node.get_view(it.node), look.pictures.revision)
+            if look.marks.selected.contains(it.node) { d.color(look.marks.selection) }
+        }
+        .Text { line } => {
+            let t = l.lines[line.to_u64()]
+            d.add(6)
+            d.float(t.baseline)
+            d.color(t.color)
+            d.add(t.digest)
+            let at = t.decor
+            while at != 0 {
+                let c = l.decors[at.to_u64()]
+                d.color(c.color); d.float(c.size); d.words("${c.style}")
+                d.add((if c.under { 1u64 } else { 0u64 }) | (if c.above { 2u64 } else { 0u64 }) | (if c.through { 4u64 } else { 0u64 }))
+                at = c.parent
+            }
+            if look.marks.selected.get_cloned(it.node) is .Some(s) && l.span_of(t, s.start, s.end) is .Some((a, b)) { d.float(a); d.float(b); d.color(look.marks.selection) }
+            return .Some(all.join(Span2.of(t.ink)))
+        }
+        .Bullet { kind, color } => { d.words("$kind"); d.color(color) }
+        .Bars { at } => {
+            let s = l.scrollers[at.to_u64()]
+            let .Some(b) = look.marks.bars.get_cloned(s.fragment) else { return .None }
+            let (x, y) = look.scrolls.offset(s.fragment, 0.0)
+            d.add(8)
+            d.float(b.opacity); d.add((if b.wide { 1u64 } else { 0u64 }) | (if b.on_dark { 2u64 } else { 0u64 }))
+            d.add(x.to_bits()); d.add(y.to_bits()); d.float(s.content.w); d.float(s.content.h)
+        }
+        _ => return .None
+    }
+    .Some(all)
+}
+
+priv fn Digest.picture(mut d: Digest, i: Option<view image.Image>, v: Option<view Vec<u8>>, revision: u64) {
+    if i is .Some(p) { d.add(p.w.to_u64()); d.add(p.h.to_u64()); d.add(revision) } else if v is .Some(p) { d.add(p.len()); d.add(revision) } else { d.add(0) }
+}
+
+priv fn Digest.backdrop(mut d: Digest, b: css.Background, pictures: Pictures) {
+    d.length(b.x)
+    d.length(b.y)
+    d.add((if b.repeat_x { 1u64 } else { 0u64 }) | (if b.repeat_y { 2u64 } else { 0u64 }))
+    d.words("${b.size}")
+    match b.image {
+        .None => ()
+        .Url { href } => { d.words(href); d.picture(pictures.by_url.get_view(href), pictures.vectors_by_url.get_view(href), pictures.revision) }
+        .Linear { .. } | .Radial { .. } => d.words("${b.image}")
+    }
+}

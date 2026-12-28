@@ -10,6 +10,8 @@ struct CutRows { cut: u32, rows: Vec<Zones>, cover: Vec<u8> }
 
 /// What one band needs besides its pixels.
 struct Bench {
+    /// The pixel at the left edge, and how many there are in a row.
+    x0: i32
     w: u64
     y0: i32
     y1: i32
@@ -19,6 +21,7 @@ struct Bench {
     /// Colours for a row.
     ink: Vec<u8>
     areas: Areas = Areas {}
+    mixed: Mixed = Mixed {}
     cuts: Vec<CutRows> = []
     next: u64 = 0
 }
@@ -26,17 +29,25 @@ struct Bench {
 /// Cuts that are remembered. Neighbouring tasks mostly share one.
 priv const CUTS: u64 = 6
 
-/// Draws the rows `y0..y1` of `f` into `out`, which holds only them.
+/// The place of pixel `x` in a row.
+@inline
+priv fn Bench.col(b: Bench, x: i32) -> u64 { (x - b.x0).to_u64() }
+/// The place of the row `y`, in pixels.
+@inline
+priv fn Bench.line(b: Bench, y: i32) -> u64 { (y - b.y0).to_u64() * b.w }
+
+/// Draws the rows `y0..y1` of the page, which `f` has, into `out`, which holds only them.
 fn Frame.raster(f: Frame, s: Sources, y0: i32, y1: i32, mut out: [u8]) {
     let w = f.w.to_u64()
     let rows = (y1 - y0).to_u64()
     if w == 0 || rows == 0 || out.len < w * rows * 4 { return }
-    fill_row(mut out, f.background)
-    let b = Bench { w, y0, y1, row: Row.new(f.w), other: Row.new(f.w), ink: Vec.zeroed_u8(w * 4) }
+    let b = Bench { x0: f.x, w, y0, y1, row: Row.new(f.x, f.w), other: Row.new(f.x, f.w), ink: Vec.zeroed_u8(w * 4) }
     let groups: Vec<Vec<u8>> = []
     let depth: u64 = 0
-    let i: u64 = 0
-    let band = Pixels { x0: 0, y0, x1: f.w, y1 }
+    let band = Pixels { x0: f.x, y0, x1: f.x + f.w, y1 }
+    let first = f.uncovered(s, band)
+    if first is .None { fill_row(mut out, f.background) }
+    let i = first ?? 0
     while i < f.tasks.len() {
         let t = f.tasks[i]
         let r = t.bounds.meet(band)
@@ -45,13 +56,13 @@ fn Frame.raster(f: Frame, s: Sources, y0: i32, y1: i32, mut out: [u8]) {
             .Open { end, .. } => {
                 // Nothing of the group is in these rows, its end included.
                 if r.is_empty() { i = end.to_u64() + 1; continue }
-                if groups.len() == depth { groups.push(Vec.zeroed_u8(w * rows * 4)) } else { clear(mut groups[depth], r, y0, w) }
+                if groups.len() == depth { groups.push(Vec.zeroed_u8(w * rows * 4)) } else { clear(mut groups[depth], r, b) }
                 depth += 1
             }
             .Close { opacity } => {
                 depth -= 1
                 let top = std.mem.take(mut groups[depth])
-                if depth == 0 { lay(mut out, top, r, y0, w, opacity) } else { let n = groups[depth - 1].len(); lay(mut groups[depth - 1].slice_mut(0, n), top, r, y0, w, opacity) }
+                if depth == 0 { lay(mut out, top, r, b, opacity) } else { let n = groups[depth - 1].len(); lay(mut groups[depth - 1].slice_mut(0, n), top, r, b, opacity) }
                 groups[depth] = move top
             }
             _ => {
@@ -62,16 +73,30 @@ fn Frame.raster(f: Frame, s: Sources, y0: i32, y1: i32, mut out: [u8]) {
     }
 }
 
-priv fn clear(mut px: Vec<u8>, r: Pixels, y0: i32, w: u64) {
-    for y in r.y0..r.y1 { let at = (y - y0).to_u64() * w; fill_row(mut px.slice_mut((at + r.x0.to_u64()) * 4, (at + r.x1.to_u64()) * 4), 0u32) }
+/// The last task that hides everything before it in these rows.
+priv fn Frame.uncovered(f: Frame, s: Sources, band: Pixels) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < f.tasks.len() {
+        let t = f.tasks[i]
+        // What is in a group doesn't hide what is behind it.
+        if t.op is .Open { end, .. } { i = end.to_u64() + 1; continue }
+        if t.cut == 0 && t.bounds.holds(band) && t.op is .Shape { form: .Box, ink } && (f.is_opaque(s, ink) || (ink is .Flat { color } && (color >> 24u32) == 255u32)) { found = .Some(i) }
+        i += 1
+    }
+    found
+}
+
+priv fn clear(mut px: Vec<u8>, r: Pixels, b: Bench) {
+    for y in r.y0..r.y1 { let at = b.line(y); fill_row(mut px.slice_mut((at + b.col(r.x0)) * 4, (at + b.col(r.x1)) * 4), 0u32) }
 }
 
 /// A finished group over what is below it.
-priv fn lay(mut to: [u8], from: Vec<u8>, r: Pixels, y0: i32, w: u64, opacity: u32) {
+priv fn lay(mut to: [u8], from: Vec<u8>, r: Pixels, b: Bench, opacity: u32) {
     for y in r.y0..r.y1 {
-        let at = (y - y0).to_u64() * w
-        let (a, b) = ((at + r.x0.to_u64()) * 4, (at + r.x1.to_u64()) * 4)
-        blend_row(mut to[a..b], from.view_of()[a..b], opacity)
+        let at = b.line(y)
+        let (x0, x1) = ((at + b.col(r.x0)) * 4, (at + b.col(r.x1)) * 4)
+        blend_row(mut to[x0..x1], from.view_of()[x0..x1], opacity)
     }
 }
 
@@ -79,13 +104,13 @@ priv fn Frame.draw_task(f: Frame, s: Sources, t: Task, r: Pixels, mut out: [u8],
     match t.op {
         .Shape { form, ink } => {
             if form is .Box && t.cut == 0 && ink is .Flat { color } {
-                for y in r.y0..r.y1 { let at = (y - b.y0).to_u64() * b.w; blend_flat(mut out[(at + r.x0.to_u64()) * 4..(at + r.x1.to_u64()) * 4], color) }
+                for y in r.y0..r.y1 { let at = b.line(y); blend_flat(mut out[(at + b.col(r.x0)) * 4..(at + b.col(r.x1)) * 4], color) }
                 return
             }
             if form is .Path { from, to } { b.sum_edges(f, from, to, r) }
             for y in r.y0..r.y1 {
                 f.cover_row(s, form, r, y, mut b)
-                f.finish_row(s, t.cut, ink, r, y, mut out, mut b)
+                f.finish_row(s, t.cut, ink, y, mut out, mut b)
             }
         }
         .Glyphs { from, to, color } => f.draw_glyphs(s, t.cut, from, to, color, r, mut out, mut b)
@@ -93,16 +118,17 @@ priv fn Frame.draw_task(f: Frame, s: Sources, t: Task, r: Pixels, mut out: [u8],
             let g = f.warps[i.to_u64()]
             let box_ = g.bounds.meet(r)
             if box_.is_empty() { continue }
+            let (c0, c1) = (b.col(box_.x0), b.col(box_.x1))
             for y in box_.y0..box_.y1 {
                 b.row.segs.clear()
                 b.row.segs.push(Seg { x0: box_.x0, x1: box_.x1, cover: MASKED })
-                if g.colored { g.color_row(s.prints.bytes, box_.x0, y, mut b.ink.slice_mut(box_.x0.to_u64() * 4, box_.x1.to_u64() * 4)); b.row.segs[0].cover = 255 }
-                else { g.cover_row(s.prints.bytes, box_.x0, y, mut b.row.mask.slice_mut(box_.x0.to_u64(), box_.x1.to_u64())) }
+                if g.colored { g.color_row(s.prints.bytes, box_.x0, y, mut b.ink.slice_mut(c0 * 4, c1 * 4)); b.row.segs[0].cover = 255 }
+                else { g.cover_row(s.prints.bytes, box_.x0, y, mut b.row.mask.slice_mut(c0, c1)) }
                 f.cut_row(t.cut, y, mut b)
-                let at = (y - b.y0).to_u64() * b.w * 4
+                let at = b.line(y) * 4
                 for q in b.row.segs {
-                    let (x0, x1) = (q.x0.to_u64(), q.x1.to_u64())
-                    if g.colored { spread_ink(mut out[at..at + b.w * 4], b.ink, b.row.mask, q) }
+                    let (x0, x1) = (b.col(q.x0), b.col(q.x1))
+                    if g.colored { b.spread_ink(mut out[at..at + b.w * 4], q) }
                     else if q.cover == MASKED { blend_mask(mut out[at + x0 * 4..at + x1 * 4], b.row.mask.view_of()[x0..x1], color) } else { blend_flat(mut out[at + x0 * 4..at + x1 * 4], dim(color, q.cover)) }
                 }
             }
@@ -114,9 +140,7 @@ priv fn Frame.draw_task(f: Frame, s: Sources, t: Task, r: Pixels, mut out: [u8],
 /// Adds up a path for the pixels `r`.
 priv fn Bench.sum_edges(mut b: Bench, f: Frame, from: u32, to: u32, r: Pixels) {
     b.areas.fit(r.width().to_u64(), r.height().to_u64())
-    let (left, top) = (r.x0.to_f32(), r.y0.to_f32())
-    let end = r.y1.to_f32()
-    for i in from..to { let e = f.edges[i.to_u64()]; if e.y1 > top && e.y0 < end { b.areas.add(e, left, top) } }
+    for i in from..to { b.areas.add(f.edges[i.to_u64()], r.x0, r.y0) }
 }
 
 /// Fills `b.row` with the pixels of one row that a form covers, within `r`.
@@ -150,8 +174,8 @@ priv fn Frame.blur_row(f: Frame, s: Sources, k: Blur, r: Pixels, y: i32, mut b: 
     if k.inner {
         b.other.trim(r)
         for q in b.other.segs {
-            let (x0, x1) = (q.x0.to_u64(), q.x1.to_u64())
-            mask.row(k, y, q.x0, q.x1, mut b.row.mask.slice_mut(x0, x1))
+            let (x0, x1) = (b.col(q.x0), b.col(q.x1))
+            mask.row(k, y, q.x0, q.x1, mut b.mixed, mut b.row.mask.slice_mut(x0, x1))
             invert(mut b.row.mask.slice_mut(x0, x1))
             if q.cover == MASKED { mask_row(mut b.row.mask.slice_mut(x0, x1), b.other.mask.view_of()[x0..x1]) }
             b.row.segs.push(Seg { x0: q.x0, x1: q.x1, cover: MASKED })
@@ -167,7 +191,7 @@ priv fn Frame.blur_row(f: Frame, s: Sources, k: Blur, r: Pixels, y: i32, mut b: 
         let (h0, h1) = (std.num.max(hole.x0, r.x0), std.num.min(hole.x1, r.x1))
         if h0 < h1 && hole.cover == MASKED {
             b.shade(mask, k, y, h0, h1)
-            let (a, c) = (h0.to_u64(), h1.to_u64())
+            let (a, c) = (b.col(h0), b.col(h1))
             invert(mut b.other.mask.slice_mut(a, c))
             mask_row(mut b.row.mask.slice_mut(a, c), b.other.mask.view_of()[a..c])
         }
@@ -176,7 +200,8 @@ priv fn Frame.blur_row(f: Frame, s: Sources, k: Blur, r: Pixels, y: i32, mut b: 
 }
 
 priv fn Bench.shade(mut b: Bench, mask: BlurMask, k: Blur, y: i32, x0: i32, x1: i32) {
-    mask.row(k, y, x0, x1, mut b.row.mask.slice_mut(x0.to_u64(), x1.to_u64()))
+    let (a, c) = (b.col(x0), b.col(x1))
+    mask.row(k, y, x0, x1, mut b.mixed, mut b.row.mask.slice_mut(a, c))
     b.row.segs.push(Seg { x0, x1, cover: MASKED })
 }
 
@@ -184,12 +209,13 @@ priv fn Bench.shade(mut b: Bench, mask: BlurMask, k: Blur, y: i32, x0: i32, x1: 
 priv fn invert(mut cover: [u8]) { for i in 0..cover.len { cover[i] = 255u8 - cover[i] } }
 
 /// Applies the cut to `b.row` and puts ink on what is left.
-priv fn Frame.finish_row(f: Frame, s: Sources, cut: u32, ink: Ink, r: Pixels, y: i32, mut out: [u8], mut b: Bench) {
+priv fn Frame.finish_row(f: Frame, s: Sources, cut: u32, ink: Ink, y: i32, mut out: [u8], mut b: Bench) {
     f.cut_row(cut, y, mut b)
     if b.row.segs.is_empty() { return }
-    let at = (y - b.y0).to_u64() * b.w * 4
+    let at = b.line(y) * 4
     let end = at + b.w * 4
     let (x0, x1) = (b.row.segs[0].x0, b.row.segs[b.row.segs.len() - 1].x1)
+    let (c0, c1) = (b.col(x0), b.col(x1))
     let flat: Option<u32> = match ink {
         .Flat { color } => .Some(color)
         .Slope { at: k } => f.slopes[k.to_u64()].flat_row(f.ramps, y)
@@ -197,21 +223,23 @@ priv fn Frame.finish_row(f: Frame, s: Sources, cut: u32, ink: Ink, r: Pixels, y:
     }
     if flat is .Some(color) {
         for q in b.row.segs {
-            let (a, c) = (q.x0.to_u64(), q.x1.to_u64())
+            let (a, c) = (b.col(q.x0), b.col(q.x1))
             if q.cover == MASKED { blend_mask(mut out[at + a * 4..at + c * 4], b.row.mask.view_of()[a..c], color) } else { blend_flat(mut out[at + a * 4..at + c * 4], dim(color, q.cover)) }
         }
         return
     }
-    let _ = r
     // Opaque ink on whole pixels needs no buffer in between.
-    if b.row.segs.len() == 1 && b.row.segs[0].cover == 255 && f.is_opaque(s, ink) { f.ink_row(s, ink, x0, y, mut out[at + x0.to_u64() * 4..at + x1.to_u64() * 4]); return }
-    f.ink_row(s, ink, x0, y, mut b.ink.slice_mut(x0.to_u64() * 4, x1.to_u64() * 4))
-    for q in b.row.segs { spread_ink(mut out[at..end], b.ink, b.row.mask, q) }
+    if b.row.segs.len() == 1 && b.row.segs[0].cover == 255 && f.is_opaque(s, ink) { f.ink_row(s, ink, x0, y, mut out[at + c0 * 4..at + c1 * 4]); return }
+    f.ink_row(s, ink, x0, y, mut b.ink.slice_mut(c0 * 4, c1 * 4))
+    for q in b.row.segs { b.spread_ink(mut out[at..end], q) }
 }
 
-priv fn spread_ink(mut line: [u8], ink: Vec<u8>, mask: Vec<u8>, q: Seg) {
-    let (a, c) = (q.x0.to_u64(), q.x1.to_u64())
-    if q.cover == MASKED { blend_row_mask(mut line[a * 4..c * 4], ink.view_of()[a * 4..c * 4], mask.view_of()[a..c]) } else { blend_row(mut line[a * 4..c * 4], ink.view_of()[a * 4..c * 4], q.cover) }
+/// Puts the colours in `b.ink` on the pixels of `q`.
+priv fn Bench.spread_ink(b: Bench, mut line: [u8], q: Seg) {
+    let ink = b.ink.view_of()
+    let mask = b.row.mask.view_of()
+    let (a, c) = (b.col(q.x0), b.col(q.x1))
+    if q.cover == MASKED { blend_row_mask(mut line[a * 4..c * 4], ink[a * 4..c * 4], mask[a..c]) } else { blend_row(mut line[a * 4..c * 4], ink[a * 4..c * 4], q.cover) }
 }
 
 priv fn Frame.picture_of(f: Frame, s: Sources, u: Use) -> view Picture { if u.local { f.tiles[u.picture.to_u64()] } else { s.album.pictures[u.picture.to_u64()] } }
@@ -272,7 +300,7 @@ priv fn Frame.cut_row(f: Frame, cut: u32, y: i32, mut b: Bench) {
 
 priv fn Bench.part(mut b: Bench, at: u64, line: u64, cover: u32, x0: i32, x1: i32, mut to: Vec<Seg>) {
     if x0 >= x1 { return }
-    let (a, c) = (x0.to_u64(), x1.to_u64())
+    let (a, c) = (b.col(x0), b.col(x1))
     let by = b.cuts[at].cover.view_of()[line * b.w + a..line * b.w + c]
     if cover != MASKED { let all = b.row.mask.slice_mut(a, c); for i in 0..all.len { all[i] = cover.to_u8() } }
     mask_row(mut b.row.mask.slice_mut(a, c), by)
@@ -291,15 +319,15 @@ priv fn Frame.cut_rows(f: Frame, cut: u32, mut b: Bench) -> u64 {
     let new = std.mem.take(mut b.cuts[place])
     new.cut = cut
     new.rows.clear()
-    let row = Row.new(f.w)
+    let row = Row.new(b.x0, f.w)
     let areas = Areas {}
     let first = true
     while chain.try_pop() is .Some(ix) {
         let c = f.cuts[ix.to_u64()]
-        let own = c.bounds.meet(Pixels { x0: 0, y0: b.y0, x1: f.w, y1: b.y1 })
+        let own = c.bounds.meet(Pixels { x0: f.x, y0: b.y0, x1: f.x + f.w, y1: b.y1 })
         if c.form is .Path { from, to } && !own.is_empty() {
             areas.fit(own.width().to_u64(), own.height().to_u64())
-            for i in from..to { areas.add(f.edges[i.to_u64()], own.x0.to_f32(), own.y0.to_f32()) }
+            for i in from..to { areas.add(f.edges[i.to_u64()], own.x0, own.y0) }
         }
         for y in b.y0..b.y1 {
             let line = (y - b.y0).to_u64()
@@ -323,11 +351,12 @@ priv fn Row.lay_cut(row: Row, mut cover: [u8], outer: Option<Zones>) -> Zones {
     let full = Seg { x0: d, x1: d, cover: 0 }
     let at = a
     for q in row.segs {
-        for x in at..q.x0 { cover[x.to_u64()] = 0u8 }
+        for x in at..q.x0 { cover[row.at(x)] = 0u8 }
         if q.cover == 255u32 && q.x1 - q.x0 > full.x1 - full.x0 { full = q }
         for x in q.x0..q.x1 {
-            let c = if q.cover == MASKED { row.mask[x.to_u64()] } else { q.cover.to_u8() }
-            cover[x.to_u64()] = if outer is .Some(_) { div255(cover[x.to_u64()].to_u32() * c.to_u32()).to_u8() } else { c }
+            let k = row.at(x)
+            let c = if q.cover == MASKED { row.mask[k] } else { q.cover.to_u8() }
+            cover[k] = if outer is .Some(_) { div255(cover[k].to_u32() * c.to_u32()).to_u8() } else { c }
         }
         at = q.x1
     }
@@ -352,13 +381,13 @@ priv fn Frame.draw_glyphs(f: Frame, s: Sources, cut: u32, from: u32, to: u32, co
         if box_.is_empty() { continue }
         let step = if g.colored { g.w.to_u64() * 4 } else { stride(g.w) }
         let skip = (box_.x0 - g.x).to_u64()
-        let (x0, x1) = (box_.x0.to_u64(), box_.x1.to_u64())
+        let (x0, x1) = (b.col(box_.x0), b.col(box_.x1))
         if cut == 0 && !g.colored {
             // Four pixels at a time, over the padding of the mask, where there is room for that.
-            let whole_rows = skip == 0 && g.x + step.to_i32() <= f.w && box_.x1 == g.x + g.w.to_i32()
+            let whole_rows = skip == 0 && g.x + step.to_i32() <= f.x + f.w && box_.x1 == g.x + g.w.to_i32()
             for y in box_.y0..box_.y1 {
                 let line = g.at + (y - g.y).to_u64() * step
-                let at = (y - b.y0).to_u64() * b.w
+                let at = b.line(y)
                 if whole_rows { stamp_row(mut out[(at + x0) * 4..(at + x0 + step) * 4], bytes[line..line + step], color) }
                 else { blend_mask(mut out[(at + x0) * 4..(at + x1) * 4], bytes[line + skip..line + skip + (x1 - x0)], color) }
             }
@@ -371,10 +400,10 @@ priv fn Frame.draw_glyphs(f: Frame, s: Sources, cut: u32, from: u32, to: u32, co
             if g.colored { let _ = std.slice.copy_bytes(mut b.ink.slice_mut(x0 * 4, x1 * 4), bytes[line + skip * 4..line + (skip + x1 - x0) * 4]) }
             else { let _ = std.slice.copy_bytes(mut b.row.mask.slice_mut(x0, x1), bytes[line + skip..line + skip + x1 - x0]) }
             f.cut_row(cut, y, mut b)
-            let at = (y - b.y0).to_u64() * b.w * 4
+            let at = b.line(y) * 4
             for q in b.row.segs {
-                if g.colored { spread_ink(mut out[at..at + b.w * 4], b.ink, b.row.mask, q) }
-                else { let (a, c) = (q.x0.to_u64(), q.x1.to_u64()); blend_mask(mut out[at + a * 4..at + c * 4], b.row.mask.view_of()[a..c], color) }
+                if g.colored { b.spread_ink(mut out[at..at + b.w * 4], q) }
+                else { let (a, c) = (b.col(q.x0), b.col(q.x1)); blend_mask(mut out[at + a * 4..at + c * 4], b.row.mask.view_of()[a..c], color) }
             }
         }
     }

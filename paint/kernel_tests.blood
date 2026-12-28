@@ -11,13 +11,13 @@ priv fn channel(v: Vec<u8>, px: u64, c: u64) -> u32 { v[px * 4 + c].to_u32() }
 
 /// Numbers that look random and are the same in every run.
 @derive(Copy)
-priv struct Dice { at: u64 }
+struct Dice { at: u64 }
 @overflow(wrap)
-priv fn Dice.next(mut d: Dice) -> u64 {
+fn Dice.next(mut d: Dice) -> u64 {
     d.at = d.at * 6364136223846793005u64 + 1442695040888963407u64
     d.at >> 33u32
 }
-priv fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next() % n }
+fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next() % n }
 priv fn Dice.pixel(mut d: Dice) -> u32 {
     let a = d.below(4)
     let alpha = if a == 0 { 0u8 } else if a == 1 { 255u8 } else { d.below(256).to_u8() }

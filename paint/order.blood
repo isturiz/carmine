@@ -94,6 +94,8 @@ struct Sorter { layers: Vec<Layer>, own: Vec<Own>, seen: Vec<bool>, around: Vec<
 pub fn list(doc: dom.Document, styles: css.Styles, tree: layout.Tree) -> List {
     let l = List { size: tree.size, spaces: [Space { parent: 0, motion: .Still }, Space { parent: 0, motion: .Window }], clips: [Clip { parent: 0, space: 0, rect: base.Rect {}, corners: 0 }], corners: [Corners { rx: [0.0; 4], ry: [0.0; 4] }], decors: [Decor { parent: 0, under: false, above: false, through: false, color: base.BLACK, style: .Solid, size: 0.0 }] }
     let n = tree.fragments.len()
+    l.items.reserve(n)
+    l.regions.reserve(n)
     if n == 0 || styles.list.is_empty() { return move l }
     let first = tree.fragments[0].rect
     l.view = base.Size { w: first.w, h: first.h }
@@ -282,7 +284,7 @@ priv fn emit(mut l: List, mut s: Sorter, styles: css.Styles, tree: layout.Tree, 
                 let y = s.layers[at.to_u64()]
                 if y.opacity == 0.0 { mute += 1 }
                 let f = tree.fragments[y.f.to_u64()]
-                if y.opacity < 1.0 && mute == 0 { l.add(What.Open { opacity: y.opacity }, f.rect, s.own[y.f.to_u64()].place, f.node, y.f) }
+                if y.opacity < 1.0 && mute == 0 { l.add(What.Open { opacity: y.opacity, lone: false }, f.rect, s.own[y.f.to_u64()].place, f.node, y.f) }
                 l.draw_fragment(s, styles, tree, y.f, canvas, mute > 0)
                 l.draw_body(s, styles, tree, y.f, mute > 0)
                 steps.push(Step.Close { at })
@@ -320,7 +322,7 @@ priv fn emit(mut l: List, mut s: Sorter, styles: css.Styles, tree: layout.Tree, 
             .Close { at } => {
                 let y = s.layers[at.to_u64()]
                 if mute == 0 { for f in y.last { l.draw_last(s, styles, tree, f) } }
-                if y.opacity < 1.0 && mute == 0 { let f = tree.fragments[y.f.to_u64()]; l.add(What.Close, f.rect, s.own[y.f.to_u64()].place, f.node, y.f) }
+                if y.opacity < 1.0 && mute == 0 { let f = tree.fragments[y.f.to_u64()]; l.mark_lone(y.opacity); l.add(What.Close, f.rect, s.own[y.f.to_u64()].place, f.node, y.f) }
                 if y.opacity == 0.0 { mute -= 1 }
             }
         }
@@ -330,6 +332,12 @@ priv fn emit(mut l: List, mut s: Sorter, styles: css.Styles, tree: layout.Tree, 
         l.scrollers.push(Scroller { fragment: 0, rect: base.Rect { w: l.view.w, h: l.view.h }, content: l.size, space: WINDOW, clip: 0, x: true, y: true })
         l.add(What.Bars { at: (l.scrollers.len() - 1).to_u32() }, base.Rect { w: l.view.w, h: l.view.h }, Place { space: WINDOW, clip: 0 }, dom.DOCUMENT, 0)
     }
+}
+
+/// Notes in the last `Open` that only one box in one colour came after it.
+priv fn List.mark_lone(mut l: List, opacity: f32) {
+    let n = l.items.len()
+    if n >= 2 && l.items[n - 2].what is .Open { .. } && l.items[n - 1].what is .Fill { .. } { l.items[n - 2].what = What.Open { opacity, lone: true } }
 }
 
 /// By `z-index`, and by the order of the tree where it is equal.

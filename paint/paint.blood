@@ -71,28 +71,28 @@ pub fn Painter.new() -> Painter { Painter { prints: Prints.new(), album: Album.n
 priv const BAND: u64 = 64
 
 /// Draws the part of the page at `area` into `out`, with `scale` device pixels to a CSS pixel. The corner of `area` is moved to the nearest whole device pixel.
-pub fn Painter.draw<G: Glyphs>(mut p: Painter, l: List, mut glyphs: G, pictures: Pictures, scrolls: Scrolls, marks: Marks, area: base.Rect, scale: f32, mut out: Surface) {
+pub fn Painter.draw<G: Glyphs>(mut p: Painter, look: Look, mut glyphs: G, area: base.Rect, scale: f32, mut out: Surface) {
     if !out.is_sound() { return }
-    let f = p.prepare(l, mut glyphs, pictures, scrolls, marks, area, scale, out.w, out.h)
+    let f = p.prepare(look, mut glyphs, area, scale, out.w, out.h)
     let s = Sources { prints: p.prints, album: p.album, blurs: p.blurs }
     let line = f.w.to_u64() * 4
     let y: u64 = 0
     while y < f.h.to_u64() {
         let end = std.num.min(y + BAND, f.h.to_u64())
-        f.raster(s, y.to_i32(), end.to_i32(), mut out.pixels.slice_mut(y * line, end * line))
+        f.raster(s, f.y + y.to_i32(), f.y + end.to_i32(), mut out.pixels.slice_mut(y * line, end * line))
         y = end
     }
 }
 
 /// Like `draw`, on as many threads as the caller provides. The pixels are the same.
-pub fn Painter.draw_parallel<G: Glyphs>(mut p: Painter, l: List, mut glyphs: G, pictures: Pictures, scrolls: Scrolls, marks: Marks, area: base.Rect, scale: f32, mut out: Surface) needs { std.tasks.Tasks } {
+pub fn Painter.draw_parallel<G: Glyphs>(mut p: Painter, look: Look, mut glyphs: G, area: base.Rect, scale: f32, mut out: Surface) needs { std.tasks.Tasks } {
     if !out.is_sound() { return }
-    let f = p.prepare(l, mut glyphs, pictures, scrolls, marks, area, scale, out.w, out.h)
+    let f = p.prepare(look, mut glyphs, area, scale, out.w, out.h)
     let s = Sources { prints: p.prints, album: p.album, blurs: p.blurs }
     let line = f.w.to_u64() * 4
     std.tasks.par_for_chunks_mut(mut out.pixels, line * BAND) { at, mut rows =>
         let y = at * BAND
-        f.raster(s, y.to_i32(), (y + rows.len / line).to_i32(), mut rows)
+        f.raster(s, f.y + y.to_i32(), f.y + (y + rows.len / line).to_i32(), mut rows)
     }
 }
 
@@ -102,12 +102,9 @@ priv fn Surface.is_sound(s: Surface) -> bool { s.w > 0 && s.h > 0 && s.w <= 3276
 /// Draws the part of the page at `area` into `out`, without marks and without keeping anything. A page that is drawn more than once has a `Painter`.
 pub fn draw(l: List, mut fonts: text.Fonts, pictures: Pictures, scrolls: Scrolls, area: base.Rect, scale: f32, mut out: Surface) {
     let p = Painter.new()
-    p.draw(l, mut fonts, pictures, scrolls, Marks.new(), area, scale, mut out)
+    let marks = Marks.new()
+    p.draw(Look { list: l, pictures, scrolls, marks }, mut fonts, area, scale, mut out)
 }
-
-/// What is at a point of the page: the node on top, the fragment, and the byte of text when it is on text.
-@derive(Copy, Eq, Show)
-pub struct Hit { pub node: dom.NodeId, pub fragment: u32, pub byte: Option<u32> }
 
 priv fn straight(v: u8, a: u32) -> u8 { if a == 0u32 { 0u8 } else { std.num.min((v.to_u32() * 255u32 + a / 2u32) / a, 255u32).to_u8() } }
 

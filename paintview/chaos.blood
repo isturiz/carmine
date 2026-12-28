@@ -1,0 +1,108 @@
+/// Random pages, the same for the same seed.
+namespace paintview
+
+@derive(Copy)
+pub struct Dice { priv at: u64, priv wild: bool }
+
+/// `wild` dice also give numbers that no honest page has.
+pub fn Dice.new(seed: u64, wild: bool) -> Dice { Dice { at: std.hash.mix64(seed + 1), wild } }
+
+@overflow(wrap)
+pub fn Dice.next(mut d: Dice) -> u64 { d.at += 0x9e3779b97f4a7c15u64; std.hash.mix64(d.at) >> 1u32 }
+pub fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next() % n }
+pub fn Dice.one_in(mut d: Dice, n: u64) -> bool { d.below(n) == 0 }
+
+/// From `lo` to `hi`, in eighths or whole numbers, as pages have them.
+pub fn Dice.span(mut d: Dice, lo: f32, hi: f32) -> f32 {
+    if d.wild && d.one_in(12) { return d.madness() }
+    let v = lo + (hi - lo) * d.below(10_000).to_f32() / 10_000.0
+    if d.one_in(2) { std.f32.round(v) } else { std.f32.round(v * 8.0) / 8.0 }
+}
+
+priv fn Dice.madness(mut d: Dice) -> f32 {
+    let all = [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY, 3.4e38, -3.4e38, 1.0e-40, -1.0, 0.0, 1.0e9, -1.0e9, 16777217.0, 1.0e20, 33554432.0, 5.0e6, -0.0, 0.0001]
+    all[d.below(all.len)]
+}
+
+pub fn Dice.color(mut d: Dice) -> base.Color {
+    let a = d.below(4)
+    base.Color { r: d.below(256).to_u8(), g: d.below(256).to_u8(), b: d.below(256).to_u8(), a: if a == 0 { d.below(256).to_u8() } else { 255u8 } }
+}
+
+pub fn Dice.length(mut d: Dice, hi: f32) -> css.Length { if d.one_in(3) { percent(d.span(-20.0, 120.0)) } else { px(d.span(-hi * 0.1, hi)) } }
+
+priv fn Dice.stops(mut d: Dice) -> Vec<css.Stop> { [css.Stop { color: d.color(), at: if d.one_in(2) { .None } else { .Some(d.length(100.0)) } } for _ in 0..1 + d.below(4)] }
+
+priv fn Dice.image(mut d: Dice) -> css.Image {
+    let k = d.below(5)
+    if k == 0 { css.Image.Url { href: "tile.png" } }
+    else if k == 1 { css.Image.Radial { circle: d.one_in(2), x: d.length(100.0), y: d.length(100.0), stops: d.stops(), repeating: d.one_in(2) } }
+    else if k == 2 { css.Image.Url { href: if d.one_in(2) { "logo.svg" } else { "missing" } } }
+    else { css.Image.Linear { degrees: if d.one_in(2) { d.below(8).to_f32() * 45.0 } else { d.span(-400.0, 400.0) }, stops: d.stops(), repeating: d.one_in(3) } }
+}
+
+priv fn Dice.extent(mut d: Dice) -> css.Extent { if d.one_in(3) { .Auto } else { .Set { to: d.length(60.0) } } }
+
+pub fn Dice.style(mut d: Dice) -> css.Computed {
+    let s = css.Computed { display: .Block }
+    if d.one_in(2) { s.background_color = d.color() }
+    if d.one_in(4) {
+        let size = d.below(4)
+        s.backgrounds = [css.Background { image: d.image(), x: d.length(40.0), y: d.length(40.0), repeat_x: d.one_in(2), repeat_y: d.one_in(2), size: if size == 0 { .Cover } else if size == 1 { .Contain } else if size == 2 { .Auto } else { .Set { w: d.extent(), h: d.extent() } } }]
+    }
+    let lines = [css.LineStyle.Solid, css.LineStyle.Dashed, css.LineStyle.Dotted, css.LineStyle.Double, css.LineStyle.Groove, css.LineStyle.Ridge, css.LineStyle.Inset, css.LineStyle.Outset, css.LineStyle.None, css.LineStyle.Wavy]
+    if d.one_in(3) {
+        let one = css.Border { width: d.span(0.0, 12.0), style: lines[d.below(10)], color: d.color() }
+        for i in 0..4 { s.border[i] = if d.one_in(3) { css.Border { width: d.span(0.0, 20.0), style: lines[d.below(10)], color: d.color() } } else { one } }
+    }
+    if d.one_in(3) { let r = d.length(50.0); for i in 0..4 { s.radius[i] = if d.one_in(4) { d.length(80.0) } else { r } } }
+    if d.one_in(5) { for _ in 0..1 + d.below(2) { s.shadows.push(css.Shadow { dx: d.span(-20.0, 20.0), dy: d.span(-20.0, 20.0), blur: d.span(0.0, 30.0), spread: d.span(-10.0, 10.0), color: d.color(), inset: d.one_in(3) }) } }
+    if d.one_in(8) { s.outline = css.Border { width: d.span(0.0, 6.0), style: lines[d.below(10)], color: d.color() }; s.outline_offset = d.span(-10.0, 10.0) }
+    if d.one_in(8) { s.opacity = d.span(0.0, 1.0) }
+    if d.one_in(8) { s.transform = .Some(if d.one_in(3) { turn(d.span(-180.0, 180.0)) } else { matrix(d.span(-2.0, 2.0), d.span(-1.0, 1.0), d.span(-1.0, 1.0), d.span(-2.0, 2.0), d.span(-20.0, 20.0), d.span(-20.0, 20.0)) }) }
+    let p = d.below(12)
+    s.position = if p < 7 { .Static } else if p < 9 { .Relative } else if p == 9 { .Absolute } else if p == 10 { .Fixed } else { .Sticky }
+    if p == 11 { for i in 0..4 { if d.one_in(2) { s.inset[i] = .Some(d.length(30.0)) } } }
+    if d.one_in(6) { s.z_index = .Some(d.below(5).to_i32() - 2i32) }
+    if d.one_in(5) { s.overflow_x = if d.one_in(2) { .Hidden } else { .Auto }; s.overflow_y = if d.one_in(2) { .Hidden } else { .Scroll } }
+    let shown = d.below(16)
+    if shown == 0 { s.display = .Inline } else if shown == 1 { s.display = .InlineBlock } else if shown == 2 { s.display = .Flex } else if shown == 3 { s.float = .Left }
+    if d.one_in(20) { s.text.visibility = .Hidden }
+    if d.one_in(6) { s.underline = true; s.line_through = d.one_in(3); s.decoration_style = lines[d.below(10)] }
+    s
+}
+
+pub fn Dice.rect(mut d: Dice, w: f32, h: f32) -> base.Rect { rect(d.span(-20.0, w), d.span(-20.0, h), d.span(0.0, w * 0.7), d.span(0.0, h * 0.7)) }
+
+priv const SAYINGS: [str; 4] = ["Pack my box", "jugs gypsy", "a", "Five dozen liquor jugs"]
+
+/// A page of `n` things in a window of `w` by `h`.
+pub fn Dice.scene(mut d: Dice, n: u64, w: f32, h: f32) -> Scene {
+    let s = scene("chaos", Sketch.new(w, h))
+    s.pictures.by_url.insert("tile.png", checks(3, 5))
+    s.pictures.vectors_by_url.insert("logo.svg", std.bytes.of_str(LOGO))
+    for _ in 0..n {
+        let parent = if d.one_in(3) { 1u32 } else { (1 + d.below(s.page.fragments.len() - 1)).to_u32() }
+        let r = d.rect(w, h)
+        let k = d.below(8)
+        if k == 0 {
+            let at = s.page.picture(parent, r, d.style())
+            s.pictures.by_node.insert(s.page.node(at).ix, if d.one_in(2) { zone_plate(40, 30) } else { checks(4, 2) })
+        } else if k < 4 && !(s.page.fragments[parent.to_u64()].content is .Text { .. }) {
+            let t = s.page.words(parent, r.x, r.y, SAYINGS[d.below(4)], d.span(6.0, 40.0), d.color(), d.one_in(3))
+            if d.one_in(4) { s.marks.selected.insert(s.page.node(t).ix, paint.Selected { start: d.below(6).to_u32(), end: d.below(30).to_u32() }) }
+            if d.one_in(8) { s.marks.caret = .Some(paint.Caret { node: s.page.node(t), byte: d.below(12).to_u32(), color: d.color() }) }
+        } else {
+            let at = s.page.block(parent, r, d.style())
+            if d.one_in(6) {
+                s.page.fragments[at.to_u64()].scroll = .Some(base.Size { w: d.span(0.0, 400.0), h: d.span(0.0, 400.0) })
+                s.scrolls.by_fragment.insert(at, base.Point { x: d.span(0.0, 60.0), y: d.span(0.0, 60.0) })
+                if d.one_in(2) { s.marks.bars.insert(at, paint.Bar { opacity: d.span(0.0, 1.0), wide: d.one_in(2) }) }
+            }
+        }
+    }
+    if d.one_in(3) { s.scrolls.by_fragment.insert(0, base.Point { x: d.span(0.0, 40.0), y: d.span(0.0, 40.0) }) }
+    s
+}
+
+pub fn Scene.look(s: Scene, list: paint.List) -> paint.Look { paint.Look { list, pictures: s.pictures, scrolls: s.scrolls, marks: s.marks } }

@@ -91,6 +91,7 @@ priv fn blend_mask(mut dst: [u8], cover: [u8], color: u32) {
     let i: u64 = 0
     while n - i >= 16 {
         let m = std.simd.u8x16.load(cover, i)
+        if std.bytes.load_u64_le(cover, i) | std.bytes.load_u64_le(cover, i + 8) == 0u64 { i += 16; continue }
         let o = i << 2u32
         std.simd.u32x4.store(over4(std.simd.u32x4.load(dst, o), dim4(v, spread(m, l0))), mut dst, o)
         std.simd.u32x4.store(over4(std.simd.u32x4.load(dst, o + 16), dim4(v, spread(m, l1))), mut dst, o + 16)

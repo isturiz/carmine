@@ -35,12 +35,12 @@ fn Drawing.draw_words<G: Glyphs>(mut d: Drawing, mut p: Painter, l: List, t: Lin
             let quarters = std.f64.floor((pen + known(q.dx) * k) * 4.0 + 0.5)
             pen += known(q.advance) * k
             let spot = limited(std.f64.floor(quarters / 4.0))
-            // Far away glyphs need no picture.
+            // Far away glyphs need no picture. Those next to a tile do when they leave a gap in a line.
             if spot > seen.bounds.x1 + 1000 || spot < seen.bounds.x0 - 3000 { continue }
             let quarter = (quarters - std.f64.floor(quarters / 4.0) * 4.0).to_u8()
             let .Some(print) = p.prints.get(mut g, strike, run.face, q.id, px, quarter) else { continue }
             let (x, y) = (spot + print.left, line_y + whole(known(q.dy) * k) - print.top)
-            if x >= seen.bounds.x1 || y >= seen.bounds.y1 || x + print.w.to_i32() <= seen.bounds.x0 || y + print.h.to_i32() <= seen.bounds.y0 { continue }
+            if t.decor == 0 && (x >= seen.bounds.x1 || y >= seen.bounds.y1 || x + print.w.to_i32() <= seen.bounds.x0 || y + print.h.to_i32() <= seen.bounds.y0) { continue }
             d.frame.stamps.push(Stamp { x, y, w: print.w, h: print.h, at: print.at, colored: print.colored })
         }
     }
@@ -147,12 +147,12 @@ priv fn Drawing.draw_piece(mut d: Drawing, style: css.LineStyle, color: u32, r: 
     match style {
         .Double => { d.frame.shape(Form.Box, ink, Pixels { y1: r.y0 + thick, ..r }, seen); d.frame.shape(Form.Box, ink, Pixels { y0: r.y1 - thick, ..r }, seen) }
         .Dotted => {
-            let x = lo - lo % (2 * thick)
+            let x = floor_div(lo, 2 * thick) * 2 * thick
             while x < hi { d.dot(x.to_f64() + t / 2.0, r.y0.to_f64() + t / 2.0, t / 2.0); x += 2 * thick }
             d.frame.shape(Form.Path { from, to: d.frame.edges.len().to_u32() }, ink, r, seen)
         }
         .Dashed => {
-            let x = lo - lo % (5 * thick)
+            let x = floor_div(lo, 5 * thick) * 5 * thick
             while x < hi { d.frame.shape(Form.Box, ink, Pixels { x0: std.num.max(x, r.x0), x1: std.num.min(x + 3 * thick, r.x1), ..r }, seen); x += 5 * thick }
         }
         .Wavy => {
