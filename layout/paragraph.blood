@@ -39,6 +39,8 @@ struct Item {
     spaces: Spaces = Spaces.Collapse
     /// A word that is too long may break anywhere.
     anywhere: bool = false
+    /// And its container needn't be as wide as the word (`overflow-wrap: anywhere`).
+    shrinks: bool = false
     /// The level of bidirectional text (UAX #9). Odd ones run from right to left.
     level: u8 = 0
 }
@@ -108,6 +110,7 @@ priv fn item_for(t: css.Inherited, kind: ItemKind, b: u32, start: u64, end: u64)
         wraps: !(ws is .NoWrap | .Pre)
         spaces: if ws is .Normal | .NoWrap | .PreLine { Spaces.Collapse } else if ws == .PreWrap { Spaces.Hang } else { Spaces.Keep }
         anywhere: (t.break_words || ws == .BreakSpaces) && !(ws is .NoWrap | .Pre)
+        shrinks: t.break_anywhere && !(ws is .NoWrap | .Pre)
     }
 }
 

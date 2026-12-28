@@ -136,6 +136,9 @@ fn Flow.clear(mut f: Flow, clear: css.Clear, m: f32, mut top: Option<f32>) {
     }
 }
 
+/// Where a container puts the blocks in it: `<center>` and `align` attributes place them as well as text (HTML, 15.3.3).
+priv fn pull_of(st: css.Computed) -> css.TextAlign { if st.text.text_align_blocks { st.text.text_align } else { css.TextAlign.Start } }
+
 /// The left edge of a block's border box between `left` and `right` (10.3.3). `m` has `auto` margins as 0.
 priv fn block_x(st: css.Computed, rtl: bool, pull: css.TextAlign, left: f32, right: f32, w: f32, m: base.Edges) -> f32 {
     let rest = right - left - w - across(m)
@@ -161,7 +164,7 @@ priv fn flow_block(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut 
     let s = Space { base_w: cb.w, base_h: cb.h, room: cb.w }
     if cb.h.is_none() && leans_on(st) { o.leaned = true }
     let w = used_width(e, mut o, c, s)
-    let left = block_x(st, e.style(b).text.direction == .Rtl, e.box(b).pull, cb.x, cb.x + cb.w, w, m)
+    let left = block_x(st, e.style(b).text.direction == .Rtl, pull_of(e.style(b)), cb.x, cb.x + cb.w, w, m)
     let set = given_height(st, fr, w, cb.h)
     let inner = Cb { x: left + fr.left(), w: at_least(w - fr.across(), 0.0), h: inside_height(e, c, s, fr, set) }
     f.strut.add(m.top)
@@ -216,7 +219,7 @@ priv fn flow_alone(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut 
     let st = e.style(c)
     let m = margins_of(st, cb.w)
     let rtl = e.style(b).text.direction == .Rtl
-    let pull = e.box(b).pull
+    let pull = pull_of(e.style(b))
     f.strut.add(m.top)
     let y = f.settle()
     if above.is_none() { above = .Some(y) }

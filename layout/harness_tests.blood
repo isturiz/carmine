@@ -141,7 +141,7 @@ fn Builder.element(mut b: Builder, inside: str) {
     }
     let up = b.styles.of[parent.at()].to_u64()
     let st = css.Computed { text: b.styles.list[up].text.clone(), display: default_display(name) }
-    if name == "center" { st.text.text_align = .Center }
+    if name == "center" { st.text.text_align = .Center; st.text.text_align_blocks = true }
     if name == "td" || name == "th" { for i in 0..4u64 { st.padding[i] = css.Length { px: 0.0 } } }
     if name == "pre" { st.text.white_space = .Pre }
     if name == "ul" { st.text.marker = .Disc; st.padding[3] = css.Length { px: 40.0 } }
@@ -359,7 +359,7 @@ fn declare(mut st: css.Computed, css_text: str) {
             "text-indent" => st.text.text_indent = length(v)
             "text-align" => st.text.text_align = match v { "end" => css.TextAlign.End, "left" => css.TextAlign.Left, "right" => css.TextAlign.Right, "center" => css.TextAlign.Center, "justify" => css.TextAlign.Justify, _ => css.TextAlign.Start }
             "white-space" => st.text.white_space = match v { "nowrap" => css.WhiteSpace.NoWrap, "pre" => css.WhiteSpace.Pre, "pre-wrap" => css.WhiteSpace.PreWrap, "pre-line" => css.WhiteSpace.PreLine, "break-spaces" => css.WhiteSpace.BreakSpaces, _ => css.WhiteSpace.Normal }
-            "overflow-wrap" => st.text.break_words = v == "break-word"
+            "overflow-wrap" => { st.text.break_words = v != "normal"; st.text.break_anywhere = v == "anywhere" }
             "word-break" => st.text.break_all = v == "break-all"
             "direction" => st.text.direction = if v == "rtl" { css.Direction.Rtl } else { css.Direction.Ltr }
             "list-style" => st.text.marker = match v { "none" => css.Marker.None, "decimal" => css.Marker.Decimal, _ => css.Marker.Disc }

@@ -193,6 +193,7 @@ priv fn paragraph_range(e: Env, mut o: Out, b: u32) -> Range {
     for it in p.items {
         match it.kind {
             .Text => {
+                let before = if it.shrinks { r.min.max(word.solid()) } else { 0.0 }
                 let from = it.start
                 let next = p.stop_after(from)
                 while next < p.stops.len() && p.stops[next] <= it.end {
@@ -204,6 +205,17 @@ priv fn paragraph_range(e: Env, mut o: Out, b: u32) -> Range {
                 }
                 word.add(p, it, from, it.end)
                 line.add(p, it, it.start, it.end)
+                if it.shrinks {
+                    // As narrow as its widest character. A space alone on its line is dropped.
+                    r.min = before
+                    word = Extended {}
+                    let last = it.start
+                    for to in it.start + 1..=it.end {
+                        if !(p.text.is_char_boundary(to.to_u64())) { continue }
+                        if p.trimmed(it, last, to) > last { r.min = r.min.max(p.advance(last, to)) }
+                        last = to
+                    }
+                }
             }
             .Open | .Close => {
                 let w = inline_edge(e.style(it.box), 0.0, it.kind == .Open)

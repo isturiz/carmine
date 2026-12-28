@@ -62,6 +62,13 @@ test "long words break only where the style allows it" {
     assert p.at("c") == "0 100 40 40"
 }
 
+test "only anywhere lets a container get narrower than its words" {
+    let p = page("<div id=a style='width:min-content;overflow-wrap:break-word'>aaaa bb</div><div id=b style='width:min-content;overflow-wrap:anywhere;word-spacing:30px'>aa b </div><div style='width:min-content'>aaa<b id=c style='overflow-wrap:anywhere'>bbbb</b></div>")
+    assert p.at("a") == "0 0 40 40"
+    assert p.at("b") == "0 40 10 60"
+    assert p.at("c") == "0 120 30 20, 0 140 10 20"
+}
+
 test "alignment" {
     let p = page("<div id=a style='text-align:center'>abcd</div><div id=b style='text-align:right'>abcd  </div><div id=c style='text-align:end;direction:rtl'>abcd</div><div id=d style='direction:rtl'>abcd</div><div id=e style='text-align:justify;width:100px'>aa bb cc dd ee</div>")
     assert p.words("a") == "abcd@380,0"

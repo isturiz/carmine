@@ -250,6 +250,16 @@ priv fn break_line(e: Env, mut o: Out, mut f: Flow, p: Paragraph, mut l: Lines, 
     Cut { end, forced: true, left, right }
 }
 
+/// The same place in front of the inline boxes that open there, but behind `start`.
+priv fn before_opens(p: Paragraph, start: Spot, at: Spot) -> Spot {
+    let s = at
+    while s.item > start.item + 1 && s.at <= p.items[s.item.to_u64()].start && p.items[(s.item - 1).to_u64()].kind == .Open {
+        s.item -= 1
+        s.at = p.items[s.item.to_u64()].start
+    }
+    s
+}
+
 /// The line can't end before `limit`, and up to there it's too wide.
 priv fn too_wide(e: Env, o: Out, p: Paragraph, l: Lines, limit: Spot, left: f32, right: f32) -> Cut {
     let cb = l.cb
@@ -273,7 +283,9 @@ priv fn too_wide(e: Env, o: Out, p: Paragraph, l: Lines, limit: Spot, left: f32,
                         if !(p.text.is_char_boundary(to.to_u64())) { continue }
                         // A character of several bytes has its advance behind the first.
                         if x + p.advance(from, to) > room {
-                            if last > from || any { return Cut { end: Spot { item: i, at: last }, forced: false, left, right } }
+                            if last > from { return Cut { end: Spot { item: i, at: last }, forced: false, left, right } }
+                            // Inline boxes that open right here go along to the next line.
+                            if any { return Cut { end: before_opens(p, l.spot, Spot { item: i, at: from }), forced: false, left, right } }
                             last = to
                             any = true
                             continue
