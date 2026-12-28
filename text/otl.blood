@@ -82,10 +82,11 @@ fn Digest.add(mut d: Digest, first: u64, last: u64) {
     if b - a >= 63 { d.high = std.u64.MAX } else { for g in a..=b { d.high |= 1u64 << (g & 63) } }
 }
 
-fn Digest.add_coverage(mut d: Digest, t: [u8]) {
+fn Digest.add_coverage(mut d: Digest, t: [u8], mut work: u64) {
     let format = u16_at(t, 0)
     for i in 0..u16_at(t, 2) {
-        if d.low == std.u64.MAX && d.high == std.u64.MAX || 4 + i * 2 >= t.len() { return }
+        if d.low == std.u64.MAX && d.high == std.u64.MAX || 4 + i * 2 >= t.len() || work == 0 { return }
+        work -= 1
         if format == 1 { d.add(u16_at(t, 4 + i * 2), u16_at(t, 4 + i * 2)) } else if format == 2 { d.add(u16_at(t, 4 + i * 6), u16_at(t, 6 + i * 6)) }
     }
 }
@@ -108,19 +109,21 @@ fn Layout.subtable(l: Layout, k: Lookup, i: u64) -> (u64, [u8]) {
     if k.kind == (if l.positions { 9 } else { 7 }) { (u16_at(t, 2), follow_long(t, 4)) } else { (k.kind, t) }
 }
 
-/// Where the glyphs are that a lookup may start with.
-fn Layout.digest(l: Layout, index: u64) -> Digest {
+/// Where the glyphs are that a lookup may start with. When `work` runs out, all glyphs may.
+fn Layout.digest(l: Layout, index: u64, mut work: u64) -> Digest {
     let k = l.lookup(index)
     let d = Digest {}
     for i in 0..k.count {
         if d.low == std.u64.MAX && d.high == std.u64.MAX { break }
+        if work < 2 { return Digest { low: std.u64.MAX, high: std.u64.MAX } }
+        work -= 1
         let (kind, t) = l.subtable(k, i)
         // In the third format of contexts the coverages stand in the table itself.
         let context = kind == (if l.positions { 7 } else { 5 })
         let chained = kind == (if l.positions { 8 } else { 6 })
-        if u16_at(t, 0) == 3 && context { d.add_coverage(follow(t, 6)) } else if u16_at(t, 0) == 3 && chained { d.add_coverage(follow(t, 6 + u16_at(t, 2) * 2)) } else { d.add_coverage(follow(t, 2)) }
+        if u16_at(t, 0) == 3 && context { d.add_coverage(follow(t, 6), mut work) } else if u16_at(t, 0) == 3 && chained { d.add_coverage(follow(t, 6 + u16_at(t, 2) * 2), mut work) } else { d.add_coverage(follow(t, 2), mut work) }
     }
-    d
+    if work == 0 { Digest { low: std.u64.MAX, high: std.u64.MAX } } else { d }
 }
 
 /// Whether the lookup passes over a glyph.
@@ -292,6 +295,8 @@ fn Layout.apply(l: Layout, mut b: Buffer, index: u64, i: u64, depth: u32) -> Opt
 /// Applies one lookup along the whole word.
 fn Layout.run(l: Layout, mut b: Buffer, step: Step) {
     let k = l.lookup(step.lookup.to_u64())
+    let glyphs = b.slots.len()
+    if !b.spend(glyphs) { return }
     if !(b.slots.any { s => step.digest.may_have(s.glyph) && s.mask & step.mask != 0 }) { return }
     if !l.positions && k.count > 0 && l.subtable(k, 0).0 == 8 {
         // This kind goes from the end to the start.
@@ -393,10 +398,11 @@ fn Layout.steps(l: Layout, coords: [f32], script: u64, lang: u32, wanted: [Featu
     out.sort_by { a, b => if a.stage != b.stage { a.stage.cmp(b.stage) } else { a.lookup.cmp(b.lookup) } }
     // Two features may share a lookup, which still runs once.
     let steps: Vec<Step> = []
+    let work: u64 = 1_000_000
     for s in out {
         let last = steps.len()
         if last > 0 && steps[last - 1].stage == s.stage && steps[last - 1].lookup == s.lookup { steps[last - 1].mask |= s.mask } else {
-            steps.push(Step { digest: l.digest(s.lookup.to_u64()), ..s })
+            steps.push(Step { digest: l.digest(s.lookup.to_u64(), mut work), ..s })
         }
     }
     (steps, kerns, marks)

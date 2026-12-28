@@ -132,9 +132,15 @@ fn Font.layered(f: Font, data: [u8], coords: [f32], glyph: u32, scale: f32, shif
     let right: i32 = std.i32.MIN
     let bottom: i32 = std.i32.MAX
     let palette = f.tables.cpal.of(data)
+    // All layers together may cost as much as one glyph, and cover the largest glyph twice.
+    let budget = Budget {}
+    let pixels: f32 = 0.0
     for i in 0..std.num.min(u16_at(bases, row * 6 + 4), MAX_LAYERS) {
         let layer = after(follow_long(t, 8), (first + i) * 4)
-        let shape = f.outline(data, coords, u16_at(layer, 0).to_u32())
+        let shape = f.outline_within(data, coords, u16_at(layer, 0).to_u32(), mut budget)
+        let box = shape.bounds()
+        pixels += (box.right - box.left) * scale * (box.top - box.bottom) * scale
+        if !(pixels < MAX_SIDE * MAX_SIDE * 2.0) { return .None }
         let m = canvas.draw(shape, scale, shift)
         if m.w == 0 { continue }
         let entry = u16_at(layer, 2)

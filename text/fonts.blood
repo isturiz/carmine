@@ -81,7 +81,7 @@ pub fn Fonts.add(mut f: Fonts, move file: Vec<u8>, at: u32 = 0, family: Option<s
 /// Adds a file from an `@font-face` rule. Several with the same family, weight and style complete each other.
 pub fn Fonts.add_web(mut f: Fonts, move file: Vec<u8>, move web: WebFace) -> Face fails { FontError } {
     let bytes = unpacked_font(move file)?
-    let font = read_font(bytes, f.files.len().to_u32(), face_starts(bytes)[0])?
+    let font = read_font(bytes, f.files.len().to_u32(), first_face(bytes))?
     f.files.push(move bytes)
     f.insert(move font, .Some(web))?
 }
@@ -114,6 +114,14 @@ priv fn unpacked_font(move file: Vec<u8>) -> Vec<u8> fails { FontError } {
 
 priv fn Fonts.insert(mut f: Fonts, move font: Font, move web: Option<WebFace>) -> Face fails { FontError } {
     if f.fonts.len() >= MAX_FONTS { fail FontError.TooLarge }
+    // Folded once, because every style compares it.
+    let web: Option<WebFace> = match move web {
+        .Some(w) => {
+            w.family = folded_name(w.family)
+            .Some(w)
+        }
+        .None => .None
+    }
     f.fonts.push(move font)
     f.web.push(move web)
     // Styles chose among the fonts there were.

@@ -186,7 +186,7 @@ pub fn Fonts.take_wanted(mut f: Fonts) -> Vec<str> { std.mem.replace(mut f.wante
 
 /// The emoji font with pictures of one size only: the smallest that has `pixels`, or the largest. With 48, which is right for text of up to 24 pixels on a screen with two device pixels to one, 192 MB become 14 MB.
 pub fn slim_emoji(file: [u8], pixels: u32) -> Vec<u8> fails { FontError } {
-    let t = find_tables(file, face_starts(file)[0])
+    let t = find_tables(file, first_face(file))
     let sbix = t.sbix.of(file)
     let glyphs = u16_at(t.maxp.of(file), 4)
     if sbix.len() == 0 || glyphs == 0 { fail FontError.Unsupported }

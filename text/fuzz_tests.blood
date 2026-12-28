@@ -14,7 +14,7 @@ priv const VICTIMS: str = "SFHebrew.ttf SFNSMono.ttf SFArmenian.ttf Symbol.ttf A
 
 /// Changes a few bytes, mostly in the first ones of a table, where the counts and offsets are.
 priv fn damage(mut bytes: Vec<u8>, mut dice: Dice) {
-    let start = face_starts(bytes)[0]
+    let start = first_face(bytes)
     let tables = std.num.max(u16_at(bytes, start + 4), 1)
     for _ in 0..1 + dice.roll(12) {
         let row = start + 12 + dice.roll(tables) * 16
@@ -114,5 +114,92 @@ test "damaged web fonts end in a defined result" (seed: u64) {
             for _ in 0..1 + dice.roll(4) { bytes[dice.roll(if dice.roll(2) == 0 { 300 } else { bytes.len() })] = dice.roll(256).to_u8() }
             exercise(move bytes, mut dice)
         }
+    }
+}
+
+/// Puts a table into a copy of a font, in place of its own or as a new one.
+priv fn with_table(file: [u8], name: str, move bytes: Vec<u8>) -> Vec<u8> {
+    let tables: Vec<Unpacked> = []
+    for i in 0..u16_at(file, 4) {
+        let row = 12 + i * 16
+        if part(file, row, 4) != std.bytes.of_str(name).view_of() { tables.push(Unpacked { tag: u32_at(file, row).to_u32(), bytes: part(file, u32_at(file, row + 8), u32_at(file, row + 12)).to_vec() }) }
+    }
+    tables.push(Unpacked { tag: tag(name), bytes: move bytes })
+    let all = [i for i in 0..tables.len()]
+    build_file(tables, [(u32_at(file, 0).to_u32(), move all)])
+}
+
+/// Tables where every count is as large as it can be and every offset leads back to the same few bytes, so that each loop runs into the next.
+@tag("fuzz")
+@timeout(ms: 60000)
+test "fonts made to be slow are not" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("/System/Library/Fonts/Supplemental/Georgia.ttf")?
+        let hebrew = std.sys.Fs.read("/System/Library/Fonts/SFHebrew.ttf")?
+        for name in ["GSUB", "GPOS", "GDEF", "kern", "kerx", "morx", "COLR", "glyf", "gvar", "HVAR", "cmap", "name", "trak"] {
+            for fill in [0u8, 1u8, 2u8, 4u8, 0x20u8, 0xFFu8] {
+                let bytes = Vec.filled<u8>(100_000, 0u8)
+                for i in 0..bytes.len() { bytes[i] = if i % 2 == 1 { fill } else if fill == 0xFFu8 { 0xFFu8 } else { 0u8 } }
+                // A version that the readers accept.
+                bytes[0] = 0u8
+                bytes[1] = 1u8
+                let start = std.perf.now_ns()
+                for base in [file.view_of(), hebrew.view_of()] {
+                    let dice = Dice { state: fill.to_u64() }
+                    exercise(with_table(base, name, bytes.clone()), mut dice)
+                }
+                let took = (std.perf.now_ns() - start) / 1_000_000
+                if took > 3000 { dbg("$name $fill $took ms") }
+                assert took < 3000
+            }
+        }
+        // Collections without a face, and with one that isn't there.
+        for count in [0u8, 1u8] { assert (try unpacked_and_read([0x74u8, 0x74u8, 0x63u8, 0x66u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, count, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])).is_err() }
+    }
+}
+
+priv fn unpacked_and_read(move bytes: Vec<u8>) -> Face fails { FontError } {
+    let f = Fonts.new()
+    f.add_web(move bytes, WebFace { family: "x" })?
+}
+
+/// 1,000 lookups with 30,000 parts each, which all share one list of 65,535 glyphs: 2 * 10^12 steps from a file of 260 KB.
+priv fn multiplying_gsub() -> Vec<u8> {
+    let t: Vec<u8> = []
+    for v in [1u16, 0, 10, 30, 2060] { t.push_u16_be(v) }
+    // One script with one language with one feature.
+    t.push_u16_be(1)
+    t.push_bytes(b"DFLT")
+    for v in [8u16, 4, 0, 0, 0xFFFF, 1, 0] { t.push_u16_be(v) }
+    // The feature, with all lookups.
+    t.push_u16_be(1)
+    t.push_bytes(b"liga")
+    for v in [8u16, 0, 1000] { t.push_u16_be(v) }
+    for i in 0u16..1000 { t.push_u16_be(i) }
+    while t.len() < 2060 { t.push(0u8) }
+    t.push_u16_be(1000)
+    for _ in 0..1000 { t.push_u16_be(2002) }
+    for v in [4u16, 0, 30000] { t.push_u16_be(v) }
+    for _ in 0..30000 { t.push_u16_be(60006) }
+    // The part: format 1, its glyphs, no ligatures.
+    for v in [1u16, 6, 0, 1, 65535] { t.push_u16_be(v) }
+    for _ in 0..65535 { t.push_u16_be(3) }
+    t
+}
+
+@tag("fuzz")
+@timeout(ms: 60000)
+test "lookups that multiply are cut short" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("/System/Library/Fonts/Supplemental/Georgia.ttf")?
+        let f = Fonts.new()
+        let _ = f.add(with_table(file, "GSUB", multiplying_gsub()))?
+        let start = std.perf.now_ns()
+        for i in 0..20 { assert f.shape("word $i", asks("Georgia"), 16.0)[0].glyphs.len() > 5 }
+        assert std.perf.now_ns() - start < 3_000_000_000
+        // The table is read as it is meant, so that the time says something.
+        let font = f.fonts[0]
+        let (steps, _, _) = font.layout(f.files[0], [], false).steps([], SC_LATIN, 0, features(SC_LATIN, true, false))
+        assert steps.len() == 1000
     }
 }

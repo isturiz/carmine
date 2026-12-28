@@ -54,6 +54,12 @@ priv fn face_starts(data: [u8]) -> Vec<u64> {
     [u32_at(data, 12 + i * 4) for i in 0..std.num.min(u32_at(data, 8), MAX_FACES)]
 }
 
+/// Where the first face starts. An empty collection has none, and is refused where its header is read as a face.
+priv fn first_face(data: [u8]) -> u64 {
+    let starts = face_starts(data)
+    if starts.is_empty() { 0 } else { starts[0] }
+}
+
 priv fn find_tables(data: [u8], start: u64) -> Tables {
     let t = Tables {}
     for i in 0..std.num.min(u16_at(data, start + 4), MAX_TABLES) {

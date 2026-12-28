@@ -45,15 +45,19 @@ fn Outline.end_contour(mut o: Outline) {
 
 /// The shape of a glyph. A broken or missing one is empty, or ends where it breaks.
 fn Font.outline(f: Font, data: [u8], coords: [f32], glyph: u32) -> Outline {
-    let out = Outline.new()
     let budget = Budget {}
+    f.outline_within(data, coords, glyph, mut budget)
+}
+
+fn Font.outline_within(f: Font, data: [u8], coords: [f32], glyph: u32, mut budget: Budget) -> Outline {
+    let out = Outline.new()
     if f.tables.glyf.is_there() {
         f.add_glyf(data, coords, glyph, mut out, mut budget, 0)
         // The left edge belongs where `hmtx` says, whatever the coordinates are. Marks of older fonts rely on it.
         let moved = f.side_bearing(data, glyph) - i16_at(glyf_range(f, data, glyph), 2).to_f32()
         if moved != 0.0 { for i in 0..out.dots.len() { out.dots[i].x += moved } }
     } else if f.tables.cff.is_there() || f.tables.cff2.is_there() {
-        f.add_charstring(data, coords, glyph, mut out)
+        f.add_charstring(data, coords, glyph, mut out, mut budget)
     }
     for d in out.dots { if !std.f32.is_finite(d.x) || !std.f32.is_finite(d.y) { return Outline.new() } }
     out

@@ -80,6 +80,8 @@ fn Font.morph(f: Font, data: [u8], mut b: Buffer, ligatures: bool, rtl: bool) {
                 // Tables are in the order of sight, unless bit 28 says that they are in the order of the text.
                 let backward = how & 0x4000_0000 != 0
                 let turn = if how & 0x1000_0000 != 0 { backward } else { backward != rtl }
+                let glyphs = b.slots.len()
+                if !b.spend(glyphs) { break }
                 if turn { b.slots.reverse() }
                 match how & 0xFF {
                     1 => contextual(body, mut b)

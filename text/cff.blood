@@ -96,7 +96,7 @@ priv const MAX_STACK: u64 = 513
 priv const MAX_STEPS: u64 = 400_000
 priv const MAX_CALLS: u32 = 10
 
-fn Font.add_charstring(f: Font, data: [u8], coords: [f32], glyph: u32, mut out: Outline) {
+fn Font.add_charstring(f: Font, data: [u8], coords: [f32], glyph: u32, mut out: Outline, mut budget: Budget) {
     let long = f.tables.cff2.is_there()
     let t = if long { f.tables.cff2.of(data) } else { f.tables.cff.of(data) }
     let head = u8_at(t, 2)
@@ -126,7 +126,11 @@ fn Font.add_charstring(f: Font, data: [u8], coords: [f32], glyph: u32, mut out: 
         let store = after(t, dict_offset(top, 24) + 2)
         if dict_offset(top, 24) > 0 { pen.shares = data_shares(store, coords, dict_offset(dict, 22)) }
     }
+    // An operator may draw a dozen curves, so it counts more than a point does.
+    pen.steps = MAX_STEPS - std.num.min(MAX_STEPS, budget.steps / 10)
+    let before = pen.steps
     pen.run(t, code, mut out, 0)
+    let _ = budget.spend((pen.steps - before) * 10)
     out.end_contour()
 }
 

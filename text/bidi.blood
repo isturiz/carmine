@@ -381,7 +381,7 @@ priv fn is_space(c: u8) -> bool { c == BC_WS || c >= BC_LRI && c <= BC_PDI || is
 /// The runs of the line from byte `start` to `end`, in the order they are seen from left to right (rules L1 and L2). The text is the one that `l` came from.
 pub fn Levels.line(l: Levels, text: str, start: u32, end: u32) -> Vec<LevelRun> {
     // Space at the end of the line goes to its end in the paragraph's direction.
-    let content = std.num.min(end.to_u64(), text.len())
+    let content = text.floor_char_boundary(std.num.min(end.to_u64(), text.len()))
     while content > start.to_u64() {
         let from = std.text.char_start_before(text, content)
         let b: [u8] = text

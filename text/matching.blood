@@ -84,11 +84,11 @@ fn Fonts.style(mut f: Fonts, q: Query) -> u32 {
 priv fn Fonts.choose(f: Fonts, name: str, weight: u16, italic: bool, mut picks: Vec<Pick>) -> bool {
     // Fonts of the page go before the system's with the same name.
     let of_page = false
-    for i in 0..f.fonts.len() { if f.web[i] is .Some(w) && folded_name(w.family) == name { of_page = true } }
+    for i in 0..f.fonts.len() { if f.web[i] is .Some(w) && w.family == name { of_page = true } }
     let best = std.u64.MAX
     let first = picks.len()
     for i in 0..f.fonts.len() {
-        let belongs = if f.web[i] is .Some(w) { of_page && folded_name(w.family) == name } else { !of_page && f.fonts[i].families.contains(name) }
+        let belongs = if f.web[i] is .Some(w) { of_page && w.family == name } else { !of_page && f.fonts[i].families.contains(name) }
         if !belongs { continue }
         let rank = f.rank(i, weight, italic)
         if rank > best || rank == best && !of_page { continue }
