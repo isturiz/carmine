@@ -9,7 +9,7 @@ priv fn layout_block(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     let w = used_width(e, mut o, b, s)
     // The height of a cell is up to its row.
     let set = if x.kind == .Cell { s.set_h } else { first_of(s.set_h, given_height(st, fr, w, s.base_h)) }
-    let inner_h = inside_height(e, s, fr, set)
+    let inner_h = inside_height(e, b, s, fr, set)
     let f = Flow { y: fr.top() }
     let mark = o.stack.len()
     let floats = o.floats.len()
@@ -41,18 +41,29 @@ priv fn layout_block(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
 priv fn given_height(st: css.Computed, fr: Frame, w: f32, base: Option<f32>) -> Option<f32> { first_of(set_height(st, fr, base), ratio_height(st, fr, w)) }
 
 /// The height that percentages of the children count from, if there is one.
-priv fn inside_height(e: Env, s: Space, fr: Frame, set: Option<f32>) -> Option<f32> {
+priv fn inside_height(e: Env, b: u32, s: Space, fr: Frame, set: Option<f32>) -> Option<f32> {
     if set is .Some(h) && (s.set_h.is_none() || s.firm) { return .Some(at_least(h - fr.along(), 0.0)) }
-    // Quirks mode looks further up (Quirks Mode Standard, 3.5).
-    if e.quirky() && s.set_h.is_none() { s.base_h } else { .None }
+    // Quirks mode looks further up, through blocks (Quirks Mode Standard, 3.5).
+    if e.quirky() && s.set_h.is_none() && looks_up(e, b) { s.base_h } else { .None }
+}
+
+/// Whether percentages of heights in this box count from a box further up in quirks mode.
+priv fn looks_up(e: Env, b: u32) -> bool {
+    let x = e.box(b)
+    x.kind == .Block && x.in_flow() && (x.parent == NIL || !(e.box(x.parent).kind is .Flex | .Grid))
 }
 
 /// The height with limits. One from `aspect-ratio` is at least as large as the content.
 priv fn settled_height(st: css.Computed, x: Box, fr: Frame, set: Option<f32>, natural: f32, base: Option<f32>) -> f32 {
     let h = set ?? natural
     if set.is_some() && !(st.height is .Set { .. }) && !x.scrolls && st.min_height == .Auto { h = h.max(natural) }
-    clamp_height(st, fr, h, base)
+    // `min-height: min-content` and the like are the height of the content.
+    let lo = if is_keyword(st.min_height) { natural } else { least_height(st, fr, base) }
+    let hi = if is_keyword(st.max_height) { natural } else { most_height(st, fr, base) }
+    within(h, lo, hi)
 }
+
+priv fn is_keyword(x: css.Extent) -> bool { x is .MinContent | .MaxContent | .FitContent { .. } }
 
 /// The least height of the root and the body in quirks mode, where they fill the window (Quirks Mode Standard, 3.6 and 3.7).
 priv fn root_height(e: Env, b: u32, s: Space, h: f32) -> f32 {
@@ -141,7 +152,7 @@ priv fn flow_block(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut 
     let w = used_width(e, mut o, c, s)
     let left = block_x(st, e.style(b).text.direction == .Rtl, e.box(b).pull, cb.x, cb.x + cb.w, w, m)
     let set = given_height(st, fr, w, cb.h)
-    let inner = Cb { x: left + fr.left(), w: at_least(w - fr.across(), 0.0), h: inside_height(e, s, fr, set) }
+    let inner = Cb { x: left + fr.left(), w: at_least(w - fr.across(), 0.0), h: inside_height(e, c, s, fr, set) }
     f.strut.add(m.top)
     let top: Option<f32> = .None
     if fr.top() > 0.0 {

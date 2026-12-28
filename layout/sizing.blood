@@ -35,6 +35,16 @@ fn Box.shrinks(b: Box) -> bool { b.kind is .Table | .Replaced || b.control is .B
 /// The width of a box that isn't replaced.
 priv fn used_width(e: Env, mut o: Out, b: u32, s: Space) -> f32 {
     if s.set_w is .Some(w) { return at_least(w, 0.0) }
+    let (base_h, set_h) = (o.base_h, o.set_h)
+    o.base_h = s.base_h
+    o.set_h = s.set_h
+    let w = width_in(e, mut o, b, s)
+    o.base_h = base_h
+    o.set_h = set_h
+    w
+}
+
+priv fn width_in(e: Env, mut o: Out, b: u32, s: Space) -> f32 {
     let st = e.style(b)
     let f = e.frame(b, s.base_w)
     let m = margins_of(st, s.base_w)
@@ -80,6 +90,9 @@ priv fn most_height(st: css.Computed, f: Frame, base: Option<f32>) -> f32 {
     if st.max_height is .Set { to } && px_of(to, base) is .Some(v) { boxed(st, v, f.along()) } else { FAR }
 }
 
+/// Whether the box scrolls sideways, or up and down, rather than cutting its content off.
+priv fn scrolls_in(st: css.Computed, sideways: bool) -> bool { !((if sideways { st.overflow_x } else { st.overflow_y }) is .Visible | .Clip) }
+
 /// Whether a height in the style is a percentage, so that it depends on the containing block's.
 priv fn leans_on(st: css.Computed) -> bool { needs_base(st.height) || needs_base(st.min_height) || needs_base(st.max_height) }
 priv fn needs_base(x: css.Extent) -> bool { if x is .Set { to } { to.percent != 0.0 } else { false } }
@@ -90,7 +103,10 @@ priv fn replaced_size(e: Env, mut o: Out, b: u32, s: Space) -> base.Size {
     let f = frame_of(st, s.base_w)
     let (wide, tall) = (f.across(), f.along())
     let n = natural_size(e, b)
-    let ratio: Option<f32> = if st.aspect_ratio is .Some(r) && r > 0.0 { .Some(r) } else { n.ratio }
+    let styled = st.aspect_ratio is .Some(r) && r > 0.0
+    let ratio: Option<f32> = if styled { st.aspect_ratio } else { n.ratio }
+    // A shape from the style is that of the border box if `box-sizing` says so.
+    let (more_w, more_h) = if styled && st.sizing == .Border { (wide, tall) } else { (0.0f32, 0.0f32) }
     let room = s.room - across(margins_of(st, s.base_w))
     // `min-content` and the like are the natural size here.
     let hi_w = (fixed(st, st.max_width, .Some(s.base_w), wide) ?? FAR) - wide
@@ -102,17 +118,18 @@ priv fn replaced_size(e: Env, mut o: Out, b: u32, s: Space) -> base.Size {
     let (w, h) = match (set_w, set_h) {
         (.Some(w), .Some(h)) => (w, h)
         (.Some(w), .None) => {
-            let h = if ratio is .Some(r) { snap(w / r) } else { n.h ?? 150.0 }
+            let h = if ratio is .Some(r) { at_least(snap((w + more_w) / r) - more_h, 0.0) } else { n.h ?? 150.0 }
             (w, within(h, lo_h, hi_h))
         }
         (.None, .Some(h)) => {
-            let w = if ratio is .Some(r) { snap(h * r) } else { n.w ?? 300.0 }
+            let w = if ratio is .Some(r) { at_least(snap((h + more_h) * r) - more_w, 0.0) } else { n.w ?? 300.0 }
             (within(w, lo_w, hi_w), h)
         }
         (.None, .None) => {
             let w = if n.w is .Some(w) { w } else if ratio is .Some(r) { if n.h is .Some(h) { snap(h * r) } else { at_least(room - wide, 0.0) } } else { 300.0 }
-            let h = if n.h is .Some(h) && (n.w.is_some() || ratio.is_none()) { h } else if ratio is .Some(r) { snap(w / r) } else { 150.0 }
-            if ratio is .Some(r) && w > 0.0 && h > 0.0 { fit_ratio(w, h, r, lo_w, hi_w, lo_h, hi_h) } else { (within(w, lo_w, hi_w), within(h, lo_h, hi_h)) }
+            let h = if n.h is .Some(h) && (n.w.is_some() || ratio.is_none()) { h } else if ratio is .Some(r) { at_least(snap((w + more_w) / r) - more_h, 0.0) } else { 150.0 }
+            if styled && n.w.is_some() && ratio is .Some(r) { h = at_least(snap((w + more_w) / r) - more_h, 0.0) }
+            if ratio is .Some(r) && w > 0.0 && h > 0.0 && more_w == 0.0 && more_h == 0.0 { fit_ratio(w, h, r, lo_w, hi_w, lo_h, hi_h) } else { (within(w, lo_w, hi_w), within(h, lo_h, hi_h)) }
         }
     }
     let _ = o.work

@@ -22,7 +22,7 @@ impl Measure for text.Fonts {
 }
 
 /// What the measured text of a document leaves behind.
-struct Measured { paragraphs: Vec<Paragraph>, fonts: Vec<Font>, dots: Map<u32, Dots> }
+struct Texts { paragraphs: Vec<Paragraph>, fonts: Vec<Font>, dots: Map<u32, Dots> }
 
 /// The ellipsis of a style.
 struct Dots { runs: Vec<text.Run>, width: f32 }
@@ -57,7 +57,7 @@ priv fn font_of<M: Measure>(mut m: M, t: css.Inherited, q: text.Query) -> Font {
 }
 
 /// Measures the fonts of all boxes and the text of all lines.
-priv fn measure<M: Measure>(mut g: Gen, doc: dom.Document, styles: css.Styles, mut m: M, lined: Vec<u32>) -> Measured {
+priv fn measure<M: Measure>(mut g: Gen, doc: dom.Document, styles: css.Styles, mut m: M, lined: Vec<u32>) -> Texts {
     let count = styles.list.len() + g.extra.len()
     let fonts = Vec.filled<Font>(count, Font {})
     let queries: Vec<text.Query> = []
@@ -102,7 +102,7 @@ priv fn measure<M: Measure>(mut g: Gen, doc: dom.Document, styles: css.Styles, m
         g.boxes[b.to_u64()].paragraph = paragraphs.len().to_u32()
         paragraphs.push(move p)
     }
-    Measured { paragraphs: move paragraphs, fonts: move fonts, dots: move dots }
+    Texts { paragraphs: move paragraphs, fonts: move fonts, dots: move dots }
 }
 
 priv fn has_soft_hyphen(all: str, it: Item) -> bool {

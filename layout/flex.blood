@@ -26,7 +26,7 @@ struct FlexItem {
 }
 
 @derive(Copy)
-struct FlexLine { from: u64, to: u64, cross: f32 = 0.0, at: f32 = 0.0, up: f32 = 0.0 }
+struct FlexLine { from: u64, to: u64, cross: f32 = 0.0, at: f32 = 0.0, up: f32 = 0.0, down: f32 = 0.0 }
 
 /// What the steps share.
 @derive(Copy)
@@ -34,6 +34,7 @@ struct FlexBox {
     b: u32
     row: bool
     wraps: bool
+    upwards: bool
     /// The content box. The height may depend on the content.
     w: f32
     h: Option<f32>
@@ -72,7 +73,7 @@ priv fn layout_flex(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     let inner: Option<f32> = if set is .Some(h) { .Some(at_least(h - fr.along(), 0.0)) } else { .None }
     let inner_w = at_least(w - fr.across(), 0.0)
     let gap_h = inner ?? 0.0
-    let c = FlexBox { b, row, wraps: st.flex_wrap != .NoWrap, w: inner_w, h: inner, base_h: inside_height(e, s, fr, set), main_gap: at_least(if row { px(st.column_gap, inner_w) } else { px(st.row_gap, gap_h) }, 0.0), cross_gap: at_least(if row { px(st.row_gap, gap_h) } else { px(st.column_gap, inner_w) }, 0.0) }
+    let c = FlexBox { b, row, wraps: st.flex_wrap != .NoWrap, upwards: st.flex_wrap == .WrapReverse, w: inner_w, h: inner, base_h: inside_height(e, b, s, fr, set), main_gap: at_least(if row { px(st.column_gap, inner_w) } else { px(st.row_gap, gap_h) }, 0.0), cross_gap: at_least(if row { px(st.row_gap, gap_h) } else { px(st.column_gap, inner_w) }, 0.0) }
     // The limits of the content box along the main and cross axis, when the content decides.
     let (lo_h, hi_h) = (at_least(least_height(st, fr, s.base_h) - fr.along(), 0.0), at_least(most_height(st, fr, s.base_h) - fr.along(), 0.0))
     let items = flex_items(e, mut o, c)
@@ -185,7 +186,12 @@ priv fn flex_item(e: Env, mut o: Out, c: FlexBox, container: css.Computed, b: u3
     let cross = known_cross(st, fr, m, align, c)
     let transferred: Option<f32> = if ratio is .Some(r) && cross is .Some(k) && r > 0.0 { .Some(by_ratio(st, fr, r, k, c.row)) } else { .None }
     // The content's own size in the main axis, as large and as small as it gets.
+    let (base_h, set_h) = (o.base_h, o.set_h)
+    o.base_h = c.base_h
+    o.set_h = if c.row { cross } else { .None }
     let own = main_range(e, mut o, c, b, st, fr, m, cross, transferred)
+    o.base_h = base_h
+    o.set_h = set_h
     let from_content = match basis {
         .MinContent => own.min
         .FitContent { .. } => if c.row { within(c.w - c.main_margin(m), own.min, own.max) } else { own.max }
@@ -195,7 +201,7 @@ priv fn flex_item(e: Env, mut o: Out, c: FlexBox, container: css.Computed, b: u3
     let (min, max) = if c.row { (st.min_width, st.max_width) } else { (st.min_height, st.max_height) }
     let hi = limit_of(max, st, main, frame, own) ?? FAR
     let lo = limit_of(min, st, main, frame, own) ?? frame
-    if min == .Auto && !x.scrolls {
+    if min == .Auto && !scrolls_in(st, c.row) {
         // 4.5: an item doesn't get smaller than its content, or than the size it asks for.
         let content = if transferred is .Some(t) && x.kind == .Replaced { own.min.min(t) } else { own.min }
         let least = if fixed(st, size, main, frame) is .Some(asked) { content.min(asked) } else { content }
@@ -226,7 +232,8 @@ priv fn known_cross(st: css.Computed, fr: Frame, m: base.Edges, align: css.Align
 
 /// The main size that belongs to a cross size.
 priv fn by_ratio(st: css.Computed, fr: Frame, r: f32, cross: f32, row: bool) -> f32 {
-    let border = st.sizing == .Border
+    // A shape from the style is that of the box which `box-sizing` names, a natural one that of the content.
+    let border = st.sizing == .Border && st.aspect_ratio.is_some()
     if row {
         if border { snap(cross * r).max(fr.across()) } else { snap(at_least(cross - fr.along(), 0.0) * r) + fr.across() }
     } else if border { snap(cross / r).max(fr.along()) } else { snap(at_least(cross - fr.across(), 0.0) / r) + fr.along() }
@@ -235,8 +242,7 @@ priv fn by_ratio(st: css.Computed, fr: Frame, r: f32, cross: f32, row: bool) -> 
 /// The size of an item by its content in the main axis.
 priv fn main_range(e: Env, mut o: Out, c: FlexBox, b: u32, st: css.Computed, fr: Frame, m: base.Edges, cross: Option<f32>, transferred: Option<f32>) -> Range {
     if e.box(b).kind == .Replaced {
-        let size = replaced_size(e, mut o, b, Space { base_w: c.w, base_h: c.base_h, room: c.w })
-        let own = if transferred is .Some(t) { t } else if c.row { size.w } else { size.h }
+        let own = transferred ?? natural_main(e, b, c, st, fr)
         return Range { min: own, max: own }
     }
     if c.row {
@@ -250,6 +256,17 @@ priv fn main_range(e: Env, mut o: Out, c: FlexBox, b: u32, st: css.Computed, fr:
     // A height in the style isn't the content's.
     let h = if st.height == .Auto { g.h } else { g.natural.max(fr.along()) }
     Range { min: h, max: h }
+}
+
+/// The main size of a replaced item by itself: its natural size, or what its shape makes of the limits of its cross size. The limits of the main size come later.
+priv fn natural_main(e: Env, b: u32, c: FlexBox, st: css.Computed, fr: Frame) -> f32 {
+    let n = natural_size(e, b)
+    let ratio = if st.aspect_ratio.is_some() { st.aspect_ratio } else { n.ratio }
+    let w = n.w ?? (if n.h is .Some(h) && ratio is .Some(r) { h * r } else if ratio.is_some() { at_least(c.w - fr.across(), 0.0) } else { 300.0 })
+    let h = if ratio is .Some(r) && r > 0.0 && (n.h.is_none() || n.w.is_none()) { w / r } else { n.h ?? 150.0 }
+    let (own, across_size) = if c.row { (w + fr.across(), h + fr.along()) } else { (h + fr.along(), w + fr.across()) }
+    let limited = if c.row { clamp_height(st, fr, across_size, c.base_h) } else { within(across_size, fixed(st, st.min_width, .Some(c.w), fr.across()) ?? fr.across(), fixed(st, st.max_width, .Some(c.w), fr.across()) ?? FAR) }
+    if limited != across_size && ratio is .Some(r) && r > 0.0 { by_ratio(st, fr, r, limited, c.row) } else { snap(own) }
 }
 
 /// The width of an item in a column.
@@ -358,6 +375,12 @@ priv fn size_item(e: Env, mut o: Out, c: FlexBox, mut it: FlexItem) {
     }
     let fr = frame_of(st, c.w)
     let cross = known_cross(st, fr, it.m, it.align, c)
+    if e.box(it.box).kind == .Replaced && cross.is_none() {
+        // Its width follows from its height.
+        it.frag = layout(e, mut o, it.box, Space { base_w: c.w, base_h: c.base_h, room: c.w, fit: true, set_h: .Some(it.main) })
+        it.cross = o.frag(it.frag).w
+        return
+    }
     let w = item_width(e, mut o, c, it.box, st, fr, it.m, cross)
     it.frag = column_piece(e, mut o, c, it, w)
     it.cross = o.frag(it.frag).w
@@ -394,6 +417,7 @@ priv fn line_cross(e: Env, o: Out, c: FlexBox, items: Vec<FlexItem>, mut l: Flex
         } else { most = most.max(outer) }
     }
     l.up = up
+    l.down = down
     l.cross = if any { most.max(up + down) } else { most }
 }
 
@@ -409,6 +433,8 @@ priv fn stretch_item(e: Env, mut o: Out, c: FlexBox, mut it: FlexItem, line: f32
         let h = clamp_height(st, fr, k, c.base_h)
         let g = o.frag(it.frag)
         it.frag = if g.leans || e.box(it.box).kind == .Replaced { layout(e, mut o, it.box, Space { base_w: c.w, base_h: c.base_h, room: c.w, set_w: .Some(it.main), set_h: .Some(h) }) } else { o.restretch(it.frag, h, 0.0) }
+        // The height of a stretched item counts for percentages in it (9.8).
+        it.frag = o.firmed(it.frag)
         it.cross = h
         return
     }
@@ -476,7 +502,8 @@ priv fn place_cross(e: Env, o: Out, c: FlexBox, mut items: Vec<FlexItem>, l: Fle
         let shift = match it.align {
             .End => free
             .Center => snap(free / 2.0)
-            .Baseline => if c.row { l.up - above(o, it) } else { 0.0 }
+            // In a container whose lines go upwards the cross axis starts at the bottom.
+            .Baseline => if !c.row { 0.0 } else if c.upwards { l.down - (it.cross + c.cross_margin(it.m) - above(o, it)) } else { l.up - above(o, it) }
             _ => 0.0
         }
         items[i].off = l.at + shift
@@ -515,29 +542,54 @@ priv fn edge_of(a: css.Align, turned: bool) -> Edge {
     }
 }
 
-/// The content of a flex container: the items beside each other, or the widest of them.
+/// The content of a flex container (9.9): the items beside each other, or the widest of them.
 priv fn flex_range(e: Env, mut o: Out, b: u32) -> Range {
     let st = e.style(b)
     let row = is_row(st)
     let gap = at_least(px(st.column_gap, 0.0), 0.0)
     let r = Range {}
     let count: u32 = 0
+    let height = o.base_h
     let at = e.box(b).first
     while at != NIL {
         let x = e.box(at)
         if !x.is_out() {
-            let own = contribution(e, mut o, at)
+            let own = e.style(at)
+            // A stretched item of a single line is as high as the container.
+            if row && height is .Some(h) && st.flex_wrap == .NoWrap && stretches(own, item_align(own, st), true) { o.set_h = .Some(clamp_height(own, e.frame(at, 0.0), at_least(h - along(margins_of(own, 0.0)), 0.0), height)) }
+            let c = if row { flex_contribution(e, mut o, at) } else { contribution(e, mut o, at) }
+            if o.set_h.is_some() { o.asked = true }
+            o.set_h = .None
             if row {
                 let more = if count > 0 { gap } else { 0.0 }
-                r.max += own.max + more
-                r.min = if st.flex_wrap == .NoWrap { r.min + own.min + more } else { r.min.max(own.min) }
+                r.max += c.max + more
+                r.min = if st.flex_wrap == .NoWrap { r.min + c.min + more } else { r.min.max(c.min) }
             } else {
-                r.min = r.min.max(own.min)
-                r.max = r.max.max(own.max)
+                r.min = r.min.max(c.min)
+                r.max = r.max.max(c.max)
             }
             count += 1
         }
         at = x.next
     }
     Range { min: at_least(r.min, 0.0), max: at_least(r.max, 0.0) }
+}
+
+/// 9.9.3: what an item of a row adds: its content or the width it asks for, held by its base size where it can't grow or shrink.
+priv fn flex_contribution(e: Env, mut o: Out, b: u32) -> Range {
+    let st = e.style(b)
+    let frame = e.frame(b, 0.0).across()
+    let m = across(margins_of(st, 0.0))
+    let shaped = shaped_width(e, mut o, b)
+    let r = if shaped is .Some(w) { Range { min: w, max: w } } else { range(e, mut o, b) }
+    let asked = fixed(st, st.width, .None, frame)
+    let basis = if st.basis == .Auto { asked ?? r.max } else { fixed(st, st.basis, .None, frame) ?? r.max }
+    let own = Range { min: r.min.max(asked ?? 0.0), max: r.max.max(asked ?? 0.0) }
+    if e.box(b).kind == .Replaced && asked is .Some(w) { own = Range { min: w, max: w } }
+    if !(st.grow > 0.0) { own = Range { min: own.min.min(basis), max: own.max.min(basis) } }
+    // A base size in percent of a width that isn't known yet holds nothing up.
+    if !(st.shrink > 0.0) { own = Range { min: if needs_base(st.basis) { own.min } else { own.min.max(basis) }, max: own.max.max(basis) } }
+    let hi = simple(e, mut o, b, st.max_width, frame) ?? FAR
+    let lo = if st.min_width == .Auto { if scrolls_in(st, true) { frame } else { r.min.min(asked ?? r.min).min(hi).max(frame) } } else { simple(e, mut o, b, st.min_width, frame) ?? frame }
+    Range { min: within(own.min, lo, hi) + m, max: within(own.max, lo, hi) + m }
 }

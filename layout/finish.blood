@@ -10,15 +10,10 @@ priv fn build_counted<M: Measure>(doc: dom.Document, styles: css.Styles, mut m: 
     if styles.list.is_empty() || styles.of.len() < doc.nodes.len() { return (Tree { fragments: [Fragment { node: dom.DOCUMENT, style: 0, rect: base.Rect { w: window.w, h: window.h } }], size: window }, 0) }
     let g = generate(doc, styles, images)
     let lined = g.arrange(doc, styles)
-    let Measured { paragraphs, fonts, dots } = measure(mut g, doc, styles, mut m, lined)
+    let Texts { paragraphs, fonts, dots } = measure(mut g, doc, styles, mut m, lined)
     let tables: Vec<TableGrid> = []
-    let plans: Vec<GridPlan> = []
     let edges: Vec<base.Edges> = []
     for b in 0..g.boxes.len() {
-        if g.boxes[b].kind == .Grid {
-            g.boxes[b].paragraph = plans.len().to_u32()
-            plans.push(g.grid_plan(styles, b.to_u32()))
-        }
         if g.boxes[b].kind != .Table { continue }
         let t = g.table_grid(doc, styles, b.to_u32())
         g.boxes[b].paragraph = tables.len().to_u32()
@@ -33,7 +28,7 @@ priv fn build_counted<M: Measure>(doc: dom.Document, styles: css.Styles, mut m: 
         tables.push(move t)
     }
     let Gen { boxes, extra, strings, .. } = move g
-    let e = Env { doc, styles, images, window, boxes: move boxes, extra: move extra, strings: move strings, paragraphs: move paragraphs, fonts: move fonts, dots: move dots, tables: move tables, plans: move plans, edges: move edges }
+    let e = Env { doc, styles, images, window, boxes: move boxes, extra: move extra, strings: move strings, paragraphs: move paragraphs, fonts: move fonts, dots: move dots, tables: move tables, edges: move edges }
     let o = Out.new(e.boxes.len())
     let root = layout(e, mut o, 0, Space { base_w: window.w, base_h: .Some(window.h), room: window.w, set_w: .Some(window.w), set_h: .Some(window.h) })
     let t = Finish { place: Vec.filled<Span>(e.boxes.len(), Span {}) }
@@ -289,6 +284,11 @@ priv fn side(l: Option<css.Length>, base: f32) -> Option<f32> { if l is .Some(v)
 /// Sizes and places an absolutely positioned box, now that its containing block is there.
 fn Finish.position(mut t: Finish, e: Env, mut o: Out, a: Absent) {
     let (parent, cb) = t.containing(e, a.box)
+    if o.areas.get_cloned(a.box) is .Some(area) && t.place[e.box(a.box).parent.to_u64()].first == parent {
+        // The container is the parent's grid: the area takes the place of its padding box.
+        let corner = t.fragments[parent.to_u64()].rect
+        cb = area.moved(corner.x, corner.y)
+    }
     let st = e.style(a.box)
     let x = e.box(a.box)
     let f = frame_of(st, cb.w)

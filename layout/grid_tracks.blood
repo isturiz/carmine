@@ -22,15 +22,14 @@ priv fn flex_of(t: TrackSize) -> f32 { if t.max is .Flex { of } { of } else { 0.
 /// A track as its two sizing functions. A percentage of an unknown size is `auto`.
 priv fn track_sizes(t: css.Track, base: Option<f32>) -> TrackSize {
     let auto = TrackSize { min: Sizing.Auto, max: Sizing.Auto }
-    match t {
-        .Auto => auto
-        .Set { to } => if px_of(to, base) is .Some(v) { TrackSize { min: Sizing.Fixed { px: at_least(v, 0.0) }, max: Sizing.Fixed { px: at_least(v, 0.0) } } } else { auto }
-        .Fr { of } => TrackSize { min: Sizing.Auto, max: Sizing.Flex { of: within(of, 0.0, 1.0e6) } }
-        .MinContent => TrackSize { min: Sizing.MinContent, max: Sizing.MinContent }
-        .MaxContent => TrackSize { min: Sizing.MaxContent, max: Sizing.MaxContent }
-        .Between { min, max_fr } => TrackSize { min: if px_of(min, base) is .Some(v) { Sizing.Fixed { px: at_least(v, 0.0) } } else { Sizing.Auto }, max: Sizing.Flex { of: within(max_fr, 0.0, 1.0e6) } }
-        .FitContent { limit } => if px_of(limit, base) is .Some(v) { TrackSize { min: Sizing.Auto, max: Sizing.Fit { limit: at_least(v, 0.0) } } } else { auto }
-    }
+    if t is .Set { to } { return if px_of(to, base) is .Some(v) { TrackSize { min: Sizing.Fixed { px: at_least(v, 0.0) }, max: Sizing.Fixed { px: at_least(v, 0.0) } } } else { auto } }
+    if t is .Fr { of } { return TrackSize { min: Sizing.Auto, max: Sizing.Flex { of: within(of, 0.0, 1.0e6) } } }
+    if t is .MinContent { return TrackSize { min: Sizing.MinContent, max: Sizing.MinContent } }
+    if t is .MaxContent { return TrackSize { min: Sizing.MaxContent, max: Sizing.MaxContent } }
+    if t is .Between { min, max_fr } { return TrackSize { min: if px_of(min, base) is .Some(v) { Sizing.Fixed { px: at_least(v, 0.0) } } else { Sizing.Auto }, max: Sizing.Flex { of: within(max_fr, 0.0, 1.0e6) } } }
+    if t is .FitContent { limit } && px_of(limit, base) is .Some(v) { return TrackSize { min: Sizing.Auto, max: Sizing.Fit { limit: at_least(v, 0.0) } } }
+    // `auto`, and whatever `css` may add before layout knows it.
+    auto
 }
 
 /// The tracks of an axis: the explicit ones between implicit ones, which repeat `auto`.

@@ -87,7 +87,11 @@ struct Out {
     /// By box, the last of its results in `kept`.
     last: Vec<u32>
     kept: Vec<Kept> = []
-    ranges: Vec<Option<Range>>
+    ranges: Vec<Option<Measured>>
+    /// While widths are measured: the height of the containing block, the height that the parent has decided for the box, and whether something asked for the first of them.
+    base_h: Option<f32> = .None
+    set_h: Option<f32> = .None
+    asked: bool = false
     /// How many boxes were laid out, counting repetitions, and how many may be before results are reused where they don't fit exactly.
     work: u64 = 0
     limit: u64
@@ -96,17 +100,24 @@ struct Out {
     rules: Vec<TableRule> = []
     /// What the columns of each table want.
     columns: Map<u32, Vec<Column>> = Map.new<u32, Vec<Column>>()
+    /// Where the items of grids go, by container, and the areas of their absolutely positioned children, by box and from the corner of the container.
+    plans: Map<u32, GridPlan> = Map.new<u32, GridPlan>()
+    areas: Map<u32, base.Rect> = Map.new<u32, base.Rect>()
     /// Kept from line to line, so that not every one allocates.
     bits: Vec<Bit> = []
     carried: Vec<f32> = []
 }
+
+/// The width range of a box, and the heights it was measured with if they matter.
+@derive(Copy)
+struct Measured { range: Range, leans: bool, base_h: Option<f32>, set_h: Option<f32> }
 
 /// A collapsed border, from the corner of its table's piece.
 @derive(Copy, Eq, Show)
 struct TableRule { frag: u32, rect: base.Rect, vertical: bool, border: css.Border }
 
 fn Out.new(boxes: u64) -> Out {
-    Out { last: Vec.filled<u32>(boxes, NIL), ranges: Vec.filled<Option<Range>>(boxes, .None), limit: boxes * 40 + 10000 }
+    Out { last: Vec.filled<u32>(boxes, NIL), ranges: Vec.filled<Option<Measured>>(boxes, .None), limit: boxes * 40 + 10000 }
 }
 
 fn Out.frag(o: Out, f: u32) -> Frag { o.frags[f.to_u64()] }
@@ -149,6 +160,12 @@ fn Out.restretch(mut o: Out, f: u32, h: f32, drop: f32) -> u32 {
         if old.last_baseline is .Some(at) { new.last_baseline = .Some(at + drop) }
     }
     o.add(new)
+}
+
+/// The same piece with a height that percentages may count from.
+fn Out.firmed(mut o: Out, f: u32) -> u32 {
+    let old = o.frag(f)
+    if old.firm { f } else { o.add(Frag { firm: true, ..old }) }
 }
 
 /// Lays out a box that its surroundings only give a space, or finds that this was done before.

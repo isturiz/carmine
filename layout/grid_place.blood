@@ -1,4 +1,4 @@
-/// Which cells of a grid each item takes (CSS Grid Layout 1, 8). That depends on styles alone, so it's done once, before any sizes.
+/// Which cells of a grid each item takes (CSS Grid Layout 1, 8).
 namespace layout
 
 /// Lines further out than this are cut off, and so are longer spans.
@@ -18,6 +18,9 @@ struct GridPlan {
     /// How many implicit tracks come before the explicit ones.
     rows_before: u32 = 0
     cols_before: u32 = 0
+    /// The explicit tracks.
+    explicit_rows: i32 = 0
+    explicit_cols: i32 = 0
 }
 
 /// Where an item goes along one axis: at a track, or anywhere, with a span.
@@ -70,21 +73,20 @@ fn Taken.mark(mut t: Taken, row: u32, rows: u32, col: u32, cols: u32) {
     }
 }
 
-/// Places the items of the grid container `b`.
-fn Gen.grid_plan(g: Gen, styles: css.Styles, b: u32) -> GridPlan {
-    let st = g.style(styles, b)
+/// Places the items of the grid container `b`, which has `rows` and `cols` explicit tracks.
+priv fn grid_plan(e: Env, b: u32, rows: i32, cols: i32) -> GridPlan {
+    let st = e.style(b)
     let plan = GridPlan {}
     // `major` is the axis that grows: rows, unless the flow goes by columns.
     let by_col = st.flow_columns
-    let (rows, cols) = (std.num.min(st.rows.len(), 1000).to_i32(), std.num.min(st.columns.len(), 1000).to_i32())
     let boxes: Vec<u32> = []
     let major: Vec<Asked> = []
     let minor: Vec<Asked> = []
-    let at = g.boxes[b.to_u64()].first
+    let at = e.box(b).first
     while at != NIL {
-        let x = g.boxes[at.to_u64()]
+        let x = e.box(at)
         if x.is_out() { plan.absent.push(at) } else {
-            let area = if x.part == .Anonymous { [css.GridLine.Auto; 4] } else { g.style(styles, at).area }
+            let area = grid_area(e, at)
             let (r, c) = (asked(area[0], area[2], rows), asked(area[1], area[3], cols))
             boxes.push(at)
             major.push(if by_col { c } else { r })
@@ -158,9 +160,43 @@ fn Gen.grid_plan(g: Gen, styles: css.Styles, b: u32) -> GridPlan {
     // Without items and tracks there's no implicit track either.
     if boxes.is_empty() { width = minor_count.to_u32() }
     let (major_before, minor_before) = ((-major_first).to_u32(), (-minor_first).to_u32())
+    plan.explicit_rows = rows
+    plan.explicit_cols = cols
     plan.rows = if by_col { width } else { height }
     plan.cols = if by_col { height } else { width }
     plan.rows_before = if by_col { minor_before } else { major_before }
     plan.cols_before = if by_col { major_before } else { minor_before }
     plan
+}
+
+/// Row start, column start, row end and column end of an item. An anonymous one has none of its own.
+priv fn grid_area(e: Env, b: u32) -> [css.GridLine; 4] { if e.box(b).part == .Anonymous { [css.GridLine.Auto; 4] } else { e.style(b).area } }
+
+/// Takes the plan of a grid with so many explicit tracks out of those that are kept, or makes it. `keep_plan` puts it back.
+fn Out.take_plan(mut o: Out, e: Env, b: u32, rows: u64, cols: u64) -> GridPlan {
+    let (r, c) = (std.num.min(rows, 1000).to_i32(), std.num.min(cols, 1000).to_i32())
+    if o.plans.remove(b) is .Some(p) && p.explicit_rows == r && p.explicit_cols == c { return p }
+    grid_plan(e, b, r, c)
+}
+
+fn Out.keep_plan(mut o: Out, b: u32, move p: GridPlan) { o.plans.insert(b, move p) }
+
+/// The two lines of an absolutely positioned child along an axis with `tracks` implicit tracks, of which `before` come before the explicit ones. `None` stands for the edge of the padding box (9.2).
+priv fn absent_lines(start: css.GridLine, end: css.GridLine, explicit: i32, before: u32, tracks: u32) -> (Option<u32>, Option<u32>) {
+    let (a, z) = (line_at(start, explicit), line_at(end, explicit))
+    if a is .Some(from) && z is .Some(to) && from > to {
+        a = .Some(to)
+        z = .Some(from)
+    }
+    if a is .Some(from) && z.is_none() && end is .Span { tracks: n } { z = .Some(from + limited_span(n)) }
+    if z is .Some(to) && a.is_none() && start is .Span { tracks: n } { a = .Some(to - limited_span(n)) }
+    if a == z { z = .None }
+    (on_grid(a, before, tracks), on_grid(z, before, tracks))
+}
+
+/// A line that the implicit grid has.
+priv fn on_grid(l: Option<i32>, before: u32, tracks: u32) -> Option<u32> {
+    let .Some(n) = l else { return .None }
+    let at = n + before.to_i32()
+    if at < 0 || at > tracks.to_i32() { .None } else { .Some(at.to_u32()) }
 }

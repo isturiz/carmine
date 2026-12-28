@@ -62,7 +62,10 @@ pub fn Tree.measures(t: Tree, doc: dom.Document, styles: css.Styles, ix: Index, 
         up = doc.node(up).parent
     }
     let inner = base.Rect { x: f.border.left, y: f.border.top, w: f.rect.w - f.border.left - f.border.right, h: f.rect.h - f.border.top - f.border.bottom }
-    let inline = own.display == .Inline && !(f.content is .Replaced { .. })
+    // A float, a positioned box or an item of a flex or grid container is a block, whatever its style says.
+    let parent = doc.node(node).parent
+    let item = !parent.is_none() && styles.get(parent).display is .Flex | .InlineFlex | .Grid | .InlineGrid
+    let inline = own.display == .Inline && !(f.content is .Replaced { .. }) && own.float == .None && !(own.position is .Absolute | .Fixed) && !item
     let scroll = f.scroll ?? t.reach(at)
     .Some(Measures {
         offset: base.Rect { x: f.rect.x - corner.x, y: f.rect.y - corner.y, w: bounds.w, h: bounds.h }
