@@ -1,0 +1,246 @@
+/// One page process as the browser process sees it: its descriptors, what waits to be sent, and when it has to end.
+namespace app
+
+/// How much one `poll` takes from each page, so that a page that never stops talking can't stop the window.
+priv const POLL_MESSAGES: u64 = 512
+priv const POLL_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+/// How much may wait for a page that doesn't read. Several of the largest pages fit.
+priv const MAX_WAITING: u64 = 512u64 * 1024u64 * 1024u64
+/// The buffers of the socket. The system's 8 KiB would cost thousands of calls for a picture.
+priv const SOCKET_BYTES: i32 = 1024 * 1024
+priv const SIDE_BYTES: i32 = 8192
+priv const MEMORY_EVERY_MS: u64 = 250
+priv const ASK_EVERY_MS: u64 = 1_000
+/// The last bytes of what a page process writes about its own end.
+priv const MAX_NOTE: u64 = 2_000
+
+/// One page process and everything that belongs to it.
+linear struct Process {
+    id: PageId
+    child: mac.Child
+    wire: std.os.Fd
+    side: std.os.Fd
+    /// The process ends when this is closed.
+    life: std.os.Fd
+    memory: mac.Shared
+    inbox: ipc.Inbox
+    outbox: std.VecDeque<ipc.Frame>
+    /// How much of the first frame in `outbox` is written.
+    written: u64
+    /// All bytes in `outbox`.
+    waiting: u64
+    /// The size of the last picture in each slot.
+    pictures: [(u32, u32); 4]
+    locked: bool
+    note: std.bytes.Bytes
+    /// When it was asked for a sign of life that hasn't come yet.
+    asked_ms: Option<u64>
+    next_ask_ms: u64
+    next_memory_ms: u64
+    /// Why it has to end.
+    end: Option<str>
+}
+
+/// Starts a process and doesn't wait for it.
+priv fn start(config: PagesConfig) -> Process needs { mac.System, std.sys.Process } fails { std.sys.IoError } {
+    let program = if config.program is .Some(path) { path.clone() } else { std.sys.Process.self_path()? }
+    try { start_program(program, config.argument)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, program) }
+}
+
+priv fn start_program(program: str, argument: str) -> Process needs { mac.System } fails { std.os.Errno } {
+    let (wire, their_wire) = mac.System.pair(SOCKET_BYTES)?
+    errdefer mac.System.close(move wire)
+    defer mac.System.close(move their_wire)
+    let (side, their_side) = mac.System.pair(SIDE_BYTES)?
+    errdefer mac.System.close(move side)
+    defer mac.System.close(move their_side)
+    let (life, their_life) = mac.System.pair(SIDE_BYTES)?
+    errdefer mac.System.close(move life)
+    defer mac.System.close(move their_life)
+    // Only these ends: the page process waits, the window never does.
+    mac.System.never_wait(wire)?
+    mac.System.never_wait(side)?
+    let their_memory = mac.System.new_shared(ipc.MEMORY_BYTES)?
+    defer mac.System.close(move their_memory)
+    let memory = mac.System.map(their_memory, ipc.MEMORY_BYTES, false)?
+    errdefer mac.System.unmap(move memory)
+    // In the order of the constants in `page_process.blood`, from 2 on.
+    let child = mac.System.spawn(program, [argument.clone()], [their_side.borrow(), their_wire.borrow(), their_life.borrow(), their_memory.borrow()])?
+    Process {
+        id: PageId { n: 0 }
+        child: move child
+        wire: move wire
+        side: move side
+        life: move life
+        memory: move memory
+        inbox: ipc.Inbox.new()
+        outbox: std.VecDeque.new<ipc.Frame>()
+        written: 0
+        waiting: 0
+        pictures: [(0, 0); 4]
+        locked: false
+        note: std.bytes.Bytes.new()
+        asked_ms: .None
+        next_ask_ms: 0
+        next_memory_ms: 0
+        end: .None
+    }
+}
+
+/// Waits until the process says that it is locked in and the kernel agrees. Says `false` when that doesn't happen.
+fn Process.wait_until_locked(mut p: Process, config: PagesConfig) -> bool needs { mac.System } {
+    let until = clock_ms() + config.start_ms
+    loop {
+        p.read_side()
+        if p.end.is_some() { return false }
+        if p.locked { break }
+        let now = clock_ms()
+        if now >= until {
+            p.end = .Some("it wasn't locked in after ${config.start_ms} ms")
+            return false
+        }
+        let _ = mac.System.wait(p.side, p.wire, .Some(until - now))
+    }
+    if !mac.System.is_locked_in(p.child.pid()) {
+        p.end = .Some("it says that it is locked in and isn't")
+        return false
+    }
+    true
+}
+
+/// Reads what isn't a message: signs of life, and what the runtime writes when it traps.
+priv fn Process.read_side(mut p: Process) needs { mac.System } {
+    loop {
+        let bytes = std.bytes.Bytes.new()
+        match mac.System.read(p.side.borrow(), mut bytes, 1024) {
+            .Bytes { .. } => for b in bytes.view_of() {
+                if b == LOCKED { p.locked = true } else if b == ALIVE { p.asked_ms = .None } else { p.note.push_byte(b) }
+            },
+            .Nothing => return,
+            .Ended => { p.stop("it ended"); return }
+            .Broken { code } => { p.stop("its connection broke: error $code"); return }
+        }
+        if p.note.len() > MAX_NOTE { p.note.consume(p.note.len() - MAX_NOTE) }
+    }
+}
+
+/// Notes why the process has to end. The first reason counts.
+priv fn Process.stop(mut p: Process, why: str) { if p.end.is_none() { p.end = .Some(why.clone()) } }
+
+fn Process.send(mut p: Process, move message: ipc.ToPage) needs { mac.System } {
+    let id = if message is .Fetched { id, .. } { Option.Some(id) } else { Option<u64>.None }
+    let frame = try { message.into_frame()? } catch {
+        e => {
+            // A resource over the limit is one that failed. Without anything else the page can't go on.
+            let .Some(id) = id else { p.stop("a message to it can't be sent: $e"); return }
+            try { ipc.ToPage.Fetched { id, reply: .None }.into_frame()? } catch { e => { p.stop("a message to it can't be sent: $e"); return } }
+        }
+    }
+    p.waiting += frame.len()
+    p.outbox.push_back(move frame)
+    if p.waiting > MAX_WAITING { p.stop("it doesn't read what it is sent") }
+    p.flush()
+}
+
+/// Writes as much as the socket takes.
+priv fn Process.flush(mut p: Process) needs { mac.System } {
+    while p.outbox.front() is .Some(f) {
+        let head = f.head.len()
+        let whole = f.len()
+        let rest = if p.written < head { f.head.view_of()[p.written..head] } else { f.body.view_of()[p.written - head..whole - head] }
+        // A broken socket shows when it is read.
+        let .Bytes { n: wrote } = mac.System.write(p.wire, rest) else { return }
+        p.written += wrote
+        p.waiting -= wrote
+        if p.written == whole {
+            let _ = p.outbox.pop_front()
+            p.written = 0
+        }
+    }
+}
+
+/// Sends what waits, takes what has come, and looks after the process.
+fn Process.pump(mut p: Process, config: PagesConfig, mut into: Vec<(PageId, PageEvent)>) needs { mac.System } {
+    p.flush()
+    p.take_messages(mut into)
+    p.read_side()
+    if p.end.is_some() { return }
+    let now = clock_ms()
+    if now >= p.next_memory_ms {
+        p.next_memory_ms = now + MEMORY_EVERY_MS
+        if mac.System.footprint(p.child.pid()) is .Some(bytes) && bytes > config.memory { p.stop("it used too much memory: ${bytes / 1_048_576} MiB") }
+    }
+    if p.asked_ms is .Some(asked) {
+        if now - asked > config.hang_ms { p.stop("it hung for ${(now - asked) / 1_000} seconds") }
+    } else if now >= p.next_ask_ms {
+        p.next_ask_ms = now + ASK_EVERY_MS
+        p.asked_ms = .Some(now)
+        let _ = mac.System.write(p.side, [ASK])
+    }
+}
+
+priv fn Process.take_messages(mut p: Process, mut into: Vec<(PageId, PageEvent)>) needs { mac.System } {
+    let messages = 0u64
+    let bytes = 0u64
+    while messages < POLL_MESSAGES && bytes < POLL_BYTES {
+        let next = try { p.inbox.next()? } catch { e => { p.stop("it broke the protocol: $e"); return } }
+        if next is .Some(frame) {
+            messages += 1
+            let said = try { frame.clone().into_from_page()? } catch { e => { p.stop("it broke the protocol: $e"); return } }
+            if said is .Frame { slot, w, h } {
+                if ipc.place(slot, w, h).is_none() {
+                    p.stop("it broke the protocol: a picture of $w by $h in slot $slot")
+                    return
+                }
+                p.pictures[slot.to_u64()] = (w, h)
+            }
+            into.push((p.id, .Said { message: move said }))
+            continue
+        }
+        let got = p.fill()
+        if got == 0 { return }
+        bytes += got
+    }
+}
+
+/// Reads once. Returns 0 when there is nothing now.
+priv fn Process.fill(mut p: Process) -> u64 needs { mac.System } {
+    let result = mac.Moved.Nothing
+    let wire = p.wire.borrow()
+    let got = p.inbox.fill({ (mut into: std.bytes.Bytes, most: u64) -> u64 =>
+        result = mac.System.read(wire, mut into, most)
+        if result is .Bytes { n } { n } else { 0 }
+    })
+    if result is .Ended { p.stop("it ended") }
+    if result is .Broken { code } { p.stop("its connection broke: error $code") }
+    got
+}
+
+/// Why it ended, with what it wrote itself.
+fn Process.reason(p: Process) -> str {
+    let why = if p.end is .Some(text) { text.clone() } else { "it was closed" }
+    // It comes from a process that may be hostile and goes to a person.
+    let note = ""
+    for c in std.text.from_utf8_lossy(p.note).chars() { if c >= 32 && c != 127 { note.push_char(c) } else { note.push(" ") } }
+    if note.is_empty() { why } else { "$why: ${note.trim()}" }
+}
+
+/// Ends the process and gives back everything it had.
+fn Process.end(move p: Process) -> std.sys.Exit needs { mac.System } {
+    let Process { child, wire, side, life, memory, .. } = move p
+    let how = mac.System.end(move child)
+    mac.System.close(move wire)
+    mac.System.close(move side)
+    mac.System.close(move life)
+    mac.System.unmap(move memory)
+    how
+}
+
+/// The reason with how the process ended, when that says more.
+priv fn ending(why: str, how: std.sys.Exit) -> str {
+    match how {
+        .Code { code } => if code == 0 { why.clone() } else { "$why (exit code $code)" },
+        .Signal { number } => if number == 9 { why.clone() } else { "$why (signal $number)" },
+        .Unknown => why.clone(),
+    }
+}

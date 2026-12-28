@@ -1,0 +1,66 @@
+/// How long a page process takes to start, and how many pictures a second get out of one.
+namespace app.probe
+
+priv const W: u32 = 2880
+priv const H: u32 = 1800
+
+priv fn measure() needs { app.Pages, std.sys.Stdio } fails { std.sys.IoError } {
+    let ready: Vec<u64> = []
+    let opened: Vec<u64> = []
+    for _ in 0..20 {
+        let (open_us, ready_us) = start_once()?
+        opened.push(open_us)
+        ready.push(ready_us)
+    }
+    report("open, no spare process", mut opened)?
+    report("open to Ready, no spare process", mut ready)?
+    frames()?
+}
+
+/// Runs the test pattern for some seconds, and copies every picture out as the window does.
+priv fn frames() needs { app.Pages, std.sys.Stdio } fails { std.sys.IoError } {
+    let id = app.Pages.open(W, H)?
+    app.Pages.send(id, .Start { seed: [7; 16], width: W, height: H, scale: 2.0, dark: false })
+    app.Pages.send(id, .Load { url: page.PATTERN_URL, status: 200, headers: [], body: [] })
+    let picture: Vec<u8> = []
+    let shown = 0u64
+    let copy_ns = 0u64
+    let began = 0u64
+    // The first pictures include the painting of the pattern.
+    while shown < 1_010 {
+        let events: Vec<(app.PageId, app.PageEvent)> = []
+        app.Pages.poll(mut events)
+        for e in events {
+            if e.1 is .Gone { why } { fail std.sys.io(.Invalid, "the page ended: $why") }
+            if e.1 is .Said { message } && message is .Frame { slot, w, h } {
+                let t0 = std.perf.now_ns()
+                if !app.Pages.frame(id, slot, w, h, mut picture) { fail std.sys.io(.Invalid, "no picture in slot $slot") }
+                if shown >= 10 { copy_ns += std.perf.now_ns() - t0 }
+                app.Pages.send(id, .FrameShown { slot })
+                shown += 1
+                if shown == 10 { began = std.perf.now_ns() }
+            }
+        }
+    }
+    let took = std.perf.now_ns() - began
+    std.sys.Stdio.write_out("${shown - 10} pictures of ${W}x$H: ${((shown - 10).to_f64() * 1e9 / took.to_f64()).to_u64()} a second, copying one out takes ${copy_ns.to_f64() / 1e6 / (shown - 10).to_f64()} ms\n")?
+    app.Pages.close(id)
+}
+
+priv fn report(what: str, mut us: Vec<u64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    us.sort()
+    let last = us.len() - 1
+    std.sys.Stdio.write_out("$what: median ${us[last / 2].to_f64() / 1000.0} ms, best ${us[0].to_f64() / 1000.0}, worst ${us[last].to_f64() / 1000.0} (${us.len()} runs)\n")?
+}
+
+priv fn start_once() -> (u64, u64) needs { app.Pages } fails { std.sys.IoError } {
+    let t0 = std.perf.now_ns()
+    let id = app.Pages.open(W, H)?
+    let t1 = std.perf.now_ns()
+    app.Pages.send(id, .Start { seed: [7; 16], width: W, height: H, scale: 2.0, dark: false })
+    let events: Vec<(app.PageId, app.PageEvent)> = []
+    while !events.any({ e => e.1 is .Said { message } && message is .Ready }) { app.Pages.poll(mut events) }
+    let t2 = std.perf.now_ns()
+    app.Pages.close(id)
+    ((t1 - t0) / 1000, (t2 - t0) / 1000)
+}

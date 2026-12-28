@@ -1,0 +1,22 @@
+/// The page process: the engine between ipc messages and pictures.
+namespace page
+
+/// What waiting for the browser process gave.
+pub enum Arrival {
+    Message { what: ipc.ToPage }
+    /// The time was up.
+    Nothing
+    /// The browser process is gone or doesn't want this page any more.
+    Closed
+}
+
+/// Everything a page can reach: the browser process, the shared memory and a clock. The process provides it over a socket, tests from a list.
+pub service Wire {
+    /// The next message. Waits for one for at most `wait_ms` milliseconds, or without end when that is `None`.
+    fn receive(wait_ms: Option<u64>) -> Arrival
+    fn send(move what: ipc.FromPage)
+    /// Copies whole rows, from the row `top` on, into a picture of `w` by `h` device pixels in the frame memory. Says `false` when they have no place there.
+    fn put(slot: u32, w: u32, h: u32, top: u32, rows: [u8]) -> bool
+    /// Milliseconds since some moment.
+    fn now_ms() -> u64
+}

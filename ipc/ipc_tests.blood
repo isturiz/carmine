@@ -262,3 +262,24 @@ test "a body of fifty megabytes is stored once" {
     let .Some(got) = move out else { return }
     assert got.into_to_page()? is .Load { body, .. } && body.len() == size && body[size - 1] == 7
 }
+
+test "pictures of any size have a place inside the memory or none" {
+    assert place(0, 6016, 3384) == .Some(0)
+    assert place(2, 1, 1) == .Some(2 * FRAME_BYTES)
+    assert place(PICTURE_SLOT, 2560, 100_000) == .Some(3 * FRAME_BYTES)
+    assert place(4, 1, 1) == .None
+    assert place(0, 0, 10) == .None
+    assert place(0, 10, 0) == .None
+    let sizes: [u32; 8] = [1, 2, 1000, 5792, 5793, 65536, 0x7fffffff, 0xffffffff]
+    for slot in 0..5u32 {
+        for w in sizes {
+            for h in sizes {
+                if place(slot, w, h) is .Some(at) {
+                    let end = at + w.to_u64() * 4 * h.to_u64()
+                    assert end <= MEMORY_BYTES
+                    assert slot == PICTURE_SLOT || end <= at + FRAME_BYTES
+                }
+            }
+        }
+    }
+}

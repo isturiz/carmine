@@ -1,0 +1,21 @@
+/// Where pictures lie in the memory that a page and the browser process share.
+///
+/// The memory has places for the largest picture there can be, because its size is fixed when it is made. That costs nothing: the system only takes memory for what is written.
+namespace ipc
+
+/// How many slots there are for what the window shows: one that it shows, one that waits and one to draw on.
+pub const SLOTS: u32 = 3
+/// The slot for `Picture`, which may be as tall as the page.
+pub const PICTURE_SLOT: u32 = 3
+/// The most bytes of a picture for the window. A 6016x3384 screen needs 78 MiB.
+pub const FRAME_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+pub const PICTURE_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
+pub const MEMORY_BYTES: u64 = 3u64 * FRAME_BYTES + PICTURE_BYTES
+
+/// The byte at which a picture of this size starts in `slot`, or `None` when there is no such slot or the picture is empty or too large for it.
+pub fn place(slot: u32, w: u32, h: u32) -> Option<u64> {
+    let room = if slot < SLOTS { FRAME_BYTES } else if slot == PICTURE_SLOT { PICTURE_BYTES } else { return .None }
+    let row = w.to_u64() * 4
+    if row == 0 || h == 0 || row > room / h.to_u64() { return .None }
+    .Some(slot.to_u64() * FRAME_BYTES)
+}

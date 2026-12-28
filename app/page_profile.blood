@@ -1,0 +1,41 @@
+/// What a page process may do once it is locked in.
+///
+/// The process loads its libraries, maps its shared memory and starts its one other thread before, so nothing here has to allow that. What is left is computing, memory, and the descriptors that it has.
+///
+/// `(deny default)` alone isn't enough: it still lets a process make sockets, which it can't connect, and read the arguments and the environment of every other process of the user. So the three ways into the kernel are closed as well, and opened for single functions. That also keeps a page away from most of the kernel's code, whatever mistakes there are in it.
+///
+/// Each allowed line was found by taking it out: `probe --exercise` then breaks in the way described. These were tried and aren't needed, because the system's allocator doesn't ask for them or has another way: `mmap`, `munmap`, `madvise`, and the Mach traps to allocate, deallocate and protect memory and to make a port. The system logs what is denied, by number: `log show --last 1m --predicate 'eventMessage CONTAINS "deny" AND eventMessage CONTAINS "carmine("'`.
+namespace app
+
+pub const PAGE_PROFILE: str = r#"(version 1)
+
+; Files, sockets, programs, services of launchd, other processes, devices: everything with a name.
+(deny default)
+
+(deny syscall-unix)
+(allow syscall-unix (syscall-number
+    ; Messages, and the end of the browser process, come in with this.
+    SYS_read
+    ; Messages go out with this.
+    SYS_write
+    ; Waits for a message and for a time. Without it the loop never sees one.
+    SYS_poll
+    ; Ends the process, also from the thread that watches the browser process.
+    SYS_exit
+    ; `std.mem.Arena` reserves addresses first and opens them bit by bit. Without it the first arena traps.
+    SYS_mprotect
+    ; How the runtime writes why it trapped. Without it a crash has no reason.
+    SYS_write_nocancel))
+
+(deny syscall-mach)
+(allow syscall-mach (machtrap-number
+    ; All memory that the allocator takes from the system.
+    MSC__kernelrpc_mach_vm_map_trap
+    ; Calls the routine below. With the others closed, and no right to look one up, there is nothing else that it could reach.
+    MSC_mach_msg2_trap))
+
+(deny syscall-mig)
+(allow syscall-mig (kernel-mig-routine
+    ; The allocator tells the kernel which freed memory it can take back. It ends the process when it may not.
+    mach_vm_deferred_reclamation_buffer_flush))
+"#

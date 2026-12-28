@@ -1,0 +1,360 @@
+/// Page processes for real, started from the probe program: that they can't get out, and that nothing is left of them.
+///
+/// These tests need a run outside any other sandbox, because macOS doesn't nest them. Inside one they fail and say so.
+namespace app
+
+/// Builds the probe program and returns where it is. The compiler reuses what it has built before.
+priv fn build_probe(dir: std.r#test.TempDir) -> str needs { std.sys.Host, mac.System, std.test.Asserts } fails { std.sys.IoError } {
+    std.test.assert_msg(!mac.System.is_locked_in(std.os.current_pid().to_i32()), "this test starts page processes and can't run inside another sandbox: run it outside")
+    let program = dir.join("probe")?
+    // The compiler that runs this test says where it is.
+    let compiler = std.sys.Env.var("BLOOD_WS_TEST_COMPILER") ?? "blood"
+    // Two builds of one workspace get in each other's way, and tests run at the same time.
+    std.sys.Fs.make_dir_all("build")?
+    let built = std.sys.Fs.with_lock("build/probe.lock", .Exclusive) { => std.sys.Process.run_status(std.sys.argv_command([compiler, "build", "app.probe.main", "-o", program.clone()]))? }?
+    std.test.assert_msg(built.status == std.sys.Exit.Code { code: 0 }, "the probe program can't be built: ${built.stderr}")
+    program
+}
+
+priv fn attempts_of(program: str) -> PagesConfig { PagesConfig { program: .Some(program.clone()), argument: probe.ATTEMPTS, spare: false } }
+
+/// The attempt has to work here, outside the sandbox, and to fail in the page with "operation not permitted".
+priv fn refused(id: PageId, what: str) needs { Pages, mac.Attempts, std.test.Asserts } {
+    let here = mac.Attempts.attempt(what) ?? mac.Outcome.Refused { code: -1 }
+    std.test.assert_msg(here is .Worked { .. }, "`$what` proves nothing, because it doesn't work outside the sandbox either: ${here.text()}")
+    refused_there(id, what)
+}
+
+priv fn refused_there(id: PageId, what: str) needs { Pages, std.test.Asserts } {
+    let there = probe.ask(id, what)
+    std.test.assert_msg(there == "refused 1", "a page process could do `$what`: $there")
+}
+
+test "a page can't read, write or look at files" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-files")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        // The workspace lies in the home folder.
+        let ours = std.sys.Fs.resolve("CLAUDE.md")?
+        std.test.assert_msg(ours.starts_with(std.sys.Env.var("HOME") ?? "no home"), "$ours isn't in the home folder")
+        provide { Pages.With(attempts_of(program)) } {
+            let id = Pages.open(100, 100)?
+            for path in ["/etc/passwd", ours.clone(), program.clone(), "/dev/null", "/System/Library/CoreServices/SystemVersion.plist"] { refused(id, "read $path") }
+            for path in ["/etc/passwd", ours.clone(), program.clone()] { refused(id, "status $path") }
+            // The attempts outside write for real, so these are files of the test's own.
+            let existing = dir.join("existing")?
+            std.sys.write_text(existing, "")?
+            for path in [dir.join("new")?, existing, "/private/tmp/carmine-attempt", "/dev/null"] { refused(id, "write $path") }
+            refused(id, "named-memory")
+        }
+        std.sys.Fs.remove("/private/tmp/carmine-attempt")?
+    }
+}
+
+test "a page can't use the network" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        // The path of a socket has to be short.
+        let dir = std.r#test.TempDir.new_in("/private/tmp", "carmine-net")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move tcp)?
+        let udp = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close(move udp)?
+        std.sys.Net.bind(udp, std.sys.SocketAddr.localhost(0))?
+        let path = dir.join("socket")?
+        let unix = std.sys.Unix.listen(path, 8)?
+        defer std.sys.Fs.close(move unix)?
+        provide { Pages.With(attempts_of(program)) } {
+            let id = Pages.open(100, 100)?
+            refused(id, "tcp ${std.sys.Net.local_port(tcp)?}")
+            refused(id, "udp ${std.sys.Net.local_port(udp)?}")
+            refused(id, "unix $path")
+            refused(id, "listen")
+            refused(id, "pair")
+        }
+    }
+}
+
+test "a page can't start a program, reach a service or see another process" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-run")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        provide { Pages.With(attempts_of(program)) } {
+            for service_name in ["com.apple.windowserver.active", "com.apple.cfprefsd.agent", "com.apple.coreservices.launchservicesd", "com.apple.pasteboard.1", "com.apple.logd"] {
+                let what = "mach $service_name"
+                let here = mac.Attempts.attempt(what) ?? mac.Outcome.Refused { code: -1 }
+                std.test.assert_msg(here is .Worked { .. }, "`$what` proves nothing, because it doesn't work outside the sandbox either: ${here.text()}")
+                // Not even the question gets out of the process. The system's library sometimes takes that for a fatal mistake and ends it, so each gets a page of its own.
+                let there = probe.ask(Pages.open(100, 100)?, what)
+                std.test.assert_msg(there.starts_with("refused ") || there.starts_with("gone: it ended: blood crash: SIGTRAP"), "a page process could do `$what`: $there")
+            }
+            let id = Pages.open(100, 100)?
+            refused(id, "run /usr/bin/true")
+            refused(id, "fork")
+            let me = std.os.current_pid()
+            refused(id, "arguments $me")
+            refused(id, "signal $me")
+        }
+    }
+}
+
+test "a page sees no environment and no descriptor that it wasn't given" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-env")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        assert std.sys.Env.vars_bytes().len() > 0
+        // One that a careless program would hand on: it isn't marked close-on-exec.
+        let leak = std.sys.Fs.open(program, .Read)?
+        defer std.sys.Fs.close(move leak)?
+        provide { Pages.With(attempts_of(program)) } {
+            let id = Pages.open(100, 100)?
+            // CoreFoundation writes this one into its own process when it is loaded. It holds the number of the user and an encoding.
+            assert probe.ask(id, "environment") == "__CF_USER_TEXT_ENCODING"
+            // Descriptors 0 to 4: the memory is closed once it is mapped.
+            assert probe.ask(id, "descriptors") == "worked 31"
+        }
+    }
+}
+
+test "a page can't loosen what holds it" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-unlock")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        provide { Pages.With(attempts_of(program)) } {
+            // The system's own function for it needs more than a page has, and breaks on the way to its question.
+            let unlocked = probe.ask(Pages.open(100, 100)?, "unlock")
+            std.test.assert_msg(unlocked == "refused 1" || unlocked.starts_with("gone: it ended: blood crash"), "a page process could take its sandbox off: $unlocked")
+            let id = Pages.open(100, 100)?
+            refused_there(id, "raise-limits")
+            // A gibibyte of addresses is there. Sixteen would be too, without the limit.
+            assert Vec.with_capacity<u8>(16 << 30).is_empty()
+            assert probe.ask(id, "reserve 1") == "done"
+            let more = probe.ask(id, "reserve 16")
+            std.test.assert_msg(more.starts_with("gone: it ended: blood trap: ") && more.contains("out_of_memory"), more)
+        }
+    }
+}
+
+test "memory of all sizes comes and goes in a page" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-memory")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        provide { Pages.With(attempts_of(program)) } {
+            let id = Pages.open(100, 100)?
+            let pid = pid_of(id)?
+            // The profile leaves out most of what allocators usually call, so each kind of use gets its turn. The allocator keeps some of what was freed, here as outside the sandbox. A second round must not add much to it.
+            for what in ["small", "mixed", "churn", "arena"] {
+                let first = probe.ask(id, what)
+                std.test.assert_msg(!first.starts_with("gone"), "$what: $first")
+                let .Some(once) = mac.System.footprint(pid) else { assert false; return }
+                assert probe.ask(id, what) == first
+                let .Some(twice) = mac.System.footprint(pid) else { assert false; return }
+                std.test.assert_msg(twice < once + 128 * 1_048_576, "$what loses memory: $once bytes after one round, $twice after two")
+            }
+        }
+    }
+}
+
+test "a page that breaks the rules is ended, and the others go on" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-broken")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        let config = attempts_of(program)
+        config.hang_ms = 1_500
+        config.memory = 300 * 1_048_576
+        provide { Pages.With(move config) } {
+            let good = Pages.open(100, 100)?
+            let cases: [(str, str); 9] = [
+                ("trap", "gone: it ended: blood trap: bounds_check"),
+                ("exit", "gone: it ended (exit code 7)"),
+                ("garbage", "gone: it broke the protocol: Bad.TooLong"),
+                ("huge", "gone: it broke the protocol: Bad.TooLong"),
+                ("unknown", "gone: it broke the protocol: Bad.Unknown"),
+                ("misplaced", "gone: it broke the protocol: a picture of 10 by 10 in slot 9"),
+                ("oversized", "gone: it broke the protocol: a picture of 4294967295 by 4294967295 in slot 0"),
+                ("hang", "gone: it hung for 1 seconds"),
+                ("eat", "gone: it used too much memory: "),
+            ]
+            for c in cases {
+                let id = Pages.open(100, 100)?
+                let pid = pid_of(id)?
+                let why = probe.ask(id, c.0)
+                std.test.assert_msg(why.starts_with(c.1), "after `${c.0}`: $why")
+                std.test.assert_msg(mac.System.footprint(pid).is_none(), "after `${c.0}` the process is still there")
+                // It's gone for good: nothing more comes from it, and what is sent to it goes nowhere.
+                Pages.send(id, .Appearance { dark: true })
+                let picture: Vec<u8> = []
+                assert !Pages.frame(id, 0, 100, 100, mut picture)
+                Pages.close(id)
+            }
+            assert probe.ask(good, "descriptors") == "worked 31"
+        }
+    }
+}
+
+test "a page that never stops talking doesn't hold up the window" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-flood")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        provide { Pages.With(attempts_of(program)) } {
+            let id = Pages.open(100, 100)?
+            Pages.send(id, .Evaluate { id: 1, source: "flood" })
+            let most = 0u64
+            for _ in 0..200 {
+                let events: Vec<(PageId, PageEvent)> = []
+                Pages.poll(mut events)
+                most = std.num.max(most, events.len())
+            }
+            assert most > 10
+            assert most <= POLL_MESSAGES
+        }
+    }
+}
+
+test "closing a page leaves nothing, also when it hangs" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-close")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        let left: Vec<i32> = []
+        provide { Pages.With(attempts_of(program)) } {
+            let waiting = Pages.open(100, 100)?
+            let hanging = Pages.open(100, 100)?
+            let forgotten = Pages.open(100, 100)?
+            assert waiting != hanging && hanging != forgotten
+            let pids = [pid_of(waiting)?, pid_of(hanging)?]
+            left.push(pid_of(forgotten)?)
+            Pages.send(hanging, .Evaluate { id: 1, source: "hang" })
+            Pages.close(waiting)
+            Pages.close(hanging)
+            for pid in pids { assert mac.System.footprint(pid).is_none() }
+            assert mac.System.footprint(left[0]).is_some()
+            // A page that was closed on purpose isn't reported.
+            let events: Vec<(PageId, PageEvent)> = []
+            Pages.poll(mut events)
+            assert events.is_empty()
+        }
+        // The end of the layer ends what is still open.
+        assert mac.System.footprint(left[0]).is_none()
+    }
+}
+
+test "when the browser process is killed its pages end, also one that hangs" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-killed")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        let browser = std.sys.spawn_io(std.sys.argv_command([program, probe.HOLD]), std.sys.SpawnOptions.piped())?
+        let pids = pids_of(mut browser)
+        let alive = pids.count({ pid => mac.System.footprint(pid).is_some() })
+        // SIGKILL: it can't tidy up.
+        browser.abort()
+        assert alive == 2
+        let began = std.perf.now_ns()
+        for pid in pids {
+            while mac.System.footprint(pid).is_some() { std.test.assert_msg(std.perf.now_ns() - began < 2_000_000_000, "page process $pid still runs two seconds after its browser was killed") }
+        }
+    }
+}
+
+/// The two numbers that the program prints, or fewer when it doesn't.
+priv fn pids_of(mut browser: std.sys.IoChild) -> Vec<i32> {
+    let said = std.bytes.Bytes.new()
+    try {
+        while std.bytes.find_byte(said, 0, said.len(), 10) == said.len() { if browser.read_stdout_some(mut said)? == 0 { break } }
+        [std.num.parse_u64(word)?.to_i32() for word in said.to_str()?.trim().split(" ")]
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => [],
+        std.Overflow { .. } => [],
+    }
+}
+
+test "a program that isn't locked in doesn't become a page" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-pretend")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        for c in [(probe.PRETEND, "a page process: it says that it is locked in and isn't"), (probe.SILENT, "a page process: it wasn't locked in after 500 ms")] {
+            let config = attempts_of(program)
+            config.argument = c.0.clone()
+            config.start_ms = 500
+            provide { Pages.With(move config) } { assert failure_of_open() == c.1 }
+        }
+        let missing = attempts_of("/no/such/program")
+        provide { Pages.With(move missing) } { assert failure_of_open() == "/no/such/program" }
+    }
+}
+
+priv fn failure_of_open() -> str needs { Pages } { try { "it opened as ${Pages.open(100, 100)?.n}" } catch { std.sys.IoError { path, .. } => path } }
+
+test "a spare process waits for the next page, locked in like the others" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-spare")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        let config = attempts_of(program)
+        config.spare = true
+        provide { Pages.With(move config) } {
+            let first = Pages.open(100, 100)?
+            // Asking polls, and that starts the spare one.
+            let one = pid_of(first)?
+            for _ in 0..3 { let _ = pid_of(first)? }
+            let second = Pages.open(100, 100)?
+            let two = pid_of(second)?
+            assert one != two
+            refused_there(second, "read /etc/passwd")
+            assert mac.System.is_locked_in(two)
+        }
+    }
+}
+
+test "the test pattern moves, and its pictures arrive whole" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-pattern")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        provide { Pages.With(PagesConfig { program: .Some(program), spare: false }) } {
+            let id = Pages.open(640, 400)?
+            Pages.send(id, .Start { seed: [1; 16], width: 640, height: 400, scale: 2.0, dark: false })
+            Pages.send(id, .Load { url: page.PATTERN_URL, status: 200, headers: [], body: [] })
+            let expected = page.Pattern.new(640, 400)
+            let moments: Set<u64> = Set.new<u64>()
+            let picture: Vec<u8> = []
+            for _ in 0..40 {
+                let (slot, w, h) = next_frame(id)
+                assert (w, h) == (640, 400)
+                assert Pages.frame(id, slot, w, h, mut picture)
+                // Another size than the page said gives nothing.
+                assert !Pages.frame(id, slot, w + 1, h, mut picture)
+                assert picture.len() == 640 * 400 * 4
+                // Which part of the pattern it is shows in the picture; then every byte has to fit.
+                let moment = for ms in 0..256u64 { if picture.view_of() == expected.at(ms * 2) { break ms } } else { 256 }
+                assert moment < 256
+                let _ = moments.insert(moment)
+                Pages.send(id, .FrameShown { slot })
+            }
+            assert moments.len() > 1
+        }
+    }
+}
+
+priv fn next_frame(id: PageId) -> (u32, u32, u32) needs { Pages } {
+    loop {
+        let events: Vec<(PageId, PageEvent)> = []
+        Pages.poll(mut events)
+        for e in events {
+            if e.0 == id && e.1 is .Said { message } && message is .Frame { slot, w, h } { return (slot, w, h) }
+            if e.1 is .Gone { .. } { return (0, 0, 0) }
+        }
+    }
+}
+
+priv fn pid_of(id: PageId) -> i32 needs { Pages } fails { std.Malformed, std.Overflow } { std.num.parse_u64(probe.ask(id, "pid"))?.to_i32() }

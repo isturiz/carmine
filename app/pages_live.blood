@@ -1,0 +1,133 @@
+/// Page processes for real: `Pages` over the system's processes, sockets and shared memory.
+///
+/// Nothing here waits for a page except `open`, and that only until a new process has locked itself in. What a page sends is read with limits, and one that breaks a rule is ended.
+namespace app
+
+priv const PAGE_MEMORY: u64 = 4u64 * 1024u64 * 1024u64 * 1024u64
+
+/// How page processes are started, and when they are ended.
+pub struct PagesConfig {
+    /// The program to start. `None` is this one.
+    pub program: Option<str> = .None
+    pub argument: str = PAGE_ARGUMENT
+    /// The most memory a page may really use, as the system counts it.
+    pub memory: u64 = PAGE_MEMORY
+    /// How long a page may go without answering.
+    pub hang_ms: u64 = 30_000
+    /// How long a process may take until it is locked in.
+    pub start_ms: u64 = 10_000
+    /// Whether a process that is already locked in waits for the next `open`.
+    pub spare: bool = true
+}
+
+priv struct Running {
+    pages: Vec<Process>
+    /// At most one process that no page uses yet.
+    spare: Vec<Process>
+    /// A page has opened since the last spare one was started.
+    wants_spare: bool
+    next: u64
+}
+
+/// Page processes in the shipped program. All of them end with the `provide`.
+pub layer Pages.Live: Pages needs { mac.System, std.sys.Process } {
+    let config: PagesConfig = PagesConfig {}
+    let running: std.sync.Mutex<Running> = std.sync.Mutex.new<Running>(none_running())
+    defer end_all(move running)
+
+    fn open(w: u32, h: u32) -> PageId fails { std.sys.IoError } { running.with { mut r => r.open(config, w, h)? } }
+    fn send(page: PageId, move message: ipc.ToPage) { running.with { mut r => r.send(page, move message) } }
+    fn poll(mut into: Vec<(PageId, PageEvent)>) { running.with { mut r => r.poll(config, mut into) } }
+    fn frame(page: PageId, slot: u32, w: u32, h: u32, mut into: Vec<u8>) -> bool { running.with { mut r => r.frame(page, slot, w, h, mut into) } }
+    fn close(page: PageId) { running.with { mut r => r.close(page) } }
+}
+
+/// The same with another program or other limits.
+pub layer Pages.With(move config: PagesConfig): Pages needs { mac.System, std.sys.Process } {
+    let running: std.sync.Mutex<Running> = std.sync.Mutex.new<Running>(none_running())
+    defer end_all(move running)
+
+    fn open(w: u32, h: u32) -> PageId fails { std.sys.IoError } { running.with { mut r => r.open(config, w, h)? } }
+    fn send(page: PageId, move message: ipc.ToPage) { running.with { mut r => r.send(page, move message) } }
+    fn poll(mut into: Vec<(PageId, PageEvent)>) { running.with { mut r => r.poll(config, mut into) } }
+    fn frame(page: PageId, slot: u32, w: u32, h: u32, mut into: Vec<u8>) -> bool { running.with { mut r => r.frame(page, slot, w, h, mut into) } }
+    fn close(page: PageId) { running.with { mut r => r.close(page) } }
+}
+
+priv fn none_running() -> Running { Running { pages: Vec.new_linear<Process>(), spare: Vec.new_linear<Process>(), wants_spare: false, next: 1 } }
+
+priv fn end_all(move running: std.sync.Mutex<Running>) needs { mac.System } {
+    let Running { pages, spare, .. } = std.sync.Mutex.into_inner<Running>(move running)
+    pages.drain_with { move p => { let _ = p.end() } }
+    spare.drain_with { move p => { let _ = p.end() } }
+}
+
+priv fn clock_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+priv fn Running.find(r: Running, page: PageId) -> Option<u64> { r.pages.find_index({ p => p.id == page }) }
+
+priv fn Running.open(mut r: Running, config: PagesConfig, w: u32, h: u32) -> PageId needs { mac.System, std.sys.Process } fails { std.sys.IoError } {
+    if ipc.place(0, w, h).is_none() { fail std.sys.io(.Invalid, "a page of $w by $h") }
+    let p = r.locked_process(config)?
+    p.id = PageId { n: r.next }
+    r.next += 1
+    r.wants_spare = true
+    let id = p.id
+    r.pages.push_linear(move p)
+    id
+}
+
+/// The spare process, or a new one when there is none or it has ended.
+priv fn Running.locked_process(mut r: Running, config: PagesConfig) -> Process needs { mac.System, std.sys.Process } fails { std.sys.IoError } {
+    while !r.spare.is_empty() {
+        let p = r.spare.pop() ?? { break }
+        if p.wait_until_locked(config) { return move p }
+        let _ = p.end()
+    }
+    let p = start(config)?
+    if p.wait_until_locked(config) { return move p }
+    let why = p.reason()
+    let _ = p.end()
+    fail std.sys.io(.Denied, "a page process: $why")
+}
+
+priv fn Running.send(mut r: Running, page: PageId, move message: ipc.ToPage) needs { mac.System } {
+    let .Some(at) = r.find(page) else { return }
+    r.pages[at].send(move message)
+}
+
+priv fn Running.poll(mut r: Running, config: PagesConfig, mut into: Vec<(PageId, PageEvent)>) needs { mac.System, std.sys.Process } {
+    let at = 0u64
+    while at < r.pages.len() {
+        r.pages[at].pump(config, mut into)
+        if r.pages[at].end.is_none() {
+            at += 1
+            continue
+        }
+        let p = r.pages.swap_remove(at) ?? { break }
+        let id = p.id
+        let why = p.reason()
+        let how = p.end()
+        into.push((id, .Gone { why: ending(why, how) }))
+    }
+    if !r.wants_spare || !config.spare { return }
+    // The next page should open without a wait. One try for each page that opened: a failure shows at the next `open`, which starts its own.
+    r.wants_spare = false
+    if !r.spare.is_empty() { return }
+    let started = try start(config)
+    if move started is .Ok(p) { r.spare.push(move p) }
+}
+
+priv fn Running.frame(mut r: Running, page: PageId, slot: u32, w: u32, h: u32, mut into: Vec<u8>) -> bool needs { mac.System } {
+    let .Some(at) = r.find(page) else { return false }
+    let .Some(from) = ipc.place(slot, w, h) else { return false }
+    if r.pages[at].pictures[slot.to_u64()] != (w, h) { return false }
+    into.resize_u8(w.to_u64() * h.to_u64() * 4, 0)
+    mac.System.load(r.pages[at].memory, from, mut into.view_of_mut())
+}
+
+priv fn Running.close(mut r: Running, page: PageId) needs { mac.System } {
+    let .Some(at) = r.find(page) else { return }
+    let p = r.pages.swap_remove(at) ?? { return }
+    let _ = p.end()
+}

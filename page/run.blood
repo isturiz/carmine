@@ -1,0 +1,30 @@
+/// The loop of the page process.
+namespace page
+
+pub fn run() needs { Wire } {
+    let size = (0u32, 0u32)
+    let pattern: Option<Pattern> = .None
+    let busy: [bool; 3] = [false; 3]
+    loop {
+        let free = busy.find_index({ b => !b })
+        match Wire.receive(if pattern.is_some() && free.is_some() { .Some(0) } else { .None }) {
+            .Closed => break,
+            .Nothing => (),
+            .Message { what } => match what {
+                .Start { width, height, .. } => {
+                    size = (width, height)
+                    Wire.send(.Ready)
+                }
+                .Load { url, .. } => { if url == PATTERN_URL { pattern = .Some(Pattern.new(size.0, size.1)) } }
+                .FrameShown { slot } => { if slot < ipc.SLOTS { busy[slot.to_u64()] = false } }
+                _ => (),
+            },
+        }
+        if pattern is .Some(p) && busy.find_index({ b => !b }) is .Some(slot) {
+            if Wire.put(slot.to_u32(), size.0, size.1, 0, p.at(Wire.now_ms())) {
+                busy[slot] = true
+                Wire.send(.Frame { slot: slot.to_u32(), w: size.0, h: size.1 })
+            }
+        }
+    }
+}

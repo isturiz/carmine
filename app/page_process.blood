@@ -1,0 +1,157 @@
+/// The inside of a page process: how it locks itself in, and how it talks from there.
+///
+/// It has six descriptors. 0 and 1 are `/dev/null`, so that nothing else ever gets these numbers. The others are the constants below. It gets no environment and no arguments but the one that made it a page process.
+namespace app
+
+/// The argument that makes the program a page process instead of the browser. `main` looks for it before anything else, and then does only this. It has to stand in `main` itself, because only a `main` may provide a layer that calls C:
+///
+/// ```blood
+/// let .Some(cell) = enter_cell() else { return 3 }
+/// provide { Socket(cell) } { page.run() }
+/// cell.leave()
+/// ```
+pub const PAGE_ARGUMENT: str = "--page-process"
+
+/// A socket for everything that isn't a message: that the process is locked in, that it is alive, and what the runtime writes when it traps, which goes to descriptor 2.
+priv const SIDE: i32 = 2
+/// The socket for messages.
+priv const WIRE: i32 = 3
+/// Closed by the system when the browser process ends.
+priv const LIFE: i32 = 4
+/// The shared memory. Closed once it is mapped.
+priv const MEMORY: i32 = 5
+
+/// From the page on `SIDE`: it is locked in.
+priv const LOCKED: u8 = 1
+/// From the page on `SIDE`: the answer to `ASK`.
+priv const ALIVE: u8 = 2
+/// From the browser on `SIDE`: is the loop still running?
+priv const ASK: u8 = 5
+
+/// How much a page process may map after its start. The browser process ends it much earlier for what it really uses; this is for the time between two looks.
+priv const ADDRESSES: u64 = 8u64 * 1024u64 * 1024u64 * 1024u64
+
+/// What a process has after it locked itself in.
+pub linear struct Cell {
+    priv wire: std.os.Fd
+    priv side: std.os.Fd
+    priv life: mac.Lifeline
+    priv memory: mac.Shared
+}
+
+/// Locks this process in. After this it can compute, use the memory it has and talk over its descriptors, and nothing else. No message has been read yet. When a part of it fails, the process says why and ends.
+pub fn enter_cell() -> Option<Cell> needs { mac.System } {
+    let side = std.os.from_raw(SIDE)
+    let life = try { mac.System.end_with(std.os.from_raw(LIFE))? } catch {
+        std.sys.IoError { kind, .. } => {
+            // Without this thread there is no way to end the process but to return from `main`.
+            say(side, "it can't watch the browser process: ${kind.message()}")
+            mac.System.close(move side)
+            return .None
+        }
+    }
+    let memory = std.os.from_raw(MEMORY)
+    let mapped = try mac.System.map(memory, ipc.MEMORY_BYTES, true)
+    mac.System.close(move memory)
+    let shared = match move mapped {
+        .Ok(m) => move m,
+        .Err(e) => {
+            say(side, "it can't map its memory: error ${e.code}")
+            mac.System.close(move side)
+            mac.System.exit(move life, 3)
+            return .None
+        }
+    }
+    let refused = try {
+        // Descriptors 0 to 4 stay open, so there is no number left for another one.
+        mac.System.limit(ADDRESSES, 5)?
+        mac.System.lock_in(PAGE_PROFILE)?
+        ""
+    } catch {
+        std.os.Errno { code } => "it can't limit itself: error $code",
+        mac.NotLockedIn { why } => "the sandbox refused: $why",
+    }
+    if !refused.is_empty() {
+        say(side, refused)
+        mac.System.unmap(move shared)
+        mac.System.close(move side)
+        mac.System.exit(move life, 3)
+        return .None
+    }
+    let _ = mac.System.write(side, [LOCKED])
+    .Some(Cell { wire: std.os.from_raw(WIRE), side: move side, life: move life, memory: move shared })
+}
+
+/// Ends the process.
+pub fn Cell.leave(move c: Cell) needs { mac.System } {
+    let Cell { wire, side, life, memory } = move c
+    mac.System.close(move wire)
+    mac.System.close(move side)
+    mac.System.unmap(move memory)
+    mac.System.exit(move life, 0)
+}
+
+/// For a person who reads why a page ended.
+priv fn say(side: std.os.Fd, text: str) needs { mac.System } { let _ = mac.System.write(side, text) }
+
+/// The messages of a page process over its socket, and its pictures in shared memory.
+pub layer Socket(cell: Cell): page.Wire needs { mac.System } {
+    let inbox: std.sync.Mutex<ipc.Inbox> = std.sync.Mutex.new<ipc.Inbox>(ipc.Inbox.new())
+
+    fn receive(wait_ms: Option<u64>) -> page.Arrival { inbox.with { mut i => cell.receive(mut i, wait_ms) } }
+
+    fn send(move what: ipc.FromPage) { cell.send(move what) }
+
+    fn put(slot: u32, w: u32, h: u32, top: u32, rows: [u8]) -> bool {
+        let .Some(at) = ipc.place(slot, w, h) else { return false }
+        let row = w.to_u64() * 4
+        if top > h || rows.len > (h - top).to_u64() * row { return false }
+        mac.System.store(cell.memory, at + top.to_u64() * row, rows)
+    }
+
+    fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+}
+
+priv fn Cell.receive(c: Cell, mut inbox: ipc.Inbox, wait_ms: Option<u64>) -> page.Arrival needs { mac.System } {
+    let until: Option<u64> = if wait_ms is .Some(ms) { .Some(std.perf.now_ns() / 1_000_000 + ms) } else { .None }
+    loop {
+        // The browser process sends nothing malformed, so there is nobody left to talk to when it does.
+        let next = try { inbox.next()? } catch { e => { say(c.side, "a message is malformed: $e"); return .Closed } }
+        if next is .Some(frame) {
+            return try { page.Arrival.Message { what: frame.clone().into_to_page()? } } catch { e => { say(c.side, "a message is malformed: $e"); .Closed } }
+        }
+        let left: Option<u64> = if until is .Some(t) { .Some(t.saturating_sub(std.perf.now_ns() / 1_000_000)) } else { .None }
+        let (message, question) = mac.System.wait(c.wire, c.side, left)
+        if question && !c.answer() { return .Closed }
+        if message {
+            if inbox.fill({ (mut into: std.bytes.Bytes, most: u64) -> u64 => if mac.System.read(c.wire.borrow(), mut into, most) is .Bytes { n } { n } else { 0 } }) == 0 { return .Closed }
+        } else if until is .Some(t) && std.perf.now_ns() / 1_000_000 >= t {
+            return .Nothing
+        }
+    }
+}
+
+/// Answers the question whether the loop still runs. Says `false` when nobody asks any more.
+priv fn Cell.answer(c: Cell) -> bool needs { mac.System } {
+    let asked = std.bytes.Bytes.new()
+    if !(mac.System.read(c.side.borrow(), mut asked, 64) is .Bytes { .. }) { return false }
+    let _ = mac.System.write(c.side, [ALIVE])
+    true
+}
+
+priv fn Cell.send(c: Cell, move what: ipc.FromPage) needs { mac.System } {
+    let frame = try { what.into_frame()? } catch {
+        // The page keeps to the limits itself, so this is a mistake of ours that must not stay hidden.
+        e => { say(c.side, "a message to the browser was dropped: $e"); return }
+    }
+    c.write_whole(frame.head)
+    c.write_whole(frame.body)
+}
+
+/// Writes everything and waits when the socket is full. When the browser process is gone, the next `receive` says so.
+priv fn Cell.write_whole(c: Cell, bytes: [u8]) needs { mac.System } {
+    let at = 0u64
+    while at < bytes.len {
+        if mac.System.write(c.wire, bytes[at..bytes.len]) is .Bytes { n } { at += n } else { return }
+    }
+}
