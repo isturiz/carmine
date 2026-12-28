@@ -337,14 +337,28 @@ fn Finish.measure_overflow(mut t: Finish, e: Env, o: Out) {
         } else if clips(e.style(g.box)) && x.kind != .Text {
             ends[i] = base.Point { x: own.right(), y: own.bottom() }
         }
-        // Fixed boxes don't scroll, so they don't make the page larger.
-        if x.place == .Fixed && t.parents[i] == 0 { continue }
+        // Fixed boxes don't scroll, so they don't make the page larger. Neither do boxes without a surface.
+        if (x.place == .Fixed && t.parents[i] == 0) || own.is_empty() && ends[i].x <= own.right() && ends[i].y <= own.bottom() { continue }
+        if e.style(g.box).transform is .Some(m) && x.kind != .Text && x.kind != .Inline { ends[i] = moved_end(m, e.style(g.box), own, ends[i]) }
         let up = t.parents[i].to_u64()
         ends[up].x = ends[up].x.max(ends[i].x)
         ends[up].y = ends[up].y.max(ends[i].y)
     }
     t.reach_right = ends[0].x
     t.reach_bottom = ends[0].y
+}
+
+/// Where the right and bottom end of a box and its content is after its transform.
+priv fn moved_end(m: css.Transform, st: css.Computed, r: base.Rect, end: base.Point) -> base.Point {
+    let (ox, oy) = (r.x + px(st.origin_x, r.w), r.y + px(st.origin_y, r.h))
+    let (e, f) = (px(m.e, r.w), px(m.f, r.h))
+    let (right, bottom) = (-FAR, -FAR)
+    for (x, y) in [(r.x, r.y), (end.x, r.y), (r.x, end.y), (end.x, end.y)] {
+        let (dx, dy) = (x - ox, y - oy)
+        right = right.max(snap(m.a * dx + m.c * dy + e + ox))
+        bottom = bottom.max(snap(m.b * dx + m.d * dy + f + oy))
+    }
+    base.Point { x: right, y: bottom }
 }
 
 /// How far to the right the flow in a scroll container reaches, with the padding there.

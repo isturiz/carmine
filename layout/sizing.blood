@@ -49,7 +49,10 @@ priv fn width_in(e: Env, mut o: Out, b: u32, s: Space) -> f32 {
     let f = e.frame(b, s.base_w)
     let m = margins_of(st, s.base_w)
     let room = s.room - across(m)
-    let w = if extent(e, mut o, b, st.width, s.base_w, room, f.across()) is .Some(w) { w } else if ratio_width(st, f, s) is .Some(w) { w } else if s.fit || e.box(b).shrinks() {
+    let w = if extent(e, mut o, b, st.width, s.base_w, room, f.across()) is .Some(w) { w } else if ratio_width(st, f, s) is .Some(w) {
+        // It isn't narrower than its content, unless that scrolls (CSS Sizing 4, 5.1.2).
+        if scrolls_in(st, true) || st.min_width != .Auto { w } else { w.max(range_with(e, mut o, b, f).min) }
+    } else if s.fit || e.box(b).shrinks() {
         let r = range_with(e, mut o, b, f)
         within(room, r.min, r.max.max(r.min))
     } else { room }

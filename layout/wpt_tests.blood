@@ -1,0 +1,89 @@
+/// Cases that the public layout tests found, each reduced to what went wrong. The comment names the test.
+namespace layout
+
+test "a picture as high as its stretched item gives the item its width" {
+    // css-flexbox/flex-item-percentage-height-img-001.html, flex-basis-014.html
+    let p = page("<div style='display:flex;height:200px'><div id=a style='border:5px'><img src=p style='height:100%'></div></div><div style='display:flex;height:50px'><div id=b style='min-width:0'><div style='height:100%;aspect-ratio:2'></div></div></div>", .{ images: [("p", 400.0, 400.0)] })
+    assert p.at("a") == "0 0 200 200"
+    assert p.at("b") == "0 200 100 50"
+}
+
+test "what flex items add to their container" {
+    // css-flexbox/intrinsic-size/row-005.html, row-wrap-001.html
+    let inside = "<div style='width:100px'></div>"
+    let p = page("<div style='width:0'><div id=a style='display:flex;float:left'><div style='flex:1 1 200px;width:50px;min-width:0'>$inside</div><div style='flex:1 1 400px;width:50px'>$inside</div></div></div>")
+    assert p.at("a") == "0 0 200 0"
+    let q = page("<div style='width:0'><div id=a style='display:flex;float:left'><div style='flex:0 1 100px;width:250px'></div><div style='flex:1 0 200px;width:100px'></div></div></div>")
+    assert q.at("a") == "0 0 300 0"
+}
+
+test "an item that scrolls sideways may shrink only sideways" {
+    // css-flexbox/flex-minimum-size-single-axis-scroll-container.html
+    let p = page("<div style='display:flex;width:0'><div id=a style='overflow-x:hidden;overflow-y:clip'><div style='width:100px;height:10px'></div></div><div id=b style='overflow-x:clip;overflow-y:hidden'><div style='width:100px;height:10px'></div></div></div>")
+    assert p.at("a") == "0 0 0 10"
+    assert p.at("b") == "0 0 100 10"
+}
+
+test "lines that go upwards align baselines from below, and limits hold the cross size" {
+    // css-flexbox/flex-aspect-ratio-img-column-011.html, image-as-flexitem-size-006.html
+    let p = page("<div style='display:flex;flex-direction:column;height:10px'><img id=a src=p style='max-width:5px'></div><div style='display:flex;flex-direction:column;align-items:flex-start;width:40px;height:40px'><img id=b src=p style='flex:1;min-width:0;min-height:0'></div>", .{ images: [("p", 16.0, 16.0)] })
+    assert p.at("a") == "0 0 5 5"
+    assert p.at("b") == "0 10 40 40"
+}
+
+test "percentages of rows count from the height that the rows gave the grid" {
+    // css-grid/grid-definition/grid-percentage-rows-indefinite-height-001.html, grid-gutters-as-percentage-001.html
+    let p = page("<div id=g style='display:grid;grid-template-rows:50%'><div id=a style='height:auto'>x<br>y</div></div><div id=h style='display:grid;gap:10%'><div>x</div><div id=b>y</div></div>")
+    assert p.at("g") == "0 0 800 40"
+    assert p.at("a") == "0 0 800 20"
+    assert p.at("h") == "0 40 800 40"
+    // The gap is 4 px of the 40.
+    assert p.at("b") == "0 64 800 20"
+}
+
+test "an absolutely positioned child of a grid is held by its area" {
+    // css-grid/abspos/grid-positioned-items-gaps-001.html
+    let p = page("<div style='display:grid;grid-template-columns:50px 100px;grid-template-rows:50px 100px;gap:10px;width:300px;height:300px;padding:15px;position:relative'><div id=a style='position:absolute;inset:0;grid-column:2;grid-row:2 / 3'></div><div id=b style='position:absolute;inset:0;grid-column:1 / 2'></div><div id=c style='position:absolute;inset:0;grid-column:9 / 10'></div></div>")
+    // From the second line to the edge of the padding box.
+    assert p.at("a") == "75 75 255 100"
+    assert p.at("b") == "15 0 50 330"
+    // The grid has no such lines.
+    assert p.at("c") == "0 0 330 330"
+}
+
+test "rows with a range don't hold percentages before they have a size" {
+    // css-grid/layout-algorithm/grid-minmax-spanning-items-rows-001.html
+    let p = page("<div style='height:10px'><div style='display:grid;height:100%;grid-template-rows:fit-content(140px) fit-content(50px)'><div id=a style='grid-row:1 / 3;height:100%'>x</div></div></div>")
+    assert p.at("a") == "0 0 800 20"
+}
+
+test "a small row shrinks its item to its padding" {
+    // css-grid/grid-items/grid-item-min-height-border-box-001.html
+    let p = page("<div id=g style='display:grid;grid-template-rows:0'><div id=a style='padding:5px'>x</div></div>")
+    assert p.at("g") == "0 0 800 0"
+    assert p.at("a") == "0 0 800 10"
+}
+
+test "columns that are spread apart make items over several of them wider" {
+    // css-grid/layout-algorithm/grid-content-distribution-must-account-for-track-sizing-001.html
+    let p = page("<div style='display:grid;grid-template-columns:50px 50px;width:200px;justify-content:space-between'><div id=a style='grid-column:span 2'>aaaaaaaaa aaaaaaaaa</div></div>")
+    assert p.at("a") == "0 0 200 20"
+}
+
+test "the shape of a picture is that of its content, one from the style that of its box" {
+    // css-sizing/aspect-ratio/box-sizing-dimensions.html
+    let p = page("<img id=a src=p style='border:20px;width:140px;box-sizing:border-box;display:block'><img id=b src=p style='border:20px;width:140px;box-sizing:border-box;aspect-ratio:2;display:block'>", .{ images: [("p", 50.0, 50.0)] })
+    assert p.at("a") == "0 0 140 140"
+    assert p.at("b") == "0 140 140 70"
+}
+
+test "transformed boxes reach as far as they are painted, empty ones nowhere" {
+    // css-overflow/scrollable-overflow-transform-001.html, overflow-empty-child-box.html
+    let p = page("<div id=a style='overflow:auto;width:100px;height:100px'><div style='position:relative;left:500px;top:300px;width:0;height:0'></div></div>")
+    assert p.fragment("a").scroll is .Some(s) && s.w == 100.0 && s.h == 100.0
+    let r = base.Rect { x: 10.0, y: 10.0, w: 50.0, h: 50.0 }
+    let end = base.Point { x: 60.0, y: 60.0 }
+    assert moved_end(css.Transform { e: css.Length { px: 200.0 }, f: css.Length { percent: 100.0 } }, css.Computed {}, r, end) == base.Point { x: 260.0, y: 110.0 }
+    // Twice as large around its middle.
+    assert moved_end(css.Transform { a: 2.0, d: 2.0 }, css.Computed {}, r, end) == base.Point { x: 85.0, y: 85.0 }
+}

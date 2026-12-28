@@ -49,6 +49,12 @@ priv fn fixed_limit(t: Vec<TrackSize>, from: u32, to: u32, gap: f32) -> Option<f
     .Some(sum)
 }
 
+/// The size of tracks that is known before they are sized, because none depends on content or free space.
+priv fn known_span(t: Vec<TrackSize>, from: u32, to: u32, gap: f32) -> Option<f32> {
+    for i in from..to { if t[i.to_u64()].min != t[i.to_u64()].max { return .None } }
+    fixed_limit(t, from, to, gap)
+}
+
 /// The width of an item in an area.
 priv fn width_in_area(e: Env, mut o: Out, b: u32, container: css.Computed, w: f32, h: Option<f32>) -> Option<f32> {
     let st = e.style(b)
@@ -81,7 +87,10 @@ priv fn layout_grid(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     let base_h = if set.is_some() && s.set_h.is_some() && !s.firm { Option<f32>.None } else { inner_h }
     let first_rows = make_tracks(own_rows, st.auto_rows, plan.rows_before, plan.rows, inner_h)
     let up = Vec.filled<f32>(plan.rows.to_u64(), 0.0)
-    let needs = row_needs(e, mut o, st, plan, cols, first_rows, col_gap, row_gap, mut up)
+    let xs = track_starts(cols, col_gap, st.justify_content, inner_w)
+    // The width of every item's area, with what aligning the columns adds.
+    let widths = [track_span(cols, it.col, it.col + it.cols, col_gap) + spread_between(xs, cols, it.col, it.cols, col_gap) for it in plan.items]
+    let needs = row_needs(e, mut o, st, plan, widths, first_rows, row_gap, mut up)
     let fills = st.align_content is .Normal | .Stretch
     let rows = first_rows.clone()
     size_tracks(mut rows, mut needs, row_gap, if inner_h is .Some(px) { Room.Definite { px } } else { Room.Most }, fills)
@@ -104,14 +113,13 @@ priv fn layout_grid(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     let used_h = sum_bases(rows, row_gap)
     let h = set ?? (held + fr.along())
 
-    let xs = track_starts(cols, col_gap, st.justify_content, inner_w)
     let ys = track_starts(rows, row_gap, st.align_content, h - fr.along())
     let mark = o.stack.len()
     let rtl = st.text.direction == .Rtl
     let lines = Baselines {}
     for i in 0..plan.items.len() {
         let it = plan.items[i]
-        let area = base.Rect { x: xs[it.col.to_u64()], y: ys[it.row.to_u64()], w: track_span(cols, it.col, it.col + it.cols, col_gap) + spread_between(xs, cols, it.col, it.cols, col_gap), h: track_span(rows, it.row, it.row + it.rows, row_gap) + spread_between(ys, rows, it.row, it.rows, row_gap) }
+        let area = base.Rect { x: xs[it.col.to_u64()], y: ys[it.row.to_u64()], w: widths[i], h: track_span(rows, it.row, it.row + it.rows, row_gap) + spread_between(ys, rows, it.row, it.rows, row_gap) }
         let l = place_in_area(e, mut o, st, it, area, rtl, up)
         if rtl { l.x = inner_w - area.x - area.w + (l.x - area.x) }
         l.x = snap(l.x) + fr.left()
@@ -122,29 +130,29 @@ priv fn layout_grid(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     }
     for a in plan.absent {
         let own = e.style(a)
-        // Its lines count only if this is its containing block (9).
-        let area = if holds(e, b, e.box(a).place == .Fixed) { grid_area(e, a) } else { [css.GridLine.Auto; 4] }
+        // Its lines count only if this is its containing block (9). Then `auto` is the edge of the padding box, else it would be the only item in the content box.
+        let mine = holds(e, b, e.box(a).place == .Fixed)
+        let area = if mine { grid_area(e, a) } else { [css.GridLine.Auto; 4] }
         let (left, right) = absent_lines(area[1], area[3], plan.explicit_cols, plan.cols_before, plan.cols)
         let (top, bottom) = absent_lines(area[0], area[2], plan.explicit_rows, plan.rows_before, plan.rows)
         let (x0, x1) = area_edges(left, right, xs, cols, fr.left(), fr.border.left, w - fr.border.right, if rtl { .Some(inner_w) } else { .None })
         let (y0, y1) = area_edges(top, bottom, ys, rows, fr.top(), fr.border.top, h - fr.border.bottom, .None)
-        o.areas.insert(a, base.Rect { x: x0, y: y0, w: at_least(x1 - x0, 0.0), h: at_least(y1 - y0, 0.0) })
-        // Without a place of its own it would be the only item, in the content box.
-        let (from_x, to_x) = (if left.is_some() || right.is_some() { x0 } else { fr.left() }, if left.is_some() || right.is_some() { x1 } else { fr.left() + inner_w })
-        let (from_y, to_y) = (if top.is_some() || bottom.is_some() { y0 } else { fr.top() }, if top.is_some() || bottom.is_some() { y1 } else { h - fr.bottom() })
+        let r = if mine { base.Rect { x: x0, y: y0, w: at_least(x1 - x0, 0.0), h: at_least(y1 - y0, 0.0) } } else { base.Rect { x: fr.left(), y: fr.top(), w: inner_w, h: at_least(h - fr.along(), 0.0) } }
+        if mine { o.areas.insert(a, r) }
         let (across_edge, along_edge) = (edge_of(area_align(own.justify_self, st.justify_items, true), rtl), edge_of(area_align(own.align_self, st.align_items, true), false))
-        o.stack.push(Link { frag: a, x: from_x, y: from_y, how: How.Out { w: to_x - from_x, h: to_y - from_y, across: across_edge, along: along_edge } })
+        o.stack.push(Link { frag: a, x: r.x, y: r.y, how: How.Out { w: r.w, h: r.h, across: across_edge, along: along_edge } })
     }
     o.keep_plan(b, move plan)
     o.close(mark, 0.0, 0.0, Frag { box: b, w, h, border: fr.border, padding: fr.padding, natural: used_h + fr.along(), baseline: lines.first, last_baseline: lines.last, firm: base_h.is_some(), leans: true })
 }
 
-/// Lays every item out in its columns, for the heights that rows have to have. `up` gets the common baseline of each row.
-priv fn row_needs(e: Env, mut o: Out, st: css.Computed, plan: GridPlan, cols: Vec<TrackSize>, rows: Vec<TrackSize>, col_gap: f32, row_gap: f32, mut up: Vec<f32>) -> Vec<Need> {
+/// Lays every item out in an area of its width, for the heights that rows have to have. `up` gets the common baseline of each row.
+priv fn row_needs(e: Env, mut o: Out, st: css.Computed, plan: GridPlan, widths: Vec<f32>, rows: Vec<TrackSize>, row_gap: f32, mut up: Vec<f32>) -> Vec<Need> {
     let pieces: Vec<u32> = []
-    for it in plan.items {
-        let area = track_span(cols, it.col, it.col + it.cols, col_gap)
-        let known = fixed_limit(rows, it.row, it.row + it.rows, row_gap)
+    for i in 0..plan.items.len() {
+        let it = plan.items[i]
+        let area = widths[i]
+        let known = known_span(rows, it.row, it.row + it.rows, row_gap)
         let width = width_in_area(e, mut o, it.box, st, area, known)
         let id = layout(e, mut o, it.box, Space { base_w: area, base_h: known, room: area, fit: true, set_w: width })
         pieces.push(id)
@@ -155,7 +163,7 @@ priv fn row_needs(e: Env, mut o: Out, st: css.Computed, plan: GridPlan, cols: Ve
         let it = plan.items[i]
         let g = o.frag(pieces[i])
         let c = e.style(it.box)
-        let base = track_span(cols, it.col, it.col + it.cols, col_gap)
+        let base = widths[i]
         let m = margins_of(c, base)
         let shim = if on_baseline(e, st, it) { up[it.row.to_u64()] - m.top - baseline_of(g) } else { 0.0 }
         let h = g.h + along(m) + shim

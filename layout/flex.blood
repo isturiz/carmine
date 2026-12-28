@@ -223,12 +223,15 @@ priv fn limit_of(x: css.Extent, st: css.Computed, main: Option<f32>, frame: f32,
 /// The cross size of an item when it's known without layout: from its style, or as wide or high as a container with one line.
 priv fn known_cross(st: css.Computed, fr: Frame, m: base.Edges, align: css.Align, c: FlexBox) -> Option<f32> {
     let own = if c.row { set_height(st, fr, c.base_h) } else { fixed(st, st.width, .Some(c.w), fr.across()) }
-    if own is .Some(k) { return .Some(if c.row { clamp_height(st, fr, k, c.base_h) } else { k }) }
+    if own is .Some(k) { return .Some(if c.row { clamp_height(st, fr, k, c.base_h) } else { clamp_fixed_width(st, fr, k, c.w) }) }
     if c.wraps || !stretches(st, align, c.row) { return .None }
     let .Some(all) = c.cross_size() else { return .None }
     let k = at_least(all - c.cross_margin(m), 0.0)
-    .Some(if c.row { clamp_height(st, fr, k, c.base_h) } else { k })
+    .Some(if c.row { clamp_height(st, fr, k, c.base_h) } else { clamp_fixed_width(st, fr, k, c.w) })
 }
+
+/// Applies the limits of a width that don't depend on the content.
+priv fn clamp_fixed_width(st: css.Computed, fr: Frame, w: f32, base: f32) -> f32 { within(w, fixed(st, st.min_width, .Some(base), fr.across()) ?? fr.across(), fixed(st, st.max_width, .Some(base), fr.across()) ?? FAR) }
 
 /// The main size that belongs to a cross size.
 priv fn by_ratio(st: css.Computed, fr: Frame, r: f32, cross: f32, row: bool) -> f32 {
@@ -265,7 +268,7 @@ priv fn natural_main(e: Env, b: u32, c: FlexBox, st: css.Computed, fr: Frame) ->
     let w = n.w ?? (if n.h is .Some(h) && ratio is .Some(r) { h * r } else if ratio.is_some() { at_least(c.w - fr.across(), 0.0) } else { 300.0 })
     let h = if ratio is .Some(r) && r > 0.0 && (n.h.is_none() || n.w.is_none()) { w / r } else { n.h ?? 150.0 }
     let (own, across_size) = if c.row { (w + fr.across(), h + fr.along()) } else { (h + fr.along(), w + fr.across()) }
-    let limited = if c.row { clamp_height(st, fr, across_size, c.base_h) } else { within(across_size, fixed(st, st.min_width, .Some(c.w), fr.across()) ?? fr.across(), fixed(st, st.max_width, .Some(c.w), fr.across()) ?? FAR) }
+    let limited = if c.row { clamp_height(st, fr, across_size, c.base_h) } else { clamp_fixed_width(st, fr, across_size, c.w) }
     if limited != across_size && ratio is .Some(r) && r > 0.0 { by_ratio(st, fr, r, limited, c.row) } else { snap(own) }
 }
 

@@ -19,7 +19,7 @@ priv fn layout_block(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     // A formatting context reaches around its floats, and its last margin stays inside (10.6.7).
     let natural = (f.y + f.strut.sum()).max(f.low_left).max(f.low_right) + fr.bottom()
     if x.control is .Field | .Area | .Select { natural = control_height(e, mut o, b, natural, fr) }
-    let h = if s.set_h is .Some(h) { at_least(h, 0.0) } else if x.kind == .Cell { natural } else { settled_height(st, x, fr, set, natural, s.base_h) }
+    let h = if s.set_h is .Some(h) { at_least(h, 0.0) } else if x.kind == .Cell { natural } else { settled_height(st, fr, set, natural, s.base_h) }
     let tail = root_height(e, b, s, h)
     if tail > h { h = tail }
     // The label of a button is in its middle.
@@ -54,9 +54,9 @@ priv fn looks_up(e: Env, b: u32) -> bool {
 }
 
 /// The height with limits. One from `aspect-ratio` is at least as large as the content.
-priv fn settled_height(st: css.Computed, x: Box, fr: Frame, set: Option<f32>, natural: f32, base: Option<f32>) -> f32 {
+priv fn settled_height(st: css.Computed, fr: Frame, set: Option<f32>, natural: f32, base: Option<f32>) -> f32 {
     let h = set ?? natural
-    if set.is_some() && !(st.height is .Set { .. }) && !x.scrolls && st.min_height == .Auto { h = h.max(natural) }
+    if set.is_some() && !(st.height is .Set { .. }) && !scrolls_in(st, false) && st.min_height == .Auto { h = h.max(natural) }
     // `min-height: min-content` and the like are the height of the content.
     let lo = if is_keyword(st.min_height) { natural } else { least_height(st, fr, base) }
     let hi = if is_keyword(st.max_height) { natural } else { most_height(st, fr, base) }
@@ -164,7 +164,7 @@ priv fn flow_block(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut 
     flow_children(e, mut o, mut f, c, inner, mut top, mut own)
     let piece = Frag { box: c, w, h: 0.0, border: fr.border, padding: fr.padding, firm: inner.h.is_some() }
     if top.is_none() {
-        let h = settled_height(st, x, fr, set, fr.along(), cb.h)
+        let h = settled_height(st, fr, set, fr.along(), cb.h)
         if x.marker != NIL { h = h.max(line_height(e.style(x.marker), e.font(x.marker))) }
         if h > 0.0 { top = .Some(f.settle()) } else {
             // Nothing in it keeps its margins apart, so they collapse through it (8.3.1).
@@ -190,7 +190,7 @@ priv fn flow_block(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut 
     natural = natural.max(fr.along())
     if x.marker != NIL { place_marker(e, mut o, c, fr, w, left, at, mut own) }
     if x.marker != NIL && natural == fr.along() { natural += line_height(e.style(x.marker), e.font(x.marker)) }
-    let h = settled_height(st, x, fr, set, natural, cb.h).max(root_height(e, c, s, 0.0))
+    let h = settled_height(st, fr, set, natural, cb.h).max(root_height(e, c, s, 0.0))
     if !through || h != natural { f.strut = Strut {} }
     f.y = at + h
     f.sealed = false

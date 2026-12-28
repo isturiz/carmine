@@ -103,7 +103,7 @@ priv fn shaped_width(e: Env, mut o: Out, b: u32) -> Option<f32> {
     if st.aspect_ratio.is_none() || e.box(b).kind == .Replaced { return .None }
     if leans_on(st) { o.asked = true }
     let w = ratio_width(st, e.frame(b, 0.0), Space { base_w: 0.0, base_h: o.base_h, room: 0.0, set_h: o.set_h })
-    if w is .Some(v) && !e.box(b).scrolls && st.min_width == .Auto { .Some(v.max(range(e, mut o, b).min)) } else { w }
+    if w is .Some(v) && !scrolls_in(st, true) && st.min_width == .Auto { .Some(v.max(range(e, mut o, b).min)) } else { w }
 }
 
 /// A limit that doesn't depend on the container.
