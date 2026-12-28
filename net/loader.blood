@@ -106,6 +106,9 @@ pub fn Loader.load(l: Loader, request: Request) -> LoadId {
 /// Ends a load early. It answers with `Failed` and `Cancelled`, unless it was complete already.
 pub fn Loader.cancel(l: Loader, id: LoadId) { l.send(.Cancel { id }) }
 
+/// Lets the body of a load have so many bytes, more than `Request.max_body` said. For a file that goes to the disk, which shows only with the `Head`: call it then. A body in an encoding that needs memory for all of it keeps the first limit.
+pub fn Loader.set_limit(l: Loader, id: LoadId, bytes: u64) { l.send(.Limit { id, bytes }) }
+
 /// Moves everything that has arrived to the end of `into`, without waiting.
 pub fn Loader.poll(l: Loader, mut into: Vec<(LoadId, Event)>) {
     let first = into.len()

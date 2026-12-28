@@ -18,6 +18,8 @@ priv struct Codec {
     priv zstd: std.compress.zstd.Decoder
     /// What has arrived, for the decoders that need all of it.
     priv wire: Vec<u8> = []
+    /// What gzip has given so far.
+    priv made: u64 = 0
     /// Nothing that comes after counts.
     priv ended: bool = false
 }
@@ -25,7 +27,8 @@ priv struct Codec {
 priv fn codec(coding: Coding, limit: u64) -> Codec {
     Codec {
         coding
-        gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: limit })
+        // Its own limit can't be raised later, so `step` counts for it.
+        gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
         // RFC 9659 allows servers a window of 8 MB.
         zstd: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(limit, 8388608))
     }
@@ -62,6 +65,13 @@ pub fn BodyDecoder.new(encoding: str, limit: u64) -> BodyDecoder {
 /// Whether there is anything to undo.
 pub fn BodyDecoder.is_plain(d: BodyDecoder) -> bool { d.codecs.is_empty() }
 
+/// Makes room for more than was asked for at the start. `false` when that isn't safe, and then nothing changes: some encodings need all of the body in memory, and with others a few bytes can turn into gigabytes at once.
+pub fn BodyDecoder.raise(mut d: BodyDecoder, limit: u64) -> bool {
+    if limit < d.limit || !(d.codecs.is_empty() || (d.codecs.len() == 1 && d.codecs[0].coding is .Gzip)) { return false }
+    d.limit = limit
+    true
+}
+
 /// Takes a piece of the body and appends what it gives to `out`.
 pub fn BodyDecoder.push(mut d: BodyDecoder, piece: [u8], mut out: Vec<u8>) fails { DecodeFault } {
     let before = out.len()
@@ -90,9 +100,12 @@ priv fn Codec.step(mut c: Codec, piece: [u8], last: bool, limit: u64, mut out: V
     if c.ended { return }
     let fault: Option<DecodeFault> = match c.coding {
         .Gzip => try {
-            let _ = c.gzip.push_bounded(piece, 0, mut out)?
-            if last { let _ = c.gzip.finish(mut out)? }
-            .None
+            // One byte over the limit is enough to know.
+            let room = limit - std.num.min(limit, c.made)
+            let (_, made) = c.gzip.push_bounded(piece, if room == std.u64.MAX { 0 } else { room + 1 }, mut out)?
+            c.made += made
+            if last && c.made <= limit { let _ = c.gzip.finish(mut out)? }
+            if c.made > limit { .Some(.TooLarge) } else { .None }
         } catch { e => if e is .Truncated { .None } else { .Some(if e is .OutputTooLarge { .TooLarge } else { .Damaged }) } }
         .Zstd => try {
             c.zstd.push(piece, mut out)?

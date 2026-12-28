@@ -224,3 +224,36 @@ test "the window's service, scripted and real" {
         provide { Loads.Live(l) } { assert gather(["data:,x"]) == [.Ok(Reply { url: "data:,x", status: 200, headers: [("content-type", "text/plain;charset=US-ASCII")], body: std.bytes.of_str("x") })] }
     }
 }
+
+test "a load that turns out to be a file gets more room" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let s = serve([page_line("/file", "Content-Type: application/zip\r\n", "z".repeat(3000000))])?
+        defer end_server(move s)
+        // The loader stops reading as soon as something waits for us, so the word comes in time.
+        let l = Loader.start(Config { limits: Limits { queue: 1000, ..test_config().limits }, ..test_config() })?
+        defer Loader.close(move l)
+        let file = Request { max_body: 1000000, ..Request.page("http://a.test:${s.port}/file", .None) }
+        assert load_one(l, file).result == .Err(.TooLarge { limit: 1000000 })
+        let id = l.load(file)
+        let received: u64 = 0
+        let end: Option<Event> = .None
+        for _ in 0..3000 {
+            let _ = l.wait(10)
+            let events: Vec<(LoadId, Event)> = []
+            l.poll(mut events)
+            for (_, event) in events {
+                match event {
+                    .Head { .. } => l.set_limit(id, 5000000)
+                    .Body { bytes, .. } => received += bytes.len()
+                    .Done | .Failed => end = .Some(event.clone())
+                    .Redirected { .. } => ()
+                }
+            }
+            if end is .Some { break }
+        }
+        assert end is .Some(.Done { .. }) && received == 3000000
+        // Nobody minds a word about a load that has ended.
+        l.set_limit(id, 6000000)
+        assert load_one(l, file).result is .Err
+    }
+}
