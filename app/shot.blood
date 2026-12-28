@@ -9,12 +9,7 @@ priv const AFTER: u64 = 400
 
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live } {
-        if (std.sys.Env.arg(0) ?? "") == app.PAGE_ARGUMENT {
-            let .Some(cell) = app.enter_cell() else { return 3 }
-            provide { app.Socket(cell) } { page.run() }
-            cell.leave()
-            return 0
-        }
+        if (std.sys.Env.arg(0) ?? "") == app.PAGE_ARGUMENT { return app.page_main() }
         let args = std.os.args()
         if args.len() < 2 { std.sys.Stdio.eprintln("a file for the picture and an address are missing"); return 2 }
         provide { ui.WindowHost, app.Desk.Fixed, app.Pages.Live, app.Loader.Net(net.Config {}), app.Store.Memory(app.Kept {}) } {

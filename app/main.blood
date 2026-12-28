@@ -3,12 +3,7 @@ namespace app
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live } {
-        if (std.sys.Env.arg(0) ?? "") == PAGE_ARGUMENT {
-            let .Some(cell) = enter_cell() else { return 3 }
-            provide { Socket(cell) } { page.run() }
-            cell.leave()
-            return 0
-        }
+        if (std.sys.Env.arg(0) ?? "") == PAGE_ARGUMENT { return page_main() }
         provide { ui.WindowHost, mac.AppKit, mac.Windows.Live, Desk.Mac } {
             provide { Pages.Live, Loader.Net(network()), Store.Memory(Kept {}) } {
                 let code = run()
