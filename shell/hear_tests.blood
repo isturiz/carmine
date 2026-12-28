@@ -85,8 +85,10 @@ test "a page that ended says so and can be loaded again" {
     assert out[0] is .Load { request, .. } && request.url == "https://a.test/"
 }
 
-test "titles are cleaned and kept with their stop" {
+test "titles are cleaned, kept with their stop, and saved once" {
     let (s, id) = page_at("https://a.test/")
-    let _ = hear(mut s, id, .Title { text: " A\n\u{202E}title " })
+    let out = hear(mut s, id, .Title { text: " A\n\u{202E}title " })
+    assert out == [Effect.Save { what: .History }, Effect.Save { what: .Session }]
+    assert hear(mut s, id, .Title { text: "A title" }).is_empty()
     assert s.windows[0].tab().title == "A title" && s.windows[0].tab().stops[0].title == "A title" && s.visited[0].title == "A title"
 }

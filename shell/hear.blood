@@ -60,11 +60,14 @@ pub fn State.said(mut s: State, tab: TabId, move message: ipc.FromPage, mut out:
     match move message {
         .Title { text } => {
             let title = clean(text, MAX_TITLE)
+            if title == s.windows[w].tabs[t].title { return }
             let url = s.windows[w].tabs[t].url.clone()
             let at = s.windows[w].tabs[t].at
             if at < s.windows[w].tabs[t].stops.len() { s.windows[w].tabs[t].stops[at].title = title.clone() }
             if !s.windows[w].private && s.visited.find_index({ v => v.url == url }) is .Some(v) { s.visited[v].title = title.clone() }
             s.windows[w].tabs[t].title = title
+            // It comes after the visit, which may have been saved without it.
+            if !s.windows[w].private { for what in [Kept.History, Kept.Session] { out.push(.Save { what }) } }
         }
         .Scrolled { x, y, width, height } => s.windows[w].tabs[t].scroll = Scroll { x: tame(x), y: tame(y), width: tame(width), height: tame(height) }
         .Pointer { shape } => s.windows[w].tabs[t].pointer = shape
