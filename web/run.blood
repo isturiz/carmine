@@ -1,38 +1,29 @@
 /// What the page around a document calls.
+///
+/// The document changes hands: `Scripts.swap` gives it to the scripts before they run and takes it back afterwards, so that the page can use it directly in between.
 namespace web
 
 /// The scripts of one document.
 pub struct Scripts { vm: js.Vm }
 
-/// Gives a document its scripts. The document stays with them until `close`; `document` lends it out. `page` is a number that `Page` gets back, `key` and `random` are drawn by the caller.
+/// What came for a request.
+pub struct Answer { pub status: u16, pub url: str, pub headers: Vec<(str, str)>, pub body: Vec<u8> }
+
+/// Gives a document its scripts, which have it until `swap` or `close`. `page` is a number that `Page` gets back; `key` and `random` are drawn by the caller.
 pub fn open(move doc: dom.Document, page: u64, url: str, key: std.crypto.SipKey, random: u64) -> Scripts needs { Page } {
     let vm = js.Vm.new(js.VmOptions { key, random })
     vm.host_data = std.hot.box_new<World>(World.new(move doc, page, url))
     build_faces(mut vm)
-    world(vm) { w => w.start = Page.now(page) }
+    let now = Page.now(page)
+    world(vm) { w => w.start = now }
     Scripts { vm: move vm }
 }
 
-/// Runs a script as `<script>` does, and the jobs that it leaves. What goes wrong is reported to the console.
-pub fn Scripts.run(mut s: Scripts, source: str, url: str, line: u32 = 1) needs { Page } {
-    provide { js.Host.Web } {
-        if !(try s.vm.run_script(source, url, line)).is_ok() { report(mut s.vm) }
-        checkpoint(mut s.vm)
-        release(mut s.vm)
-    }
-}
-
-/// Runs a script for tests and the command line: what its last expression gives as text, or the message of the exception.
-pub fn Scripts.evaluate(mut s: Scripts, source: str) -> std.Result<str, str> needs { Page } {
-    provide { js.Host.Web } {
-        let r: std.Result<str, str> = match try s.vm.run_script(source, "evaluate") {
-            .Ok(v) => .Ok(if v.is_string() { s.vm.heap.text(v.handle()) } else { s.vm.show_value(v) }),
-            .Err(_) => .Err(error_text(mut s.vm)),
-        }
-        checkpoint(mut s.vm)
-        release(mut s.vm)
-        r
-    }
+/// Changes the document of the scripts for `doc`. Between two calls a page has its document itself and the scripts have an empty one.
+pub fn Scripts.swap(mut s: Scripts, mut doc: dom.Document) {
+    let w = std.hot.box_take<World>(s.vm.host_data)
+    std.mem.swap(mut w.doc, mut doc)
+    std.hot.box_put<World>(s.vm.host_data, move w)
 }
 
 /// Opens the document for `f`, between scripts.
@@ -48,8 +39,145 @@ pub fn close(move s: Scripts) -> dom.Document {
     move w.doc
 }
 
+// Reading a page
+
+/// Begins to read a page. `feed` it, and call `read` until it says `Done`.
+pub fn Scripts.begin(mut s: Scripts, move options: markup.Options) {
+    world(s.vm) { w =>
+        w.parser = .Some(markup.Parser.new(options))
+        w.progress = DOC_LOADING
+    }
+}
+
+pub fn Scripts.feed(mut s: Scripts, bytes: [u8]) { world(s.vm) { w => w.with_parser { p => p.feed(bytes) } } }
+/// No more of the page will come.
+pub fn Scripts.finish(mut s: Scripts) { world(s.vm) { w => w.with_parser { p => p.finish() } } }
+
+/// Every node that the parser may still touch, for `dom.Document.reclaim`.
+pub fn Scripts.held(mut s: Scripts) -> Vec<dom.NodeId> { world(s.vm) { w => if w.parser is .Some(p) { p.held() } else { [] } } }
+
+/// Reads on as far as possible, and runs the scripts on the way. After `Script`, call it again when an answer or a style sheet has come.
+pub fn Scripts.read(mut s: Scripts) -> Halt needs { Page } {
+    provide { js.Host.Web } {
+        let h = advance(mut s.vm, false)
+        run_ready(mut s.vm)
+        rest(mut s.vm)
+        h
+    }
+}
+
+/// Whether the page still waits for scripts: `load` has to wait too.
+pub fn Scripts.is_loading(s: Scripts) -> bool { world(s.vm) { w => w.progress < DOC_READY || !w.jobs.is_empty() || !w.running_modules.is_empty() } }
+
+/// Everything that belongs to the page has come: `load`.
+pub fn Scripts.loaded(mut s: Scripts) needs { Page } {
+    provide { js.Host.Web } {
+        let is_due = world(s.vm) { w => w.progress == DOC_READY }
+        if is_due { finish_load(mut s.vm) }
+        rest(mut s.vm)
+    }
+}
+
+/// What was asked for has come, or `None`: it failed.
+pub fn Scripts.answer(mut s: Scripts, id: u64, a: Option<Answer>) needs { Page } {
+    provide { js.Host.Web } {
+        let Option.Some(what) = world(s.vm) { w => w.requests.remove(id) } else { return }
+        let fallback = world(s.vm) { w => base.Encoding.from_label(w.charset) ?? base.Encoding.Utf8 }
+        match what {
+            .Script { job } => {
+                let text = script_text(a, fallback)
+                world(s.vm) { w =>
+                    let Option.Some(j) = w.jobs.remove(job) else { return }
+                    j.is_failed = text.is_none()
+                    j.source = text.clone()
+                    w.jobs.insert(job, move j)
+                }
+            }
+            .Module { url, kind } => module_came(mut s.vm, url, kind, script_text(a, .Utf8))
+        }
+        rest(mut s.vm)
+        run_ready(mut s.vm)
+        rest(mut s.vm)
+    }
+}
+
+/// The text of a script that came well.
+priv fn script_text(a: Option<Answer>, fallback: base.Encoding) -> Option<str> {
+    let Option.Some(x) = a else { return .None }
+    // An address without HTTP has no status.
+    if x.status != 0 && (x.status < 200 || x.status > 299) { return .None }
+    let label = charset_in(x.headers)
+    .Some(base.decode(x.body, base.Encoding.from_label(label) ?? fallback))
+}
+
+/// What the header says of the encoding, or nothing.
+fn charset_in(headers: Vec<(str, str)>) -> str {
+    for (name, value) in headers {
+        if !std.text.eq_ignore_ascii_case(name, "content-type") { continue }
+        for part in value.split(";") {
+            let p = part.trim()
+            if p.len() >= 8 && std.text.eq_ignore_ascii_case(p[0..8], "charset=") { return p[8..p.len()].clone().trim_matches("\"") }
+        }
+    }
+    ""
+}
+
+// Turning the event loop
+
+/// When something is due, in milliseconds since 1970; 0 stands for now.
+pub fn Scripts.next_due(s: Scripts) -> Option<f64> { world(s.vm) { w => w.next_due() } }
+
+/// Runs the tasks that wait and the timers that are due.
+pub fn Scripts.turn(mut s: Scripts) needs { Page } {
+    provide { js.Host.Web } {
+        turn(mut s.vm)
+        run_ready(mut s.vm)
+        rest(mut s.vm)
+    }
+}
+
+/// Whether a script waits for the next frame.
+pub fn Scripts.wants_frame(s: Scripts) -> bool { world(s.vm) { w => !w.frames.is_empty() } }
+
+/// The page is about to be drawn.
+pub fn Scripts.frame(mut s: Scripts) needs { Page } {
+    provide { js.Host.Web } {
+        run_frame(mut s.vm)
+        rest(mut s.vm)
+    }
+}
+
+/// Runs a script by itself, and the jobs that it leaves. What goes wrong is reported.
+pub fn Scripts.run(mut s: Scripts, source: str, url: str, line: u32 = 1) needs { Page } {
+    provide { js.Host.Web } {
+        if !(try s.vm.run_script(source, url, line)).is_ok() { report(mut s.vm) }
+        rest(mut s.vm)
+    }
+}
+
+/// Runs a script for tests and the command line: what its last expression gives as text, or the message of the exception.
+pub fn Scripts.evaluate(mut s: Scripts, source: str) -> std.Result<str, str> needs { Page } {
+    provide { js.Host.Web } {
+        let r: std.Result<str, str> = match try s.vm.run_script(source, "evaluate") {
+            .Ok(v) => .Ok(if v.is_string() { s.vm.heap.text(v.handle()) } else { s.vm.show_value(v) }),
+            .Err(_) => .Err(Fault.of(mut s.vm).line()),
+        }
+        rest(mut s.vm)
+        r
+    }
+}
+
+/// What follows when no script runs any more: jobs, modules that were asked for, and nothing is held for a caller.
+priv fn rest(mut vm: js.Vm) needs { js.Host, Page } {
+    checkpoint(mut vm)
+    want_modules(mut vm)
+    settle_modules(mut vm)
+    checkpoint(mut vm)
+    release(mut vm)
+}
+
 /// Nothing runs any more, so nothing is held for a caller.
-fn release(mut vm: js.Vm) { vm.heap.scoped.clear() }
+fn release(mut vm: js.Vm) { if vm.frames.is_empty() { vm.heap.scoped.clear() } }
 
 /// "Perform a microtask checkpoint", 8.1.7.3.
 fn checkpoint(mut vm: js.Vm) needs { js.Host, Page } {
@@ -63,30 +191,69 @@ fn checkpoint(mut vm: js.Vm) needs { js.Host, Page } {
         }
     }
     vm.resume_scripts()
+    tell_rejections(mut vm)
+}
+
+/// "Notify about rejected promises"
+priv fn tell_rejections(mut vm: js.Vm) needs { js.Host, Page } {
     for r in vm.take_rejections() {
-        if r.handled { continue }
+        vm.heap.keep(r.promise)
+        let e = own_event(mut vm, I_PROMISE_REJECTION_EVENT, if r.handled { "rejectionhandled" } else { "unhandledrejection" }, false, !r.handled, false)
+        let slot = event_slot(vm, e)
+        world(vm) { w =>
+            w.events.items[slot].fields[PROMISE_REJECTION_EVENT_INIT_PROMISE.to_u64()] = r.promise
+            w.events.items[slot].fields[PROMISE_REJECTION_EVENT_INIT_REASON.to_u64()] = r.reason
+        }
+        let window = Spot { node: dom.NONE, object: window_value(vm) }
+        let .Ok(goes_on) = try dispatch(mut vm, e, window) else { report(mut vm); continue }
+        if r.handled || !goes_on { continue }
         vm.thrown = r.reason
-        let text = error_text(mut vm)
-        Page.console(page_of(vm.host_data), "error", "Uncaught (in promise) ${text.replace("Uncaught ", "")}")
+        let f = Fault.of(mut vm)
+        Page.console(page_of(vm.host_data), "error", "Uncaught (in promise) ${f.line().replace("Uncaught ", "")}")
     }
 }
 
 /// "Clean up after running script": jobs run as soon as no script does.
 fn after_callback(mut vm: js.Vm) needs { js.Host, Page } { if vm.frames.is_empty() { checkpoint(mut vm) } }
 
-/// "Report an exception": the one in `vm.thrown`.
-fn report(mut vm: js.Vm) needs { js.Host, Page } {
-    let text = error_text(mut vm)
-    Page.console(page_of(vm.host_data), "error", text)
-}
+/// An exception for people, with the place it came from.
+struct Fault { message: str, url: str, line_no: u32, column: u32 }
 
-/// The exception in `vm.thrown` with the place it came from, for the console.
-priv fn error_text(mut vm: js.Vm) -> str {
+/// The one in `vm.thrown`.
+priv fn Fault.of(mut vm: js.Vm) -> Fault {
     let v = vm.thrown
     if vm.host_of(v) is .Some(h) && h.class == I_DOM_EXCEPTION {
         let (name, message) = world(vm) { w => (w.errors.items[h.slot].name.clone(), w.errors.items[h.slot].message.clone()) }
-        return "Uncaught $name: $message"
+        return Fault { message: "Uncaught $name: $message", url: "", line_no: 0, column: 0 }
     }
     let e = vm.error_info(v)
-    if e.line == 0 { e.message } else { "${e.message} (${e.url}:${e.line}:${e.column})" }
+    Fault { message: e.message, url: e.url, line_no: e.line, column: e.column }
+}
+
+priv fn Fault.line(f: Fault) -> str { if f.line_no == 0 { f.message.clone() } else { "${f.message} (${f.url}:${f.line_no}:${f.column})" } }
+
+/// "Report an exception", 8.1.4.6: the one in `vm.thrown`. The window hears of it first, and then the console, unless a handler has dealt with it.
+fn report(mut vm: js.Vm) needs { js.Host, Page } {
+    let v = vm.thrown
+    vm.heap.keep(v)
+    let f = Fault.of(mut vm)
+    let is_new = world(vm) { w => if w.is_reporting { false } else { w.is_reporting = true; true } }
+    // After a script that was stopped, no other may run before the loop goes on.
+    if is_new && !vm.stopped {
+        let e = own_event(mut vm, I_ERROR_EVENT, "error", false, true, false)
+        let slot = event_slot(vm, e)
+        let (message, url) = (vm.string(f.message), vm.string(f.url))
+        world(vm) { w =>
+            w.events.items[slot].fields[ERROR_EVENT_INIT_MESSAGE.to_u64()] = message
+            w.events.items[slot].fields[ERROR_EVENT_INIT_FILENAME.to_u64()] = url
+            w.events.items[slot].fields[ERROR_EVENT_INIT_LINENO.to_u64()] = js.Value.from_u32(f.line_no)
+            w.events.items[slot].fields[ERROR_EVENT_INIT_COLNO.to_u64()] = js.Value.from_u32(f.column)
+            w.events.items[slot].fields[ERROR_EVENT_INIT_ERROR.to_u64()] = v
+        }
+        let window = Spot { node: dom.NONE, object: window_value(vm) }
+        let r = try dispatch(mut vm, e, window)
+        world(vm) { w => w.is_reporting = false }
+        if r is .Ok(goes_on) && !goes_on { return }
+    } else if is_new { world(vm) { w => w.is_reporting = false } }
+    Page.console(page_of(vm.host_data), "error", f.line())
 }

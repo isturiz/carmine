@@ -1,0 +1,122 @@
+/// Messages and copies: `postMessage`, `MessageChannel` and `structuredClone`, HTML sections 9.3, 9.4 and 2.7.
+namespace web
+
+/// One end of a channel. Messages wait until it is started.
+struct Port { object: js.Value, other: u32, is_started: bool, is_closed: bool, waiting: Vec<(js.Value, Vec<js.Value>)> }
+
+impl std.Default for Port { fn default() -> Port { Port { object: js.UNDEFINED, other: 0, is_started: false, is_closed: true, waiting: [] } } }
+
+/// "StructuredSerializeWithTransfer" and back: the copy and the ports that went along.
+fn clone_with(mut vm: js.Vm, v: js.Value, transfer: js.Value) -> (js.Value, Vec<js.Value>) needs { js.Host, Page } fails { js.Throw } {
+    let known: Vec<(js.Value, js.Value)> = []
+    let buffers: Vec<u32> = []
+    let ports: Vec<js.Value> = []
+    if !transfer.is_nullish() {
+        for x in read_sequence(mut vm, transfer)? {
+            if vm.host_of(x) is .Some(h) && h.class == I_MESSAGE_PORT {
+                // In one realm the port itself can go over.
+                if ports.contains(x) { fail dom_error(mut vm, "DataCloneError", "A port is in the list twice") }
+                known.push((x, x))
+                ports.push(x)
+            } else if vm.is_movable_buffer(x) && !buffers.contains(x.handle()) { buffers.push(x.handle()) } else { fail dom_error(mut vm, "DataCloneError", "A value in the list cannot be transferred") }
+        }
+    }
+    match vm.structured_clone(v, known, buffers)? {
+        .Some(c) => { vm.heap.keep(c); (c, ports) }
+        .None => fail dom_error(mut vm, "DataCloneError", "The object could not be cloned"),
+    }
+}
+
+/// The list to transfer: a sequence, or `{ transfer }`.
+priv fn transfer_in(mut vm: js.Vm, v: js.Value) -> js.Value needs { js.Host } fails { js.Throw } {
+    if !v.is_object() { return js.UNDEFINED }
+    let is_list = !vm.get(v, js.Key.symbol(js.SYM_ITERATOR))?.is_nullish()
+    if is_list { return v }
+    let k = vm.heap.key("transfer")
+    vm.get(v, k)?
+}
+
+fn impl_messages(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let slot = me & 0xffff_ffff
+    match op {
+        WINDOW_OR_WORKER_GLOBAL_SCOPE_STRUCTURED_CLONE => { let list = transfer_in(mut vm, vm.arg(a, 1))?; let (c, _) = clone_with(mut vm, vm.arg(a, 0), list)?; c }
+        WINDOW_POST_MESSAGE => {
+            // (message, options) or (message, origin, transfer)
+            let second = vm.arg(a, 1)
+            let target: str = "/"
+            let list = vm.arg(a, 2)
+            if second.is_object() {
+                let k = vm.heap.key("targetOrigin")
+                let t = vm.get(second, k)?
+                if !t.is_undefined() { target = vm.to_text(t)? }
+                list = transfer_in(mut vm, second)?
+            } else if !second.is_undefined() { target = vm.to_text(second)? }
+            let origin = world(vm) { w => origin_of(w.url) }
+            if target != "*" && target != "/" {
+                let .Some(whole) = join("", target) else { fail dom_error(mut vm, "SyntaxError", "Invalid target origin '$target'") }
+                if origin_of(whole) != origin { return js.UNDEFINED }
+            }
+            let (data, ports) = clone_with(mut vm, vm.arg(a, 0), list)?
+            queue_task(vm, Task.Message { at: Spot { node: dom.NONE, object: window_value(vm) }, data, origin, ports })
+            js.UNDEFINED
+        }
+        NEW_MESSAGE_CHANNEL => {
+            let proto = proto_for(mut vm, a.target, I_MESSAGE_CHANNEL)?
+            let (x, y) = (new_port(mut vm), new_port(mut vm))
+            world(vm) { w =>
+                w.ports.items[x.to_u64()].other = y
+                w.ports.items[y.to_u64()].other = x
+            }
+            // The channel is the number of its first port.
+            let v = vm.new_host_object(proto, I_MESSAGE_CHANNEL, x.to_u64() | y.to_u64() << 24u64, false)
+            v
+        }
+        MESSAGE_CHANNEL_PORT1 => world(vm) { w => w.ports.items[me & 0xff_ffff].object },
+        MESSAGE_CHANNEL_PORT2 => world(vm) { w => w.ports.items[me >> 24u64 & 0xff_ffff].object },
+        MESSAGE_PORT_POST_MESSAGE => {
+            let list = transfer_in(mut vm, vm.arg(a, 1))?
+            let (data, ports) = clone_with(mut vm, vm.arg(a, 0), list)?
+            world(vm) { w =>
+                let to = w.ports.items[slot].other.to_u64()
+                if to == 0 || w.ports.items[to].is_closed { return }
+                if w.ports.items[to].is_started {
+                    let at = Spot { node: dom.NONE, object: w.ports.items[to].object }
+                    w.tasks.push(Task.Message { at, data, origin: "", ports: ports.clone() })
+                } else { w.ports.items[to].waiting.push((data, ports.clone())) }
+            }
+            js.UNDEFINED
+        }
+        MESSAGE_PORT_START => { world(vm) { w => w.start_port(slot) }; js.UNDEFINED }
+        MESSAGE_PORT_CLOSE => {
+            world(vm) { w =>
+                let to = w.ports.items[slot].other.to_u64()
+                w.ports.items[slot].is_closed = true
+                w.ports.items[slot].other = 0
+                if to != 0 { w.ports.items[to].other = 0 }
+            }
+            js.UNDEFINED
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+priv fn new_port(mut vm: js.Vm) -> u32 {
+    let slot = world(vm) { w => w.ports.put(Port { object: js.UNDEFINED, other: 0, is_started: false, is_closed: false, waiting: [] }) }
+    let v = new_thing(mut vm, I_MESSAGE_PORT, slot.to_u64())
+    world(vm) { w => w.ports.items[slot.to_u64()].object = v }
+    slot
+}
+
+/// Lets the messages through that have waited. `onmessage = ...` does so too.
+fn World.start_port(mut w: World, slot: u64) {
+    if w.ports.items[slot].is_started { return }
+    w.ports.items[slot].is_started = true
+    let at = Spot { node: dom.NONE, object: w.ports.items[slot].object }
+    let all = std.mem.take(mut w.ports.items[slot].waiting)
+    for (data, ports) in all { w.tasks.push(Task.Message { at, data, origin: "", ports: ports.clone() }) }
+}
+
+/// The origin of an address as text; "null" if it has none of its own.
+fn origin_of(url: str) -> str {
+    if base.Url.parse(url) is .Some(u) { u.origin().serialize() } else { "null" }
+}

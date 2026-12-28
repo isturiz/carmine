@@ -11,7 +11,7 @@ pub layer js.Host.Web: js.Host needs { Page } {
     fn set_own(mut vm: js.Vm, object: u32, key: js.Key, value: js.Value) -> bool fails { js.Throw } { provide { js.Host.Web } { exotic_set(mut vm, object, key, value)? } }
     fn delete_own(mut vm: js.Vm, object: u32, key: js.Key) -> Option<bool> fails { js.Throw } { provide { js.Host.Web } { exotic_delete(mut vm, object, key)? } }
     fn own_keys(mut vm: js.Vm, object: u32) -> Vec<js.Key> fails { js.Throw } { provide { js.Host.Web } { exotic_keys(mut vm, object)? } }
-    fn import_meta(mut _vm: js.Vm, _module: u32, _object: u32) {}
+    fn import_meta(mut vm: js.Vm, module: u32, object: u32) { let v = vm.string(vm.modules[module.to_u64()].url); vm.put_named(object, "url", v, js.PLAIN) }
     fn trace_roots(data: u64, mut t: js.Tracer) { trace_roots(data, mut t) }
     fn trace(data: u64, class: u32, slot: u64, mut t: js.Tracer) { trace_object(data, class, slot, mut t) }
     fn freed(data: u64, class: u32, slot: u64) { forget_object(data, class, slot) }

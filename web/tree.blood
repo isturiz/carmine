@@ -81,11 +81,11 @@ fn insert(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId, child: dom.NodeId
 
 /// "Insert": a fragment gives its children.
 fn insert_unchecked(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId, before: dom.NodeId) needs { js.Host, Page } {
-    world(vm) { w =>
+    let added: Vec<dom.NodeId> = world(vm) { w =>
         let nodes: Vec<dom.NodeId> = []
         if w.doc.node(node).kind == .Fragment {
             nodes = w.children_of(node)
-            if nodes.is_empty() { return }
+            if nodes.is_empty() { return [] }
             if w.is_watched() { w.record_tree(node, [], nodes, dom.NONE, dom.NONE) }
         } else {
             nodes.push(node)
@@ -94,8 +94,12 @@ fn insert_unchecked(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId, before:
         let prev = if before.is_none() { w.doc.node(parent).last } else { w.doc.node(before).prev }
         for n in nodes { w.doc.insert(parent, n, before) }
         if w.is_watched() { w.record_tree(parent, nodes, [], prev, before) }
+        nodes
     }
     notify_soon(mut vm)
+    // Scripts among them run when all are in their place.
+    run_inserted(mut vm, added)
+    script_changed(mut vm, parent)
 }
 
 /// Takes a node out of its parent, with its record.
@@ -118,7 +122,7 @@ fn remove(mut vm: js.Vm, node: dom.NodeId) needs { js.Host, Page } {
 fn replace(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId, child: dom.NodeId) needs { js.Host, Page } fails { js.Throw } {
     check_insert(mut vm, parent, node, child, true)?
     if node == child { return }
-    world(vm) { w =>
+    let added: Vec<dom.NodeId> = world(vm) { w =>
         let next = w.doc.node(child).next
         if next == node { next = w.doc.node(node).next }
         let prev = w.doc.node(child).prev
@@ -131,13 +135,15 @@ fn replace(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId, child: dom.NodeI
         } else { w.leave(node) }
         for n in nodes { w.doc.insert(parent, n, next) }
         if w.is_watched() { w.record_tree(parent, nodes, [child], prev, next) }
+        nodes
     }
     notify_soon(mut vm)
+    run_inserted(mut vm, added)
 }
 
 /// "Replace all": `node`, a fragment or nothing becomes the only content of `parent`.
 fn replace_all(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId) needs { js.Host, Page } {
-    world(vm) { w =>
+    let put: Vec<dom.NodeId> = world(vm) { w =>
         let removed = w.children_of(parent)
         let added: Vec<dom.NodeId> = []
         if !node.is_none() {
@@ -153,8 +159,11 @@ fn replace_all(mut vm: js.Vm, parent: dom.NodeId, node: dom.NodeId) needs { js.H
         }
         for n in added { w.doc.insert(parent, n) }
         if w.is_watched() && !(added.is_empty() && removed.is_empty()) { w.record_tree(parent, added, removed, dom.NONE, dom.NONE) }
+        added
     }
     notify_soon(mut vm)
+    run_inserted(mut vm, put)
+    script_changed(mut vm, parent)
 }
 
 /// "String replace all": what `textContent = s` does.
@@ -253,6 +262,7 @@ priv fn World.copy_one(mut w: World, id: dom.NodeId) -> dom.NodeId {
             if kind == .Doctype { w.doc.nodes[x.at()].kind = .Doctype }
             if w.doc.is(x, "template") { let _ = w.doc.create_contents(x) }
             if w.spaces.get_cloned(id.ix) is .Some(s) { w.spaces.insert(x.ix, s) }
+            if w.started.contains(id.ix) { w.started.insert(x.ix) }
             x
         }
     }

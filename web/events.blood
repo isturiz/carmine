@@ -77,8 +77,7 @@ fn new_event(mut vm: js.Vm, proto: u32, face: u32, kind: str, move init: Vec<js.
 fn own_event(mut vm: js.Vm, face: u32, kind: str, bubbles: bool, cancelable: bool, composed: bool) -> js.Value needs { js.Host, Page } {
     let init: Vec<js.Value> = []
     let dict = web.face(face, FACE_INIT)
-    // Without a dictionary to read nothing can fail.
-    if dict > 0 && (try read_dict(mut vm, js.UNDEFINED, dict - 1)) is .Ok(fields) { init = fields.clone() }
+    if dict > 0 { init = blank_dict(mut vm, dict - 1) }
     if init.len() >= 3 { init[0] = js.Value.bool(bubbles); init[1] = js.Value.bool(cancelable); init[2] = js.Value.bool(composed) }
     let proto = world(vm) { w => w.protos[face.to_u64()] }
     new_event(mut vm, proto, face, kind, move init, true)
@@ -165,13 +164,17 @@ priv fn World.is_closed(w: World, root: dom.NodeId) -> bool { if w.doc.shadow(ro
 priv fn World.is_closed_root(w: World, s: Spot) -> bool { !s.node.is_none() && w.doc.node(s.node).role == .Shadow && w.is_closed(s.node) }
 
 /// "Dispatch". False if a listener called `preventDefault`. The object of the event is `v`.
-fn dispatch(mut vm: js.Vm, v: js.Value, target: Spot) -> bool needs { js.Host, Page } fails { js.Throw } {
+fn dispatch(mut vm: js.Vm, v: js.Value, target: Spot) -> bool needs { js.Host, Page } fails { js.Throw } { dispatch_as(mut vm, v, target, target)? }
+
+/// The same for an event that says its target is `shown`.
+fn dispatch_as(mut vm: js.Vm, v: js.Value, target: Spot, shown: Spot) -> bool needs { js.Host, Page } fails { js.Throw } {
     let slot = event_slot(vm, v)
     vm.heap.keep(v)
     let window = window_value(vm)
     let (path, clears) = world(vm) { w =>
         let e = std.mem.take(mut w.events.items[slot])
         let path = w.way(e, target, window)
+        if shown != target && !path.is_empty() { path[0].target = shown }
         e.is_running = true
         e.path = path.clone()
         w.events.items[slot] = move e
@@ -231,7 +234,7 @@ priv fn invoke(mut vm: js.Vm, v: js.Value, slot: u64, path: Vec<Step>, i: u64, c
 }
 
 /// In a shadow tree.
-priv fn World.is_hidden(w: World, s: Spot) -> bool { !s.node.is_none() && w.doc.node(w.doc.tree_root(s.node)).role == .Shadow }
+fn World.is_hidden(w: World, s: Spot) -> bool { !s.node.is_none() && w.doc.node(w.doc.tree_root(s.node)).role == .Shadow }
 
 /// What `composedPath` shows at the current stop.
 fn World.composed_path(w: World, slot: u64) -> Vec<Spot> {

@@ -1,0 +1,156 @@
+namespace web
+
+const NOW: f64 = 1798329600000.0
+
+fn set_page(s: Scripts, f: |mut TestPage| -> ()) { std.hot.with_box_mut<TestPage, ()>(page_of(s.vm.host_data)) { p => f(mut p) } }
+
+/// Reads a page whose files come one by one from `files`, in that order. Gives what scripts have put into `log`.
+fn load(html: str, files: [(str, str)]) -> Scripts {
+    let s = page_of_html("")
+    provide { Page.Test } {
+        s.run("var log = []; document.addEventListener('DOMContentLoaded', () => log.push('ready')); addEventListener('load', e => log.push('load', e.target === document)); document.addEventListener('readystatechange', () => log.push(document.readyState))", "first.js")
+        let doc = dom.Document.new(base.fixed_key())
+        s.swap(mut doc)
+        s.begin(markup.Options { scripting: true, charset: .Some("utf-8") })
+        s.feed(html)
+        s.finish()
+        let _ = s.read()
+        for (url, text) in files {
+            let id = std.hot.with_box<TestPage, u64>(page_of(s.vm.host_data)) { p => if p.asked.find_index({ x => x.1 == "https://example.com/$url" }) is .Some(i) { p.asked[i].0 } else { 0 } }
+            if id == 0 { note(page_of(s.vm.host_data), "nobody asked for $url"); continue }
+            set_page(s) { p => p.asked.retain({ x => x.0 != id }) }
+            s.answer(id, if text == "404" { .Some(Answer { status: 404, url: "", headers: [], body: [] }) } else { .Some(Answer { status: 200, url: "", headers: [], body: bytes_of(text) }) })
+            let _ = s.read()
+        }
+        s.turn()
+        if !s.is_loading() { s.loaded() }
+    }
+    s
+}
+
+fn bytes_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.append_copy(std.bytes.of_str(text))
+    out
+}
+
+fn log_of(mut s: Scripts) -> str { eval(mut s, "log.join()") }
+
+test "scripts run in their order while the page is read" {
+    let s = load("<body><script>log.push(document.body.children.length, document.currentScript === document.scripts[0])</script><p>1</p><script src=/b.js></script><p>2</p><script src=/d.js defer></script><script src=/a.js async></script><script>log.push('last', document.readyState)</script><p>3</p>", [
+        ("b.js", "log.push('b' + document.body.children.length)"), ("d.js", "log.push('defer' + document.body.children.length + document.readyState)"), ("a.js", "log.push('async' + document.currentScript.async)")
+    ])
+    assert log_of(mut s) == "1,true,b3,last,loading,interactive,defer8interactive,ready,asynctrue,complete,load,true"
+    assert console_of(s) == ""
+}
+
+test "deferred scripts keep their order whatever comes first, and a missing one doesn't stop the page" {
+    let s = load("<body><script src=/1.js defer></script><script src=/2.js defer onerror='log.push(\"no\")'></script><script src=/3.js defer onload='log.push(\"loaded\")'></script>", [("3.js", "log.push(3)"), ("2.js", "404"), ("1.js", "log.push(1)")])
+    assert log_of(mut s) == "interactive,1,no,3,loaded,ready,complete,load,true"
+}
+
+test "a style sheet on its way holds scripts back" {
+    let s = page_of_html("")
+    let doc = dom.Document.new(base.fixed_key())
+    provide { Page.Test } {
+        s.swap(mut doc)
+        s.begin(markup.Options { scripting: true, charset: .Some("utf-8") })
+        set_page(s) { p => p.is_blocked = true }
+        s.feed("<body><script>var ran = document.body.innerHTML</script><p>after")
+        assert s.read() == .Script
+        set_page(s) { p => p.is_blocked = false }
+        assert s.read() == .Input
+        assert eval(mut s, "ran") == "<script>var ran = document.body.innerHTML</script>"
+        s.finish()
+        assert s.read() == .Done
+    }
+}
+
+test "document.write goes in right after the script" {
+    let s = load("<body><script>document.write('<b>1</b><script>document.write(\"<i>2</i>\"); log.push(document.body.innerHTML.length > 0)<\\/script><u>3</u>'); log.push(document.body.lastChild.nodeName)</script><p>4</p>", [])
+    assert eval(mut s, "[...document.body.children].filter(e => e.nodeName != 'SCRIPT').map(e => e.nodeName + e.textContent).join()") == "B1,I2,U3,P4"
+    assert eval(mut s, "log.slice(0, 2).join()") == "true,U"
+    let t = load("<body><script>document.write('<script src=/w.js><\\/script><i>x</i>'); log.push(document.body.children.length)</script><p>end</p>", [("w.js", "log.push('w' + document.body.children.length)")])
+    assert log_of(mut t).starts_with("2,w2,interactive")
+    // After the page has been read, writing begins a new one.
+    assert eval(mut t, "document.write('<p>new'); document.close(); document.body.innerHTML + document.readyState") == "<p>new</p>complete"
+}
+
+test "scripts that scripts put in" {
+    let s = load("<body><div id=d></div><script>let e = document.createElement('script'); e.text = 'log.push(\"now\", document.currentScript.parentNode.nodeName)'; document.body.append(e); log.push('then'); d.innerHTML = '<script>log.push(\"never\")<\\/script>'; for (const [n, a] of [['x', true], ['y', false], ['z', false]]) { const q = document.createElement('script'); q.async = a; q.src = '/' + n + '.js'; q.onload = () => log.push(n + 'ed'); document.head.append(q) }; let f = document.createElement('script'); document.body.append(f); f.textContent = 'log.push(\"late\")'</script>".replace("d.innerHTML", "document.getElementById('d').innerHTML"), [("z.js", "log.push('z')"), ("y.js", "log.push('y')"), ("x.js", "log.push('x')")])
+    assert log_of(mut s) == "now,BODY,then,late,interactive,ready,y,yed,z,zed,x,xed,complete,load,true"
+}
+
+test "what isn't a script isn't run" {
+    let s = load("<script type=text/template>log.push('no')</script><script type=application/json>{}</script><script nomodule>log.push('no')</script><script language=javascript>log.push('yes')</script><script for=window event=onload>log.push('for')</script><script>syntax error here</script><script>log.push('on')</script>", [])
+    assert log_of(mut s).starts_with("yes,for,on,interactive")
+    assert console_of(s).contains("SyntaxError")
+}
+
+test "modules load what they name, once, and run in order" {
+    let s = load("<body><script type=importmap>{ \"imports\": { \"lib\": \"/lib.js\", \"dir/\": \"/d/\" } }</script><script type=module src=/m.js></script><script type=module>import { n } from 'lib'; log.push('inline' + n, import.meta.url.endsWith('page.html')); import('dir/x.js').then(m => log.push(m.default))</script><script>log.push('classic')</script>", [
+        ("m.js", "import { n } from './lib.js'; import d from './j.json' with { type: 'json' }; log.push('m' + n + d.k, document.currentScript); export {}"), ("lib.js", "log.push('lib'); export let n = 1"), ("j.json", "{ \"k\": 7 }"), ("d/x.js", "export default 'dynamic'")
+    ])
+    assert log_of(mut s) == "classic,interactive,lib,m17,,inline1,true,ready,dynamic,complete,load,true"
+    let t = load("<script type=module>import 'nothing'; log.push('no')</script><script type=module src=/bad.js onerror='log.push(\"error\")'></script>", [("bad.js", "404")])
+    assert log_of(mut t).contains("error") && !log_of(mut t).contains("no,") && console_of(t).contains("Failed to resolve module specifier 'nothing'")
+}
+
+test "timers go by time and then by order" {
+    let s = page_of_html(SMALL)
+    let _ = eval(mut s, "var log = []; setTimeout(() => log.push('b'), 10); setTimeout(() => log.push('c'), 10); setTimeout(a => log.push('a' + a), 5, 1); var i = setInterval(() => { log.push('i'); if (log.length > 6) clearInterval(i) }, 20); clearTimeout(setTimeout(() => log.push('no'), 1)); setTimeout('log.push(\"text\")', 7); setTimeout(() => { Promise.resolve().then(() => log.push('job')) }, 8); 0")
+    assert s.next_due() == .Some(NOW + 5.0)
+    provide { Page.Test } {
+        s.turn()
+        assert log_of(mut s) == ""
+        set_page(s) { p => p.now = NOW + 10.0 }
+        s.turn()
+        assert log_of(mut s) == "a1,text,job,b,c"
+        for t in [20.0f64, 40.0, 60.0, 80.0] { set_page(s) { p => p.now = NOW + t }; s.turn() }
+        assert log_of(mut s) == "a1,text,job,b,c,i,i"
+    }
+    assert s.next_due().is_none()
+}
+
+test "timers that set timers are slowed down, and none runs in the turn that set it" {
+    let s = page_of_html(SMALL)
+    let _ = eval(mut s, "var n = 0; (function f() { n++; setTimeout(f) })(); 0")
+    provide { Page.Test } { for _ in 0..10 { s.turn() } }
+    assert eval(mut s, "n") == "6"
+    assert s.next_due() == .Some(NOW + 4.0)
+}
+
+test "frames and idle time" {
+    let s = page_of_html(SMALL)
+    let _ = eval(mut s, "var log = [], g; requestAnimationFrame(t => { log.push(typeof t); requestAnimationFrame(() => log.push('next')); cancelAnimationFrame(g) }); g = requestAnimationFrame(() => log.push('no')); requestIdleCallback(d => log.push(d.timeRemaining() > 0)); 0")
+    assert s.wants_frame()
+    provide { Page.Test } {
+        s.frame()
+        assert log_of(mut s) == "number" && s.wants_frame()
+        s.frame()
+        s.turn()
+        assert log_of(mut s) == "number,next,true" && !s.wants_frame()
+    }
+}
+
+test "messages wait their turn and carry copies" {
+    let s = page_of_html(SMALL)
+    let _ = eval(mut s, "var log = [], c = new MessageChannel, o = { a: [1] }; c.port1.onmessage = e => log.push(e.data.a[0], e.data !== o, e.ports.length); c.port2.postMessage(o); o.a[0] = 2; addEventListener('message', e => log.push('w' + e.data, e.origin, e.source === window)); postMessage('x', '*'); postMessage('y', 'https://other.example'); log.push('sync'); 0")
+    provide { Page.Test } { s.turn() }
+    assert log_of(mut s) == "sync,1,true,0,wx,https://example.com,true"
+    assert eval(mut s, "try { postMessage(() => 1, '*') } catch (e) { e.name + e.code }") == "DataCloneError25"
+    assert eval(mut s, "let b = new ArrayBuffer(8), d = structuredClone(b, { transfer: [b] }); b.byteLength + '|' + d.byteLength") == "0|8"
+}
+
+test "the window hears of errors before the console" {
+    let s = page_of_html(SMALL)
+    provide { Page.Test } {
+        s.run("var log = []; onerror = (m, u, l, c, e) => { log.push(m, u, l, e.message); return e.message == 'quiet' }; addEventListener('unhandledrejection', e => { log.push('r' + e.reason); if (e.reason == 1) e.preventDefault() })", "a.js")
+        s.run("throw new Error('quiet')", "b.js")
+        s.run("throw new Error('loud')", "c.js")
+        s.run("Promise.reject(1); Promise.reject(2)", "d.js")
+        s.run("onerror = () => { throw 1 }; reportError(5)", "e.js")
+    }
+    assert log_of(mut s) == "Uncaught Error: quiet,b.js,1,quiet,Uncaught Error: loud,c.js,1,loud,r1,r2"
+    assert console_of(s) == "error: Uncaught Error: loud (c.js:1:7)|error: Uncaught (in promise) 2|error: Uncaught 1|error: Uncaught 5"
+}

@@ -46,7 +46,7 @@ fn small_vm() -> Vm {
 fn outcome(mut vm: Vm, source: str) -> str {
     provide { Host.Small } {
         match try vm.run_script(source, "page.js") {
-            .Ok(v) => vm.show_value(v),
+            .Ok(v) => if v.is_string() { vm.heap.text(v.handle()) } else { vm.show_value(v) },
             .Err(_) => "!${vm.error_info(vm.thrown).message}",
         }
     }
@@ -169,4 +169,43 @@ test "random words never trap the parser, the compiler or the machine" {
         vm.resume_scripts()
         assert outcome(mut vm, "1 + 1") == "2"
     }
+}
+
+/// A copy of what a script gives, put back as `copy`, and "none" if there is none.
+fn copied(mut vm: Vm, source: str, moves: bool) -> str {
+    provide { Host.Small } {
+        let .Ok(v) = try vm.run_script(source, "a.js") else { return "!" }
+        vm.heap.keep(v)
+        let moved: Vec<u32> = if moves { [vm.heap.views.items[vm.heap.objs[v.handle().to_u64()].data.to_u64()].buffer] } else { [] }
+        match try vm.structured_clone(v, [], moved) {
+            .Ok(.Some(c)) => { vm.put_named(vm.realms[0].global, "copy", c, PLAIN); "copied" }
+            .Ok(.None) => "none",
+            .Err(_) => "!${vm.error_info(vm.thrown).message}",
+        }
+    }
+}
+
+test "copies share nothing with the original, and keep its shape" {
+    let vm = small_vm()
+    assert copied(mut vm, "var o = { a: [1, , 3], d: new Date(5), r: /x+/gi, m: new Map([['k', { n: 1 }]]), s: new Set([1, 2]), u: undefined, b: 5n, w: Object('t'), get g() { return 7 }, [Symbol.iterator]: 1 }; o.self = o; o.again = o.a; Object.defineProperty(o, 'hidden', { value: 1 }); o", false) == "copied"
+    assert outcome(mut vm, "[copy !== o, copy.self === copy, copy.again === copy.a, copy.a !== o.a, copy.a.length, 1 in copy.a, copy.d.getTime(), copy.r.source + copy.r.flags, copy.m.get('k').n, copy.m.get('k') !== o.m.get('k'), copy.s.size, 'u' in copy, copy.b, copy.w == 't', copy.g, 'hidden' in copy, copy[Symbol.iterator]].join()") == "true,true,true,true,3,false,5,x+gi,1,true,2,true,5,true,7,false,"
+    assert copied(mut vm, "class E extends TypeError {}; var e = new E('why'); e.extra = 1; e", false) == "copied"
+    assert outcome(mut vm, "[Object.getPrototypeOf(copy) === TypeError.prototype, copy.message, 'extra' in copy].join()") == "true,why,false"
+    assert copied(mut vm, "({ a: [() => 1] })", false) == "none"
+    assert copied(mut vm, "[Symbol()]", false) == "none"
+    assert copied(mut vm, "({ get x() { throw new RangeError('no') } })", false) == "!Uncaught RangeError: no"
+}
+
+test "bytes are copied or moved" {
+    let vm = small_vm()
+    assert copied(mut vm, "var t = new Uint8Array([1, 2, 3, 4]).subarray(1, 3); t", false) == "copied"
+    assert outcome(mut vm, "t[0] = 9; [copy.length, copy[0], copy.byteOffset, copy.buffer.byteLength, t.buffer.byteLength].join()") == "2,2,1,4,4"
+    assert copied(mut vm, "t", true) == "copied"
+    assert outcome(mut vm, "[copy[0], copy.buffer.byteLength, t.buffer.byteLength, t.length].join()") == "9,4,0,0"
+}
+
+test "a copy of something very deep doesn't overflow" {
+    let vm = small_vm()
+    assert copied(mut vm, "var o = {}; for (let i = 0; i < 100000; i++) o = { o }; o", false) == "copied"
+    assert outcome(mut vm, "let n = 0; for (let x = copy; x; x = x.o) n++; n") == "100001"
 }

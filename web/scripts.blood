@@ -1,0 +1,345 @@
+/// `<script>`, HTML section 4.12.1, and reading a page as far as its scripts allow, 13.2.6.4.8 and 13.2.7.
+///
+/// The parser lies in `World` while a page is read. `advance` goes on until something is missing: more of the page, or a script that has to run first.
+namespace web
+
+/// How a script waits for its turn.
+@derive(Copy, Eq)
+enum Way {
+    /// The parser stands still until it has run.
+    Blocking
+    /// After the page has been read, in order.
+    Deferred
+    /// In order among those that a script put in, as soon as it is there.
+    Ordered
+    /// As soon as it is there.
+    Soon
+}
+
+struct Job { node: dom.NodeId, url: str, source: Option<str>, is_module: bool, is_external: bool, is_failed: bool, way: Way }
+
+/// A module by its address: loaded, or on its way, or not to be had.
+struct ModuleFile { module: u32, is_failed: bool, waiting: Vec<u32> }
+
+/// What an answer of the page is for.
+enum Wanted {
+    Script { job: u64 }
+    Module { url: str, kind: str }
+}
+
+/// How far the document has come.
+const DOC_LOADING: u8 = 0
+/// Read, but scripts still wait.
+const DOC_READ: u8 = 1
+/// `DOMContentLoaded` has been fired.
+const DOC_READY: u8 = 2
+const DOC_COMPLETE: u8 = 3
+
+const SCRIPT_CLASSIC: u8 = 1
+const SCRIPT_MODULE: u8 = 2
+const SCRIPT_MAP: u8 = 3
+
+/// "JavaScript MIME type essence match"
+priv fn is_script_type(t: str) -> bool {
+    match std.text.ascii_lower_str(t.trim()) {
+        "" | "text/javascript" | "application/javascript" | "application/ecmascript" | "application/x-ecmascript" | "application/x-javascript" | "text/ecmascript" | "text/javascript1.0" | "text/javascript1.1" | "text/javascript1.2" | "text/javascript1.3" | "text/javascript1.4" | "text/javascript1.5" | "text/jscript" | "text/livescript" | "text/x-ecmascript" | "text/x-javascript" => true,
+        _ => false,
+    }
+}
+
+priv fn World.script_kind(w: World, n: dom.NodeId) -> u8 {
+    if w.doc.attr(n, "type") is .Some(t) {
+        if is_script_type(t.to_owned()) { return SCRIPT_CLASSIC }
+        return match std.text.ascii_lower_str(t.to_owned()) { "module" => SCRIPT_MODULE, "importmap" => SCRIPT_MAP, _ => 0 }
+    }
+    if w.doc.attr(n, "language") is .Some(l) { return if is_script_type(if l.is_empty() { "" } else { "text/$l" }) { SCRIPT_CLASSIC } else { 0 } }
+    SCRIPT_CLASSIC
+}
+
+/// "Prepare the script element". Runs it at once when it may, or lets it wait for its turn.
+fn prepare(mut vm: js.Vm, n: dom.NodeId, by_parser: bool) needs { js.Host, Page } {
+    let page = page_of(vm.host_data)
+    let is_blocked = by_parser && Page.blocks_scripts(page)
+    let (what, id, text) = world(vm) { w =>
+        if w.started.contains(n.ix) { return (0u8, 0u64, "") }
+        let has_src = w.doc.attr(n, "src").is_some()
+        let source = w.text_below(n)
+        if !has_src && source.is_empty() || !w.doc.is_connected(n) { return (0, 0, "") }
+        let kind = w.script_kind(n)
+        if kind == 0 { return (0, 0, "") }
+        w.started.insert(n.ix)
+        if kind == SCRIPT_CLASSIC && w.doc.attr(n, "nomodule").is_some() { return (0, 0, "") }
+        // The handlers of old that some pages still name.
+        if kind == SCRIPT_CLASSIC && w.doc.attr(n, "event") is .Some(e) && w.doc.attr(n, "for") is .Some(f) {
+            let when = std.text.ascii_lower_str(e.trim())
+            if !std.text.eq_ignore_ascii_case(f.trim(), "window") || when != "onload" && when != "onload()" { return (0, 0, "") }
+        }
+        if kind == SCRIPT_MAP { return (if has_src { 1 } else { 3 }, 0, source) }
+        let url = w.base_url()
+        if has_src {
+            let given = if w.doc.attr(n, "src") is .Some(s) { s.to_owned() } else { "" }
+            let given_url = w.resolve(given)
+            let Option.Some(whole) = given_url else { return (1, 0, "") }
+            if given.trim().is_empty() { return (1, 0, "") }
+            url = whole
+        }
+        let is_forced = !by_parser && !w.unforced.contains(n.ix)
+        let is_async = w.doc.attr(n, "async").is_some() || is_forced
+        let is_module = kind == SCRIPT_MODULE
+        let way: Way = if !has_src && !is_module { .Blocking } else if is_async { .Soon } else if !by_parser { .Ordered } else if is_module || w.doc.attr(n, "defer").is_some() { .Deferred } else { .Blocking }
+        w.last_job += 1
+        let id = w.last_job
+        w.jobs.insert(id, Job { node: n, url: url.clone(), source: if has_src { .None } else { .Some(source) }, is_module, is_external: has_src, is_failed: false, way })
+        if !has_src && !is_module && !is_blocked { return (4, id, "") }
+        match way {
+            .Blocking => w.blocking = id,
+            .Deferred => w.deferred.push(id),
+            .Ordered => w.ordered.push(id),
+            .Soon => {}
+        }
+        if has_src { w.requests.insert(id, Wanted.Script { job: id }); (2, id, url) } else { (0, id, "") }
+    }
+    match what {
+        1 => queue_task(vm, Task.Fire { at: node_spot(n), kind: "error", bubbles: false }),
+        2 => Page.fetch(page, id, Request { url: text, method: "GET", headers: [], body: [], is_script: true }),
+        3 => read_import_map(mut vm, text),
+        4 => run_script_job(mut vm, id),
+        _ => run_ready(mut vm),
+    }
+}
+
+/// "Execute the script element"
+fn run_script_job(mut vm: js.Vm, id: u64) needs { js.Host, Page } {
+    let Option.Some(j) = world(vm) { w => w.jobs.remove(id) } else { return }
+    if j.is_failed { return report_fault(mut vm, j.node) }
+    let source = j.source ?? ""
+    let (before, in_shadow) = world(vm) { w =>
+        if j.is_external { w.quiet_writes += 1 }
+        (w.current_script, w.is_hidden(node_spot(j.node)))
+    }
+    if j.is_module { run_module_job(mut vm, j, source) } else {
+        let base_id = world(vm) { w => w.bases.push(j.url.clone()); w.current_script = if in_shadow { dom.NONE } else { j.node }; w.bases.len() }
+        if !(try vm.run_script(source, j.url, 1, base_id)).is_ok() { report(mut vm) }
+    }
+    world(vm) { w =>
+        w.current_script = before
+        if j.is_external { w.quiet_writes -= 1 }
+    }
+    after_callback(mut vm)
+    if j.is_external && !j.is_module { if !(try fire(mut vm, node_spot(j.node), I_EVENT, "load", false, false, false)).is_ok() { report(mut vm) } }
+}
+
+priv fn report_fault(mut vm: js.Vm, n: dom.NodeId) needs { js.Host, Page } { if !(try fire(mut vm, node_spot(n), I_EVENT, "error", false, false, false)).is_ok() { report(mut vm) } }
+
+/// Runs what is there and whose turn it is, apart from what the parser waits for.
+fn run_ready(mut vm: js.Vm) needs { js.Host, Page } {
+    while true {
+        let page = page_of(vm.host_data)
+        let blocked = Page.blocks_scripts(page)
+        let next: u64 = world(vm) { w =>
+            if !w.ordered.is_empty() && w.has_come(w.ordered[0]) { return w.ordered.try_remove(0) ?? 0 }
+            for id in w.jobs.keys() { if w.jobs.get_view(id) is .Some(j) && j.way == .Soon && w.has_come(id) { return id } }
+            // Those for the end of the page run one after the other, and a module only counts when all it needs has come.
+            if w.progress != DOC_READ || blocked || !w.running_modules.is_empty() { return 0 }
+            if !w.deferred.is_empty() && w.has_come(w.deferred[0]) { return w.deferred.try_remove(0) ?? 0 }
+            0
+        }
+        if next == 0 { break }
+        run_script_job(mut vm, next)
+        want_modules(mut vm)
+        settle_modules(mut vm)
+    }
+    let is_ready = world(vm) { w => if w.progress == DOC_READ && w.deferred.is_empty() && w.running_modules.is_empty() { w.progress = DOC_READY; true } else { false } }
+    if is_ready { if !(try fire(mut vm, node_spot(dom.DOCUMENT), I_EVENT, "DOMContentLoaded", true, false, false)).is_ok() { report(mut vm) } }
+}
+
+priv fn World.has_come(w: World, id: u64) -> bool { if w.jobs.get_view(id) is .Some(j) { j.source.is_some() || j.is_failed } else { true } }
+
+/// Why the reading of a page stopped.
+@derive(Copy, Eq, Show)
+pub enum Halt {
+    /// More of the page is needed, or `finish`.
+    Input
+    /// A script or a style sheet has to come first.
+    Script
+    /// The page is in another encoding than it was read in. Begin again with a new document and this charset.
+    Restart { encoding: base.Encoding }
+    /// The document is read to its end, or was never read here.
+    Done
+}
+
+/// Reads on and runs scripts on the way. Inside of `document.write` it stops where the written text ends.
+fn advance(mut vm: js.Vm, inside: bool) -> Halt needs { js.Host, Page } {
+    while true {
+        let page = page_of(vm.host_data)
+        let waits = world(vm) { w => w.blocking }
+        if waits != 0 {
+            let is_there = world(vm) { w => w.has_come(waits) }
+            if inside || !is_there || Page.blocks_scripts(page) { return .Script }
+            world(vm) { w => w.blocking = 0 }
+            run_from_parser(mut vm, waits)
+        }
+        let (step, was_there) = world(vm) { w =>
+            let Option.Some(p) = std.mem.take(mut w.parser) else { return (markup.Step.Done, false) }
+            let s = p.step(mut w.doc)
+            w.parser = .Some(move p)
+            (s, true)
+        }
+        if !was_there { return .Done }
+        match step {
+            .Input => return .Input,
+            .Restart { encoding } => return .Restart { encoding },
+            .Script { node } => {
+                after_callback(mut vm)
+                world(vm) { w => w.unforced.insert(node.ix) }
+                with_insertion_point(mut vm) { v => prepare(mut v, node, true) }
+            }
+            .Done => {
+                world(vm) { w => w.parser = .None; if w.progress == DOC_LOADING { w.progress = DOC_READ } }
+                fire_ready_state(mut vm)
+                run_ready(mut vm)
+                return .Done
+            }
+        }
+    }
+    .Done
+}
+
+/// Runs a script that the parser has waited for; what it writes goes in after it.
+priv fn run_from_parser(mut vm: js.Vm, id: u64) needs { js.Host, Page } { with_insertion_point(mut vm) { v => run_script_job(mut v, id) } }
+
+priv fn with_insertion_point(mut vm: js.Vm, f: |mut js.Vm| -> () from { f }) needs { js.Host, Page } {
+    world(vm) { w => w.with_parser { p => p.begin_script() }; w.writers += 1 }
+    f(mut vm)
+    world(vm) { w => w.with_parser { p => p.end_script() }; w.writers -= 1 }
+}
+
+fn World.with_parser(mut w: World, f: |mut markup.Parser| -> ()) {
+    let Option.Some(p) = std.mem.take(mut w.parser) else { return }
+    f(mut p)
+    w.parser = .Some(move p)
+}
+
+fn fire_ready_state(mut vm: js.Vm) needs { js.Host, Page } { if !(try fire(mut vm, node_spot(dom.DOCUMENT), I_EVENT, "readystatechange", false, false, false)).is_ok() { report(mut vm) } }
+
+/// Scripts among nodes that were put into the document run now, in order.
+fn run_inserted(mut vm: js.Vm, nodes: Vec<dom.NodeId>) needs { js.Host, Page } {
+    let found: Vec<dom.NodeId> = world(vm) { w =>
+        let out: Vec<dom.NodeId> = []
+        if w.doc.names.find("script").is_none() { return out }
+        for n in nodes {
+            let at = n
+            while !at.is_none() {
+                if w.doc.is(at, "script") && !w.started.contains(at.ix) { out.push(at) }
+                at = w.doc.following(at, n)
+            }
+        }
+        if !out.is_empty() && !w.doc.is_connected(out[0]) { return [] }
+        out
+    }
+    for n in found { prepare(mut vm, n, false) }
+}
+
+/// Something in or on a `<script>` changed that may have been empty so far.
+fn script_changed(mut vm: js.Vm, n: dom.NodeId) needs { js.Host, Page } {
+    let is_due = world(vm) { w => w.doc.is(n, "script") && !w.started.contains(n.ix) && w.doc.is_connected(n) }
+    if is_due { prepare(mut vm, n, false) }
+}
+
+// document.write, 8.4
+
+fn write_text(mut vm: js.Vm, text: str) needs { js.Host, Page } fails { js.Throw } {
+    let (is_quiet, has_place) = world(vm) { w => (w.quiet_writes > 0 && w.writers == 0, w.writers > 0 && w.parser.is_some()) }
+    if is_quiet { return }
+    if !has_place && !world_is_open(vm) { open_document(mut vm) }
+    world(vm) { w => w.with_parser { p => p.write(text) } }
+    let _ = advance(mut vm, true)
+}
+
+/// Whether `document.open()` was called and not closed yet.
+priv fn world_is_open(vm: js.Vm) -> bool { world(vm) { w => w.is_open && w.parser.is_some() } }
+
+/// "Document open steps": an empty document that takes what is written.
+fn open_document(mut vm: js.Vm) needs { js.Host, Page } {
+    let is_busy = world(vm) { w => w.writers > 0 && w.parser.is_some() }
+    if is_busy { return }
+    world(vm) { w =>
+        w.listeners = Map.new<u64, Vec<Listener>>()
+        for b in mut w.bits { b &= ~NB_LISTENERS }
+        w.blocking = 0
+        w.deferred.clear()
+        w.is_open = true
+        w.progress = DOC_LOADING
+        let p = markup.Parser.new(markup.Options { charset: .Some("utf-8"), scripting: true })
+        // Nothing comes from the network; all is written.
+        w.parser = .Some(move p)
+    }
+    replace_all(mut vm, dom.DOCUMENT, dom.NONE)
+}
+
+fn close_document(mut vm: js.Vm) needs { js.Host, Page } {
+    let is_ours = world(vm) { w => w.is_open && w.parser.is_some() }
+    if !is_ours { return }
+    world(vm) { w => w.is_open = false; w.with_parser { p => p.finish() } }
+    let _ = advance(mut vm, true)
+    let is_done = world(vm) { w => w.parser.is_none() && w.progress == DOC_READY }
+    if is_done { finish_load(mut vm) }
+}
+
+/// Everything has come: "completely finish loading".
+fn finish_load(mut vm: js.Vm) needs { js.Host, Page } {
+    world(vm) { w => w.progress = DOC_COMPLETE }
+    fire_ready_state(mut vm)
+    let window = Spot { node: dom.NONE, object: window_value(vm) }
+    let e = own_event(mut vm, I_EVENT, "load", false, false, false)
+    // The event says that its target is the document, 8.1.7.
+    if !(try dispatch_as(mut vm, e, window, node_spot(dom.DOCUMENT))).is_ok() { report(mut vm) }
+    if !(try fire(mut vm, window, I_PAGE_TRANSITION_EVENT, "pageshow", false, false, false)).is_ok() { report(mut vm) }
+}
+
+fn impl_scripts(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let id = node_in(me)
+    match op {
+        DOCUMENT_READY_STATE => {
+            let s = world(vm) { w => if id == dom.DOCUMENT { w.progress } else { DOC_COMPLETE } }
+            vm.string(match s { DOC_LOADING => "loading", DOC_COMPLETE => "complete", _ => "interactive" })
+        }
+        DOCUMENT_CURRENT_SCRIPT => { let n = world(vm) { w => w.current_script }; wrap(mut vm, n) }
+        DOCUMENT_WRITE | DOCUMENT_WRITELN => {
+            let text: str = ""
+            for i in 0..a.n { text.push(vm.to_text(vm.arg(a, i))?) }
+            if op == DOCUMENT_WRITELN { text.push("\n") }
+            if id == dom.DOCUMENT { write_text(mut vm, text)? }
+            js.UNDEFINED
+        }
+        DOCUMENT_OPEN => {
+            if a.n > 2 { fail dom_error(mut vm, "InvalidAccessError", "Opening a window with document.open() is not supported") }
+            if id == dom.DOCUMENT { open_document(mut vm) }
+            vm.this(a)
+        }
+        DOCUMENT_CLOSE => { if id == dom.DOCUMENT { close_document(mut vm) }; js.UNDEFINED }
+        HTML_SCRIPT_ELEMENT_TEXT => { let s = world(vm) { w => w.child_text(id) }; vm.string(s) }
+        SET_HTML_SCRIPT_ELEMENT_TEXT => { let s = text_of(mut vm, vm.arg(a, 0)); set_all_text(mut vm, id, s); js.UNDEFINED }
+        HTML_SCRIPT_ELEMENT_SRC => {
+            let .Some(s) = attr_of(vm, id, "src") else { return js.Value.str(js.A_EMPTY) }
+            let whole = world(vm) { w => w.resolve(s) }
+            vm.string(whole ?? s)
+        }
+        SET_HTML_SCRIPT_ELEMENT_SRC => { let s = text_of(mut vm, vm.arg(a, 0)); change_attr(mut vm, id, "src", .Some(s)); js.UNDEFINED }
+        HTML_SCRIPT_ELEMENT_ASYNC => js.Value.bool(world(vm) { w => !w.unforced.contains(id.ix) || w.doc.attr(id, "async").is_some() }),
+        SET_HTML_SCRIPT_ELEMENT_ASYNC => {
+            world(vm) { w => w.unforced.insert(id.ix) }
+            change_attr(mut vm, id, "async", if vm.arg(a, 0) == js.TRUE { .Some("") } else { .None })
+            js.UNDEFINED
+        }
+        HTML_SCRIPT_ELEMENT_SUPPORTS => { let s = text_of(mut vm, vm.arg(a, 0)); js.Value.bool(s == "classic" || s == "module" || s == "importmap") }
+        _ => js.UNDEFINED,
+    }
+}
+
+/// "Child text content": of the direct children only.
+fn World.child_text(w: World, id: dom.NodeId) -> str {
+    let out: str = ""
+    for c in w.children_of(id) { if w.doc.node(c).kind == .Text { out.push(w.doc.node(c).text) } }
+    out
+}
