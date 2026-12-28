@@ -1,0 +1,147 @@
+/// The messages from a page to the browser process, in bytes. The browser process reads these from a process that may be hostile.
+namespace ipc
+
+/// The bytes of a message, or why it can't be sent. The body is moved, not copied.
+pub fn FromPage.into_frame(move m: FromPage) -> Frame fails { Bad } {
+    match move m {
+        .Ready => finish(head(1))?,
+        .Fetch { id, url, method, headers, body, purpose } => {
+            let out = head(2)
+            out.push_u64_le(id)
+            put_text(mut out, url, MAX_URL)?
+            put_text(mut out, method, MAX_NAME)?
+            put_headers(mut out, headers)?
+            out.push_byte(purpose_number(purpose))
+            finish(move out, move body)?
+        }
+        .Cancel { id } => {
+            let out = head(3)
+            out.push_u64_le(id)
+            finish(move out)?
+        }
+        .Frame { slot, w, h } => {
+            let out = head(4)
+            for v in [slot, w, h] { out.push_u32_le(v) }
+            finish(move out)?
+        }
+        .Title { text } => {
+            let out = head(5)
+            put_text(mut out, text, MAX_NAME)?
+            finish(move out)?
+        }
+        .Icon { url } => {
+            let out = head(6)
+            put_text(mut out, url, MAX_URL)?
+            finish(move out)?
+        }
+        .Scrolled { x, y, width, height } => {
+            let out = head(7)
+            for v in [x, y, width, height] { put_f32(mut out, v)? }
+            finish(move out)?
+        }
+        .Navigate { url, method, body, content_type, new_tab, replace, by_user } => {
+            let out = head(8)
+            put_text(mut out, url, MAX_URL)?
+            put_text(mut out, method, MAX_NAME)?
+            put_text(mut out, content_type, MAX_NAME)?
+            put_bool(mut out, new_tab)
+            put_bool(mut out, replace)
+            put_bool(mut out, by_user)
+            finish(move out, move body)?
+        }
+        .Pointer { shape } => {
+            let out = head(9)
+            out.push_byte(pointer_number(shape))
+            finish(move out)?
+        }
+        .Hover { url } => {
+            let out = head(10)
+            put_text(mut out, url, MAX_URL)?
+            finish(move out)?
+        }
+        .Settled => finish(head(11))?,
+        .Console { level, text } => {
+            let out = head(12)
+            out.push_byte(level)
+            put_text(mut out, text, MAX_TEXT)?
+            finish(move out)?
+        }
+        .Found { at, of } => {
+            let out = head(13)
+            out.push_u32_le(at)
+            out.push_u32_le(of)
+            finish(move out)?
+        }
+        .Selection { text } => {
+            let out = head(14)
+            put_text(mut out, text, MAX_TEXT)?
+            finish(move out)?
+        }
+        .Evaluated { id, value, failed } => {
+            let out = head(15)
+            out.push_u64_le(id)
+            put_text(mut out, value, MAX_TEXT)?
+            put_bool(mut out, failed)
+            finish(move out)?
+        }
+    }
+}
+
+/// The message in a frame. Any bytes give a message or a failure.
+pub fn Frame.into_from_page(move f: Frame) -> FromPage fails { Bad } {
+    let (tag, r) = fields(f)?
+    if tag != 2 && tag != 8 { bodiless(f)? }
+    let m = match tag {
+        1 => FromPage.Ready,
+        2 => {
+            let id = get_u64(mut r)?
+            let url = get_text(mut r, MAX_URL)?
+            let method = get_text(mut r, MAX_NAME)?
+            let headers = get_headers(mut r)?
+            let purpose = purpose_of(get_u8(mut r)?)?
+            finished(r)?
+            return FromPage.Fetch { id, url, method, headers, body: std.mem.take(mut f.body), purpose }
+        }
+        3 => FromPage.Cancel { id: get_u64(mut r)? },
+        4 => FromPage.Frame { slot: get_u32(mut r)?, w: get_u32(mut r)?, h: get_u32(mut r)? },
+        5 => FromPage.Title { text: get_text(mut r, MAX_NAME)? },
+        6 => FromPage.Icon { url: get_text(mut r, MAX_URL)? },
+        7 => FromPage.Scrolled { x: get_f32(mut r)?, y: get_f32(mut r)?, width: get_f32(mut r)?, height: get_f32(mut r)? },
+        8 => {
+            let url = get_text(mut r, MAX_URL)?
+            let method = get_text(mut r, MAX_NAME)?
+            let content_type = get_text(mut r, MAX_NAME)?
+            let new_tab = get_bool(mut r)?
+            let replace = get_bool(mut r)?
+            let by_user = get_bool(mut r)?
+            finished(r)?
+            return FromPage.Navigate { url, method, body: std.mem.take(mut f.body), content_type, new_tab, replace, by_user }
+        }
+        9 => FromPage.Pointer { shape: pointer_of(get_u8(mut r)?)? },
+        10 => FromPage.Hover { url: get_text(mut r, MAX_URL)? },
+        11 => FromPage.Settled,
+        12 => FromPage.Console { level: get_u8(mut r)?, text: get_text(mut r, MAX_TEXT)? },
+        13 => FromPage.Found { at: get_u32(mut r)?, of: get_u32(mut r)? },
+        14 => FromPage.Selection { text: get_text(mut r, MAX_TEXT)? },
+        15 => FromPage.Evaluated { id: get_u64(mut r)?, value: get_text(mut r, MAX_TEXT)?, failed: get_bool(mut r)? },
+        _ => fail Bad.Unknown,
+    }
+    finished(r)?
+    m
+}
+
+priv fn purpose_number(p: Purpose) -> u8 {
+    match p { .Page => 0, .Style => 1, .Script => 2, .Image => 3, .Font => 4, .Fetch => 5 }
+}
+
+priv fn purpose_of(n: u8) -> Purpose fails { Bad } {
+    match n { 0 => .Page, 1 => .Style, 2 => .Script, 3 => .Image, 4 => .Font, 5 => .Fetch, _ => fail Bad.Value }
+}
+
+priv fn pointer_number(p: Pointer) -> u8 {
+    match p { .Default => 0, .Pointer => 1, .Text => 2, .ResizeEw => 3, .ResizeNs => 4 }
+}
+
+priv fn pointer_of(n: u8) -> Pointer fails { Bad } {
+    match n { 0 => .Default, 1 => .Pointer, 2 => .Text, 3 => .ResizeEw, 4 => .ResizeNs, _ => fail Bad.Value }
+}

@@ -1,0 +1,127 @@
+/// Writing and reading the fields of a head. Reading checks every limit before it allocates.
+namespace ipc
+
+/// A head under construction. The place for the two lengths is already there.
+priv fn head(tag: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_u64_le(0)
+    out.push_byte(tag)
+    out
+}
+
+/// Fills in the lengths. Whatever `encode` lets through, `decode` accepts.
+priv fn finish(move out: std.bytes.Bytes, move body: Vec<u8> = []) -> Frame fails { Bad } {
+    let len = out.len() - PREFIX
+    if len > MAX_HEAD || body.len() > MAX_BODY { fail Bad.TooLong }
+    out.put_u32_le(0, len.to_u32())
+    out.put_u32_le(4, body.len().to_u32())
+    Frame { head: out.into_vec(), body: move body }
+}
+
+priv fn put_bool(mut out: std.bytes.Bytes, on: bool) { out.push_byte(if on { 1 } else { 0 }) }
+
+/// Coordinates, sizes and factors. None of them means anything when it isn't finite.
+priv fn put_f32(mut out: std.bytes.Bytes, x: f32) fails { Bad } {
+    if !x.is_finite() { fail Bad.Value }
+    out.push_u32_le(x.to_bits())
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, text: str, limit: u64) fails { Bad } {
+    if text.len() > limit { fail Bad.TooLong }
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+priv fn put_headers(mut out: std.bytes.Bytes, headers: Vec<(str, str)>) fails { Bad } {
+    if headers.len() > MAX_HEADERS { fail Bad.TooLong }
+    out.push_u32_le(headers.len().to_u32())
+    let before = out.len()
+    for h in headers {
+        put_text(mut out, h.0, MAX_HEADER_BYTES)?
+        put_text(mut out, h.1, MAX_HEADER_BYTES)?
+    }
+    if out.len() - before > MAX_HEADER_BYTES { fail Bad.TooLong }
+}
+
+priv fn put_keys(mut out: std.bytes.Bytes, k: Keys) {
+    let bits = 0u8
+    if k.shift { bits |= 1 }
+    if k.control { bits |= 2 }
+    if k.option { bits |= 4 }
+    if k.command { bits |= 8 }
+    out.push_byte(bits)
+}
+
+/// The fields of a frame's head, after the byte that says which message it is.
+priv fn fields(f: Frame) -> (u8, std.bytes.Reader) from { f } fails { Bad } {
+    if f.head.len() <= PREFIX { fail Bad.Cut }
+    let r = std.bytes.Reader.new(f.head.view_of()[PREFIX + 1..f.head.len()])
+    (f.head[PREFIX], r)
+}
+
+/// Every field has been read and nothing is left.
+priv fn finished(r: std.bytes.Reader) fails { Bad } { if !r.is_empty() { fail Bad.Extra } }
+
+/// For messages that have no body.
+priv fn bodiless(f: Frame) fails { Bad } { if !f.body.is_empty() { fail Bad.Extra } }
+
+priv fn get_u8(mut r: std.bytes.Reader) -> u8 fails { Bad } {
+    let .Some(x) = r.u8() else { fail Bad.Cut }
+    x
+}
+
+priv fn get_u16(mut r: std.bytes.Reader) -> u16 fails { Bad } {
+    let .Some(x) = r.u16_le() else { fail Bad.Cut }
+    x
+}
+
+priv fn get_u32(mut r: std.bytes.Reader) -> u32 fails { Bad } {
+    let .Some(x) = r.u32_le() else { fail Bad.Cut }
+    x
+}
+
+priv fn get_u64(mut r: std.bytes.Reader) -> u64 fails { Bad } {
+    let .Some(x) = r.u64_le() else { fail Bad.Cut }
+    x
+}
+
+priv fn get_bool(mut r: std.bytes.Reader) -> bool fails { Bad } {
+    match get_u8(mut r)? {
+        0 => false,
+        1 => true,
+        _ => fail Bad.Value,
+    }
+}
+
+priv fn get_f32(mut r: std.bytes.Reader) -> f32 fails { Bad } {
+    let x = std.f32.from_bits(get_u32(mut r)?)
+    if !x.is_finite() { fail Bad.Value }
+    x
+}
+
+priv fn get_text(mut r: std.bytes.Reader, limit: u64) -> str fails { Bad } {
+    let len = get_u32(mut r)?.to_u64()
+    if len > limit { fail Bad.TooLong }
+    let .Some(bytes) = r.take(len) else { fail Bad.Cut }
+    try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail Bad.Text }
+}
+
+priv fn get_headers(mut r: std.bytes.Reader) -> Vec<(str, str)> fails { Bad } {
+    let count = get_u32(mut r)?.to_u64()
+    if count > MAX_HEADERS { fail Bad.TooLong }
+    let before = r.pos()
+    let headers: Vec<(str, str)> = []
+    for _ in 0..count {
+        let name = get_text(mut r, MAX_HEADER_BYTES)?
+        let value = get_text(mut r, MAX_HEADER_BYTES)?
+        if r.pos() - before > MAX_HEADER_BYTES { fail Bad.TooLong }
+        headers.push((name, value))
+    }
+    headers
+}
+
+priv fn get_keys(mut r: std.bytes.Reader) -> Keys fails { Bad } {
+    let bits = get_u8(mut r)?
+    if bits > 15 { fail Bad.Value }
+    Keys { shift: bits & 1 != 0, control: bits & 2 != 0, option: bits & 4 != 0, command: bits & 8 != 0 }
+}

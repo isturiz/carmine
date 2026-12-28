@@ -1,0 +1,109 @@
+/// How messages lie in the stream between the two processes.
+///
+/// A frame is the length of its head and of its body, both `u32` little-endian, then the head, then the body. The head starts with a byte that says which message it is and has its fields in order: numbers little-endian, texts and lists with their length as a `u32` before them. The body is the one long part that some messages have, such as a page or a picture. It is moved and not copied on its way through this package.
+namespace ipc
+
+/// Why bytes are not a message, or a message can't be sent.
+@derive(Copy, Eq, Show)
+pub enum Bad {
+    /// It ends in the middle of a field.
+    Cut
+    /// A length or a count is over its limit.
+    TooLong
+    /// There is no message with this number.
+    Unknown
+    /// A field has a value that it can't have, such as an infinite width.
+    Value
+    /// A text isn't UTF-8.
+    Text
+    /// Something follows the last field, or there is a body where none belongs.
+    Extra
+}
+
+/// The longest head, and with it the longest text of any kind.
+pub const MAX_HEAD: u64 = 16u64 * 1024u64 * 1024u64
+/// The longest body: a page, a script, an image, a font.
+pub const MAX_BODY: u64 = 128u64 * 1024u64 * 1024u64
+/// The longest address. A `data:` URL longer than this stays inside the page process, which decodes it itself.
+pub const MAX_URL: u64 = 2u64 * 1024u64 * 1024u64
+/// Titles and names of keys, methods and types.
+pub const MAX_NAME: u64 = 64u64 * 1024u64
+/// Texts a person selects, pastes or writes, sources of scripts and their results.
+pub const MAX_TEXT: u64 = 15u64 * 1024u64 * 1024u64
+/// How many headers a request or a reply may have.
+pub const MAX_HEADERS: u64 = 1000u64
+/// The bytes of all names and values of one list of headers.
+pub const MAX_HEADER_BYTES: u64 = 1024u64 * 1024u64
+
+/// The two lengths before each head.
+priv const PREFIX: u64 = 8u64
+/// How much one read asks for while no long body is under way.
+priv const READ: u64 = 64u64 * 1024u64
+
+/// One message as bytes. To send it, write `head` and then `body`.
+@derive(Eq, Show)
+pub struct Frame {
+    /// The two lengths and the head.
+    pub head: Vec<u8>
+    pub body: Vec<u8> = []
+}
+
+pub fn Frame.len(f: Frame) -> u64 { f.head.len() + f.body.len() }
+
+/// Turns a stream back into frames. Whatever the other side sends, it holds at most one read, one head and one body.
+pub struct Inbox {
+    priv bytes: std.bytes.Bytes
+    /// How much of `bytes` is done with.
+    priv used: u64 = 0
+    /// The frame whose body is still arriving.
+    priv head: Vec<u8> = []
+    priv body: std.bytes.Bytes
+    priv missing: u64 = 0
+}
+
+pub fn Inbox.new() -> Inbox { Inbox { bytes: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() } }
+
+/// Calls `read` once, to append at most so many bytes to the buffer it gets. A long body goes straight to where it stays. Returns what `read` returned.
+pub fn Inbox.fill(mut i: Inbox, read: (mut std.bytes.Bytes, u64) -> u64) -> u64 {
+    if i.missing > 0 {
+        let before = i.body.len()
+        let result = read(mut i.body, i.missing)
+        let got = i.body.len() - before
+        assert got <= i.missing
+        i.missing -= got
+        return result
+    }
+    if i.used > 0 {
+        i.bytes.consume(i.used)
+        i.used = 0
+    }
+    read(mut i.bytes, READ)
+}
+
+/// The next whole frame, or `None` when more has to arrive first. After a failure the stream has no meaning any more.
+pub fn Inbox.next(mut i: Inbox) -> Option<Frame> fails { Bad } {
+    if i.head.is_empty() {
+        let left = i.bytes.view_range(i.used, i.bytes.len())
+        if left.len < PREFIX { return .None }
+        let head = std.bytes.load_u32_le(left, 0).to_u64()
+        let body = std.bytes.load_u32_le(left, 4).to_u64()
+        if head > MAX_HEAD || body > MAX_BODY { fail Bad.TooLong }
+        if head == 0 { fail Bad.Cut }
+        if left.len < PREFIX + head { return .None }
+        let rest = left[PREFIX + head..left.len]
+        let here = std.num.min(body, rest.len)
+        i.head = left[0..PREFIX + head].to_vec()
+        if body > 0 {
+            i.body = std.bytes.Bytes.with_capacity(body)
+            i.body.push_bytes(rest[0..here])
+        }
+        i.missing = body - here
+        i.used += PREFIX + head + here
+    }
+    if i.missing > 0 { return .None }
+    let body = std.mem.replace(mut i.body, std.bytes.Bytes.new())
+    .Some(Frame { head: std.mem.take(mut i.head), body: body.into_vec() })
+}
+
+/// Whether the stream may end here without cutting a message in two.
+pub fn Inbox.is_between_frames(i: Inbox) -> bool { i.head.is_empty() && i.used == i.bytes.len() }

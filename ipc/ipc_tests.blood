@@ -1,0 +1,264 @@
+/// What is sent arrives, in pieces of any size, and hostile bytes end in a failure.
+namespace ipc
+
+/// Text with characters of one to four bytes, sometimes none at all.
+priv fn words(mut t: std.Tape) -> str { t.utf8(40) }
+priv fn number(mut t: std.Tape) -> f32 { (t.uint_span(0, 4_000_000).to_f32() - 2_000_000.0) / 64.0 }
+priv fn small(mut t: std.Tape) -> u32 { t.pick(100_000).to_u32() }
+priv fn some_keys(mut t: std.Tape) -> Keys { Keys { shift: t.bool(), control: t.bool(), option: t.bool(), command: t.bool() } }
+
+priv fn some_headers(mut t: std.Tape) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for _ in 0..t.pick(5) { out.push((words(mut t), words(mut t))) }
+    out
+}
+
+priv const INPUTS: u64 = 9u64
+priv const TO_PAGE: u64 = 13u64
+priv const FROM_PAGE: u64 = 15u64
+
+priv fn some_input(which: u64, mut t: std.Tape) -> Input {
+    match which {
+        0 => .Move { x: number(mut t), y: number(mut t) },
+        1 => .Down { x: number(mut t), y: number(mut t), button: t.pick(3).to_u8(), clicks: t.pick(4).to_u8(), keys: some_keys(mut t) },
+        2 => .Up { x: number(mut t), y: number(mut t), button: t.pick(3).to_u8(), keys: some_keys(mut t) },
+        3 => .Leave,
+        4 => .Wheel { x: number(mut t), y: number(mut t), dx: number(mut t), dy: number(mut t), keys: some_keys(mut t) },
+        5 => .KeyDown { key: words(mut t), text: words(mut t), keys: some_keys(mut t), repeat: t.bool() },
+        6 => .KeyUp { key: words(mut t), keys: some_keys(mut t) },
+        7 => .Insert { text: words(mut t) },
+        _ => .Focus { on: t.bool() },
+    }
+}
+
+/// The message with the number `which`, from 0 to `TO_PAGE - 1`.
+priv fn some_to_page(which: u64, mut t: std.Tape) -> ToPage {
+    match which {
+        0 => {
+            let seed: [u8; 16] = [0; 16]
+            for at in 0..16u64 { seed[at] = t.pick(256).to_u8() }
+            .Start { seed, width: small(mut t), height: small(mut t), scale: number(mut t), dark: t.bool() }
+        }
+        1 => .Font { bytes: t.bytes(300), face: small(mut t) },
+        2 => .Load { url: words(mut t), status: t.pick(65536).to_u16(), headers: some_headers(mut t), body: t.bytes(300) },
+        3 => {
+            let reply: Option<Reply> = if t.bool() { .None } else { .Some(Reply { url: words(mut t), status: t.pick(65536).to_u16(), headers: some_headers(mut t), body: t.bytes(300) }) }
+            .Fetched { id: t.pick_any(), reply }
+        }
+        4 => .Resize { width: small(mut t), height: small(mut t), scale: number(mut t) },
+        5 => .Appearance { dark: t.bool() },
+        6 => {
+            let kind = t.pick(INPUTS)
+            .Input { event: some_input(kind, mut t) }
+        }
+        7 => .Zoom { factor: number(mut t) },
+        8 => .Find { text: words(mut t), step: t.pick(3).to_i32() - 1 },
+        9 => .FrameShown { slot: small(mut t) },
+        10 => .Visible { on: t.bool() },
+        11 => .Evaluate { id: t.pick_any(), source: words(mut t) },
+        _ => .Picture { slot: small(mut t) },
+    }
+}
+
+/// The message with the number `which`, from 0 to `FROM_PAGE - 1`.
+priv fn some_from_page(which: u64, mut t: std.Tape) -> FromPage {
+    match which {
+        0 => .Ready,
+        1 => {
+            let purposes: [Purpose; 6] = [.Page, .Style, .Script, .Image, .Font, .Fetch]
+            .Fetch { id: t.pick_any(), url: words(mut t), method: words(mut t), headers: some_headers(mut t), body: t.bytes(300), purpose: purposes[t.pick(6)] }
+        }
+        2 => .Cancel { id: t.pick_any() },
+        3 => .Frame { slot: small(mut t), w: small(mut t), h: small(mut t) },
+        4 => .Title { text: words(mut t) },
+        5 => .Icon { url: words(mut t) },
+        6 => .Scrolled { x: number(mut t), y: number(mut t), width: number(mut t), height: number(mut t) },
+        7 => .Navigate { url: words(mut t), method: words(mut t), body: t.bytes(300), content_type: words(mut t), new_tab: t.bool(), replace: t.bool(), by_user: t.bool() },
+        8 => {
+            let shapes: [Pointer; 5] = [.Default, .Pointer, .Text, .ResizeEw, .ResizeNs]
+            .Pointer { shape: shapes[t.pick(5)] }
+        }
+        9 => .Hover { url: words(mut t) },
+        10 => .Settled,
+        11 => .Console { level: t.pick(5).to_u8(), text: words(mut t) },
+        12 => .Found { at: small(mut t), of: small(mut t) },
+        13 => .Selection { text: words(mut t) },
+        _ => .Evaluated { id: t.pick_any(), value: words(mut t), failed: t.bool() },
+    }
+}
+
+/// Everything in `stream`, handed over in pieces of at most `piece` bytes.
+priv fn frames_of(stream: Vec<u8>, piece: u64) -> Vec<Frame> fails { Bad } {
+    let inbox = Inbox.new()
+    let frames: Vec<Frame> = []
+    let at = 0u64
+    loop {
+        while inbox.next()? is .Some(f) { frames.push(f.clone()) }
+        if at == stream.len() { break }
+        at += inbox.fill({ (mut into: std.bytes.Bytes, most: u64) -> u64 =>
+            let n = std.num.min(std.num.min(piece, most), stream.len() - at)
+            into.push_bytes(stream.view_of()[at..at + n])
+            n
+        })
+    }
+    if !inbox.is_between_frames() { fail Bad.Cut }
+    frames
+}
+
+test "every message to a page arrives as it was sent" (seed: u64) {
+    let t = std.tape.fresh_biased(seed)
+    for round in 0..60u64 {
+        let sent = [some_to_page((round + at) % TO_PAGE, mut t) for at in 0..TO_PAGE]
+        let stream: Vec<u8> = []
+        for m in sent {
+            let f = m.clone().into_frame()?
+            stream.push_bytes(f.head)
+            stream.push_bytes(f.body)
+        }
+        let frames = frames_of(stream, 1 + t.pick(200))?
+        assert frames.len() == sent.len()
+        for at in 0..frames.len() { assert frames[at].clone().into_to_page()? == sent[at] }
+    }
+}
+
+test "every message from a page arrives as it was sent" (seed: u64) {
+    let t = std.tape.fresh_biased(seed + 1000)
+    for round in 0..60u64 {
+        let sent = [some_from_page((round + at) % FROM_PAGE, mut t) for at in 0..FROM_PAGE]
+        let stream: Vec<u8> = []
+        for m in sent {
+            let f = m.clone().into_frame()?
+            stream.push_bytes(f.head)
+            stream.push_bytes(f.body)
+        }
+        let frames = frames_of(stream, 1 + t.pick(200))?
+        assert frames.len() == sent.len()
+        for at in 0..frames.len() { assert frames[at].clone().into_from_page()? == sent[at] }
+    }
+}
+
+priv fn decodes(f: Frame, to_page: bool) -> bool {
+    try {
+        if to_page { let _ = f.clone().into_to_page()? } else { let _ = f.clone().into_from_page()? }
+        true
+    } catch { Bad.Cut | Bad.TooLong | Bad.Unknown | Bad.Value | Bad.Text | Bad.Extra => false }
+}
+
+test "a message that is cut anywhere, or has something after it, fails" (seed: u64) {
+    let t = std.tape.fresh_biased(seed + 2000)
+    for which in 0..TO_PAGE + FROM_PAGE {
+        let to_page = which < TO_PAGE
+        let f = if to_page { some_to_page(which, mut t).into_frame()? } else { some_from_page(which - TO_PAGE, mut t).into_frame()? }
+        assert decodes(f, to_page)
+        for len in 0..f.head.len() {
+            assert !decodes(Frame { head: f.head.view_of()[0..len].to_vec(), body: f.body.clone() }, to_page)
+        }
+        let longer = f.clone()
+        longer.head.push(0)
+        assert !decodes(longer, to_page)
+    }
+}
+
+test "a changed byte gives a message or a failure, and what decodes has one spelling" (seed: u64) {
+    let t = std.tape.fresh(seed + 3000)
+    for round in 0..3000u64 {
+        let which = round % (TO_PAGE + FROM_PAGE)
+        let to_page = which < TO_PAGE
+        let f = if to_page { some_to_page(which, mut t).into_frame()? } else { some_from_page(which - TO_PAGE, mut t).into_frame()? }
+        for _ in 0..1 + t.pick(3) {
+            let at = PREFIX + t.pick(f.head.len() - PREFIX)
+            f.head[at] = t.pick(256).to_u8()
+        }
+        if !decodes(f, to_page) { continue }
+        let again = if to_page { f.clone().into_to_page()?.into_frame()? } else { f.clone().into_from_page()?.into_frame()? }
+        assert again == f
+    }
+}
+
+test "random streams never trap" (seed: u64) {
+    let t = std.tape.fresh(seed + 4000)
+    let messages = 0u64
+    let failures = 0u64
+    for _ in 0..5000u64 {
+        // Most lengths are right, so that the fields behind them get their turn.
+        let stream: Vec<u8> = []
+        for _ in 0..1 + t.pick(4) {
+            let fields = t.pick(3) * t.pick(20)
+            let body = t.pick(3) * t.pick(20)
+            let wrong = t.pick(8) == 0
+            stream.push_u32_le(if wrong { t.pick(100).to_u32() } else { (1 + fields).to_u32() })
+            stream.push_u32_le(body.to_u32())
+            stream.push(t.pick(18).to_u8())
+            for _ in 0..fields + body { stream.push(if t.bool() { 0 } else { t.pick(256).to_u8() }) }
+        }
+        let frames = try { frames_of(stream, 1 + t.pick(100))? } catch { Bad.Cut | Bad.TooLong | Bad.Unknown | Bad.Value | Bad.Text | Bad.Extra => { failures += 1; [] } }
+        for f in frames {
+            if decodes(f, true) { messages += 1 } else { failures += 1 }
+            if decodes(f, false) { messages += 1 } else { failures += 1 }
+        }
+    }
+    assert messages > 100
+    assert failures > 1000
+}
+
+test "lengths over the limits fail before anything is allocated for them" {
+    let huge: Vec<u8> = []
+    huge.push_u32_le(9)
+    huge.push_u32_le((MAX_BODY + 1).to_u32())
+    assert (try frames_of(huge, 100)) is .Err(e) && e == Bad.TooLong
+    let long: Vec<u8> = []
+    long.push_u32_le((MAX_HEAD + 1).to_u32())
+    long.push_u32_le(0)
+    assert (try frames_of(long, 100)) is .Err(e) && e == Bad.TooLong
+    // A count and a length that promise far more than the head holds.
+    let head: Vec<u8> = []
+    head.push_u64_le(0)
+    head.push(2)
+    head.push_u64_le(1)
+    let url = head.clone()
+    url.push_u32_le(0xffffffff)
+    let before = std.perf.heap_bytes()
+    assert (try Frame { head: url }.into_from_page()) is .Err(e) && e == Bad.TooLong
+    head.push_u32_le(0)
+    head.push_u32_le(0)
+    head.push_u32_le(MAX_HEADERS.to_u32())
+    assert (try Frame { head }.into_from_page()) is .Err(e) && e == Bad.Cut
+    assert std.perf.heap_bytes() - before < 4096
+}
+
+test "what can't be read isn't sent" {
+    assert (try FromPage.Scrolled { x: std.f32.NAN, y: 0.0, width: 0.0, height: 0.0 }.into_frame()) is .Err(e) && e == Bad.Value
+    assert (try ToPage.Zoom { factor: std.f32.INFINITY }.into_frame()) is .Err(e) && e == Bad.Value
+    let long = std.text.repeat("x", MAX_NAME + 1)
+    assert (try FromPage.Title { text: long }.into_frame()) is .Err(e) && e == Bad.TooLong
+    let many: Vec<(str, str)> = [("a", "b") for _ in 0..MAX_HEADERS + 1]
+    assert (try ToPage.Load { url: "", status: 200, headers: many, body: [] }.into_frame()) is .Err(e) && e == Bad.TooLong
+}
+
+test "a body of fifty megabytes is stored once" {
+    let size = 50u64 * 1024 * 1024
+    let body = Vec.filled<u8>(size, 7)
+    let before = std.perf.heap_bytes()
+    let f = ToPage.Load { url: "https://a.test/", status: 200, headers: [], body: move body }.into_frame()?
+    assert std.perf.heap_bytes() - before < 4096
+    let inbox = Inbox.new()
+    let at = 0u64
+    let whole = f.len()
+    let middle = std.perf.heap_bytes()
+    let out: Option<Frame> = .None
+    while out.is_none() {
+        at += inbox.fill({ (mut into: std.bytes.Bytes, most: u64) -> u64 =>
+            let n = std.num.min(std.num.min(most, whole - at), 1024 * 1024)
+            let start = at
+            let in_head = if start < f.head.len() { std.num.min(n, f.head.len() - start) } else { 0 }
+            into.push_bytes(f.head.view_of()[std.num.min(start, f.head.len())..std.num.min(start, f.head.len()) + in_head])
+            let from = start + in_head - f.head.len()
+            into.push_bytes(f.body.view_of()[from..from + n - in_head])
+            n
+        })
+        out = inbox.next()?
+    }
+    assert std.perf.heap_bytes() - middle < size + 1024 * 1024
+    let .Some(got) = move out else { return }
+    assert got.into_to_page()? is .Load { body, .. } && body.len() == size && body[size - 1] == 7
+}
