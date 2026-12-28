@@ -27,6 +27,7 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 
 ## Done
 
+- `css`: parsing, selectors, cascade, custom properties, `calc()`, colours, media queries, masks, restyling of what changed (`Styler.restyle`), and `Query` for scripts. 5,000 elements against 5,000 rules in about 3 ms (`blood bench -k bench_ css/speed_tests.blood`).
 - `layout`: blocks, floats, lines, flexbox, grid, tables, positioned boxes, replaced elements and form controls, scroll sizes, and a dump of the fragments.
 - `text`: font files (TrueType, OpenType, WOFF, WOFF2, variable, colour), matching, shaping, line breaking, bidi, glyph pictures.
 - `shell`, `look` and `app`: the window in both styles, light, dark and private, with drawn test pages. `Pages.Drawn`, `Loader.Drawn` and `Store.Memory` in `app/main.blood` wait for layers over the real packages. `blood run app.bundle.main` builds `build/Carmine.app`.
@@ -55,6 +56,9 @@ The suites are in `third_party/`, which isn't in Git: `html5lib-tests` c5495c5 (
 Nothing yet.
 
 ## Notes for the next session
+
+- `css`: keep one `Styler` per document, and make a new one when sheets or the window change. Load each entry of `Sheet.imports` and give it to `Sheet.attach(n, child)`; fonts to fetch are in `Sheet.fonts`. Pass `quirks` to `parse_sheet`. `Media.scripts` is false while scripts don't run, or `<noscript>` stays hidden. Set `focus_visible: false` for mouse focus outside text fields.
+- Missing in `css`: running transitions and animations, `@container`, `@scope`, shadow scopes, font metrics for `ex` and `ch`, `conic-gradient`, `clip-path`, `::first-line` and `::first-letter`, and state that the user typed or ticked for `:checked` and `:placeholder-shown`.
 
 - `text`: give each page the `at_start` files of `text.system_fonts()`. After layout, `Fonts.take_wanted()` names files it misses: fetch them, `add_all`, lay out again. The browser process looks each path up in `system_fonts()` and never trusts the page. Pass the emoji font through `slim_emoji(file, 48)`: the original has 192 MB.
 - Missing in `text`: reordering for Indic scripts, breaks inside Thai, Lao, Khmer and Burmese, COLR version 1, `font-stretch` and `font-feature-settings`. Light text on dark is thinner than on macOS.
