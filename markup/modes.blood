@@ -12,7 +12,7 @@ fn space_prefix(s: [u8]) -> u64 {
 /// "Anything else" in the modes before the body, for a token of whatever kind.
 fn Tree.move_on(mut t: Tree, mut doc: dom.Document) {
     match t.mode {
-        .Initial => { doc.quirks = .Yes; t.mode = .BeforeHtml }
+        .Initial => { if !t.srcdoc { doc.quirks = .Yes }; t.mode = .BeforeHtml }
         .BeforeHtml => {
             let name = doc.names.intern("html")
             t.insert_root(mut doc, Open { id: dom.NONE, name, lower: name, tag: .Html }, [])
@@ -165,7 +165,7 @@ fn Tree.doctype(mut t: Tree, mut doc: dom.Document, token: Tokenizer) {
     let system_id = if token.system_id is .Some(s) { s.clone() } else { "" }
     let id = doc.create_doctype(name, public_id, system_id)
     doc.insert(dom.DOCUMENT, id)
-    doc.quirks = if token.force_quirks { .Yes } else { quirks_of(name, public_id, token.system_id) }
+    if !t.srcdoc { doc.quirks = if token.force_quirks { .Yes } else { quirks_of(name, public_id, token.system_id) } }
     t.mode = .BeforeHtml
 }
 
@@ -306,11 +306,33 @@ fn Tree.start_in_head(mut t: Tree, mut doc: dom.Document, mut token: Tokenizer) 
             t.frameset_ok = false
             t.mode = .InTemplate
             t.templates.push(.InTemplate)
-            let _ = t.insert_token(mut doc, mut token)
+            if !t.start_shadow(mut doc, mut token) { let _ = t.insert_token(mut doc, mut token) }
         }
         .Head => {}
         _ => { t.move_on(mut doc); return false }
     }
+    true
+}
+
+/// `<template shadowrootmode>`: what follows goes into a shadow root of the current element, and the template itself nowhere. `false` when it's an ordinary template after all.
+priv fn Tree.start_shadow(mut t: Tree, mut doc: dom.Document, mut token: Tokenizer) -> bool {
+    let host = t.current()
+    if !t.shadow_roots || t.open.len() == 1 || !doc.shadow_root(host.id).is_none() { return false }
+    let Option.Some(mode) = token.attr(doc.names, "shadowrootmode") else { return false }
+    let open = std.text.eq_ignore_ascii_case(mode, "open")
+    if !open && !std.text.eq_ignore_ascii_case(mode, "closed") { return false }
+    let options = dom.ShadowOptions {
+        open
+        manual: token.attr(doc.names, "shadowrootslotassignment") is .Some(s) && std.text.eq_ignore_ascii_case(s, "manual")
+        delegates_focus: token.has_attr(doc.names, "shadowrootdelegatesfocus")
+        serializable: token.has_attr(doc.names, "shadowrootserializable")
+        clonable: token.has_attr(doc.names, "shadowrootclonable")
+    }
+    let Option.Some(root) = doc.attach_shadow(host.id, options) else { return false }
+    doc.set_declarative(root)
+    let id = doc.create_element_of(token.atom, .Html, std.mem.take(mut token.attrs))
+    doc.nodes[id.at()].content = root
+    t.push(Open { id, name: token.atom, lower: token.atom, tag: .Template })
     true
 }
 
@@ -347,9 +369,7 @@ priv fn Tree.start_in_table(mut t: Tree, mut doc: dom.Document, mut token: Token
 
 /// `<input type=hidden>`
 fn Tokenizer.is_hidden(token: Tokenizer, names: base.Names) -> bool {
-    let Option.Some(atom) = names.find("type") else { return false }
-    for a in token.attrs { if a.name == atom { return std.text.eq_ignore_ascii_case(a.value, "hidden") } }
-    false
+    token.attr(names, "type") is .Some(kind) && std.text.eq_ignore_ascii_case(kind, "hidden")
 }
 
 /// "Parsing template contents".

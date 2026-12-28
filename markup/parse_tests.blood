@@ -151,3 +151,75 @@ test "an encoding that is declared late" {
     p.feed(mixed)
     assert p.step(mut doc) == Step.Restart { encoding: .Windows1251 }
 }
+
+/// The page with every shadow root written out.
+priv fn page_with_shadows(html: str) -> str {
+    let doc = parse(html, Options { charset: .Some("utf-8") }, base.fixed_key())
+    get_html(doc, dom.DOCUMENT, HtmlOptions { shadow_roots: [s.root for s in doc.shadows] })
+}
+
+test "a page brings its own shadow roots" {
+    let html = "<div>a<template shadowrootmode=open><b>1</b><slot></slot></template>c</div>"
+    let doc = parse(html, Options { charset: .Some("utf-8") }, base.fixed_key())
+    // `innerHTML` doesn't show it, and there is no template left.
+    assert inner_html(doc, dom.DOCUMENT) == "<html><head></head><body><div>ac</div></body></html>"
+    assert page_with_shadows(html) == "<html><head></head><body><div><template shadowrootmode=\"open\"><b>1</b><slot></slot></template>ac</div></body></html>"
+    let s = doc.shadows[0]
+    assert s.open && s.declarative && !s.serializable && doc.is(s.host, "div")
+    let slot = doc.node(s.root).last
+    assert doc.flat_first(s.host) == doc.node(s.root).first && doc.flat_first(slot) == doc.node(s.host).first
+}
+
+test "shadow roots with settings, and inside each other" {
+    let html = "<html><head></head><body><x-y><template shadowrootmode=\"closed\" shadowrootdelegatesfocus=\"\" shadowrootserializable=\"\" shadowrootslotassignment=\"manual\" shadowrootclonable=\"\"><p><template shadowrootmode=\"open\">in</template>mid</p></template>out</x-y></body></html>"
+    assert page_with_shadows(html) == html
+    let doc = parse(html, Options { charset: .Some("utf-8") }, base.fixed_key())
+    let only = get_html(doc, dom.DOCUMENT, HtmlOptions { serializable_shadow_roots: true })
+    assert only.contains("shadowrootmode=\"closed\"") && !only.contains("shadowrootmode=\"open\"") && only.contains("<p>mid</p>")
+}
+
+test "templates that stay templates" {
+    for html in [
+        // Not a host; not a mode; the second one of an element.
+        "<ul><template shadowrootmode=\"open\">x</template></ul>", "<div><template shadowrootmode=\"wide\">x</template></div>",
+    ] { assert page_with_shadows(html) == "<html><head></head><body>$html</body></html>" }
+    assert page_with_shadows("<div><template shadowrootmode=open>1</template><template shadowrootmode=open>2</template></div>") == "<html><head></head><body><div><template shadowrootmode=\"open\">1</template><template shadowrootmode=\"open\">2</template></div></body></html>"
+    let doc = dom.Document.new(base.fixed_key())
+    let div = doc.create_element("div")
+    let plain = parse_fragment(mut doc, div, "<p><template shadowrootmode=open>x</template></p>")
+    assert doc.shadows.is_empty() && inner_html(doc, plain) == "<p><template shadowrootmode=\"open\">x</template></p>"
+    let unsafe = parse_fragment_with(mut doc, div, "<p><template shadowrootmode=open>x</template></p>", Options {})
+    assert doc.shadows.len() == 1 && inner_html(doc, unsafe) == "<p></p>"
+    // At the top of a fragment, the element it is for never gets a shadow root.
+    let _ = parse_fragment_with(mut doc, div, "<template shadowrootmode=open>x</template>", Options {})
+    assert doc.shadow_root(div).is_none()
+    // Content for a shadow root is parsed as content for its host.
+    let root = doc.shadows[0].root
+    let inside = parse_fragment(mut doc, root, "<td>1<b>2")
+    assert inner_html(doc, inside) == "1<b>2</b>"
+}
+
+test "a srcdoc page is never in quirks mode" {
+    for html in ["x", "<!doctype html public \"-//w3c//dtd html 3.2//\">x", "<!doctype>"] {
+        assert parse(html, Options { srcdoc: true }, base.fixed_key()).quirks == dom.Quirks.No
+        assert parse(html, Options {}, base.fixed_key()).quirks == dom.Quirks.Yes
+    }
+}
+
+test "nodes can be given back while a page is parsed" {
+    let html = "<div><b>1<p>2</b>3<table>x<tr><td>4<template><i>5</template></table><form><div></form>6"
+    let doc = dom.Document.new(base.fixed_key())
+    let p = Parser.new(Options { charset: .Some("utf-8") })
+    let d: [u8] = html
+    for i in 0..d.len() {
+        p.feed(d[i..i + 1])
+        assert p.step(mut doc) == Step.Input
+        // Something to throw away each time.
+        let lost = doc.create_element("u")
+        let _ = doc.reclaim(p.held())
+        assert doc.node(lost).role == dom.Role.Free
+    }
+    p.finish()
+    assert p.step(mut doc) == Step.Done
+    assert inner_html(doc, dom.DOCUMENT) == page(html)
+}

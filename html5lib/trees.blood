@@ -144,7 +144,7 @@ priv fn write_node(mut out: str, doc: dom.Document, id: dom.NodeId, depth: u64) 
             }
             attrs.sort()
             for a in attrs { begin_line(mut out, 2 * depth + 1); out.push(a) }
-            if !n.content.is_none() {
+            if !n.content.is_none() && doc.node(n.content).role == .Contents {
                 begin_line(mut out, 2 * depth + 1)
                 out.push("content")
                 write_children(mut out, doc, n.content, depth + 2)

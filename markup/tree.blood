@@ -50,6 +50,10 @@ struct Tree {
     head: dom.NodeId = dom.NONE
     form: dom.NodeId = dom.NONE
     scripting: bool = false
+    /// "Allow declarative shadow roots".
+    shadow_roots: bool = false
+    /// The document is what an `<iframe srcdoc>` holds, which is never in quirks mode.
+    srcdoc: bool = false
     frameset_ok: bool = true
     foster_parenting: bool = false
     /// The last tag was `<pre>`, `<listing>` or `<textarea>`: a newline right after it isn't content.
@@ -241,10 +245,7 @@ fn Tree.insert(mut t: Tree, mut doc: dom.Document, e: Open, move attrs: Vec<dom.
     t.flush_text(mut doc)
     let at = t.place(doc)
     let id = doc.create_element_of(e.name, e.space, move attrs)
-    if e.is(.Template) {
-        let content = doc.create_fragment()
-        doc.nodes[id.at()].content = content
-    }
+    if e.is(.Template) { let _ = doc.create_contents(id) }
     doc.insert(at.parent, id, at.before)
     t.push(Open { id, ..e })
     id
@@ -436,7 +437,7 @@ fn Tree.adopt(mut t: Tree, mut doc: dom.Document, name: base.Atom, tag: Tag) {
         }
         let to = t.place_in(doc, t.open[at - 1])
         // A script can have moved the common ancestor into what is to become its child.
-        if !contains(doc, last, to.parent) { doc.insert(to.parent, last, to.before) }
+        if !doc.includes(last, to.parent) { doc.insert(to.parent, last, to.before) }
         let Option.Some(from) = t.formatting_of(element) else { return }
         let adopted = doc.create_element_of(t.formatting[from].name, .Html, t.formatting[from].attrs.clone())
         while true {
@@ -456,12 +457,11 @@ fn Tree.adopt(mut t: Tree, mut doc: dom.Document, name: base.Atom, tag: Tag) {
     }
 }
 
-/// Whether `inner` is `outer` or inside it.
-priv fn contains(doc: dom.Document, outer: dom.NodeId, inner: dom.NodeId) -> bool {
-    let at = inner
-    while !at.is_none() {
-        if at == outer { return true }
-        at = doc.node(at).parent
-    }
-    false
+/// Every node the tree still means to do something with.
+fn Tree.held(t: Tree) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = [t.head, t.form, t.script, t.text_at.parent, t.text_at.before]
+    if t.context is .Some(c) { out.push(c.id) }
+    for e in t.open { out.push(e.id) }
+    for f in t.formatting { out.push(f.id) }
+    [id for id in out if !id.is_none()]
 }

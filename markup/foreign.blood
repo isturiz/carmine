@@ -45,11 +45,14 @@ priv fn breaks_out(token: Tokenizer, names: base.Names) -> bool {
     }
 }
 
-fn Tokenizer.has_attr(t: Tokenizer, names: base.Names, name: str) -> bool {
-    let Option.Some(atom) = names.find(name) else { return false }
-    for a in t.attrs { if a.name == atom { return true } }
-    false
+/// An attribute of the current tag.
+fn Tokenizer.attr(t: Tokenizer, names: base.Names, name: str) -> Option<view str> {
+    let Option.Some(atom) = names.find(name) else { return .None }
+    for a in t.attrs { if a.name == atom { return .Some(a.value) } }
+    .None
 }
+
+fn Tokenizer.has_attr(t: Tokenizer, names: base.Names, name: str) -> bool { t.attr(names, name).is_some() }
 
 /// Closes foreign elements until HTML rules apply again.
 priv fn Tree.leave_foreign(mut t: Tree) {

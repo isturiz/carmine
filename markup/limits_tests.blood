@@ -21,8 +21,11 @@ priv fn depth_of(doc: dom.Document, root: dom.NodeId) -> u64 {
             at = n.next
         }
         assert doc.node(id).last == prev
-        let content = doc.node(id).content
-        if !content.is_none() { assert doc.node(content).parent.is_none(); todo.push((content, depth + 1)) }
+        let (role, content) = (doc.node(id).role, doc.node(id).content)
+        if role != .Shadow && role != .Contents && !content.is_none() {
+            assert doc.node(content).parent.is_none() && doc.node(content).content == id
+            todo.push((content, depth + 1))
+        }
     }
     deepest
 }
@@ -30,20 +33,26 @@ priv fn depth_of(doc: dom.Document, root: dom.NodeId) -> u64 {
 /// The most an element can be moved down by repairs after it was closed. The parser itself puts nothing deeper than `MAX_DEPTH`.
 priv const DEEPEST: u64 = 2 * MAX_DEPTH
 
-priv const PIECES: [str; 99] = [
+priv const PIECES: [str; 106] = [
     "<a href=x>", "</a>", "<b>", "</b>", "<i class='q'>", "</i>", "<p>", "</p>", "<div>", "</div>", "<table>", "</table>", "<tr>", "</tr>", "<td>", "</td>",
     "<th>", "<tbody>", "</tbody>", "<caption>", "</caption>", "<col>", "<colgroup>", "</colgroup>", "<select>", "</select>", "<option>", "<optgroup>", "<hr>", "<input type=hidden>", "<input>", "<button>",
     "</button>", "<svg>", "</svg>", "<math>", "</math>", "<mi>", "<annotation-xml encoding=text/html>", "<foreignObject>", "<desc>", "<title>", "</title>", "<template>", "</template>", "<script>", "</script>", "<!--",
     "-->", "<style>", "</style>", "<textarea>", "</textarea>", "<form>", "</form>", "<li>", "<ul>", "</ul>", "<dd>", "<dt>", "<h1>", "</h2>", "<nobr>", "<font size=1>",
     "<frameset>", "</frameset>", "<frame>", "<html a=b>", "<body c=d>", "</body>", "</html>", "<head>", "</head>", "<noscript>", "</noscript>", "<applet>", "</applet>", "<![CDATA[", "]]>", "<?x y?>",
     "<!doctype html>", " ", "\n", "x", "&amp;", "&notin", "&#x41;", "&", "<", "\u{0}", "é", "</", "<plaintext>", "<br/>", "</br>", "<image>",
-    "\ny", " z ", "&#10;w",
+    "\ny", " z ", "&#10;w", "<template shadowrootmode=open>", "<template shadowrootmode=CLOSED shadowrootserializable>", "<slot>", "</slot>", "<x-y>", "</x-y>", "<section>",
 ]
 
 /// The beginnings of pages, to get into the modes that a soup rarely reaches by itself.
-priv const STARTS: [str; 10] = [
+priv const STARTS: [str; 11] = [
     "", "<html>", "<head>", "<head></head>", "<body>", "</body>", "<table>", "<table><colgroup>", "<frameset></frameset>", "<!doctype html><head><noscript>",
+    "<div><template shadowrootmode=open>",
 ]
+
+/// The document with every shadow root written out.
+priv fn all_html(doc: dom.Document, scripting: bool) -> str {
+    get_html(doc, dom.DOCUMENT, HtmlOptions { scripting, shadow_roots: [s.root for s in doc.shadows] })
+}
 
 priv fn soup(mut r: std.rand.Rng, n: u64) -> str {
     let s = STARTS[r.below(STARTS.len())].clone()
@@ -72,7 +81,7 @@ test "any soup of tags gives a sound tree, in one piece or many" (seed: u64) {
         }
         p.finish()
         while p.step(mut doc) != .Done {}
-        assert inner_html(doc, dom.DOCUMENT, scripting) == inner_html(whole, dom.DOCUMENT, scripting)
+        assert all_html(doc, scripting) == all_html(whole, scripting)
     }
 }
 
@@ -107,7 +116,7 @@ test "what a script writes counts as if it stood there" (seed: u64) {
             }
             p.end_script()
         }
-        assert inner_html(doc, dom.DOCUMENT, true) == inner_html(parse(expected, options, base.fixed_key()), dom.DOCUMENT, true)
+        assert all_html(doc, true) == all_html(parse(expected, options, base.fixed_key()), true)
     }
     assert written > 50
 }
@@ -118,7 +127,7 @@ test "any soup in any element gives a sound fragment" (seed: u64) {
     let doc = dom.Document.new(base.fixed_key())
     for _ in 0..150 {
         let context = doc.create_element(around[r.below(around.len())], if r.below(8) == 0 { .Svg } else { .Html })
-        let f = parse_fragment(mut doc, context, soup(mut r, 1 + r.below(60)), r.below(2) == 0)
+        let f = parse_fragment_with(mut doc, context, soup(mut r, 1 + r.below(60)), Options { scripting: r.below(2) == 0, shadow_roots: r.below(2) == 0 })
         assert depth_of(doc, f) <= DEEPEST
         assert doc.node(context).first.is_none()
     }
