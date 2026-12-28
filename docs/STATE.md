@@ -35,6 +35,8 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 | Suite | Revision | Passed / run | Date |
 |---|---|---|---|
 
+The suites are in `third_party/`, which isn't in Git: `html5lib-tests` c5495c5 (tokenizer; its tree construction tests moved to WPT, `html/syntax/parsing/resources`), `test262` 3bdf15a6, `wpt` 66e15b9a (a sparse checkout: `css`, `dom`, `html/syntax`, `html/dom`, `url`, `encoding`). A Blood program that fetches them at these revisions is still to be written.
+
 ## Blocked or refused
 
 Nothing yet.
