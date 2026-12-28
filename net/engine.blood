@@ -69,9 +69,11 @@ priv fn run_engine(move e: Engine, commands: std.sync.Channel<Command>)
         if stop { break }
         if e.paused && std.sync.Shared.with(e.queued, { q => q.load(.Acquire) }) < e.config.limits.queue / 2 { resume(mut e) }
         let wait = timers(mut e)
+        if !e.paused && has_unread(e) { wait = .Some(0) }
         let _ = std.sys.Poll.wait(mut e.poll, mut ready, wait) ?? 0
         e.now = std.sys.Clock.now()
         for event in ready { on_ready(mut e, event) }
+        read_rest(mut e)
     }
     let Engine { poll, conns, memory, lookups, events, queued, .. } = e
     std.Vec.drain_with(move conns) { move c => drop_conn(move c) }
@@ -361,6 +363,8 @@ priv fn secure_step(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Pol
 /// A connection is open and can work.
 priv fn conn_ready(mut e: Engine, i: u64, http2: bool) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     e.conns[i].stage = .Ready
+    // The first bytes may have come with the end of the handshake.
+    e.conns[i].unread = true
     e.conns[i].last_used = e.now
     e.conns[i].deadline = e.now + e.config.limits.keep_ms * MS
     if http2 {

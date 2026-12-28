@@ -9,7 +9,8 @@ priv const NOBODY: u64 = 18446744073709551615
 /// Sends a load's request over a connection that can take it.
 priv fn send_load(mut e: Engine, i: u64, l: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let id = e.loads[l].id
-    e.loads[l].on_used = e.conns[i].served > 0
+    // With HTTP/2, others share the connection, and what ends it needn't have to do with this request.
+    e.loads[l].on_used = e.conns[i].served > 0 || e.conns[i].speaks_h2
     e.loads[l].deadline = e.now + e.config.limits.response_ms * MS
     e.loads[l].waits_for = .Response
     e.loads[l].asked = seconds_now()
@@ -88,11 +89,12 @@ priv fn on_ready(mut e: Engine, event: std.sys.PollEvent) needs { Tls, std.sys.N
     }
 }
 
-/// Reads what has arrived, a megabyte at most so that others get their turn.
+/// Reads what has arrived, but not too much at once, so that others get their turn.
 priv fn read_line(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let gen = e.conns[i].gen
     let total: u64 = 0
-    while total < 1048576 && !e.paused {
+    e.conns[i].unread = false
+    while total < e.config.limits.turn && !e.paused {
         match line_read(mut e.conns[i].line, mut e.conns[i].rx) {
             .Some { n } => { total += n; e.conns[i].last_used = e.now; digest(mut e, i) }
             .Blocked => return
@@ -102,6 +104,23 @@ priv fn read_line(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll,
         // What came in may have closed the connection.
         if e.conns[i].gen != gen || !(e.conns[i].stage is .Ready) { return }
     }
+    e.conns[i].unread = true
+}
+
+/// Goes on with connections that stopped before they had read everything.
+priv fn read_rest(mut e: Engine) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    for i in 0..e.conns.len_linear() {
+        if e.paused { return }
+        if !e.conns[i].unread || !(e.conns[i].stage is .Ready) { continue }
+        let gen = e.conns[i].gen
+        read_line(mut e, i)
+        if e.conns[i].gen == gen && e.conns[i].stage is .Ready { watch(mut e, i) }
+    }
+}
+
+priv fn has_unread(e: Engine) -> bool {
+    for i in 0..e.conns.len_linear() { if e.conns[i].unread && e.conns[i].stage is .Ready { return true } }
+    false
 }
 
 /// Makes sense of the bytes read so far.
@@ -218,7 +237,7 @@ priv fn on_h2(mut e: Engine, i: u64, move event: http.H2StreamEvent) needs { Tls
         }
         .Data { stream, bytes, end_stream: last } => {
             let id = stream_load(e.conns[i], stream)
-            e.conns[i].h2.release_stream_capacity(stream, bytes.len(), mut e.conns[i].tx) ?? ()
+            e.conns[i].h2.release_stream_capacity_lazy(stream, bytes.len(), mut e.conns[i].tx) ?? ()
             let .Some(id) = id else { return }
             if bytes.len() > 0 { on_body(mut e, id, bytes, bytes.len()) }
             if last && end_stream(mut e, i, stream) is .Some { on_end(mut e, id) }

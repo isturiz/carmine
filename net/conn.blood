@@ -40,6 +40,8 @@ priv struct Conn {
     priv line: Line
     /// What the poller knows about the line's socket.
     priv watched: Option<(i32, std.sys.Interest)> = .None
+    /// It stopped reading before the end. What the encryption has read ahead makes no socket ready, so the engine comes back by itself.
+    priv unread: bool = false
     priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
     priv tx: std.bytes.Bytes = std.bytes.Bytes.new()
     /// When the stage it is in has taken too long, or an idle connection is let go. In nanoseconds of the monotonic clock.

@@ -79,7 +79,7 @@ priv fn secure_identity(http2: bool, chain: Vec<Vec<u8>>) -> tls.TlsServer fails
 /// Errors end the connection only. The client's side of the test says what they mean.
 priv fn serve_connection(move fd: std.os.Fd, server: tls.TlsServer, log: std.sync.Shared<std.sync.Mutex<Seen>>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
     let config = http.H2Config { max_body: 16777216, max_send_body: 16777216, max_buffered: 67108864, max_send_buffered: 67108864, initial_stream_window: 1048576, connection_window: 4194304 }
-    match (try http.accept_tls(move fd, server, config, std.sys.Clock.now() + 3000000000)) {
+    match (try http.accept_tls(move fd, server, config, std.sys.Clock.now() + 20000000000)) {
         .Err(_) => ()
         .Ok(.Http1 { peer: one }) => {
             let reply = http.PreparedReply.new(200, "text/plain", std.bytes.Bytes.from_vec(std.bytes.of_str("over http/1.1")))
@@ -106,7 +106,7 @@ priv fn answer_http2(mut peer: http.H2Socket, log: std.sync.Shared<std.sync.Mute
         let reply = http.H2Message.response(200, body)
         reply.headers.push(http.H2Field.new("strict-transport-security", "max-age=1000"))
         peer.respond(stream, move reply)?
-        peer.flush(std.sys.Clock.now() + 3000000000)?
+        peer.flush(std.sys.Clock.now() + 20000000000)?
         if path == "/away" { return }
     }
 }
@@ -137,6 +137,21 @@ test "many answers over one HTTP/2 connection" {
         // Requests that the goodbye overtakes are asked again.
         let crossing = load_all(l, [Request.page("$base/$path", .None) for path in ["away", "x", "y", "z"]])
         assert [said(o) for o in crossing] == ["answer to /away", "answer to /x", "answer to /y", "answer to /z"]
+    }
+}
+
+/// What TLS has read from the socket and not given out yet makes no socket ready. The loader has to remember it by itself.
+test "nothing is left lying in the encryption's buffers" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let now = std.sys.Clock.wall()
+        let s = serve_secure(true, [forge(Forged {}, now), forge(test_middle(), now)])?
+        defer end_secure(move s)
+        let page = Request.page("https://example.test:${s.port}/big", .None)
+        for limits in [Limits { turn: 1 }, Limits { queue: 100000 }] {
+            let l = Loader.start(Config { limits: Limits { connect_ms: 20000, response_ms: 20000, idle_ms: 20000, ..limits }, ..secure_config(now) })?
+            defer Loader.close(move l)
+            assert load_all(l, [page.clone(), page.clone()]).all { o => o.result is .Ok(r) && r.body.len() == 5000000 }
+        }
     }
 }
 
