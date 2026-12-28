@@ -1,0 +1,126 @@
+/// The one service through which the other packages reach this one. They need no ffi for it, and a test can put another layer in its place.
+namespace mac
+
+/// What came of reading or writing once.
+@derive(Copy, Eq, Show)
+pub enum Moved {
+    Bytes { n: u64 }
+    /// Nothing is there, or there is no room. Only descriptors that don't wait say this.
+    Nothing
+    /// The other end is closed.
+    Ended
+    Broken { code: i32 }
+}
+
+pub service System default System.Live {
+    /// Two connected sockets that no other program inherits, with buffers of `buffer` bytes in each direction. Writing to one whose other end is closed fails and doesn't end the process.
+    fn pair(buffer: i32) -> (std.os.Fd, std.os.Fd) fails { std.os.Errno }
+    /// From now on `read` and `write` of this descriptor say `Nothing` instead of waiting.
+    fn never_wait(fd: std.os.Fd) fails { std.os.Errno }
+    /// Appends at most `most` bytes.
+    fn read(fd: std.os.BorrowedFd, mut into: std.bytes.Bytes, most: u64) -> Moved
+    fn write(fd: std.os.Fd, bytes: [u8]) -> Moved
+    /// Waits until one of two descriptors has something to read or is closed, or until the time is up. Says which.
+    fn wait(one: std.os.Fd, two: std.os.Fd, ms: Option<u64>) -> (bool, bool)
+    fn close(move fd: std.os.Fd)
+
+    /// See `mac.new_shared`, `mac.Shared.open`, `mac.Shared.read`, `mac.Shared.write` and `mac.Shared.close`.
+    fn new_shared(bytes: u64) -> std.os.Fd fails { std.os.Errno }
+    fn map(fd: std.os.Fd, bytes: u64, writable: bool) -> Shared fails { std.os.Errno }
+    fn load(memory: Shared, from: u64, mut into: [u8]) -> bool
+    fn store(memory: Shared, to: u64, bytes: [u8]) -> bool
+    fn unmap(move memory: Shared)
+
+    /// See `mac.spawn`, `mac.Child.ended` and `mac.Child.end`.
+    fn spawn(path: str, args: Vec<str>, pass: Vec<std.os.BorrowedFd>) -> Child fails { std.os.Errno }
+    fn end(move child: Child) -> std.sys.Exit
+    /// See `mac.footprint` and `mac.is_locked_in`.
+    fn footprint(pid: i32) -> Option<u64>
+    fn is_locked_in(pid: i32) -> bool
+
+    /// See `mac.end_with`, `mac.Lifeline.exit`, `mac.limit` and `mac.lock_in`.
+    fn end_with(move fd: std.os.Fd) -> Lifeline fails { std.sys.IoError }
+    fn exit(move life: Lifeline, code: u8)
+    fn limit(memory: u64, files: u64) fails { std.os.Errno }
+    fn lock_in(profile: str) fails { NotLockedIn }
+}
+
+/// The real system.
+pub layer System.Live: System needs { Darwin, std.sys.Random, std.sys.Threads } {
+    fn pair(buffer: i32) -> (std.os.Fd, std.os.Fd) fails { std.os.Errno } { new_pair(buffer)? }
+    fn never_wait(fd: std.os.Fd) fails { std.os.Errno } {
+        let raw = fd.borrow().raw_fd()
+        let _ = Darwin.fcntl(raw, std.os.F_SETFL, Darwin.fcntl(raw, std.os.F_GETFL, 0)? | std.os.O_NONBLOCK)?
+    }
+    fn read(fd: std.os.BorrowedFd, mut into: std.bytes.Bytes, most: u64) -> Moved { read_once(fd, mut into, most) }
+    fn write(fd: std.os.Fd, bytes: [u8]) -> Moved { write_once(fd, bytes) }
+    fn wait(one: std.os.Fd, two: std.os.Fd, ms: Option<u64>) -> (bool, bool) { wait_for(one, two, ms) }
+    fn close(move fd: std.os.Fd) { close_fd(move fd) }
+
+    fn new_shared(bytes: u64) -> std.os.Fd fails { std.os.Errno } { mac.new_shared(bytes)? }
+    fn map(fd: std.os.Fd, bytes: u64, writable: bool) -> Shared fails { std.os.Errno } { Shared.open(fd, bytes, writable)? }
+    fn load(memory: Shared, from: u64, mut into: [u8]) -> bool { memory.read(from, mut into) }
+    fn store(memory: Shared, to: u64, bytes: [u8]) -> bool { memory.write(to, bytes) }
+    fn unmap(move memory: Shared) { memory.close() }
+
+    fn spawn(path: str, args: Vec<str>, pass: Vec<std.os.BorrowedFd>) -> Child fails { std.os.Errno } { mac.spawn(path, args, pass)? }
+    fn end(move child: Child) -> std.sys.Exit { child.end() }
+    fn footprint(pid: i32) -> Option<u64> { mac.footprint(pid) }
+    fn is_locked_in(pid: i32) -> bool { mac.is_locked_in(pid) }
+
+    fn end_with(move fd: std.os.Fd) -> Lifeline fails { std.sys.IoError } { mac.end_with(move fd)? }
+    fn exit(move life: Lifeline, code: u8) { life.exit(code) }
+    fn limit(memory: u64, files: u64) fails { std.os.Errno } { mac.limit(memory, files)? }
+    fn lock_in(profile: str) fails { NotLockedIn } { mac.lock_in(profile)? }
+}
+
+/// The most that one `read` asks for. The buffers of the sockets hold no more than a few of these.
+priv const READ: u64 = 256u64 * 1024u64
+
+priv fn read_once(fd: std.os.BorrowedFd, mut into: std.bytes.Bytes, most: u64) -> Moved needs { Darwin } {
+    let before = into.len()
+    let end = before + std.num.min(most, READ)
+    into.resize(end, 0)
+    let result = loop {
+        let got = try { moved(Darwin.read(fd.raw_fd(), mut into.slice_mut(before, end))?) } catch { std.os.Errno { code } => failed(code) }
+        if got is .Broken { code } && code == std.os.EINTR { continue }
+        break got
+    }
+    into.truncate(before + (if result is .Bytes { n } { n } else { 0 }))
+    result
+}
+
+priv fn write_once(fd: std.os.Fd, bytes: [u8]) -> Moved needs { Darwin } {
+    loop {
+        let got = try { moved(Darwin.write(fd.borrow().raw_fd(), bytes)?) } catch { std.os.Errno { code } => failed(code) }
+        if got is .Broken { code } && code == std.os.EINTR { continue }
+        break got
+    }
+}
+
+priv fn moved(n: i64) -> Moved { if n <= 0 { .Ended } else { .Bytes { n: n.to_u64() } } }
+priv fn failed(code: i32) -> Moved { if code == std.os.EAGAIN { .Nothing } else if code == std.os.EPIPE { .Ended } else { .Broken { code } } }
+
+priv fn new_pair(buffer: i32) -> (std.os.Fd, std.os.Fd) needs { Darwin } fails { std.os.Errno } {
+    let raw = Pair { one: -1, two: -1 }
+    let _ = Darwin.socketpair(std.os.AF_UNIX, std.os.SOCK_STREAM, 0, mut raw)?
+    let one = std.os.from_raw(raw.one)
+    errdefer close_fd(move one)
+    let two = std.os.from_raw(raw.two)
+    errdefer close_fd(move two)
+    for fd in [raw.one, raw.two] {
+        let _ = Darwin.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+        let _ = Darwin.setsockopt(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, std.os.SockOpt { value: 1 }, 4)?
+        for option in [std.os.SO_SNDBUF, std.os.SO_RCVBUF] { let _ = Darwin.setsockopt(fd, std.os.SOL_SOCKET, option, std.os.SockOpt { value: buffer }, 4)? }
+    }
+    (move one, move two)
+}
+
+priv fn wait_for(one: std.os.Fd, two: std.os.Fd, ms: Option<u64>) -> (bool, bool) needs { Darwin } {
+    // `poll` takes an `i32`. A wait that ends early is no harm: the caller looks at the time itself.
+    let limit = if ms is .Some(n) { std.num.min(n, 60_000).to_i32() } else { -1 }
+    let fds = std.os.poll_batch_fd(one.borrow(), std.os.POLLIN)
+    fds.items[1] = std.os.PollFd.new(two.borrow(), std.os.POLLIN)
+    let ready = try { Darwin.poll(mut fds, 2, limit)? } catch { std.os.Errno { .. } => 0 }
+    (ready > 0 && fds.items[0].revents != 0, ready > 0 && fds.items[1].revents != 0)
+}

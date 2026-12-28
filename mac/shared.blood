@@ -13,7 +13,7 @@ pub const MAX_SHARED: u64 = 4u64 * 1024u64 * 1024u64 * 1024u64
 pub linear struct Shared { priv at: u64, priv bytes: u64, priv writable: bool }
 
 /// Makes an object of `bytes` zero bytes that has no name any more when this returns: only a process that gets the descriptor can open it.
-pub fn new_shared(bytes: u64) -> std.os.Fd needs { Darwin, std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+pub fn new_shared(bytes: u64) -> std.os.Fd needs { Darwin, std.sys.Random } fails { std.os.Errno } {
     if bytes == 0 || bytes > MAX_SHARED { fail std.os.Errno { code: std.os.EINVAL } }
     // A name nobody else guesses in the moment that it has one. The system takes at most 31 bytes.
     let name = "/carmine-"
@@ -23,17 +23,17 @@ pub fn new_shared(bytes: u64) -> std.os.Fd needs { Darwin, std.os.Libc, std.sys.
         name.push(letters[at..at + 1])
     }
     let fd = open_nameless(name)?
-    errdefer std.os.close_quiet(move fd)
+    errdefer close_fd(move fd)
     // Once only: macOS refuses to change the size of an object that has one, so nobody can cut the memory off under the other side.
-    std.os.ftruncate(mut fd, (bytes + PAGE - 1) / PAGE * PAGE)?
+    let _ = Darwin.ftruncate(fd.borrow().raw_fd(), ((bytes + PAGE - 1) / PAGE * PAGE).to_i64())?
     fd
 }
 
-priv fn open_nameless(name: str) -> std.os.Fd needs { Darwin, std.os.Libc } fails { std.os.Errno } {
+priv fn open_nameless(name: str) -> std.os.Fd needs { Darwin } fails { std.os.Errno } {
     provide { std.mem.Arena } {
-        let text = try { std.ffi.CStr.from_str(name)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+        let text = c_text(name)?
         let fd = std.os.from_raw(Darwin.shm_open(text, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o600)?)
-        errdefer std.os.close_quiet(move fd)
+        errdefer close_fd(move fd)
         let _ = Darwin.shm_unlink(text)?
         fd
     }

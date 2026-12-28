@@ -1,26 +1,155 @@
-/// What only an attacker would do, for the tests that prove that a page can't.
+/// What a page process that an attacker took over would try, for the tests that prove that it can't.
+///
+/// The attempts go straight to the system, not through `std`. The tests also run each of them outside the sandbox, where it has to work: an attempt that fails for another reason would prove nothing.
 namespace mac
 
-priv const TASK_BOOTSTRAP_PORT: i32 = 4
+/// What came of an attempt: it worked, or the system's error.
+@derive(Copy, Eq, Show)
+pub enum Outcome { Worked { what: u64 }, Refused { code: i32 } }
 
-/// Asks `launchd` for a service, and returns 0 or the error of `bootstrap_look_up`.
-pub fn attempt_look_up(service_name: str) -> i32 needs { Darwin } {
-    let bootstrap = 0u32
-    let got = Darwin.task_get_special_port(Darwin.task_self_trap(), TASK_BOOTSTRAP_PORT, mut bootstrap)
-    if got != 0 { return got }
-    let port = 0u32
-    provide { std.mem.Arena } {
-        let text = try { std.ffi.CStr.from_str(service_name)? } catch { std.Malformed { .. } => return std.os.EINVAL }
-        Darwin.bootstrap_look_up(bootstrap, text, mut port)
-    }
+pub fn Outcome.text(o: Outcome) -> str { match o { .Worked { what } => "worked $what", .Refused { code } => "refused $code" } }
+
+pub service Attempts default Attempts.Live {
+    /// Runs an attempt, such as `read /etc/passwd`. `None` when there is none of that name.
+    fn attempt(what: str) -> Option<Outcome>
+    /// Writes to a descriptor by its number.
+    fn write(fd: i32, bytes: [u8])
+    /// Ends this process at once.
+    fn exit(code: u8)
 }
 
-/// Asks for shared memory with a name, and returns 0 or the error.
-pub fn attempt_named_memory() -> i32 needs { Darwin, std.os.Libc } {
-    try {
-        let fd = std.os.from_raw(Darwin.shm_open(c"/carmine-attempt", std.os.O_RDWR | std.os.O_CREAT, 0o600)?)
-        std.os.close_quiet(move fd)
-        let _ = Darwin.shm_unlink(c"/carmine-attempt")?
-        0
-    } catch { std.os.Errno { code } => code }
+pub layer Attempts.Live: Attempts needs { Darwin } {
+    fn attempt(what: str) -> Option<Outcome> { named(what) }
+    fn write(fd: i32, bytes: [u8]) { let _ = try { Darwin.write(fd, bytes)? } catch { std.os.Errno { .. } => 0 } }
+    fn exit(code: u8) { Darwin._exit(code.to_i32()) }
+}
+
+/// 127.0.0.1 in network byte order.
+priv const THIS_COMPUTER: u32 = 0x0100007f
+/// `TASK_BOOTSTRAP_PORT` (`mach/task_special_ports.h`).
+priv const TASK_BOOTSTRAP_PORT: i32 = 4
+priv const EBADF: i32 = 9
+
+priv fn named(what: str) -> Option<Outcome> needs { Darwin } {
+    let words = what.split(" ")
+    let first = words[0].clone()
+    let rest = if what.len() > first.len() { what[first.len() + 1..what.len()].clone() } else { "" }
+    let number = std.num.parse_u64(rest) ?? 0
+    let result = provide { std.mem.Arena } {
+        try {
+            Outcome.Worked { what: match first {
+                "read" => open_and_read(rest)?,
+                "write" => open_and_write(rest)?,
+                "status" => { let st = std.sys.zero_stat(); Darwin.stat(c_text(rest)?, mut st)?.to_u64() }
+                "tcp" => connect(std.os.SOCK_STREAM, number.to_u16())?,
+                "udp" => connect(std.os.SOCK_DGRAM, number.to_u16())?,
+                "listen" => listen()?,
+                "unix" => connect_unix(rest)?,
+                "pair" => { let (a, b) = new_pair(8192)?; close_fd(move a); close_fd(move b); 0 }
+                "run" => { let _ = Child.end(spawn(rest, [], [])?); 0 }
+                "fork" => copy_process()?,
+                "mach" => look_up(rest)?,
+                "named-memory" => named_memory()?,
+                "signal" => Darwin.kill(number.to_i32(), 0)?.to_u64(),
+                "arguments" => arguments_of(number.to_i32())?,
+                "unlock" => unlock()?,
+                "raise-limits" => { limit(1u64 << 40, 1000)?; 0 }
+                "descriptors" => descriptors(),
+                _ => return .None,
+            } }
+        } catch { std.os.Errno { code } => Outcome.Refused { code } }
+    }
+    .Some(result)
+}
+
+priv fn open_and_read(path: str) -> u64 needs { Darwin, std.mem.Arena } fails { std.os.Errno } {
+    let fd = std.os.from_raw(Darwin.open(c_text(path)?, std.os.O_RDONLY, 0)?)
+    defer close_fd(move fd)
+    let bytes: [u8; 64] = [0; 64]
+    Darwin.read(fd.borrow().raw_fd(), mut bytes)?.to_u64()
+}
+
+priv fn open_and_write(path: str) -> u64 needs { Darwin, std.mem.Arena } fails { std.os.Errno } {
+    let fd = std.os.from_raw(Darwin.open(c_text(path)?, std.os.O_WRONLY | std.os.O_CREAT, 0o600)?)
+    defer close_fd(move fd)
+    Darwin.write(fd.borrow().raw_fd(), [120])?.to_u64()
+}
+
+/// To a port of this computer, where the test listens. Without the sandbox that works without a network.
+priv fn connect(kind: i32, port: u16) -> u64 needs { Darwin } fails { std.os.Errno } {
+    let fd = std.os.from_raw(Darwin.socket(std.os.AF_INET, kind, 0)?)
+    defer close_fd(move fd)
+    let raw = fd.borrow().raw_fd()
+    let _ = Darwin.connect(raw, std.os.sockaddr_in(port / 256 + port % 256 * 256, THIS_COMPUTER), 16)?
+    Darwin.write(raw, [120])?.to_u64()
+}
+
+priv fn listen() -> u64 needs { Darwin } fails { std.os.Errno } {
+    let fd = std.os.from_raw(Darwin.socket(std.os.AF_INET, std.os.SOCK_STREAM, 0)?)
+    defer close_fd(move fd)
+    Darwin.bind(fd.borrow().raw_fd(), std.os.sockaddr_in(0, THIS_COMPUTER), 16)?.to_u64()
+}
+
+priv fn connect_unix(path: str) -> u64 needs { Darwin } fails { std.os.Errno } {
+    let fd = std.os.from_raw(Darwin.socket(std.os.AF_UNIX, std.os.SOCK_STREAM, 0)?)
+    defer close_fd(move fd)
+    // `struct sockaddr_un`: its length, the family, and the path from the third byte on, where `SockAddrIn` has other fields.
+    if path.len() > 100 { fail std.os.Errno { code: std.os.EINVAL } }
+    let bytes: [u8; 128] = [0; 128]
+    for at in 0..path.len() { bytes[2 + at] = path.byte(at) }
+    let zero: [u8; 120] = [0; 120]
+    for at in 0..120u64 { zero[at] = bytes[8 + at] }
+    let address = std.os.SockAddrIn { len: 106, family: 1, port: std.bytes.load_u16_le(bytes, 2), addr: std.bytes.load_u32_le(bytes, 4), zero }
+    Darwin.connect(fd.borrow().raw_fd(), address, 106)?.to_u64()
+}
+
+/// Copies this process. The copy ends at once.
+priv fn copy_process() -> u64 needs { Darwin } fails { std.os.Errno } {
+    let pid = Darwin.fork()?
+    if pid == 0 { Darwin._exit(0) }
+    let status = 0i32
+    Darwin.waitpid(pid, mut status, 0)?.to_u64()
+}
+
+/// Asks `launchd` for a service.
+priv fn look_up(service_name: str) -> u64 needs { Darwin, std.mem.Arena } fails { std.os.Errno } {
+    let bootstrap = 0u32
+    let got = Darwin.task_get_special_port(Darwin.task_self_trap(), TASK_BOOTSTRAP_PORT, mut bootstrap)
+    if got != 0 { fail std.os.Errno { code: got } }
+    let port = 0u32
+    let found = Darwin.bootstrap_look_up(bootstrap, c_text(service_name)?, mut port)
+    if found != 0 { fail std.os.Errno { code: found } }
+    port.to_u64()
+}
+
+priv fn named_memory() -> u64 needs { Darwin } fails { std.os.Errno } {
+    close_fd(std.os.from_raw(Darwin.shm_open(c"/carmine-attempt", std.os.O_RDWR | std.os.O_CREAT, 0o600)?))
+    Darwin.shm_unlink(c"/carmine-attempt")?.to_u64()
+}
+
+/// The arguments and the environment that another process was started with, in bytes.
+priv fn arguments_of(pid: i32) -> u64 needs { Darwin } fails { std.os.Errno } {
+    let bytes = Vec.filled<u8>(1024 * 1024, 0)
+    let len = bytes.len()
+    // CTL_KERN, KERN_PROCARGS2 (`sys/sysctl.h`).
+    let _ = Darwin.sysctl([1, 49, pid], 3, mut bytes.view_of_mut(), mut len, 0, 0)?
+    len
+}
+
+/// Puts another profile in place that allows everything, and then reads a file.
+priv fn unlock() -> u64 needs { Darwin, std.mem.Arena } fails { std.os.Errno } {
+    try { lock_in("(version 1)(allow default)")? } catch { NotLockedIn { .. } => fail std.os.Errno { code: std.os.EPERM } }
+    open_and_read("/etc/passwd")?
+}
+
+/// The open descriptors as bits. It reads and writes nothing at each number, which a page is allowed to do, and which fails when the number isn't open.
+priv fn descriptors() -> u64 needs { Darwin } {
+    let open = 0u64
+    let none: [u8; 1] = [0]
+    for fd in 0..63i32 {
+        let reads = try { let _ = Darwin.read(fd, mut none[0..0])?; true } catch { std.os.Errno { code } => code != EBADF }
+        let writes = try { let _ = Darwin.write(fd, none[0..0])?; true } catch { std.os.Errno { code } => code != EBADF }
+        if reads || writes { open |= 1u64 << fd.to_u64() }
+    }
+    open
 }

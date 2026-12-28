@@ -1,11 +1,14 @@
-/// System calls of macOS that `std` doesn't have. The only package of ours with ffi.
+/// System calls of macOS. The only package of ours with ffi. The other packages use its service `System`.
 ///
-/// `std.os` and `std.sys` already have descriptors, socket pairs, polling, waiting for children and the calls behind `posix_spawn`. What is missing there is here: the sandbox, shared memory without a file, limits, and a spawn that passes on nothing by accident.
+/// `std.os.Libc` and `std.sys.ProcSys` bind many of the same functions. They can't be used here: a program may only provide a layer over C services when all of them belong to the layer's own package. What `std` has as plain types and functions is used: descriptors, exit states, the layouts of C structures.
 namespace mac
 
 /// A limit of `setrlimit`, soft and hard.
 @derive(Copy) @repr(C)
 priv struct Limit { soft: u64, hard: u64 }
+
+@derive(Copy) @repr(C)
+priv struct Pair { one: i32, two: i32 }
 
 /// The C functions. Only this package can call them; the functions around them check what C doesn't.
 @target(os: "macos")
@@ -14,18 +17,61 @@ pub shareable extern service Darwin {
     priv fn sandbox_free_error(error: u64) = "sandbox_free_error"
     /// Not in a header, but exported since macOS 10.7 and used by every large browser. An `operation` of 0 asks whether there is a sandbox at all.
     priv fn sandbox_check(pid: i32, operation: u64, kind: i32) -> i32 = "sandbox_check"
+
     priv fn shm_open(name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "shm_open"
     priv fn shm_unlink(name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "shm_unlink"
+    priv fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate"
     priv fn mmap(at: u64, len: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> i64 fails { std.os.Errno } = "mmap"
     /// Only fails for a range that isn't mapped, which `Shared` rules out.
     priv fn munmap(at: u64, len: u64) -> i32 = "munmap"
     priv fn copy_from(@ptr mut into: [u8], from: u64, len: u64) -> u64 = "memcpy"
     priv fn copy_to(into: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
     priv fn text_from(@ptr mut into: [u8], from: u64, room: u64) -> u64 = "strlcpy"
+
+    priv fn socketpair(domain: i32, kind: i32, protocol: i32, mut fds: Pair) -> i32 fails { std.os.Errno } = "socketpair"
+    priv fn setsockopt(fd: i32, level: i32, name: i32, value: std.os.SockOpt, len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    priv fn fcntl(fd: i32, command: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    priv fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    priv fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write"
+    priv fn poll(mut fds: std.os.PollBatch, count: u32, ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    priv fn close(fd: i32) -> i32 = "close"
+
+    priv fn posix_spawn(mut pid: i32, path: std.ffi.CStr, actions: std.sys.SpawnActions, attributes: std.sys.SpawnAttrs, @ptr argv: [u64], @ptr envp: [u64]) -> i32 = "posix_spawn"
+    priv fn actions_init(mut actions: std.sys.SpawnActions) -> i32 = "posix_spawn_file_actions_init"
+    priv fn actions_destroy(mut actions: std.sys.SpawnActions) -> i32 = "posix_spawn_file_actions_destroy"
+    priv fn actions_open(mut actions: std.sys.SpawnActions, fd: i32, path: std.ffi.CStr, flags: i32, mode: u16) -> i32 = "posix_spawn_file_actions_addopen"
+    priv fn actions_dup(mut actions: std.sys.SpawnActions, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    priv fn attributes_init(mut attributes: std.sys.SpawnAttrs) -> i32 = "posix_spawnattr_init"
+    priv fn attributes_destroy(mut attributes: std.sys.SpawnAttrs) -> i32 = "posix_spawnattr_destroy"
+    priv fn attributes_flags(mut attributes: std.sys.SpawnAttrs, flags: i16) -> i32 = "posix_spawnattr_setflags"
+    priv fn attributes_mask(mut attributes: std.sys.SpawnAttrs, set: std.sys.SigSet) -> i32 = "posix_spawnattr_setsigmask"
+    priv fn attributes_default(mut attributes: std.sys.SpawnAttrs, set: std.sys.SigSet) -> i32 = "posix_spawnattr_setsigdefault"
+    priv fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    priv fn waitid(kind: i32, id: u32, mut info: std.sys.WaitSigInfo, options: i32) -> i32 fails { std.os.Errno } = "waitid"
+    priv fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill"
+    priv fn _exit(status: i32) = "_exit"
+
     priv fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, @ptr mut into: [u8], len: i32) -> i32 = "proc_pidinfo"
     priv fn proc_pid_rusage(pid: i32, flavor: i32, @ptr mut into: [u8]) -> i32 = "proc_pid_rusage"
     priv fn setrlimit(resource: i32, limit: Limit) -> i32 fails { std.os.Errno } = "setrlimit"
+
+    // Only for `attempts.blood`.
+    priv fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    priv fn stat(path: std.ffi.CStr, mut into: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat"
+    priv fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    priv fn connect(fd: i32, address: std.os.SockAddrIn, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    priv fn bind(fd: i32, address: std.os.SockAddrIn, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    priv fn fork() -> i32 fails { std.os.Errno } = "fork"
+    priv fn sysctl(@ptr name: [i32], count: u32, @ptr mut old: [u8], mut old_len: u64, new: u64, new_len: u64) -> i32 fails { std.os.Errno } = "sysctl"
     priv fn task_self_trap() -> u32 = "task_self_trap"
     priv fn task_get_special_port(task: u32, which: i32, mut port: u32) -> i32 = "task_get_special_port"
     priv fn bootstrap_look_up(bootstrap: u32, name: std.ffi.CStr, mut port: u32) -> i32 = "bootstrap_look_up"
+}
+
+/// Closes a descriptor. There is nothing to do about a failure.
+priv fn close_fd(move fd: std.os.Fd) needs { Darwin } { let _ = Darwin.close(std.os.into_raw(move fd)) }
+
+/// A text for C.
+priv fn c_text(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+    try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
 }

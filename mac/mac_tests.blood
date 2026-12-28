@@ -2,9 +2,9 @@
 namespace mac
 
 /// One to write and one to read, as the two processes have them.
-priv fn two_mappings(bytes: u64) -> (Shared, Shared) needs { Darwin, std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+priv fn two_mappings(bytes: u64) -> (Shared, Shared) needs { Darwin, std.sys.Random } fails { std.os.Errno } {
     let fd = new_shared(bytes)?
-    defer std.os.close_quiet(move fd)
+    defer close_fd(move fd)
     let one = Shared.open(fd, bytes, true)?
     errdefer Shared.close(move one)
     let two = Shared.open(fd, bytes, false)?
@@ -12,7 +12,7 @@ priv fn two_mappings(bytes: u64) -> (Shared, Shared) needs { Darwin, std.os.Libc
 }
 
 test "what one mapping writes the other reads, and nothing past the end" {
-    provide { Darwin, std.os.Libc, std.sys.Random.Live } {
+    provide { Darwin, std.sys.Random.Live } {
         let (one, two) = two_mappings(100_000)?
         assert one.write(99_997, [1, 2, 3])
         let got: [u8; 4] = [9; 4]
@@ -30,23 +30,23 @@ test "what one mapping writes the other reads, and nothing past the end" {
 }
 
 test "the size of shared memory can't change after it was made" {
-    provide { Darwin, std.os.Libc, std.sys.Random.Live } {
+    provide { Darwin, std.sys.Random.Live } {
         let fd = new_shared(PAGE)?
-        assert (try std.os.ftruncate(mut fd, 0)) is .Err(_)
-        assert (try std.os.ftruncate(mut fd, 10 * PAGE)) is .Err(_)
-        std.os.close_quiet(move fd)
+        assert (try Darwin.ftruncate(fd.borrow().raw_fd(), 0)) is .Err(_)
+        assert (try Darwin.ftruncate(fd.borrow().raw_fd(), 10 * PAGE.to_i64())) is .Err(_)
+        close_fd(move fd)
         assert (try new_shared_size(0)) is .Err(_)
         assert (try new_shared_size(MAX_SHARED + 1)) is .Err(_)
     }
 }
 
-priv fn new_shared_size(bytes: u64) needs { Darwin, std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+priv fn new_shared_size(bytes: u64) needs { Darwin, std.sys.Random } fails { std.os.Errno } {
     let fd = new_shared(bytes)?
-    std.os.close_quiet(move fd)
+    close_fd(move fd)
 }
 
 test "memory costs nothing until it is written" {
-    provide { Darwin, std.os.Libc, std.sys.Random.Live } {
+    provide { Darwin, std.sys.Random.Live } {
         let me = std.os.current_pid().to_i32()
         let .Some(before) = footprint(me) else { assert false; return }
         let size = 1024u64 * 1024 * 1024
@@ -63,7 +63,7 @@ test "memory costs nothing until it is written" {
 }
 
 test "a child is ended and nothing is left of it" {
-    provide { Darwin, std.os.Libc, std.sys.ProcSys } {
+    provide { Darwin } {
         let child = spawn("/bin/sleep", ["100"], [])?
         let pid = child.pid()
         assert child.ended().is_none()
@@ -81,11 +81,11 @@ test "a child is ended and nothing is left of it" {
 }
 
 test "a program that isn't there fails" {
-    provide { Darwin, std.os.Libc, std.sys.ProcSys } {
+    provide { Darwin } {
         assert (try spawn_and_end("/no/such/program")) is .Err(e) && e == std.os.Errno { code: std.os.ENOENT }
     }
 }
 
-priv fn spawn_and_end(path: str) needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+priv fn spawn_and_end(path: str) needs { Darwin } fails { std.os.Errno } {
     let _ = Child.end(spawn(path, [], [])?)
 }
