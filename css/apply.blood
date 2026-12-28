@@ -190,7 +190,7 @@ pub fn Worth.set(x: Worth, mut c: Computed, p: Prop, v: Val) {
             }
         }
         .Contain => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Words { of } && (of.contains(.Paint) || of.contains(.Layout) || of.contains(.Strict) || of.contains(.Content)) { c.isolate = true; c.contain_fixed = true } }
-        .ContainerType => { if w is .Size | .InlineSize { c.isolate = true } }
+        .ContainerType => { c.container = match w { .Size => .Size, .InlineSize => .InlineSize, _ => .None }; if c.container != .None { c.isolate = true } }
         .Appearance => { c.native = w != .None }, .Resize => { c.resize = resize_of(w) ?? .None }
         .ScrollBehavior => { c.smooth_scroll = w == .Smooth }, .ScrollbarWidth => { c.hide_scrollbar = w == .None }
         .ScrollMarginTop | .ScrollMarginRight | .ScrollMarginBottom | .ScrollMarginLeft => { if v is .Dim { d } { c.scroll_margin[p.index() - Prop.ScrollMarginTop.index()] = x.px(d) } }
@@ -273,7 +273,7 @@ priv fn copy_property(mut c: Computed, from: Computed, p: Prop) {
         .ColumnCount => { c.column_count = from.column_count }, .ColumnWidth => { c.column_width = from.column_width }, .ColumnSpan => { c.span_all = from.span_all }
         .ColumnRuleWidth => { c.column_rule.width = from.column_rule.width }, .ColumnRuleStyle => { c.column_rule.style = from.column_rule.style }, .ColumnRuleColor => { c.column_rule.color = from.column_rule.color }
         .ObjectFit => { c.object_fit = from.object_fit }, .ObjectPosition => { c.object_x = from.object_x; c.object_y = from.object_y }, .Clip | .ClipPath => { c.clip = from.clip }
-        .Filter => { c.filters = from.filters.clone() }, .BackdropFilter => { c.backdrop_filters = from.backdrop_filters.clone() }, .MixBlendMode => { c.blend = from.blend }, .Isolation | .WillChange | .Contain | .ContainerType => { c.isolate = from.isolate; c.contain_fixed = from.contain_fixed }
+        .Filter => { c.filters = from.filters.clone() }, .BackdropFilter => { c.backdrop_filters = from.backdrop_filters.clone() }, .MixBlendMode => { c.blend = from.blend }, .Isolation | .WillChange | .Contain => { c.isolate = from.isolate; c.contain_fixed = from.contain_fixed }, .ContainerType => { c.container = from.container; c.isolate = c.isolate || from.container != .None }
         .Appearance => { c.native = from.native }, .Resize => { c.resize = from.resize }, .UserSelect => { c.user_select = from.user_select }, .ScrollBehavior => { c.smooth_scroll = from.smooth_scroll }, .ScrollbarWidth => { c.hide_scrollbar = from.hide_scrollbar }
         .ScrollMarginTop | .ScrollMarginRight | .ScrollMarginBottom | .ScrollMarginLeft => { let n = p.index() - Prop.ScrollMarginTop.index(); c.scroll_margin[n] = from.scroll_margin[n] }
         .ScrollPaddingTop | .ScrollPaddingRight | .ScrollPaddingBottom | .ScrollPaddingLeft => { let n = p.index() - Prop.ScrollPaddingTop.index(); c.scroll_padding[n] = from.scroll_padding[n] }
