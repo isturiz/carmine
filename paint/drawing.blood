@@ -86,7 +86,7 @@ priv fn Drawing.draw_item<G: Glyphs>(mut d: Drawing, mut p: Painter, look: Look,
     let seen = d.seen[item.clip.to_u64()]
     match item.what {
         .Open { opacity, lone, .. } => { d.open_group(opacity, lone); return }
-        .Close { veil } => { d.close_group(mut p, l, veil, item, m, pictures); return }
+        .Close { veil } => { d.close_group(mut p, l, veil, item, m, mut g, pictures); return }
         _ => ()
     }
     if seen.bounds.is_empty() || !m.is_finite() { return }
@@ -109,7 +109,7 @@ priv fn Drawing.draw_item<G: Glyphs>(mut d: Drawing, mut p: Painter, look: Look,
 
 /// Whether anything of a box, with `room` device pixels around it, can be seen.
 @inline
-priv fn Drawing.near(d: Drawing, m: Matrix, r: base.Rect, room: f64, seen: Seen) -> bool {
+fn Drawing.near(d: Drawing, m: Matrix, r: base.Rect, room: f64, seen: Seen) -> bool {
     let _ = d.scale
     let b = m.around(Span2.of(r))
     b.x1 + room > seen.bounds.x0.to_f64() && b.x0 - room < seen.bounds.x1.to_f64() && b.y1 + room > seen.bounds.y0.to_f64() && b.y0 - room < seen.bounds.y1.to_f64()
@@ -143,7 +143,7 @@ priv fn Drawing.open_group(mut d: Drawing, opacity: f32, lone: bool) {
 }
 
 /// Only now is it known how large the group is.
-priv fn Drawing.close_group(mut d: Drawing, mut p: Painter, l: List, veil: u32, item: Item, m: Matrix, pictures: Pictures) {
+priv fn Drawing.close_group<G: Glyphs>(mut d: Drawing, mut p: Painter, l: List, veil: u32, item: Item, m: Matrix, mut g: G, pictures: Pictures) {
     let .Some(from) = d.open.try_pop() else { return }
     let at = from.at.to_u64()
     if from.flat {
@@ -162,7 +162,7 @@ priv fn Drawing.close_group(mut d: Drawing, mut p: Painter, l: List, veil: u32, 
     }
     let bounds = d.frame.group_bounds(at)
     d.frame.tasks[at] = Task { op: Op.Open { opacity, end: n.to_u32() }, bounds, cut: 0 }
-    let through = if veil == 0u32 { 0u32 } else { d.draw_veil(mut p, l, veil, item, m, pictures, bounds) }
+    let through = if veil == 0u32 { 0u32 } else { d.draw_veil(mut p, l, veil, item, m, mut g, pictures, bounds) }
     d.frame.tasks.push(Task { op: Op.Close { opacity, veil: through }, bounds, cut: 0 })
 }
 

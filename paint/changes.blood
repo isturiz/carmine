@@ -105,7 +105,14 @@ priv fn traces(look: Look) -> Vec<Trace> {
             if veil != 0u32 {
                 d.matrix(ms[it.space.to_u64()])
                 let v = l.veils[veil.to_u64()]
-                for k in v.from..v.to {
+                if v.words {
+                    for k in v.from..v.to {
+                        let one = l.veil_words[k.to_u64()]
+                        d.matrix(ms[one.space.to_u64()])
+                        d.rect(one.rect)
+                        let _ = l.describe(one, look, mut d)
+                    }
+                } else { for k in v.from..v.to {
                     let part = l.veil_parts[k.to_u64()]
                     let b = l.backdrops[part.backdrop.to_u64()]
                     d.rect(part.area)
@@ -114,7 +121,7 @@ priv fn traces(look: Look) -> Vec<Trace> {
                     d.backdrop(b.image, look.pictures)
                     d.words("${b.image.composite}")
                     d.add(if b.image.luminance { 1u64 } else { 0u64 })
-                }
+                } }
             }
             groups.push(d.h)
             continue

@@ -1,0 +1,85 @@
+/// Backgrounds that are cut to the text.
+namespace paintview
+
+priv const CLEAR: base.Color = base.TRANSPARENT
+
+/// A box of 60 by 20 with one background layer in one colour, cut to `clip`.
+priv fn backed(color: u32, clip: css.Area) -> css.Computed { css.Computed { display: .Block, backgrounds: [css.Background { clip, image: css.Image.Linear { degrees: 0.0, stops: stops([rgb(color), rgb(color)]), repeating: false } }] } }
+
+/// Text in the colour of what is behind it, and the same text in that colour.
+priv fn same(a: Shot, b: Shot) -> bool {
+    for i in 0..a.pixels.len() { let (x, y) = (a.pixels[i], b.pixels[i]); if std.num.max(x, y) - std.num.min(x, y) > 1 { return false } }
+    a.pixels.len() == b.pixels.len()
+}
+
+priv fn blank() -> Vec<u8> { shot(Sketch.new(60.0, 20.0)).pixels }
+
+priv fn written(color: u32, words: str) -> Shot {
+    let p = Sketch.new(60.0, 20.0)
+    let _ = p.words(1, 2.0, 15.0, words, 14.0, rgb(color))
+    shot(p)
+}
+
+test "a background shows in the shape of the text" {
+    let p = Sketch.new(60.0, 20.0)
+    let a = p.block(1, rect(0.0, 0.0, 60.0, 20.0), backed(0x0000ff, .Text))
+    let _ = p.words(a, 2.0, 15.0, "abc", 14.0, CLEAR)
+    let s = shot(p)
+    assert same(s, written(0x0000ff, "abc")) && s.pixels != blank()
+    // Without a text there is nothing to see.
+    let q = Sketch.new(60.0, 20.0)
+    let _ = q.block(1, rect(0.0, 0.0, 60.0, 20.0), backed(0x0000ff, .Text))
+    assert shot(q).pixels == blank()
+}
+
+test "the colour of the background is cut like the lowest layer, and other layers aren't" {
+    let p = Sketch.new(60.0, 20.0)
+    let st = backed(0xff0000, .Text)
+    // A layer without an image, only to say how the colour is cut, and one over the left half.
+    st.backgrounds = [css.Background { image: st.backgrounds[0].image.clone(), size: .Set { w: .Set { to: px(10.0) }, h: .Auto }, repeat_x: false }, css.Background { clip: .Text }]
+    st.background_color = rgb(0x0000ff)
+    let a = p.block(1, rect(0.0, 0.0, 60.0, 20.0), move st)
+    let _ = p.words(a, 2.0, 15.0, "abc", 14.0, CLEAR)
+    let (s, blue) = (shot(p), written(0x0000ff, "abc"))
+    for y in 0..20u32 { assert s.at(5, y) == RED; for x in 11..60u32 { assert s.at(x, y) == blue.at(x, y) } }
+}
+
+/// A text in a box in the box with the background: one that is as usual, positioned, faded, or with a hidden text.
+priv fn deeper(kind: u32) -> Shot {
+    let p = Sketch.new(60.0, 20.0)
+    let a = p.block(1, rect(0.0, 0.0, 60.0, 20.0), backed(0x0000ff, .Text))
+    let st = css.Computed { display: .InlineBlock }
+    if kind == 1 { st.position = .Relative }
+    if kind == 2 { st.opacity = 0.5 }
+    let b = p.block(a, rect(2.0, 0.0, 50.0, 20.0), move st)
+    let _ = p.words(b, 2.0, 15.0, "abc", 14.0, CLEAR)
+    if kind == 3 { let n = p.styles.len(); p.styles[n - 1].text.visibility = .Hidden }
+    shot(p)
+}
+
+test "text deeper inside counts, unless it is hidden or painted by itself" {
+    assert same(deeper(0), written(0x0000ff, "abc")) && deeper(1).pixels == blank() && deeper(2).pixels == blank() && deeper(3).pixels == blank()
+}
+
+priv fn saying(words: str) -> Scene {
+    let p = Sketch.new(60.0, 20.0)
+    let a = p.block(1, rect(0.0, 0.0, 60.0, 20.0), backed(0x0000ff, .Text))
+    let _ = p.words(a, 2.0, 15.0, words, 14.0, CLEAR)
+    scene("", move p)
+}
+
+test "a change of the text changes the background" {
+    let (a, b) = (saying("abc"), saying("abd"))
+    let (la, lb) = (a.page.list(), b.page.list())
+    // The boxes around the glyphs are different too, so only the background's own rectangle proves it.
+    assert paint.changes(a.look(la), a.look(la)).is_empty()
+    assert paint.changes(a.look(la), b.look(lb)).any { r => r.x <= 0.0 && r.x + r.w >= 60.0 }
+}
+
+test "a thousand boxes around a text, each cut to it, end soon" {
+    let p = Sketch.new(60.0, 20.0)
+    let at: u32 = 1
+    for _ in 0..1000 { at = p.block(at, rect(0.0, 0.0, 60.0, 20.0), backed(0x0000ff, .Text)) }
+    for i in 0..1000 { let _ = p.words(at, (i % 60).to_f32(), 15.0, "abc", 14.0, CLEAR) }
+    assert shot(p).pixels != blank()
+}

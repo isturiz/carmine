@@ -1,4 +1,5 @@
 /// Masks: an element is drawn as a group, and what its mask covers of that is laid on the page (CSS Masking 1, section 7).
+/// A background that is cut to the text (`background-clip: text`) is a group too, and its mask is the text.
 ///
 /// The layers of a mask are drawn by the same code as backgrounds, so pictures, vectors and gradients work alike, and in turned spaces too.
 namespace paint
@@ -7,9 +8,14 @@ namespace paint
 @derive(Copy, Eq, Show)
 struct VeilPart { backdrop: u32, area: base.Rect, corners: u32 }
 
-/// Layers `from..to` of a list or of a frame, the first on top. The one at place 0 stands for no mask.
+/// Layers `from..to` of a list or of a frame, the first on top. The one at place 0 stands for no mask. In a list it can be texts instead,
+/// `veil_words[from..to]`.
 @derive(Copy, Eq, Show)
-struct Veil { from: u32, to: u32 }
+struct Veil { from: u32, to: u32, words: bool = false }
+
+/// How many fragments are looked through for texts that cut backgrounds. A box inside of a box goes through the same ones again, and there
+/// can be thousands around each other.
+priv const SEARCHED: u64 = 300_000
 
 /// A layer of a mask in a frame: tasks `from..to` of `Frame.veil_tasks`.
 @derive(Copy, Eq, Show)
@@ -27,13 +33,73 @@ fn List.veil_of(mut l: List, s: css.Computed, f: layout.Fragment, corners: u32) 
     (l.veils.len() - 1).to_u32()
 }
 
+/// The text of a box and of what is in it as a mask, or 0 when there is none. What is positioned, turned or faded inside of it is painted
+/// by itself, and doesn't cut the background of something else.
+fn List.words_of(mut l: List, s: Sorter, styles: css.Styles, tree: layout.Tree, ix: u32) -> u32 {
+    let from = l.veil_words.len().to_u32()
+    let todo: Vec<u32> = [ix]
+    while todo.try_pop() is .Some(at) {
+        if l.searched >= SEARCHED { break }
+        l.searched += 1
+        let f = tree.fragments[at.to_u64()]
+        if f.style.to_u64() >= styles.list.len() { continue }
+        let st = styles.list[f.style.to_u64()]
+        let own = s.own[at.to_u64()]
+        if f.content is .Text { .. } {
+            if !(st.text.visibility is .Visible) { continue }
+            let .Some(line) = l.line_of(st, f, l.blackened(own.decor)) else { continue }
+            l.lines[line.to_u64()].color = base.BLACK
+            l.lines[line.to_u64()].shadows = 0
+            l.veil_words.push(Item { what: What.Text { line }, rect: f.rect, space: own.place.space, clip: 0, node: NOBODY, fragment: at })
+            continue
+        }
+        if at != ix && !(f.part is .Anonymous) && (st.stacks() || !(st.position is .Static)) { continue }
+        for c in f.children { if c > at && c.to_u64() < tree.fragments.len() { todo.push(c) } }
+    }
+    let to = l.veil_words.len().to_u32()
+    if to == from { return 0 }
+    l.veils.push(Veil { from, to, words: true })
+    (l.veils.len() - 1).to_u32()
+}
+
+/// The same lines at a text, but opaque: they cut the background like the glyphs do.
+priv fn List.blackened(mut l: List, decor: u32) -> u32 {
+    let chain: Vec<u32> = []
+    let at = decor
+    while at != 0 { chain.push(at); at = l.decors[at.to_u64()].parent }
+    let parent: u32 = 0
+    while chain.try_pop() is .Some(k) {
+        let own = l.decors[k.to_u64()]
+        l.decors.push(Decor { parent, color: base.BLACK, ..own })
+        parent = (l.decors.len() - 1).to_u32()
+    }
+    parent
+}
+
 /// Prepares the layers of a mask for the pixels `bounds`. A layer whose picture is missing has no tasks and covers nothing.
-fn Drawing.draw_veil(mut d: Drawing, mut p: Painter, l: List, veil: u32, item: Item, m: Matrix, pictures: Pictures, bounds: Pixels) -> u32 {
+fn Drawing.draw_veil<G: Glyphs>(mut d: Drawing, mut p: Painter, l: List, veil: u32, item: Item, m: Matrix, mut g: G, pictures: Pictures, bounds: Pixels) -> u32 {
     let from = d.frame.veil_layers.len().to_u32()
     let v = l.veils[veil.to_u64()]
     // Backdrops add their tasks to the frame. For a moment it has a list for them only.
     let page = std.mem.replace(mut d.frame.tasks, [])
     let all = Seen { bounds, cut: 0 }
+    if v.words {
+        let first = d.frame.veil_tasks.len().to_u32()
+        // What is selected doesn't matter here.
+        let marks = Marks.new()
+        for i in v.from..v.to {
+            let it = l.veil_words[i.to_u64()]
+            let .Text { line } = it.what else { continue }
+            let t = l.lines[line.to_u64()]
+            let own = d.spaces[it.space.to_u64()]
+            if own.is_finite() && d.near(own, t.ink, 1.0, all) { d.draw_words(mut p, l, t, it, own, mut g, marks, all) }
+        }
+        for t in d.frame.tasks { d.frame.veil_tasks.push(t) }
+        d.frame.tasks = move page
+        d.frame.veil_layers.push(VeilLayer { from: first, to: d.frame.veil_tasks.len().to_u32(), composite: .Add, luminance: false })
+        d.frame.veils.push(Veil { from, to: from + 1 })
+        return (d.frame.veils.len() - 1).to_u32()
+    }
     for i in v.from..v.to {
         let part = l.veil_parts[i.to_u64()]
         let b = l.backdrops[part.backdrop.to_u64()]

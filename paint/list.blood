@@ -140,6 +140,9 @@ pub struct List {
     priv drawings: Vec<Drawn> = []
     priv veils: Vec<Veil> = []
     priv veil_parts: Vec<VeilPart> = []
+    /// Texts that cut a background, and how many fragments were searched for them.
+    priv veil_words: Vec<Item> = []
+    priv searched: u64 = 0
 }
 
 /// The box and what is inside its borders.
@@ -195,7 +198,8 @@ fn List.add(mut l: List, what: What, rect: base.Rect, at: Place, node: dom.NodeI
 }
 
 /// Shadows, background and borders of a box (CSS 2.2, appendix E, steps 1, 2, 4 and 7.2.1). `canvas` boxes gave their background to the page.
-fn List.draw_box(mut l: List, s: css.Computed, f: layout.Fragment, ix: u32, at: Place, corners: u32, canvas: bool) {
+/// `words` is the mask for layers that are cut to the text.
+fn List.draw_box(mut l: List, s: css.Computed, f: layout.Fragment, ix: u32, at: Place, corners: u32, canvas: bool, words: u32) {
     let inner = inside(f.rect, f.border)
     let shy = corners != 0 && covers_all_round(s, f.border)
     let n = s.shadows.len()
@@ -206,8 +210,9 @@ fn List.draw_box(mut l: List, s: css.Computed, f: layout.Fragment, ix: u32, at: 
     if !canvas {
         // The colour is cut like the image at the bottom.
         let last = if s.backgrounds.is_empty() { css.Area.Border } else { s.backgrounds[s.backgrounds.len() - 1].clip }
-        if paints(s.background_color) && !(last is .Text) { l.add(What.Fill { color: s.background_color, corners: l.area_corners(last, corners, f), shy }, area_of(last, f), at, f.node, ix) }
-        l.draw_images(s, f, at, corners, shy, ix)
+        if last is .Text && words != 0 { l.add(What.Open { opacity: 1.0, lone: false, veil: words }, f.rect, at, f.node, ix) }
+        if paints(s.background_color) && !(last is .Text && words == 0) { l.add(What.Fill { color: s.background_color, corners: l.area_corners(last, corners, f), shy: shy && last is .Border }, area_of(last, f), at, f.node, ix) }
+        l.draw_images(s, f, at, corners, shy, ix, words)
     }
     for k in 0..n {
         let sh = s.shadows[n - 1 - k]
@@ -248,15 +253,19 @@ fn List.area_corners(mut l: List, a: css.Area, corners: u32, f: layout.Fragment)
 }
 
 /// The images of a background, the last one at the bottom.
-fn List.draw_images(mut l: List, s: css.Computed, f: layout.Fragment, at: Place, corners: u32, shy: bool, ix: u32) {
+fn List.draw_images(mut l: List, s: css.Computed, f: layout.Fragment, at: Place, corners: u32, shy: bool, ix: u32, words: u32) {
     let n = s.backgrounds.len()
+    // Layers next to each other that are cut to the text are one group. The colour has begun it when the lowest one is.
+    let open = words != 0 && n > 0 && s.backgrounds[n - 1].clip is .Text
     for k in 0..n {
         let b = s.backgrounds[n - 1 - k]
-        // Images cut to the text aren't drawn yet.
-        if b.image is .None || b.clip is .Text { continue }
+        let cut = b.clip is .Text
+        if b.image is .None || (cut && words == 0) { continue }
+        if cut != open { l.add(if cut { What.Open { opacity: 1.0, lone: false, veil: words } } else { What.Close { veil: words } }, f.rect, at, f.node, ix); open = cut }
         l.backdrops.push(Backdrop { origin: area_of(b.origin, f), image: b.clone() })
         l.add(What.Image { at: (l.backdrops.len() - 1).to_u32(), corners: l.area_corners(b.clip, corners, f), shy: shy && b.clip is .Border }, area_of(b.clip, f), at, f.node, ix)
     }
+    if open { l.add(What.Close { veil: words }, f.rect, at, f.node, ix) }
 }
 
 fn List.draw_outline(mut l: List, s: css.Computed, f: layout.Fragment, ix: u32, at: Place, corners: u32) {
@@ -274,8 +283,14 @@ fn List.draw_outline(mut l: List, s: css.Computed, f: layout.Fragment, ix: u32, 
     l.add(What.Outline { at: (l.frames.len() - 1).to_u32(), corners: c }, around, at, f.node, ix)
 }
 
-/// Copies the glyphs of a text fragment and returns its line.
 fn List.draw_text(mut l: List, s: css.Computed, f: layout.Fragment, ix: u32, at: Place, decor: u32) -> Option<u32> {
+    let line = l.line_of(s, f, decor)?
+    l.add(What.Text { line }, f.rect, at, f.node, ix)
+    .Some(line)
+}
+
+/// Copies the glyphs of a text fragment and returns its line.
+fn List.line_of(mut l: List, s: css.Computed, f: layout.Fragment, decor: u32) -> Option<u32> {
     let .Text { runs, baseline, start, end } = f.content else { return .None }
     let from = l.runs.len().to_u32()
     let x: f32 = 0.0
@@ -304,8 +319,6 @@ fn List.draw_text(mut l: List, s: css.Computed, f: layout.Fragment, ix: u32, at:
         let by = known(sh.blur) * 1.5 + 2.0
         ink = ink.join(Span2.of(f.rect).grown(by).moved(known(sh.dx), known(sh.dy)))
     }
-    l.lines.push(Line { shadow, shadows: s.text.text_shadows.len().to_u32(), baseline, color: s.text.color, decor, from, to: l.runs.len().to_u32(), start, end, ink: base.Rect { x: ink.x0.to_f32(), y: ink.y0.to_f32(), w: (ink.x1 - ink.x0).to_f32(), h: (ink.y1 - ink.y0).to_f32() }, digest: d.h })
-    let line = (l.lines.len() - 1).to_u32()
-    l.add(What.Text { line }, f.rect, at, f.node, ix)
-    .Some(line)
+    l.lines.push(Line { shadow, shadows: s.text.text_shadows.len().to_u32(), baseline, color: s.text.text_fill ?? s.text.color, decor, from, to: l.runs.len().to_u32(), start, end, ink: base.Rect { x: ink.x0.to_f32(), y: ink.y0.to_f32(), w: (ink.x1 - ink.x0).to_f32(), h: (ink.y1 - ink.y0).to_f32() }, digest: d.h })
+    .Some((l.lines.len() - 1).to_u32())
 }

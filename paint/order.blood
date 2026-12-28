@@ -498,7 +498,9 @@ priv fn List.draw_fragment(mut l: List, s: Sorter, styles: css.Styles, tree: lay
         if mute { l.items.truncate(l.items.len() - 1) }
     } else if f.part is .Anonymous || f.node == dom.DOCUMENT { return }
     else if !mute {
-        l.draw_box(st, f, ix, own.place, own.corners, f.node == canvas && f.part is .Itself)
+        let cut = !st.backgrounds.is_empty() && st.backgrounds.any({ b => b.clip is .Text })
+        let words = if cut { l.words_of(s, styles, tree, ix) } else { 0u32 }
+        l.draw_box(st, f, ix, own.place, own.corners, f.node == canvas && f.part is .Itself, words)
         // A marker with a glyph for its bullet has that inside.
         if f.part is .Marker && f.content is .Box && f.children.is_empty() { l.add(What.Bullet { kind: st.text.marker, color: st.text.color }, f.rect, own.place, f.node, ix) }
     }
