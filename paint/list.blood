@@ -266,7 +266,7 @@ fn List.draw_text(mut l: List, s: css.Computed, f: layout.Fragment, ix: u32, at:
             l.glyphs.push(g)
             d.add(g.id.to_u64() | (g.advance.to_bits().to_u64() << 32u32))
             if g.dx != 0.0 || g.dy != 0.0 { d.add(g.dx.to_bits().to_u64() | (g.dy.to_bits().to_u64() << 32u32)) }
-            let (gx, gy) = (known(f.rect.x + pen + g.dx), known(f.rect.y + baseline + g.dy))
+            let (gx, gy) = (known(f.rect.x + pen + g.dx), known(f.rect.y + baseline - g.dy))
             let em = known(r.size)
             ink = ink.join(Span2 { x0: gx - em, y0: gy - 1.5 * em, x1: gx + 2.0 * em, y1: gy + em })
             pen += g.advance

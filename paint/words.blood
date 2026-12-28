@@ -39,7 +39,7 @@ fn Drawing.draw_words<G: Glyphs>(mut d: Drawing, mut p: Painter, l: List, t: Lin
             if spot > seen.bounds.x1 + 1000 || spot < seen.bounds.x0 - 3000 { continue }
             let quarter = (quarters - std.f64.floor(quarters / 4.0) * 4.0).to_u8()
             let .Some(print) = p.prints.get(mut g, strike, run.face, q.id, px, quarter) else { continue }
-            let (x, y) = (spot + print.left, line_y + whole(known(q.dy) * k) - print.top)
+            let (x, y) = (spot + print.left, line_y - whole(known(q.dy) * k) - print.top)
             if t.decor == 0 && (x >= seen.bounds.x1 || y >= seen.bounds.y1 || x + print.w.to_i32() <= seen.bounds.x0 || y + print.h.to_i32() <= seen.bounds.y0) { continue }
             d.frame.stamps.push(Stamp { x, y, w: print.w, h: print.h, at: print.at, colored: print.colored })
         }
@@ -207,7 +207,7 @@ priv fn Drawing.draw_run_warped<G: Glyphs>(mut d: Drawing, mut p: Painter, l: Li
     let bounds = Pixels {}
     for i in run.from..run.to {
         let q = l.glyphs[i.to_u64()]
-        let (gx, gy) = (pen + known(q.dx), y + known(q.dy))
+        let (gx, gy) = (pen + known(q.dx), y - known(q.dy))
         pen += known(q.advance)
         let .Some(print) = p.prints.get(mut g, strike, run.face, q.id, px, 0u8) else { continue }
         let place_of = Matrix { a: 1.0 / k, d: 1.0 / k, e: gx + print.left.to_f64() / k, f: gy - print.top.to_f64() / k }.then(m)

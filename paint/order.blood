@@ -414,7 +414,8 @@ priv fn List.draw_fragment(mut l: List, s: Sorter, styles: css.Styles, tree: lay
     } else if f.part is .Anonymous || f.node == dom.DOCUMENT { return }
     else if !mute {
         l.draw_box(st, f, ix, own.place, own.corners, f.node == canvas && f.part is .Itself)
-        if f.part is .Marker && f.content is .Box { l.add(What.Bullet { kind: st.text.marker, color: st.text.color }, f.rect, own.place, f.node, ix) }
+        // A marker with a glyph for its bullet has that inside.
+        if f.part is .Marker && f.content is .Box && f.children.is_empty() { l.add(What.Bullet { kind: st.text.marker, color: st.text.color }, f.rect, own.place, f.node, ix) }
     }
     if st.text.pointer_events { l.regions.push(Region { rect: f.rect, corners: own.corners, space: own.place.space, clip: own.place.clip, node: f.node, fragment: ix, line, inner: inside(f.rect, sum(f.border, f.padding)), tall: if st.text.line_height is .Px { to } { to } else { st.text.font_size * 1.2 } }) }
 }

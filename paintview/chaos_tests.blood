@@ -96,13 +96,15 @@ test "nothing changes outside of what changes says" (seed: u64) {
 test "equal pages have no changes, and a small one stays small" {
     let d = Dice.new(5, false)
     let s = d.scene(40, 600.0, 400.0)
-    assert paint.changes(s.look(s.page.list()), s.look(s.page.list())).is_empty()
+    let (one, two) = (s.page.list(), s.page.list())
+    assert paint.changes(s.look(one), s.look(two)).is_empty()
     let p = Sketch.new(600.0, 400.0)
     for i in 0..50 { let _ = p.words(1, 10.0, 8.0 * i.to_f32(), "Row $i", 7.0) }
     let a = scene("", p.clone())
     p.styles[20].text.color = rgb(0xff0000)
     let b = scene("", p.clone())
-    let parts = paint.changes(a.look(a.page.list()), b.look(b.page.list()))
+    let (old, new) = (a.page.list(), b.page.list())
+    let parts = paint.changes(a.look(old), b.look(new))
     assert parts.len() == 1 && parts[0].h < 40.0 && parts[0].w < 100.0
 }
 

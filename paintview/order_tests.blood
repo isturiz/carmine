@@ -228,3 +228,13 @@ test "a picture larger than its box is cut off" {
     let t = shoot(s)
     assert t.at(15, 15) == RED && t.at(5, 15) == SKIN && t.at(25, 15) == SKIN
 }
+
+test "a marker draws its bullet, unless it has text for it" {
+    let p = Sketch.new(20.0, 20.0)
+    p.styles.push(css.Computed { text: css.Inherited { marker: .Square, color: rgb(RED) } })
+    p.fragments.push(layout.Fragment { node: p.node(1), part: .Marker, style: 2, rect: rect(0.0, 0.0, 20.0, 20.0) })
+    p.fragments[1].children.push(2)
+    assert shot(p).at(10, 10) == RED
+    let _ = p.words(2, 0.0, 15.0, ".", 10.0)
+    assert shot(p).at(10, 10) == SKIN
+}
