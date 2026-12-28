@@ -15,6 +15,41 @@ priv fn measure() needs { app.Pages, std.sys.Stdio } fails { std.sys.IoError } {
     report("open, no spare process", mut opened)?
     report("open to Ready, no spare process", mut ready)?
     frames()?
+    bodies()?
+}
+
+/// The same with the spare process that the browser keeps. The window polls for a while between two new tabs.
+priv fn measure_spare() needs { app.Pages, std.sys.Stdio } fails { std.sys.IoError } {
+    let ready: Vec<u64> = []
+    let opened: Vec<u64> = []
+    let _ = start_once()?
+    for _ in 0..20 {
+        let began = std.perf.now_ns()
+        let events: Vec<(app.PageId, app.PageEvent)> = []
+        while std.perf.now_ns() - began < 100_000_000 { app.Pages.poll(mut events) }
+        let (open_us, ready_us) = start_once()?
+        opened.push(open_us)
+        ready.push(ready_us)
+    }
+    report("open, with a spare process", mut opened)?
+    report("open to Ready, with a spare process", mut ready)?
+}
+
+/// How fast a large answer gets into a page.
+priv fn bodies() needs { app.Pages, std.sys.Stdio } fails { std.sys.IoError } {
+    let id = app.Pages.open(100, 100)?
+    app.Pages.send(id, .Start { seed: [7; 16], width: 100, height: 100, scale: 1.0, dark: false })
+    let size = 100u64 * 1024 * 1024
+    let body = Vec.filled<u8>(size, 'x')
+    let began = std.perf.now_ns()
+    // An answer that nobody waits for is read and dropped, so this is the way there and nothing else.
+    app.Pages.send(id, .Fetched { id: 99, reply: .Some(ipc.Reply { url: "", status: 200, headers: [], body }) })
+    app.Pages.send(id, .Evaluate { id: 1, source: "" })
+    let events: Vec<(app.PageId, app.PageEvent)> = []
+    while !events.any({ e => e.1 is .Said { message } && message is .Evaluated { .. } }) { app.Pages.poll(mut events) }
+    let ms = (std.perf.now_ns() - began).to_f64() / 1e6
+    std.sys.Stdio.write_out("a body of 100 MiB takes $ms ms to a page\n")?
+    app.Pages.close(id)
 }
 
 /// Runs the test pattern for some seconds, and copies every picture out as the window does.

@@ -14,6 +14,9 @@ pub const HOLD: str = "--hold"
 /// Has a page do what a page may do. When a line is taken out of the profile, the system's log says which of these calls it was for: `log show --predicate 'eventMessage CONTAINS "deny" AND eventMessage CONTAINS "probe("'`.
 pub const EXERCISE: str = "--exercise"
 
+/// Starts many pages, asks each for its number and says how many were dead by then. Run several at once to look for races in the start.
+pub const STARTS: str = "--starts"
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let argument = std.sys.Env.arg(0) ?? ""
@@ -32,11 +35,16 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             provide { app.Pages.With(app.PagesConfig { argument: ATTEMPTS }) } { hold()? }
             return 0
         }
+        if argument == STARTS {
+            provide { app.Pages.With(app.PagesConfig { argument: ATTEMPTS, spare: false }) } { starts()? }
+            return 0
+        }
         if argument == EXERCISE {
             provide { app.Pages.With(app.PagesConfig { argument: ATTEMPTS, spare: false, hang_ms: 3_000 }) } { exercise()? }
             return 0
         }
         provide { app.Pages.With(app.PagesConfig { spare: false }) } { measure()? }
+        provide { app.Pages.With(app.PagesConfig {}) } { measure_spare()? }
         0
     }
 }
@@ -49,6 +57,18 @@ priv fn hold() needs { app.Pages, std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(said)?
     let events: Vec<(app.PageId, app.PageEvent)> = []
     while true { app.Pages.poll(mut events) }
+}
+
+priv fn starts() needs { app.Pages, std.sys.Stdio } fails { std.sys.IoError } {
+    let dead = 0u64
+    for _ in 0..100 {
+        let answer = try { ask(app.Pages.open(100, 100)?, "pid") } catch { std.sys.IoError { path, .. } => "gone before it opened: $path" }
+        if answer.starts_with("gone") {
+            dead += 1
+            std.sys.Stdio.write_out("$answer\n")?
+        }
+    }
+    std.sys.Stdio.write_out("$dead of 100 died\n")?
 }
 
 priv fn exercise() needs { app.Pages, mac.System, std.sys.Stdio } fails { std.sys.IoError } {

@@ -236,11 +236,16 @@ fn Process.end(move p: Process) -> std.sys.Exit needs { mac.System } {
     how
 }
 
-/// The reason with how the process ended, when that says more.
-priv fn ending(why: str, how: std.sys.Exit) -> str {
-    match how {
-        .Code { code } => if code == 0 { why.clone() } else { "$why (exit code $code)" },
-        .Signal { number } => if number == 9 { why.clone() } else { "$why (signal $number)" },
-        .Unknown => why.clone(),
+/// The reason, and how the process ended when it did that by itself. One that closed its connection is about to end, so it gets a moment for that.
+fn Process.ending(p: Process) -> str needs { mac.System } {
+    let why = p.reason()
+    let began = clock_ms()
+    loop {
+        match mac.System.ended(p.child) {
+            .Some(.Code { code }) => return if code == 0 { "$why (it left)" } else { "$why (exit code $code)" },
+            .Some(.Signal { number }) => return "$why (signal $number)",
+            .Some(.Unknown) => return why,
+            .None => if clock_ms() - began > 20 || !why.starts_with("it ended") { return why }
+        }
     }
 }

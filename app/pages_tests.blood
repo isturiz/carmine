@@ -217,14 +217,15 @@ test "a page that never stops talking doesn't hold up the window" {
         provide { Pages.With(attempts_of(program)) } {
             let id = Pages.open(100, 100)?
             Pages.send(id, .Evaluate { id: 1, source: "flood" })
-            let most = 0u64
-            for _ in 0..200 {
+            // Until one look alone could go on for ever, and then some more.
+            let full = 0u64
+            while full < 20 {
                 let events: Vec<(PageId, PageEvent)> = []
                 Pages.poll(mut events)
-                most = std.num.max(most, events.len())
+                assert events.len() <= POLL_MESSAGES
+                assert !events.any({ e => e.1 is .Gone { .. } })
+                if events.len() == POLL_MESSAGES { full += 1 }
             }
-            assert most > 10
-            assert most <= POLL_MESSAGES
         }
     }
 }
@@ -309,6 +310,29 @@ test "a program that isn't locked in doesn't become a page" {
 priv fn failure_of_open() -> str needs { Pages } { try { "it opened as ${Pages.open(100, 100)?.n}" } catch { std.sys.IoError { path, .. } => path } }
 
 @timeout(ms: 180000)
+test "a page that is killed from outside says so, and many pages start without one that dies" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-many")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        provide { Pages.With(attempts_of(program)) } {
+            // Races in the start are rarer than this finds. `probe --starts`, forty times at once, is for them.
+            let ids: Vec<PageId> = []
+            for _ in 0..60 { ids.push(Pages.open(100, 100)?) }
+            for id in ids { let _ = pid_of(id)? }
+            std.sys.Process.kill(pid_of(ids[7])?.to_u64(), std.sys.SIGKILL)?
+            let why = ""
+            while why.is_empty() {
+                let events: Vec<(PageId, PageEvent)> = []
+                Pages.poll(mut events)
+                for e in events { if e.1 is .Gone { why: w } { assert e.0 == ids[7]; why = w.clone() } }
+            }
+            assert why == "it ended (signal 9)"
+        }
+    }
+}
+
+@timeout(ms: 180000)
 test "a spare process waits for the next page, locked in like the others" {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
         let dir = std.r#test.TempDir.with_prefix("carmine-spare")?
@@ -391,13 +415,16 @@ test "a page is loaded, laid out and shown from inside the cell" {
     }
 }
 
-priv fn next_frame(id: PageId) -> (u32, u32, u32) needs { Pages } {
+priv fn next_frame(id: PageId) -> (u32, u32, u32) needs { Pages, std.test.Asserts } {
     loop {
         let events: Vec<(PageId, PageEvent)> = []
         Pages.poll(mut events)
         for e in events {
             if e.0 == id && e.1 is .Said { message } && message is .Frame { slot, w, h } { return (slot, w, h) }
-            if e.1 is .Gone { .. } { return (0, 0, 0) }
+            if e.1 is .Gone { why } {
+                std.test.fail_msg("the page ended: $why")
+                return (0, 0, 0)
+            }
         }
     }
 }

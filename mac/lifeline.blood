@@ -5,10 +5,23 @@ namespace mac
 pub linear struct Lifeline { priv thread: std.sys.Thread<()> }
 
 /// Ends this process at once when the other end of `fd` is closed, which the system does for a process that ends in any way. It works while the rest of this process hangs, because a thread of its own waits for it.
+///
+/// The thread is running when this returns. That matters to a process that locks itself in afterwards: a thread makes system calls of its own while it starts, and one that may not is a crash.
 pub fn end_with(move fd: std.os.Fd) -> Lifeline needs { std.sys.Threads, Darwin } fails { std.sys.IoError } {
+    let (here, there) = try { new_pair(8192)? } catch {
+        std.os.Errno { code } => {
+            close_fd(move fd)
+            fail std.sys.io_of(code, "lifeline")
+        }
+    }
+    defer close_fd(move here)
     let options = std.sys.Thread.Options { name: .Some("lifeline"), stack_bytes: .Some(64 * 1024) }
-    match std.sys.Thread.spawn(std.os.into_raw(move fd), options, { move raw => wait_for_end(raw) }) {
-        .Ok(thread) => Lifeline { thread: move thread },
+    match std.sys.Thread.spawn((std.os.into_raw(move fd), std.os.into_raw(move there)), options, { move fds => wait_for_end(fds.0, fds.1) }) {
+        .Ok(thread) => {
+            let started = std.bytes.Bytes.new()
+            let _ = read_once(here.borrow(), mut started, 1)
+            Lifeline { thread: move thread }
+        }
         .Err(e) => fail e.error,
     }
 }
@@ -20,7 +33,9 @@ pub fn Lifeline.exit(move l: Lifeline, code: u8) needs { Darwin } {
     std.sys.Thread.join(move thread)
 }
 
-priv fn wait_for_end(fd: i32) needs { Darwin } {
+priv fn wait_for_end(fd: i32, starter: i32) needs { Darwin } {
+    let _ = try { Darwin.write(starter, [1])? } catch { std.os.Errno { .. } => 0 }
+    let _ = Darwin.close(starter)
     let byte: [u8; 1] = [0]
     loop {
         let got = try { Darwin.read(fd, mut byte)? } catch { std.os.Errno { code } => if code == std.os.EINTR { 1 } else { 0 } }

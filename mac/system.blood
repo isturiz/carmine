@@ -33,6 +33,7 @@ pub service System default System.Live {
 
     /// See `mac.spawn`, `mac.Child.ended` and `mac.Child.end`.
     fn spawn(path: str, args: Vec<str>, pass: Vec<std.os.BorrowedFd>) -> Child fails { std.os.Errno }
+    fn ended(child: Child) -> Option<std.sys.Exit>
     fn end(move child: Child) -> std.sys.Exit
     /// See `mac.footprint` and `mac.is_locked_in`.
     fn footprint(pid: i32) -> Option<u64>
@@ -64,6 +65,7 @@ pub layer System.Live: System needs { Darwin, std.sys.Random, std.sys.Threads } 
     fn unmap(move memory: Shared) { memory.close() }
 
     fn spawn(path: str, args: Vec<str>, pass: Vec<std.os.BorrowedFd>) -> Child fails { std.os.Errno } { mac.spawn(path, args, pass)? }
+    fn ended(child: Child) -> Option<std.sys.Exit> { child.ended() }
     fn end(move child: Child) -> std.sys.Exit { child.end() }
     fn footprint(pid: i32) -> Option<u64> { mac.footprint(pid) }
     fn is_locked_in(pid: i32) -> bool { mac.is_locked_in(pid) }

@@ -106,9 +106,9 @@ priv fn Running.poll(mut r: Running, config: PagesConfig, mut into: Vec<(PageId,
         }
         let p = r.pages.swap_remove(at) ?? { break }
         let id = p.id
-        let why = p.reason()
-        let how = p.end()
-        into.push((id, .Gone { why: ending(why, how) }))
+        let why = p.ending()
+        let _ = p.end()
+        into.push((id, .Gone { why }))
     }
     if !r.wants_spare || !config.spare { return }
     // The next page should open without a wait. One try for each page that opened: a failure shows at the next `open`, which starts its own.
