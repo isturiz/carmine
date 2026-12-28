@@ -3,20 +3,20 @@
 A web browser written from scratch in [Blood](https://blood-lang.org): its own HTML, CSS, layout, text, painting, JavaScript and networking code, and a native window. macOS on Apple silicon first.
 
 > [!WARNING]
-> **Carmine can't browse the web yet.** It is at its very start. When it can, it will still be an experiment: nobody has audited its security or the TLS it uses. Don't sign in anywhere with it, and don't use it for anything that matters.
+> **Carmine is an experiment, days old.** It opens and shows real sites, but scripts don't run in pages yet, so many sites are incomplete. Nobody has audited its security or the TLS it uses. Don't sign in anywhere with it, and don't use it for anything that matters.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/design/pictures/classic-dark-new-tab.png">
   <img alt="The new tab page in Carmine's default style, with a clock and four favourite sites" src="docs/design/pictures/classic-light-new-tab.png">
 </picture>
 
-The interface is data, so it can be exchanged as a whole. This is the second style, with tabs at the side. The page in it is a drawn stand-in, since the engine isn't joined to the window yet, and the sites are invented.
+The interface is data, so it can be exchanged as a whole. This is the second style, with tabs at the side. The sites in these pictures are invented and the page is a drawn stand-in.
 
 <img alt="Carmine with its tabs in a column at the left, showing a drawn test page" src="docs/design/pictures/side-light-page.png">
 
 ## Where it stands
 
-The packages and what they hand each other are settled, and the engine is being written. [`docs/STATE.md`](docs/STATE.md) has the list of what the first version must do, and what is done. [`docs/PLAN.md`](docs/PLAN.md) has the phases after that, each with a measurable end.
+Live pages load over HTTPS, each in a locked-in process, and go through Carmine's own HTML, CSS, layout, text and painting code. The JavaScript engine passes 86% of test262 and is being connected to pages. [`docs/STATE.md`](docs/STATE.md) has the list of what the first version must do, and what is done. [`docs/PLAN.md`](docs/PLAN.md) has the phases after that, each with a measurable end.
 
 ## What it aims for
 
@@ -30,7 +30,7 @@ You need a Mac with Apple silicon, macOS 15 or later, the Xcode Command Line Too
 
 ```sh
 blood check && blood test
-blood build app.main -o build/carmine
+blood run app.bundle.main      # builds build/Carmine.app
 ```
 
 ## How it is made

@@ -9,24 +9,27 @@ Phase: 0
 
 The goal ahead of all phases: a browser a person can open and use for reading. It cuts through phases 0 to 4 and doesn't replace their exit criteria.
 
-- [ ] The window opens in the `classic` style, light and dark: tabs in the title bar, back, forward, reload, bookmark, address bar, menu, new tab page. `side` works too, and changing between them loses nothing.
-- [ ] Tabs open, close, change and move. An address loads, and words search with DuckDuckGo. The usual macOS shortcuts work.
-- [ ] Pages come over HTTPS with redirects, compression and cookies. A bad certificate is refused with a page that says why.
-- [ ] Each page runs in a process that can't open files or sockets, which tests prove. Killing it leaves the window working.
-- [ ] example.com, Hacker News, a long Wikipedia article, the DuckDuckGo results, a GitHub repository page, a BBC article and MDN are readable: text, links, images and layout in the right place, by pictures someone has looked at.
-- [ ] Links, scrolling, text fields, buttons and forms work with mouse and keyboard. Text can be selected and copied.
-- [ ] Scripts run: the language, the DOM, events, timers and fetch, well enough for simple interactive pages and for sites that need a little script.
-- [ ] It is an app that opens from Finder.
+- [ ] The window opens in the `classic` style, light and dark: tabs in the title bar, back, forward, reload, bookmark, address bar, menu, new tab page. `side` works too, and changing between them loses nothing. *Built and tested; a person hasn't tried it yet.*
+- [ ] Tabs open, close, change and move. An address loads, and words search with DuckDuckGo. The usual macOS shortcuts work. *Built and tested without a screen; keys and mouse in a live window are still to be tried.*
+- [ ] Pages come over HTTPS with redirects, compression and cookies. A bad certificate is refused with a page that says why. *Works; TLS 1.2 is missing, and a handshake with MDN failed once and then worked.*
+- [x] Each page runs in a process that can't open files or sockets, which tests prove. Killing it leaves the window working.
+- [ ] example.com, Hacker News, a long Wikipedia article, the DuckDuckGo results, a GitHub repository page, a BBC article and MDN are readable. *All seven load live and read well; icons (`mask`, inline `<svg>`) and web fonts are missing.*
+- [ ] Links, scrolling, text fields, buttons and forms work with mouse and keyboard. Text can be selected and copied. *Built in `page`; to be tried live, and to be moved to the models in `page/edit*.blood`.*
+- [ ] Scripts run: the language, the DOM, events, timers and fetch, well enough for simple interactive pages and for sites that need a little script. *The language runs (`js`); nothing connects it to pages yet.*
+- [ ] It is an app that opens from Finder. *`blood run app.bundle.main` builds it.*
 
 ## Next
 
-1. Engine and window packages, each in a worktree of its own: `markup`, `css`, `text`, `layout`, `paint`, `js`, `net`, `mac` with `ipc` and `page`, `shell` with `look` and `app`.
-2. Join them: a page from address to pixels, first on the command line, then in the window.
-3. `web`: DOM bindings, events, timers, fetch.
-4. The sites above, one by one.
+1. `web`: the DOM for scripts, events, timers, fetch, and their place in `page`.
+2. `paint`: masks and inline `<svg>`.
+3. `page`: web fonts, shadow trees, addresses in style sheets relative to the sheet, and the models of `page/edit*.blood`.
+4. Mouse, keys and text input in a live window.
+5. More sites, one by one, with `build/shot`.
 
 ## Done
 
+- `js`: ECMAScript 2025 with a garbage collector, modules, RegExp and typed arrays, with an interface for the DOM described in `js/README.md`.
+- `net`, `profile`, `ipc`, `mac` and `page`: loading, cookies, cache, certificates, history and bookmarks, the locked-in page process, and the loop inside it. Joined with the window.
 - `wpt`: runner for reference tests and for layout tests with expected geometry, in several processes.
 - `dom` and `markup`: shadow trees, slots, the flat tree, declarative shadow roots, XML documents.
 - `paint`: painting order, borders, gradients, shadows, images, SVG files, text, opacity, transforms, clips, scrolling without a new list, hit testing, caret and selection, and what differs between two lists.
@@ -48,7 +51,8 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 | WPT tree construction, scripts on and off | 66e15b9a | 3,890 / 3,898 | 2026-12-27 |
 | WPT tree construction, `scripted_*` | 66e15b9a | 0 / 6 | 2026-12-27 |
 | WPT URL data | 66e15b9a | 3,851 / 4,051 | 2026-12-27 |
-| WPT `css/` tests that need no scripts, of the folders in the checkout | 66e15b9a | 8,486 / 13,865 | 2026-12-27 |
+| WPT `css/` tests that need no scripts, of the folders in the checkout | 66e15b9a | 8,774 / 13,865 | 2026-12-27 |
+| test262 without `intl402` and `staging`, both modes | 3bdf15a6 | 81,293 / 94,307 | 2026-12-27 |
 | Unicode LineBreakTest | 18.0.0 | 19,346 / 19,346 | 2026-12-27 |
 | Unicode BidiCharacterTest | 18.0.0 | 91,707 / 91,707 | 2026-12-27 |
 | WPT and html5lib encodings | 66e15b9a, c5495c5 | 493 / 499 | 2026-12-27 |
@@ -61,7 +65,9 @@ Nothing yet.
 
 ## Notes for the next session
 
-- `blood build wpt.main -o build/wpt && build/wpt css` runs 13,865 CSS tests in about 11 s and compares with the lists in `tests/expected/wpt`; `--update` writes them. 4,285 more need scripts and 436 are left out for other reasons, both counted apart. Weakest: overflow 24%, grid 32%, position 35%, text 38%. 105 passes compare pages of a single colour.
+- `blood build --release wpt.main -o build/wpt && build/wpt css` runs 13,865 CSS tests in about 11 s and compares with the lists in `tests/expected/wpt`; `--update` writes them. 4,285 more need scripts and 436 are left out for other reasons, both counted apart. Weakest: grid 32%, overflow 35%, position 35%, text 40%. 108 passes compare pages of a single colour.
+- `blood build --release test262.main -o build/test262 && build/test262` takes about 40 s. 9,256 of the 13,014 failures are `Temporal`, 796 `Atomics`.
+- `build/shot PICTURE.png URL...` (`app.shot.main`) opens live addresses in the whole browser without a screen. It needs the GPU and the network, so it runs outside Claude Code's sandbox.
 
 - `css`: keep one `Styler` per document, and make a new one when sheets or the window change. Load each entry of `Sheet.imports` and give it to `Sheet.attach(n, child)`; fonts to fetch are in `Sheet.fonts`. Pass `quirks` to `parse_sheet`. `Media.scripts` is false while scripts don't run, or `<noscript>` stays hidden. Set `focus_visible: false` for mouse focus outside text fields.
 - Missing in `css`: running transitions and animations, `@container`, `@scope`, shadow scopes, font metrics for `ex` and `ch`, `conic-gradient`, `clip-path`, `::first-line` and `::first-letter`, and state that the user typed or ticked for `:checked` and `:placeholder-shown`.
