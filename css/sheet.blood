@@ -122,7 +122,7 @@ pub fn Sheet.block(mut s: Sheet, mut i: In, at: Place) {
                 from = s.store.decls.len()
             }
             _ => {
-                if s.declaration(mut i) { continue }
+                if s.store.declaration(mut i) { continue }
                 s.close_rule(from, at)
                 s.style_rule(mut i, at, true)
                 from = s.store.decls.len()
@@ -154,7 +154,7 @@ priv fn flags_of(s: Store, from: u64, to: u64) -> u8 {
 }
 
 /// Reads one declaration up to its semicolon. False, without a step, when a nested rule must stand here instead.
-pub fn Sheet.declaration(mut s: Sheet, mut i: In) -> bool {
+pub fn Store.declaration(mut s: Store, mut i: In) -> bool {
     if i.kind() != .Ident { return false }
     let j = i.from(i.at)
     let name = j.token()
@@ -166,7 +166,7 @@ pub fn Sheet.declaration(mut s: Sheet, mut i: In) -> bool {
     while !j.done() && j.kind() != .Semicolon { if j.kind() == .OpenCurly && !custom { return false }; j.skip() }
     let end = j.at
     let next = if j.done() { end } else { end + 1 }
-    s.store.one_declaration(i.text(name), In { list: i.list, src: i.src, extra: i.extra, at: from, end })
+    s.one_declaration(i.text(name), In { list: i.list, src: i.src, extra: i.extra, at: from, end })
     i.at = next
     i.skip_space()
     true
@@ -182,7 +182,9 @@ pub fn Store.one_declaration(mut s: Store, name: str, value: In) -> bool {
     if end > v.at && v.list[end - 1].kind == .Ident && v.text(v.list[end - 1]).eq_ignore_ascii_case("important") {
         let e = end - 1
         while e > v.at && v.list[e - 1].kind == .Space { e -= 1 }
-        if e > v.at && v.list[e - 1].kind == .Delim && v.list[e - 1].mark == '!' {
+        // At the end of a text it may stand inside a bracket that nothing closed, and is part of the value then.
+        let inside = v.end >= v.list.len() && is_open(v)
+        if e > v.at && v.list[e - 1].kind == .Delim && v.list[e - 1].mark == '!' && !inside {
             important = true
             end = e - 1
             while end > v.at && v.list[end - 1].kind == .Space { end -= 1 }
@@ -201,7 +203,7 @@ priv const MAX_CUSTOM: u64 = 20_000
 
 pub fn Store.custom_declaration(mut s: Store, name: str, v: In, important: bool) -> bool {
     if name.len() < 3 || v.end - v.at > MAX_CUSTOM { return false }
-    for n in v.at..v.end { if v.list[n].kind is .BadStr | .BadUrl || (v.list[n].kind == .Delim && v.list[n].mark == '!') { return false } }
+    if !is_any_value(v) { return false }
     let wide = only_wide(v)
     let (value, raw_len) = keep_written(v)
     // The name goes last in the text, where binding looks for it.
@@ -211,9 +213,12 @@ pub fn Store.custom_declaration(mut s: Store, name: str, v: In, important: bool)
     true
 }
 
+/// Whether some bracket isn't closed before the end.
+priv fn is_open(v: In) -> bool { for n in v.at..v.end { if closer(v.list[n].kind) != .End && v.list[n].pair.to_u64() >= v.end { return true } }; false }
+
 /// Whether a value that ends with the text leaves nothing open that would swallow what is written after it.
 priv fn is_closed(v: In, raw: str) -> bool {
-    for n in v.at..v.end { if closer(v.list[n].kind) != .End && v.list[n].pair.to_u64() >= v.end { return false } }
+    if is_open(v) { return false }
     let comment = std.bytes.rfind(raw, "/*") is .Some(a) && !(std.bytes.rfind(raw, "*/") is .Some(b) && b > a + 1)
     if raw.ends_with("\\") || comment { return false }
     if v.at == v.end || !(v.list[v.end - 1].kind is .Str | .Url) { return true }
@@ -356,7 +361,7 @@ pub fn Sheet.keyframes(mut s: Sheet, name: str, mut i: In, cond: u32) {
         if i.done() { break }
         let from = s.store.decls.len()
         let sub = i.inside()
-        while !sub.done() { if !s.declaration(mut sub) { sub.skip() } }
+        while !sub.done() { if !s.store.declaration(mut sub) { sub.skip() } }
         let to = s.store.decls.len()
         // `!important` doesn't count here (css-animations-1, 3).
         for n in from..to { s.store.decls[n].important = false }

@@ -13,6 +13,16 @@ pub fn Declarations.read(text: str) -> Declarations from {} {
     d
 }
 
+/// Reads declarations up to the first thing that isn't one, such as a nested rule.
+pub fn Declarations.take(mut d: Declarations, mut i: In) {
+    while !i.done() {
+        if i.kind() == .Semicolon { i.bump(); continue }
+        if !d.store.declaration(mut i) { break }
+        for x in d.store.decls { d.put(x, true) }
+        d.store.decls.clear()
+    }
+}
+
 /// The name of a custom property, which stands at the end of its value's text.
 priv fn custom_name(s: Store, v: Val) -> view str {
     if v is .Custom { at } { let c = s.custom[at.to_u64()]; let end = c.value.text.len(); return c.value.text[end - c.name_len.to_u64()..end] }

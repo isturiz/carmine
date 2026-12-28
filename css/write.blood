@@ -251,9 +251,11 @@ pub fn tokens_text(i: In) -> str {
         let t = i.list[n]
         if t.pair.to_u64() >= i.end { match closer(t.kind) { .CloseRound => open.push(')'), .CloseSquare => open.push(']'), .CloseCurly => open.push('}'), _ => () } }
         match t.kind {
-            .Ident => out.push(escape(i.text(t))), .Function => { out.push(i.text(t)); out.push("(") }, .At => { out.push("@"); out.push(i.text(t)) }, .Hash => { out.push("#"); out.push(i.text(t)) }
+            .Ident => out.push(escape(i.text(t))), .Function => { out.push(escape(i.text(t))); out.push("(") }, .At => { out.push("@"); out.push(escape(i.text(t))) }
+            // A hash may start with a digit; the letter before it keeps that from being escaped.
+            .Hash => { out.push("#"); if t.mark == 1 { out.push(escape(i.text(t))) } else { let name = escape("a${i.text(t)}"); out.push(name[1..name.len()]) } }
             .Str => put_string(mut out, i.text(t)), .Url => put_url(mut out, i.text(t)), .Delim => out.push_scalar(t.mark.to_u32())
-            .Number | .Percent | .Dimension => { if t.mark & SIGNED != 0 && t.value >= 0.0 { out.push("+") }; out.push_f64_trimmed(t.value, 10); if t.kind == .Percent { out.push("%") } else if t.kind == .Dimension { out.push(i.text(t)) } }
+            .Number | .Percent | .Dimension => { if t.mark & SIGNED != 0 && t.value >= 0.0 { out.push("+") }; out.push_f64_trimmed(t.value, 10); if t.kind == .Percent { out.push("%") } else if t.kind == .Dimension { out.push(escape(i.text(t))) } }
             .Space => out.push(" "), .Colon => out.push(":"), .Semicolon => out.push(";"), .Comma => out.push(","), .Cdo => out.push("<!--"), .Cdc => out.push("-->")
             .OpenCurly => out.push("{"), .CloseCurly => out.push("}"), .OpenRound => out.push("("), .CloseRound => out.push(")"), .OpenSquare => out.push("["), .CloseSquare => out.push("]")
             .BadStr | .BadUrl | .End => ()
