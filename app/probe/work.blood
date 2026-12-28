@@ -1,0 +1,76 @@
+/// How a page feels: loads a saved page and times what a person does with it. The page runs in this process, so that a time is one turn of its loop and nothing else.
+namespace app.probe
+
+/// Then comes the file of the page. What it asks for is looked up by its name in the same folder, else it's missing.
+pub const WORK: str = "--work"
+
+/// What the page has said and not been answered yet.
+service Heard { fn heard() -> Vec<ipc.FromPage> }
+
+layer Wire.Kept: page.Wire, Heard {
+    let said: std.sync.Mutex<Vec<ipc.FromPage>> = std.sync.Mutex.new<Vec<ipc.FromPage>>([])
+    fn receive(_wait_ms: Option<u64>) -> page.Arrival { .Nothing }
+    fn send(move what: ipc.FromPage) { said.with { mut s => s.push(what.clone()) } }
+    fn put(slot: u32, w: u32, h: u32, _top: u32, _rows: [u8]) -> bool { ipc.place(slot, w, h).is_some() }
+    fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+    fn heard() -> Vec<ipc.FromPage> { said.with { mut s => std.mem.take(mut s) } }
+}
+
+priv fn work(file: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Wire.Kept, page.Engine.Live, page.Scripts.None } { work_on(file)? }
+}
+
+priv fn work_on(file: str) needs { page.Wire, page.Engine, page.Scripts, Heard, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let p = page.Page.new(std.crypto.SipKey.from_bytes([7; 16]))
+    p.take(.Start { seed: [7; 16], width: W, height: H, scale: 2.0, dark: false })
+    for f in text.system_fonts() { if f.at_start && !f.path.contains("Emoji") { p.take(.Font { bytes: std.sys.Fs.read(f.path) ?? [] }) } }
+    p.turn()
+    let folder = std.path.parent(file) ?? "."
+    let body = std.sys.Fs.read(file)?
+    let spent = 0u64
+    let turns = 0u64
+    let pictures = 0u64
+    // Files are answered at once, so what is left is the page's own work.
+    let messages: Vec<ipc.ToPage> = [.Load { url: "https://page.test/", status: 200, headers: [("content-type", "text/html; charset=utf-8")], body }]
+    while !messages.is_empty() && turns < 50 {
+        let began = std.perf.now_ns()
+        for m in move messages { p.take(m) }
+        p.turn()
+        spent += std.perf.now_ns() - began
+        turns += 1
+        messages = []
+        for m in Heard.heard() {
+            match m {
+                .Frame { slot, .. } => { pictures += 1; messages.push(.FrameShown { slot }) }
+                .Fetch { id, url, .. } => {
+                    let name = url.split("?")[0].split("/")
+                    let bytes = std.sys.Fs.read(std.path.join(folder, name[name.len() - 1])) ?? []
+                    messages.push(.Fetched { id, reply: if bytes.is_empty() { .None } else { .Some(ipc.Reply { url: url.clone(), status: 200, headers: [], body: bytes }) } })
+                }
+                .FontWanted { path } => { if text.system_fonts().any({ f => f.path == path }) && !path.contains("Emoji") { messages.push(.Font { bytes: std.sys.Fs.read(path) ?? [] }) } }
+                _ => (),
+            }
+        }
+    }
+    std.sys.Stdio.write_out("loaded in ${spent.to_f64() / 1e6} ms of work, $turns turns, $pictures pictures\n")?
+    let keys = ipc.Keys {}
+    time(mut p, "scroll by 40 px", 200) { n => .Wheel { x: 700.0, y: 500.0, dx: 0.0, dy: if n % 100 < 50 { 40.0 } else { -40.0 }, keys } }?
+    time(mut p, "scroll by a window", 20) { n => .Wheel { x: 700.0, y: 500.0, dx: 0.0, dy: if n < 10 { 900.0 } else { -900.0 }, keys } }?
+    time(mut p, "move the mouse", 200) { n => .Move { x: 400.0 + (n * 7 % 300).to_f32(), y: 200.0 + (n * 13 % 500).to_f32() } }?
+    time(mut p, "Tab to the next link", 30) { n => .KeyDown { key: "Tab", text: "", keys: ipc.Keys { shift: n % 2 == 1 }, repeat: false } }?
+    time(mut p, "select a line more", 40) { n => if n == 0 { ipc.Input.Down { x: 420.0, y: 300.0, button: 0, clicks: 1, keys } } else { ipc.Input.Move { x: 600.0, y: 300.0 + n.to_f32() * 8.0 } } }?
+}
+
+/// Times one turn for each event. The window takes every picture at once.
+priv fn time(mut p: page.Page, what: str, times: u64, event: (u64) -> ipc.Input) needs { page.Wire, page.Engine, page.Scripts, Heard, std.sys.Stdio } fails { std.sys.IoError } {
+    let took: Vec<u64> = []
+    let pictures = 0u64
+    for n in 0..times {
+        let began = std.perf.now_ns()
+        p.take(.Input { event: event(n) })
+        p.turn()
+        took.push((std.perf.now_ns() - began) / 1000)
+        for m in Heard.heard() { if m is .Frame { slot, .. } { pictures += 1; p.take(.FrameShown { slot }) } }
+    }
+    report("$what ($pictures pictures)", mut took)?
+}

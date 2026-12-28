@@ -223,6 +223,15 @@ test "a page waits a moment for its style sheets, and then shows itself anyway" 
     }
 }
 
+test "an empty page isn't shown before the first one" {
+    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+        let p = started(1.0)
+        p.turn()
+        assert Desk.sent() == [ipc.FromPage.Ready]
+        assert p.patience(Wire.now_ms()).is_none()
+    }
+}
+
 test "the first picture comes at once when nothing is missing, and Settled after it" {
     provide { Wire.Taped, Engine.Toy, Scripts.None } {
         let p = opened("<style>p { color: red }</style><p>Hello</p>")

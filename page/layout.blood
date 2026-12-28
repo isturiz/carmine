@@ -13,9 +13,9 @@ struct Index {
     has_fixed: bool = false
 }
 
-/// Brings everything up to date as far as it is out of date, once there is something that may be shown.
+/// Brings everything up to date as far as it is out of date, once there is something that may be shown. Before the first address there isn't: a picture of nothing would take the place of the page that the window still shows.
 fn Page.update(mut p: Page) needs { Wire, Engine, Scripts } {
-    if !p.has_started || p.pattern.is_some() { return }
+    if !p.has_started || p.url.is_empty() || p.pattern.is_some() { return }
     if p.loading.is_hidden() && Wire.now_ms() < p.loading.show_by { return }
     if p.doc.revision != p.seen {
         // A script has changed the document, and nobody knows where.
