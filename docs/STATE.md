@@ -27,6 +27,7 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 
 ## Done
 
+- `layout`: blocks, floats, lines, flexbox, grid, tables, positioned boxes, replaced elements and form controls, scroll sizes, and a dump of the fragments.
 - `text`: font files (TrueType, OpenType, WOFF, WOFF2, variable, colour), matching, shaping, line breaking, bidi, glyph pictures.
 - `shell`, `look` and `app`: the window in both styles, light, dark and private, with drawn test pages. `Pages.Drawn`, `Loader.Drawn` and `Store.Memory` in `app/main.blood` wait for layers over the real packages. `blood run app.bundle.main` builds `build/Carmine.app`.
 
