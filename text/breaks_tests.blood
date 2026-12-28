@@ -1,0 +1,33 @@
+namespace text
+
+/// A file of the Unicode Character Database. Tests start in the workspace's folder.
+priv fn unicode_test(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.compress.gzip.Error, std.Malformed } {
+    let packed = std.sys.Fs.read("tests/unicode/$name.txt.gz")?
+    std.compress.gzip.decompress(packed, 16_000_000)?.to_str()?
+}
+
+test "every line of LineBreakTest.txt breaks where Unicode says" {
+    provide { std.sys.Host } {
+        let ran: u64 = 0
+        let wrong: Vec<str> = []
+        for line in unicode_test("LineBreakTest")?.lines() {
+            let sample = line.split("#")[0].trim()
+            if sample.is_empty() { continue }
+            let text = ""
+            let want: Vec<u32> = []
+            for word in sample.split(" ") {
+                if word == "÷" { want.push(text.len().to_u32()) } else if word != "×" { std.text.push_char(mut text, std.text.Char(std.num.parse_u64_radix(word, 16)?.to_u32())) }
+            }
+            ran += 1
+            if [b.at for b in breaks(text)] != want && wrong.len() < 20 { wrong.push(line.clone()) }
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert ran > 19000
+    }
+}
+
+test "breaks say which ends are forced" {
+    assert breaks("ab cd\nef") == [Break { at: 3, must: false }, Break { at: 6, must: true }, Break { at: 8, must: true }]
+    assert breaks("") == [Break { at: 0, must: true }]
+    assert breaks("a\r\n") == [Break { at: 3, must: true }]
+}

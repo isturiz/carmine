@@ -1,0 +1,71 @@
+namespace text
+
+/// The levels of the characters, and their places from left to right on one line, as BidiCharacterTest.txt writes them: `x` for a character that X9 removes.
+priv fn described(text: str, direction: Direction) -> (u8, str, str) {
+    let l = levels(text, direction)
+    let b: [u8] = text
+    let starts: Vec<u32> = []
+    let at: u64 = 0
+    while at < b.len() {
+        starts.push(at.to_u32())
+        at += decode(b, at).1
+    }
+    let levels = Vec.filled<u8>(starts.len(), 255u8)
+    let order = ""
+    for run in l.line(text, 0, b.len().to_u32()) {
+        let inside: Vec<u64> = []
+        for i in 0..starts.len() {
+            if starts[i] >= run.start && starts[i] < run.end {
+                levels[i] = run.level
+                if !is_removed(bidi_class(unicode(decode(b, starts[i].to_u64()).0))) { inside.push(i) }
+            }
+        }
+        if run.level % 2u8 == 1u8 { reverse(mut inside, 0, inside.len()) }
+        for i in inside { order.push(if order.is_empty() { "$i" } else { " $i" }) }
+    }
+    let shown = ""
+    for i in 0..starts.len() {
+        if i > 0 { shown.push(" ") }
+        shown.push(if is_removed(bidi_class(unicode(decode(b, starts[i].to_u64()).0))) { "x" } else { "${levels[i]}" })
+    }
+    (l.level, move shown, move order)
+}
+
+test "every line of BidiCharacterTest.txt gets Unicode's levels and order" {
+    provide { std.sys.Host } {
+        let ran: u64 = 0
+        let wrong = ""
+        for line in unicode_test("BidiCharacterTest")?.lines() {
+            let f = line.split(";")
+            if line.starts_with("#") || f.len() != 5 { continue }
+            let text = ""
+            for word in f[0].split(" ") { std.text.push_char(mut text, std.text.Char(std.num.parse_u64_radix(word, 16)?.to_u32())) }
+            let (level, shown, order) = described(text, if f[1] == "0" { .Ltr } else if f[1] == "1" { .Rtl } else { .Auto })
+            ran += 1
+            if (std.text.show(level) != f[2] || shown != f[3] || order != f[4].trim()) && wrong.len() < 2000 { wrong.push("$line\n  got $level;$shown;$order\n") }
+        }
+        assert wrong == ""
+        assert ran > 91000
+    }
+}
+
+test "a line takes its own trailing space to the paragraph's side" {
+    // The Hebrew words wrap after the space.
+    let text = "שלום עולם"
+    let l = levels(text, .Ltr)
+    assert l == Levels { level: 0, runs: [LevelRun { start: 0, end: 17, level: 1 }] }
+    assert l.line(text, 0, 9) == [LevelRun { start: 0, end: 8, level: 1 }, LevelRun { start: 8, end: 9, level: 0 }]
+    assert l.line(text, 9, 17) == [LevelRun { start: 9, end: 17, level: 1 }]
+    let r = levels(text, .Auto)
+    assert r.level == 1
+    assert r.line(text, 0, 9) == [LevelRun { start: 0, end: 9, level: 1 }]
+}
+
+test "deep nesting and unmatched marks end in time" {
+    let text = ""
+    for _ in 0..20000 { text.push("\u{2068}(") }
+    for _ in 0..20000 { text.push("א)\u{202B}\u{2069}\u{202C}") }
+    let l = levels(text, .Auto)
+    assert l.runs[l.runs.len() - 1].end.to_u64() == text.len()
+    assert l.line(text, 0, text.len().to_u32()).len() > 0
+}

@@ -1,0 +1,168 @@
+/// Line break opportunities (UAX #14, for Unicode 18). The names LB1 to LB31 are the rules'.
+namespace text
+
+/// Where a line may or must end: before the byte `at`.
+@derive(Copy, Eq, Show) pub struct Break { pub at: u32, pub must: bool }
+
+/// A character with the combining marks after it, which count as one (LB9).
+@derive(Copy)
+priv struct Unit { at: u32, class: u8, asian: bool, initial: bool, final: bool, dotted: bool, future: bool, zwj: bool }
+
+/// The unit that stands for the start and the end of the text.
+priv const EDGE: u8 = 255
+
+priv fn units(text: str) -> Vec<Unit> {
+    let b: [u8] = text
+    let out: Vec<Unit> = Vec.with_capacity(b.len() + 1)
+    let at: u64 = 0
+    while at < b.len() {
+        let (ch, len) = decode(b, at)
+        let u = unicode(ch)
+        let class = line_class(u)
+        if class == LB_CM || class == LB_ZWJ {
+            let last = out.len()
+            if last > 0 && !(out[last - 1].class.to_u64() >= LB_BK && out[last - 1].class.to_u64() <= LB_ZW) {
+                out[last - 1].zwj = class == LB_ZWJ
+            } else {
+                // LB10: a mark without a base is like a letter.
+                out.push(Unit { at: at.to_u32(), class: LB_AL.to_u8(), asian: false, initial: false, final: false, dotted: false, future: false, zwj: class == LB_ZWJ })
+            }
+        } else {
+            out.push(Unit { at: at.to_u32(), class: class.to_u8(), asian: is_east_asian(u), initial: is_initial_quote(u), final: is_final_quote(u), dotted: ch == 0x25CC, future: is_future_emoji(u), zwj: false })
+        }
+        at += len
+    }
+    out.push(Unit { at: b.len().to_u32(), class: EDGE, asian: false, initial: false, final: false, dotted: false, future: false, zwj: false })
+    out
+}
+
+/// A set of classes as bits.
+priv fn set(classes: [u64]) -> u64 {
+    let s: u64 = 0
+    for c in classes { s |= 1 << c }
+    s
+}
+
+@inline priv fn within(class: u8, set: u64) -> bool { class < 64 && (set >> class.to_u64()) & 1 == 1 }
+
+priv const LETTERS: u64 = (1 << LB_AL) | (1 << LB_HL)
+priv const HYPHENS: u64 = (1 << LB_HY) | (1 << LB_HH)
+priv const HARD: u64 = (1 << LB_BK) | (1 << LB_CR) | (1 << LB_LF) | (1 << LB_NL)
+priv const NEVER_BEFORE: u64 = (1 << LB_CL) | (1 << LB_CP) | (1 << LB_EX) | (1 << LB_SY)
+priv const PICTURES: u64 = (1 << LB_ID) | (1 << LB_EB) | (1 << LB_EM)
+priv const HANGUL: u64 = (1 << LB_JL) | (1 << LB_JV) | (1 << LB_JT) | (1 << LB_H2) | (1 << LB_H3)
+priv const BEFORE_OPEN_QUOTE: u64 = HARD | (1 << LB_OP) | (1 << LB_QU) | (1 << LB_GL) | (1 << LB_SP) | (1 << LB_ZW)
+priv const AFTER_CLOSE_QUOTE: u64 = HARD | (1 << LB_SP) | (1 << LB_GL) | (1 << LB_WJ) | (1 << LB_CL) | (1 << LB_QU) | (1 << LB_CP) | (1 << LB_EX) | (1 << LB_IS) | (1 << LB_SY) | (1 << LB_ZW)
+priv const BEFORE_WORD_HYPHEN: u64 = HARD | (1 << LB_SP) | (1 << LB_ZW) | (1 << LB_CB) | (1 << LB_GL)
+
+/// What has to be known about the text before the last unit.
+@derive(Copy)
+priv struct Past {
+    /// The last unit that isn't a space, and whether spaces follow it.
+    solid: u8
+    /// `solid` is an opening quote at a place where one belongs (LB15a).
+    opens: bool
+    /// 1 inside `NU (SY | IS)*`, 2 right after its closing bracket (LB25).
+    number: u8
+    /// An odd number of regional indicators ends here (LB30a).
+    odd_flag: bool
+}
+
+/// Line break opportunities, in order. The last one is always the end of the text.
+pub fn breaks(text: str) -> Vec<Break> {
+    let u = units(text)
+    let n = u.len() - 1
+    let out: Vec<Break> = []
+    let past = Past { solid: EDGE, opens: false, number: 0u8, odd_flag: false }
+    for i in 0..n {
+        if i > 0 {
+            if within(u[i - 1].class, HARD) && !(u[i - 1].class.to_u64() == LB_CR && u[i].class.to_u64() == LB_LF) {
+                out.push(Break { at: u[i].at, must: true })
+            } else if may_break(u, i, past) {
+                out.push(Break { at: u[i].at, must: false })
+            }
+        }
+        past = past.after(u, i)
+    }
+    out.push(Break { at: u[n].at, must: true })
+    out
+}
+
+priv fn Past.after(p: Past, u: [Unit], i: u64) -> Past {
+    let c = u[i].class.to_u64()
+    if c == LB_SP { return Past { number: 0u8, odd_flag: false, ..p } }
+    let before = if i == 0 { EDGE } else { u[i - 1].class }
+    Past {
+        solid: u[i].class
+        opens: c == LB_QU && u[i].initial && (before == EDGE || within(before, BEFORE_OPEN_QUOTE))
+        number: if c == LB_NU || p.number == 1u8 && (c == LB_SY || c == LB_IS) { 1u8 } else if p.number == 1u8 && (c == LB_CL || c == LB_CP) { 2u8 } else { 0u8 }
+        odd_flag: c == LB_RI && !p.odd_flag
+    }
+}
+
+/// Whether a line may end between the units `i - 1` and `i`, neither of which forces it.
+priv fn may_break(u: [Unit], i: u64, past: Past) -> bool {
+    let a = u[i - 1]
+    let b = u[i]
+    let ac = a.class.to_u64()
+    let bc = b.class.to_u64()
+    let edge = Unit { class: EDGE, asian: false, dotted: false, ..a }
+    let before = if i >= 2 { u[i - 2] } else { edge }
+    let after = u[i + 1]
+    let spaces = ac == LB_SP
+    let solid = past.solid.to_u64()
+
+    // LB5 to LB8a.
+    if within(b.class, HARD) || bc == LB_SP || bc == LB_ZW || ac == LB_CR { return false }
+    if solid == LB_ZW { return true }
+    if a.zwj { return false }
+    // LB11 to LB12a.
+    if bc == LB_WJ || ac == LB_WJ || ac == LB_GL { return false }
+    if bc == LB_GL && !spaces && !within(a.class, HYPHENS) { return false }
+    // LB13 to LB17.
+    if within(b.class, NEVER_BEFORE) || solid == LB_OP || past.opens { return false }
+    if bc == LB_QU && b.final && (after.class == EDGE || within(after.class, AFTER_CLOSE_QUOTE)) { return false }
+    if spaces && bc == LB_IS && after.class.to_u64() == LB_NU { return true }
+    if bc == LB_IS { return false }
+    if bc == LB_NS && (solid == LB_CL || solid == LB_CP) { return false }
+    if bc == LB_B2 && solid == LB_B2 { return false }
+    // LB18.
+    if spaces { return true }
+    // LB19 and LB19a.
+    if bc == LB_QU && (!b.initial || !a.asian || !after.asian) { return false }
+    if ac == LB_QU && (!a.final || !b.asian || !before.asian) { return false }
+    // LB20 and LB20a.
+    if ac == LB_CB || bc == LB_CB { return true }
+    if within(a.class, HYPHENS) && within(b.class, LETTERS) && (before.class == EDGE || within(before.class, BEFORE_WORD_HYPHEN)) { return false }
+    // LB21 to LB22.
+    if bc == LB_BA || within(b.class, HYPHENS) || bc == LB_NS || ac == LB_BB { return false }
+    if before.class.to_u64() == LB_HL && within(a.class, HYPHENS) && bc != LB_HL { return false }
+    if ac == LB_SY && bc == LB_HL || bc == LB_IN { return false }
+    // LB23 to LB24.
+    if within(a.class, LETTERS) && bc == LB_NU || ac == LB_NU && within(b.class, LETTERS) { return false }
+    if ac == LB_PR && within(b.class, PICTURES) || within(a.class, PICTURES) && bc == LB_PO { return false }
+    let a_affix = ac == LB_PR || ac == LB_PO
+    let b_affix = bc == LB_PR || bc == LB_PO
+    if a_affix && within(b.class, LETTERS) || within(a.class, LETTERS) && b_affix { return false }
+    // LB25.
+    if past.number > 0u8 && b_affix || past.number == 1u8 && bc == LB_NU { return false }
+    if a_affix && bc == LB_OP && (after.class.to_u64() == LB_NU || after.class.to_u64() == LB_IS && u[i + 2].class.to_u64() == LB_NU) { return false }
+    if bc == LB_NU && (a_affix || ac == LB_HY || ac == LB_IS) { return false }
+    // LB26 and LB27.
+    if ac == LB_JL && (bc == LB_JL || bc == LB_JV || bc == LB_H2 || bc == LB_H3) { return false }
+    if (ac == LB_JV || ac == LB_H2) && (bc == LB_JV || bc == LB_JT) || (ac == LB_JT || ac == LB_H3) && bc == LB_JT { return false }
+    if within(a.class, HANGUL) && bc == LB_PO || ac == LB_PR && within(b.class, HANGUL) { return false }
+    // LB28 to LB30b.
+    if within(a.class, LETTERS) && within(b.class, LETTERS) { return false }
+    let a_brahmic = ac == LB_AK || ac == LB_AS || a.dotted
+    let b_brahmic = bc == LB_AK || bc == LB_AS || b.dotted
+    if ac == LB_AP && b_brahmic || a_brahmic && (bc == LB_VF || bc == LB_VI) { return false }
+    if ac == LB_VI && (bc == LB_AK || b.dotted) && (before.class.to_u64() == LB_AK || before.class.to_u64() == LB_AS || before.dotted) { return false }
+    if a_brahmic && b_brahmic && after.class.to_u64() == LB_VF { return false }
+    if ac == LB_IS && within(b.class, LETTERS) { return false }
+    if (within(a.class, LETTERS) || ac == LB_NU) && bc == LB_OP && !b.asian { return false }
+    if ac == LB_CP && !a.asian && (within(b.class, LETTERS) || bc == LB_NU) { return false }
+    if ac == LB_RI && bc == LB_RI && past.odd_flag { return false }
+    if bc == LB_EM && (ac == LB_EB || a.future) { return false }
+    true
+}
