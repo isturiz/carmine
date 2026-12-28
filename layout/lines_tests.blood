@@ -154,6 +154,25 @@ test "text-overflow" {
     assert all == [("abcdefg", "0"), ("\u{2026}", "70")]
 }
 
+test "line-clamp" {
+    let style = "width:80px;overflow:hidden;line-clamp:2"
+    let p = page("<div id=a style='$style'>aaa bbb ccc ddd eee fff</div><div id=b style='$style'>aaa bbb <b>ccc</b> </div>")
+    assert p.at("a") == "0 0 80 40"
+    let seen = [(p.shown(f), plain(f.rect.x), plain(f.rect.y)) for f in p.tree.fragments if f.content is .Text { .. } && f.rect.y < 40.0]
+    assert seen == [("aaa bbb", "0", "0"), ("ccc ddd", "0", "20"), ("\u{2026}", "70", "20")]
+    // Everything fits into two lines, so there are no dots.
+    assert p.words("b") == "aaa bbb@0,40 | ccc@0,60"
+    let q = page("<div id=a style='width:80px;overflow:hidden;line-clamp:1'>aaaaaaaa bb</div>")
+    assert [p.shown(f) for f in q.tree.fragments if f.content is .Text { .. }] == ["aaaaaaa", "\u{2026}"]
+}
+
+test "text-align-last" {
+    let p = page("<div id=a style='width:100px;text-align:justify;text-align-last:right'>aa bb cc dd ee</div><div id=b style='width:100px;text-align-last:justify'>a b</div>")
+    assert p.words("a") == "aa bb cc@0,0 | dd ee@50,20"
+    assert p.fragment("b").children.len() == 1
+    assert p.tree.fragments[p.fragment("b").children[0].to_u64()].rect.w == 100.0
+}
+
 test "empty inline boxes have a place and no line" {
     let p = page("<div id=a><a id=t></a></div><div id=b>one<a id=u></a></div>")
     assert p.at("a") == "0 0 800 0"

@@ -87,7 +87,7 @@ priv fn measure<M: Measure>(mut g: Gen, doc: dom.Document, styles: css.Styles, m
         let st = g.style(styles, i.to_u32())
         let q = query_of(st.text)
         fonts[at] = font_of(mut m, st.text, q)
-        if st.ellipsis {
+        if st.ellipsis || st.line_clamp.is_some() {
             let runs = m.shape("\u{2026}", 0, 3, q, font_size(st.text), spacing_of(st.text), false)
             let width = width_of(runs)
             dots.insert(s, Dots { runs: move runs, width })

@@ -356,6 +356,8 @@ fn declare(mut st: css.Computed, css_text: str) {
             "list-style-position" => st.text.marker_inside = v == "inside"
             "tab-size" => st.text.tab_size = if v.ends_with("px") { css.TabSize.Px { to: length(v).px } } else { css.TabSize.Spaces { count: number_from(v) } }
             "marker-text" => st.text.marker_text = .Some(v.clone())
+            "line-clamp" => st.line_clamp = .Some(number_from(v).to_u32())
+            "text-align-last" => st.text.text_align_last = .Some(match v { "center" => css.TextAlign.Center, "right" => css.TextAlign.Right, "justify" => css.TextAlign.Justify, _ => css.TextAlign.Start })
             "text-transform" => st.text.text_transform = match v { "uppercase" => css.TextTransform.Uppercase, "lowercase" => css.TextTransform.Lowercase, "capitalize" => css.TextTransform.Capitalize, _ => css.TextTransform.None }
             "text-overflow" => st.ellipsis = v == "ellipsis"
             "transform" => st.transform = .Some(css.Transform {})

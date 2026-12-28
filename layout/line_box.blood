@@ -77,7 +77,7 @@ priv fn build_line(e: Env, mut o: Out, p: Paragraph, l: Lines, cut: Cut, y: f32)
     let size = align_bits(e, o, p, l, mut bits, mut carried)
     let room = cut.right - cut.left
     let end_piece = NIL
-    if w > room + SLACK && st.ellipsis && st.overflow_x != .Visible && e.dots.get_view(e.box(l.b).style) is .Some(d) {
+    if (l.clamped || (w > room + SLACK && st.ellipsis && st.overflow_x != .Visible)) && e.dots.get_view(e.box(l.b).style) is .Some(d) {
         w = cut_off(p, mut bits, room, indent, d.width)
         let f = e.font(l.b)
         end_piece = o.add(Frag { box: l.b, w: d.width, h: f.ascent + f.descent, piece: Piece.Dots { style: e.box(l.b).style } })
@@ -86,13 +86,14 @@ priv fn build_line(e: Env, mut o: Out, p: Paragraph, l: Lines, cut: Cut, y: f32)
     let free = room - w
     let x = cut.left
     if free > 0.0 {
-        match st.text.text_align {
+        let align = if cut.forced && st.text.text_align_last is .Some(a) { a } else { st.text.text_align }
+        match align {
             .Start => if rtl { x += free }
             .End => if !rtl { x += free }
             .Left => {}
             .Right => x += free
             .Center => x = snap(x + free / 2.0)
-            .Justify => if cut.forced { if rtl { x += free } } else { justify(p, mut bits, free) }
+            .Justify => if cut.forced && st.text.text_align_last.is_none() { if rtl { x += free } } else { justify(p, mut bits, free) }
         }
     } else if rtl { x += free }
     x += if rtl { 0.0 } else { indent }

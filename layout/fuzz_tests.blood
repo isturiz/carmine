@@ -55,7 +55,7 @@ fn Dice.style(mut d: Dice) -> str {
             33 => "gap:${d.pick(["1px", "10%", "1000000000px", "3px 7px"])}"
             34 => "aspect-ratio:${d.pick(["1", "0.0001", "100000000", "0", "2", "auto 3"])};object-fit:${d.pick(["contain", "cover", "none", "scale-down"])}"
             35 => "box-sizing:border-box;text-transform:${d.pick(["uppercase", "capitalize", "lowercase"])}"
-            36 => "border-collapse:collapse"
+            36 => d.pick(["border-collapse:collapse", "border-collapse:collapse", "line-clamp:2", "text-align-last:justify", "tab-size:0", "caption-side:bottom"])
             37 => "table-layout:fixed"
             38 => "direction:rtl;letter-spacing:${d.pick(["1px", "-3px", "-1000000000px", "0"])}"
             _ => "overflow-wrap:break-word;word-break:${d.pick(["break-all", "normal"])}"
@@ -83,8 +83,8 @@ fn Dice.html(mut d: Dice, mut out: std.bytes.Bytes, depth: u64) {
 
 priv fn is_finite(x: f32) -> bool { x > -1.0e12 && x < 1.0e12 }
 
-/// What has to hold for every page: nothing, or what is wrong.
-fn problem(p: Page) -> str {
+/// What has to hold for every page: nothing, or what is wrong. `whole` is whether all text has to be there.
+fn problem(p: Page, whole: bool) -> str {
     let t = p.tree
     let parents = Vec.filled<u32>(t.fragments.len(), 0)
     // How many characters of each text node have glyphs.
@@ -106,7 +106,7 @@ fn problem(p: Page) -> str {
     for i in 1..parents.len() { if parents[i] == 0 { return "a fragment without a parent" } }
     if !is_finite(t.size.w) || !is_finite(t.size.h) { return "bad size" }
     for i in 0..p.doc.nodes.len() {
-        if p.doc.nodes[i].kind != .Text { continue }
+        if p.doc.nodes[i].kind != .Text || !whole { continue }
         let want: u64 = 0
         for c in p.doc.nodes[i].text.chars() { if c > 32 && c != 45 && c != 0xad && c != 0xa0 { want += 1 } }
         if shown[i] != want { return "${shown[i]} of $want characters of '${p.doc.nodes[i].text}'" }
@@ -122,7 +122,7 @@ test "random pages lay out completely and with finite numbers" (seed: u64) {
         let html = out.to_str()?
         let quirks = d.next(2) == 0
         let p = page(html, .{ w: [800.0f32, 0.0, 320.5][d.next(3)], quirks, images: [("p", 30.0, 20.0), ("q", 1.0e30, 0.0)] })
-        let wrong = problem(p)
+        let wrong = problem(p, !html.contains("line-clamp"))
         if wrong != "" {
             assert "$wrong in $html" == ""
         }
