@@ -17,7 +17,14 @@ pub service Page {
     fn follow(page: u64, link: dom.NodeId)
     /// Sends a form, once the script is over. The button that asked for it is `dom.NONE` for `form.submit()`.
     fn submit(page: u64, form: dom.NodeId, button: dom.NodeId)
+    /// Asks for a file. The answer goes to `Scripts.answer` with the same number.
+    fn fetch(page: u64, id: u64, r: Request)
+    /// "Has a style sheet that is blocking scripts": one before the place that was read last hasn't come.
+    fn blocks_scripts(page: u64) -> bool
 }
+
+/// What the page is asked to get.
+pub struct Request { pub url: str, pub method: str, pub headers: Vec<(str, str)>, pub body: Vec<u8>, pub is_script: bool }
 
 pub struct World {
     pub doc: dom.Document
@@ -74,6 +81,45 @@ pub struct World {
     submitting: Vec<dom.NodeId>
     /// When the document got its scripts, in milliseconds since 1970.
     pub start: f64
+    tasks: Vec<Task>
+    /// Those of the turn that runs.
+    tasks_due: Vec<Task>
+    timers: Vec<Timer>
+    last_timer: u32
+    /// How many timers that set timers are around the one that runs.
+    timer_depth: u32
+    frames: Vec<(u32, js.Value)>
+    frames_off: Vec<u32>
+    last_frame: u32
+    idle: Vec<(u32, js.Value)>
+    idle_until: f64
+    ports: js.Slab<Port>
+    /// Reading the page: see `scripts.blood`.
+    parser: Option<markup.Parser>
+    progress: u8
+    /// `document.open()` was called and `close()` wasn't yet.
+    is_open: bool
+    jobs: Map<u64, Job>
+    last_job: u64
+    blocking: u64
+    deferred: Vec<u64>
+    ordered: Vec<u64>
+    current_script: dom.NodeId
+    /// Scripts that may not call `document.write`, and calls of scripts by the parser, that are under way.
+    quiet_writes: u32
+    writers: u32
+    /// Scripts that have been prepared, and those whose "force async" is off.
+    started: Set<u32>
+    unforced: Set<u32>
+    /// What the page was asked for.
+    requests: Map<u64, Wanted>
+    /// The addresses of classic scripts, for their `import()`: `host_id` is the place + 1.
+    bases: Vec<str>
+    modules: Map<str, ModuleFile>
+    import_map: ImportMap
+    /// The promise of each module script that runs, its element, and whether it came from a file.
+    running_modules: Vec<(js.Value, dom.NodeId, bool)>
+    is_reporting: bool
     /// The selectors that scripts asked for last.
     queries: Vec<(str, css.Query)>
 }
@@ -96,7 +142,10 @@ fn World.new(move doc: dom.Document, page: u64, url: str) -> World {
     World {
         doc: move doc, page, url: url.clone(), charset: "UTF-8", objects: [], bits: [], marks: [], round: 0, kept: Map.new<u64, u32>(), protos: [], makers: [], tag_faces: []
         errors: std.Default.default<js.Slab<DomError>>(), spaces: Map.new<u32, str>(), lists: std.Default.default<js.Slab<List>>(), attrs: std.Default.default<js.Slab<AttrNode>>(), attr_objects: Map.new<u64, u64>()
-        observers: std.Default.default<js.Slab<Observer>>(), watches: Map.new<u32, Vec<Watch>>(), records: std.Default.default<js.Slab<Record>>(), record_lists: Map.new<u64, u32>(), has_news: false, will_notify: false, events: std.Default.default<js.Slab<Event>>(), event_now: js.UNDEFINED, listeners: Map.new<u64, Vec<Listener>>(), last_listener: 0, last_target: 0, unload_text: "", signals: std.Default.default<js.Slab<Signal>>(), start: 0.0, controls: Map.new<u32, Control>(), undo: [], clicking: [], submitting: [], queries: []
+        observers: std.Default.default<js.Slab<Observer>>(), watches: Map.new<u32, Vec<Watch>>(), records: std.Default.default<js.Slab<Record>>(), record_lists: Map.new<u64, u32>(), has_news: false, will_notify: false, events: std.Default.default<js.Slab<Event>>(), event_now: js.UNDEFINED, listeners: Map.new<u64, Vec<Listener>>(), last_listener: 0, last_target: 0, unload_text: "", signals: std.Default.default<js.Slab<Signal>>(), start: 0.0, controls: Map.new<u32, Control>(), undo: [], clicking: [], submitting: []
+        tasks: [], tasks_due: [], timers: [], last_timer: 0, timer_depth: 0, frames: [], frames_off: [], last_frame: 0, idle: [], idle_until: 0.0, ports: std.Default.default<js.Slab<Port>>(), parser: .None, progress: DOC_COMPLETE, is_open: false
+        jobs: Map.new<u64, Job>(), last_job: 0, blocking: 0, deferred: [], ordered: [], current_script: dom.NONE, quiet_writes: 0, writers: 0, started: Set.new<u32>(), unforced: Set.new<u32>(), requests: Map.new<u64, Wanted>(), bases: []
+        modules: Map.new<str, ModuleFile>(), import_map: ImportMap { imports: [], scopes: [] }, running_modules: [], is_reporting: false, queries: []
     }
 }
 

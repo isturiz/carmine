@@ -247,7 +247,11 @@ fn handler_set(mut vm: js.Vm, kind: str, a: js.Args) {
     let s = handler_spot(vm, this_spot(vm, a), kind)
     let f = if vm.arg(a, 0).is_object() { vm.arg(a, 0) } else { js.NULL }
     let key = key_of(vm, s)
-    world(vm) { w => w.put_handler(key, kind, f, .None) }
+    world(vm) { w =>
+        w.put_handler(key, kind, f, .None)
+        // A port waits with its messages for this.
+        if kind == "message" && class_in(key) == I_MESSAGE_PORT { w.start_port(key & 0xffff_ffff) }
+    }
 }
 
 /// The content attribute of a handler has changed.

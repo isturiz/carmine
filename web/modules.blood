@@ -1,0 +1,162 @@
+/// Modules: finding what one names, the module map and import maps, HTML section 8.1.5.
+namespace web
+
+/// The tables of an import map: names or prefixes that end in `/`, longest first, and what they stand for. `None` is an entry that blocks.
+struct ImportMap { imports: Vec<(str, Option<str>)>, scopes: Vec<(str, Vec<(str, Option<str>)>)> }
+
+/// Runs a module script in its turn. Its graph is loaded, linked and evaluated by the engine, which asks for what is missing.
+fn run_module_job(mut vm: js.Vm, j: Job, source: str) needs { js.Host, Page } {
+    let known: u32 = if j.is_external { world(vm) { w => if w.modules.get_view(j.url) is .Some(m) { m.module } else { 0 } } } else { 0 }
+    let m = known
+    if m == 0 {
+        let text = vm.heap.str_from(source)
+        match try vm.new_module(text, j.url, 0) {
+            .Ok(id) => m = id,
+            .Err(_) => return report(mut vm),
+        }
+        if j.is_external { world(vm) { w => w.modules.insert(j.url.clone(), ModuleFile { module: m, is_failed: false, waiting: [] }) } }
+    }
+    let p = vm.run_module(m)
+    // What goes wrong is reported here, not as a rejection that nobody handles.
+    vm.heap.promises.items[vm.promise_data(p)].handled = true
+    world(vm) { w => w.running_modules.push((p, j.node, j.is_external)) }
+    want_modules(mut vm)
+    settle_modules(mut vm)
+}
+
+/// Looks which module scripts are done.
+fn settle_modules(mut vm: js.Vm) needs { js.Host, Page } {
+    let all = world(vm) { w => std.mem.take(mut w.running_modules) }
+    for (p, node, is_external) in all {
+        let (state, v) = vm.promise_state(p)
+        match state {
+            js.P_PENDING => world(vm) { w => w.running_modules.push((p, node, is_external)) },
+            js.P_FULFILLED => if is_external { queue_task(vm, Task.Fire { at: node_spot(node), kind: "load", bubbles: false }) },
+            _ => {
+                vm.thrown = v
+                report(mut vm)
+                if is_external { queue_task(vm, Task.Fire { at: node_spot(node), kind: "error", bubbles: false }) }
+            }
+        }
+    }
+}
+
+/// Finds what modules have asked for: in the module map, or by the page.
+fn want_modules(mut vm: js.Vm) needs { js.Host, Page } {
+    while vm.next_request() is .Some(r) {
+        let name = vm.heap.text(r.specifier)
+        let kind = if r.kind == 0 { "" } else { vm.heap.text(r.kind) }
+        let from = if r.referrer != 0 { vm.modules[r.referrer.to_u64()].url.clone() } else { world(vm) { w => if r.host_id > 0 && r.host_id <= w.bases.len() { w.bases[r.host_id - 1].clone() } else { w.base_url() } } }
+        let url = world(vm) { w => w.resolve_module(name, from) }
+        if kind != "" && kind != "json" { refuse(mut vm, r.id, "'$kind' is not a supported type of module"); continue }
+        let .Some(whole) = url else { refuse(mut vm, r.id, "Failed to resolve module specifier '$name'"); continue }
+        let key = if kind.is_empty() { whole.clone() } else { "$kind $whole" }
+        let (module, is_failed, is_new) = world(vm) { w =>
+            if w.modules.remove(key) is .Some(f) {
+                let r2 = (f.module, f.is_failed, false)
+                if f.module == 0 && !f.is_failed { f.waiting.push(r.id) }
+                w.modules.insert(key.clone(), move f)
+                return r2
+            }
+            w.modules.insert(key.clone(), ModuleFile { module: 0, is_failed: false, waiting: [r.id] })
+            (0, false, true)
+        }
+        if module != 0 { vm.finish_request(r.id, module, js.UNDEFINED) } else if is_failed { refuse(mut vm, r.id, "Failed to fetch dynamically imported module: $whole") } else if is_new {
+            let id = world(vm) { w => w.last_job += 1; let j = w.last_job; w.requests.insert(j, Wanted.Module { url: whole.clone(), kind: kind.clone() }); j }
+            Page.fetch(page_of(vm.host_data), id, Request { url: whole, method: "GET", headers: [], body: [], is_script: true })
+        }
+    }
+}
+
+priv fn refuse(mut vm: js.Vm, id: u32, why: str) needs { js.Host, Page } {
+    let e = vm.new_error(js.ERR_TYPE, why)
+    vm.heap.keep(e)
+    vm.finish_request(id, 0, e)
+}
+
+/// The text of a module has come, or `None`.
+fn module_came(mut vm: js.Vm, url: str, kind: str, source: Option<str>) needs { js.Host, Page } {
+    let key = if kind.is_empty() { url.clone() } else { "$kind $url" }
+    let module: u32 = 0
+    let error = js.UNDEFINED
+    if source is .Some(text) {
+        let s = vm.heap.str_from(text)
+        if kind == "json" { match try vm.parse_json(s) { .Ok(v) => module = vm.new_value_module(v, url), .Err(_) => error = vm.thrown } } else { match try vm.new_module(s, url, 0) { .Ok(m) => module = m, .Err(_) => error = vm.thrown } }
+    } else { error = vm.new_error(js.ERR_TYPE, "Failed to fetch dynamically imported module: $url") }
+    vm.heap.keep(error)
+    let waiting: Vec<u32> = world(vm) { w =>
+        let Option.Some(f) = w.modules.remove(key) else { return [] }
+        w.modules.insert(key.clone(), ModuleFile { module, is_failed: module == 0, waiting: [] })
+        f.waiting
+    }
+    for r in waiting { vm.finish_request(r, module, error) }
+}
+
+/// "Resolve a module specifier"
+fn World.resolve_module(w: World, name: str, from: str) -> Option<str> {
+    let as_url: Option<str> = if is_relative(name) { join(from, name) } else if base.Url.parse(name) is .Some(u) { .Some(u.href().to_owned()) } else { .None }
+    let plain = as_url ?? name
+    for (prefix, table) in w.import_map.scopes { if prefix == from || prefix.ends_with("/") && from.starts_with(prefix) { if find_import(table, plain) is .Some(r) { return r } } }
+    if find_import(w.import_map.imports, plain) is .Some(r) { return r }
+    as_url
+}
+
+/// What a table says of a name: `None` if nothing, `Some(None)` if it blocks it.
+priv fn find_import(table: Vec<(str, Option<str>)>, name: str) -> Option<Option<str>> {
+    for (key, to) in table {
+        if key == name { return .Some(to.clone()) }
+        if key.ends_with("/") && name.starts_with(key) {
+            let .Some(t) = to else { return .Some(.None) }
+            return .Some(join(t.clone(), name[key.len()..name.len()].clone()))
+        }
+    }
+    .None
+}
+
+/// "Parse an import map string". A map that comes later adds what isn't there yet.
+fn read_import_map(mut vm: js.Vm, text: str) needs { js.Host, Page } { if !(try add_import_map(mut vm, text)).is_ok() { report(mut vm) } }
+
+priv fn add_import_map(mut vm: js.Vm, text: str) needs { js.Host, Page } fails { js.Throw } {
+    let s = vm.heap.str_from(text)
+    let root = vm.parse_json(s)?
+    vm.heap.keep(root)
+    if !root.is_object() { fail vm.type_error("Failed to parse import map: the top-level value needs to be a JSON object") }
+    let here = world(vm) { w => w.base_url() }
+    let (imports, scopes) = (vm.heap.key("imports"), vm.heap.key("scopes"))
+    let table = vm.get(root, imports)?
+    let more = import_table(mut vm, table, here)?
+    let areas: Vec<(str, Vec<(str, Option<str>)>)> = []
+    let all = vm.get(root, scopes)?
+    if all.is_object() {
+        for k in vm.own_keys(all.handle())? {
+            let prefix = join(here, vm.show_key(k))
+            let inside = vm.get(all, k)?
+            let t = import_table(mut vm, inside, here)?
+            if prefix is .Some(p) { areas.push((p, t)) }
+        }
+    }
+    world(vm) { w =>
+        for x in more { if !w.import_map.imports.any({ y => y.0 == x.0 }) { w.import_map.imports.push(x.clone()) } }
+        for x in areas { w.import_map.scopes.push(x.clone()) }
+        // The longest prefix that fits comes first.
+        w.import_map.imports.sort_by({ p, q => q.0.cmp(p.0) })
+        w.import_map.scopes.sort_by({ p, q => q.0.cmp(p.0) })
+    }
+}
+
+/// "Sort and normalize a module specifier map"
+priv fn import_table(mut vm: js.Vm, v: js.Value, here: str) -> Vec<(str, Option<str>)> needs { js.Host } fails { js.Throw } {
+    let out: Vec<(str, Option<str>)> = []
+    if !v.is_object() { return out }
+    for k in vm.own_keys(v.handle())? {
+        let name = vm.show_key(k)
+        let to = vm.get(v, k)?
+        let key = if is_relative(name) { join(here, name) ?? name } else if base.Url.parse(name) is .Some(u) { u.href().to_owned() } else { name }
+        let target: Option<str> = if to.is_string() { let t = vm.heap.text(to.handle()); if is_relative(t) || base.Url.parse(t).is_some() { join(here, t) } else { .None } } else { .None }
+        let fits = if target is .Some(t) { !key.ends_with("/") || t.ends_with("/") } else { true }
+        out.push((key, if fits { target } else { .None }))
+    }
+    out
+}
+
+priv fn is_relative(name: str) -> bool { name.starts_with("/") || name.starts_with("./") || name.starts_with("../") }

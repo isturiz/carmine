@@ -115,11 +115,9 @@ fn World.resolve(w: World, text: str) -> Option<str> { join(w.base_url(), text) 
 
 fn join(from: str, text: str) -> Option<str> {
     let plain = text.trim()
-    let url = try { std.url.resolve(from, plain)? } catch {
-        // A document without an address of its own, such as `about:blank`, can still name whole ones.
-        std.Malformed { .. } => try { std.url.parse(plain)? } catch { std.Malformed { .. } => return .None }
-    }
-    .Some(url.href())
+    // A document without an address of its own, such as `about:blank`, can still name whole ones.
+    let url = if base.Url.parse(from) is .Some(b) { b.join(plain) } else { base.Url.parse(plain) }
+    if url is .Some(u) { .Some(u.href().to_owned()) } else { .None }
 }
 
 /// "Document base URL": what the first `<base href>` says, or the address of the document.

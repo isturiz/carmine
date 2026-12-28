@@ -116,6 +116,14 @@ fn World.mark_spot(mut w: World, s: Spot, mut t: js.Tracer) {
     w.mark_tree(s.node, mut t)
 }
 
+priv fn mark_task(x: Task, mut t: js.Tracer) {
+    match x {
+        .Fire { at, .. } => t.value(at.object),
+        .Message { at, data, ports, .. } => { t.value(at.object); t.value(data); for p in ports { t.value(p) } }
+        .Call { f, arg } => { t.value(f); t.value(arg) }
+    }
+}
+
 fn trace_roots(data: u64, mut t: js.Tracer) {
     std.hot.with_box_mut<World, ()>(data) { w =>
         w.round += 1
@@ -126,6 +134,12 @@ fn trace_roots(data: u64, mut t: js.Tracer) {
         w.mark_tree(dom.DOCUMENT, mut t)
         w.mark_listeners(WINDOW_KEY, mut t)
         t.value(w.event_now)
+        for x in w.tasks { mark_task(x, mut t) }
+        for x in w.tasks_due { mark_task(x, mut t) }
+        for x in w.timers { t.value(x.f); for v in x.args { t.value(v) } }
+        for x in w.frames { t.value(x.1) }
+        for x in w.idle { t.value(x.1) }
+        for x in w.running_modules { t.value(x.0) }
     }
 }
 
@@ -150,6 +164,12 @@ priv fn World.trace(mut w: World, class: u32, slot: u64, mut t: js.Tracer) {
     }
     if is_a(class, I_EVENT_TARGET) { w.mark_listeners(me_of(class, slot), mut t) }
     match class {
+        I_MESSAGE_CHANNEL => for i in [slot & 0xff_ffff, slot >> 24u64 & 0xff_ffff] { t.value(w.ports.items[i].object) },
+        I_MESSAGE_PORT => {
+            // The two ends of a channel live together, with what is on its way.
+            t.value(w.ports.items[w.ports.items[slot].other.to_u64()].object)
+            for (data, ports) in w.ports.items[slot].waiting { t.value(data); for p in ports { t.value(p) } }
+        }
         I_ABORT_CONTROLLER => t.value(w.signals.items[slot].object),
         I_ABORT_SIGNAL => { t.value(w.signals.items[slot].reason); for s in w.signals.items[slot].followers { t.value(w.signals.items[s.to_u64()].object) } }
         I_ATTR => { let owner = w.attrs.items[slot].owner; w.mark_tree(owner, mut t) }
@@ -193,6 +213,8 @@ priv fn World.forget(mut w: World, class: u32, slot: u64) {
     let node = slot & 0xffff_ffff
     match class {
         I_ABORT_SIGNAL => w.signals.drop_at(slot.to_u32()),
+        I_MESSAGE_PORT => w.ports.drop_at(slot.to_u32()),
+        I_PERFORMANCE => { let _ = w.kept.remove(KEPT_PERFORMANCE) }
         I_DOM_EXCEPTION => w.errors.drop_at(slot.to_u32()),
         I_ATTR => {
             let x = std.mem.take(mut w.attrs.items[slot])

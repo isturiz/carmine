@@ -59,6 +59,13 @@ pub fn Vm.host_of(vm: Vm, v: Value) -> Option<HostData> {
     if r.class != C_HOST { .None } else { .Some(vm.heap.hosts.items[r.data.to_u64()]) }
 }
 
+/// Whether a value is an ArrayBuffer whose bytes can go elsewhere.
+pub fn Vm.is_movable_buffer(vm: Vm, v: Value) -> bool {
+    if !v.is_object() || vm.heap.class_of(v.handle()) != C_ARRAY_BUFFER { return false }
+    let b = vm.heap.buffers.items[vm.buffer_ix(v.handle())]
+    !b.detached && !b.shared
+}
+
 /// Puts a function into the queue of jobs, as `queueMicrotask` does.
 pub fn Vm.queue_microtask(mut vm: Vm, f: Value, arg: Value) { vm.jobs.push_back(Job.Call { f, arg }) }
 

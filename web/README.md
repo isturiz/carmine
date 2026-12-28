@@ -45,4 +45,12 @@ An interface exists as soon as it has an arm, or when the code names it (`I_HTML
 
 ## For the page
 
-`open` gives a document its scripts, `Scripts.run` runs one, `Scripts.document` lends the document out between scripts, `close` gives it back. The page implements `Page`: clock, console, and whether a script has taken too long.
+The page around a document implements the service `Page` and drives `Scripts`:
+
+- `open` gives a document its scripts. They have the document while they run; `Scripts.swap(mut doc)` hands it over before a call and takes it back after it, so that the page uses its own in between. `close` ends everything.
+- **Reading:** `begin`, then `feed` what comes and `finish` at the end, and call `read` until it says `Done`. It runs scripts on the way and stops at `Script` when one has to come first, or a style sheet (`Page.blocks_scripts`): call `read` again after each answer and each sheet.
+- **Files:** `Page.fetch` asks for one, `Scripts.answer` with the same number gives it.
+- **The loop:** `turn` when `next_due` says so, `frame` before drawing when `wants_frame`, `loaded` when everything else of the page has come and `is_loading` is false.
+- **Time:** `Page.is_overdue` is asked while a script runs. True ends that script; the page goes on.
+
+What comes in this way must not call `Scripts` again from inside of `Page`.

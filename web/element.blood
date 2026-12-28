@@ -174,7 +174,14 @@ fn impl_element(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs {
 /// "Fragment parsing algorithm steps". Scripts in what comes out don't run.
 fn parse_markup(mut vm: js.Vm, context: dom.NodeId, text: str) -> dom.NodeId fails { js.Throw } {
     if text.len() > MAX_MARKUP { fail vm.range_error("The markup is too long") }
-    world(vm) { w => markup.parse_fragment(mut w.doc, context, text, true) }
+    world(vm) { w =>
+        let f = markup.parse_fragment(mut w.doc, context, text, true)
+        if w.doc.names.find("script").is_some() {
+            let at = w.doc.following(f, f)
+            while !at.is_none() { if w.doc.is(at, "script") { w.started.insert(at.ix) }; at = w.doc.following(at, f) }
+        }
+        f
+    }
 }
 
 /// "Insert adjacent". False if there is no place for it.
