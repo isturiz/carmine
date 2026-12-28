@@ -379,6 +379,7 @@ fn declare(mut st: css.Computed, css_text: str) {
             "grid-auto-flow" => { st.flow_columns = v.contains("column"); st.dense = v.contains("dense") }
             "grid-row" => { let p = v.split(" / "); st.area[0] = grid_line(p[0]); if p.len() > 1 { st.area[2] = grid_line(p[1]) } }
             "grid-column" => { let p = v.split(" / "); st.area[1] = grid_line(p[0]); if p.len() > 1 { st.area[3] = grid_line(p[1]) } }
+            "caption-side" => st.text.caption_bottom = v == "bottom"
             "table-layout" => st.table_fixed = v == "fixed"
             "border-collapse" => st.text.border_collapse = v == "collapse"
             "border-spacing" => { let p = v.split(" "); st.text.border_spacing = base.Size { w: length(p[0]).px, h: length(p[if p.len() > 1 { 1u64 } else { 0u64 }]).px } }

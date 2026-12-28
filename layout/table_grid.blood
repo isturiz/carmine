@@ -21,6 +21,8 @@ struct TableGrid {
     rows: Vec<GridRow> = []
     groups: Vec<GridGroup> = []
     cols: u32 = 0
+    /// The first column is at the right.
+    rtl: bool = false
     /// The `<col>` of each column, or `NIL`, and the boxes of all columns and column groups with the columns that they span.
     columns: Vec<u32> = []
     spans: Vec<GridGroup> = []
@@ -43,7 +45,7 @@ priv fn span_of(doc: dom.Document, node: dom.NodeId, name: str, most: i32, zero:
 
 /// Reads the structure of the table `b`.
 fn Gen.table_grid(g: Gen, doc: dom.Document, styles: css.Styles, b: u32) -> TableGrid {
-    let t = TableGrid {}
+    let t = TableGrid { rtl: g.style(styles, b).text.direction == .Rtl }
     // The first header group goes to the top and the first footer group to the bottom.
     let (head, foot) = (NIL, NIL)
     let groups: Vec<u32> = []
@@ -159,14 +161,16 @@ fn Gen.border(g: Gen, styles: css.Styles, b: u32, side: u64) -> css.Border { g.s
 fn Gen.collapse(g: Gen, styles: css.Styles, b: u32, mut t: TableGrid) {
     let (cols, rows) = (t.cols.to_u64(), t.rows.len())
     let wide = cols + 1
+    // The sides where columns start and end.
+    let (start, end) = if t.rtl { (1u64, 3u64) } else { (3u64, 1u64) }
     t.upright = Vec.filled<css.Border>(wide * (rows + 1), css.Border {})
     t.level = Vec.filled<css.Border>(wide * (rows + 1), css.Border {})
     // Cells win over rows, rows over groups, then columns and the table; so do those further left and up.
     for c in t.cells {
         let (r0, r1, c0, c1) = (c.row.to_u64(), (c.row + c.rows).to_u64(), c.col.to_u64(), (c.col + c.cols).to_u64())
         for r in r0..r1 {
-            t.upright[r * wide + c0] = stronger(t.upright[r * wide + c0], g.border(styles, c.box, 3))
-            t.upright[r * wide + c1] = stronger(t.upright[r * wide + c1], g.border(styles, c.box, 1))
+            t.upright[r * wide + c0] = stronger(t.upright[r * wide + c0], g.border(styles, c.box, start))
+            t.upright[r * wide + c1] = stronger(t.upright[r * wide + c1], g.border(styles, c.box, end))
         }
         for k in c0..c1 {
             t.level[r0 * wide + k] = stronger(t.level[r0 * wide + k], g.border(styles, c.box, 0))
@@ -187,8 +191,8 @@ fn Gen.collapse(g: Gen, styles: css.Styles, b: u32, mut t: TableGrid) {
     for (box, r0, r1, c0, c1) in boxes {
         if r0 >= r1 || c0 >= c1 { continue }
         for r in r0..r1 {
-            t.upright[r * wide + c0] = stronger(t.upright[r * wide + c0], g.border(styles, box, 3))
-            t.upright[r * wide + c1] = stronger(t.upright[r * wide + c1], g.border(styles, box, 1))
+            t.upright[r * wide + c0] = stronger(t.upright[r * wide + c0], g.border(styles, box, start))
+            t.upright[r * wide + c1] = stronger(t.upright[r * wide + c1], g.border(styles, box, end))
         }
         for k in c0..c1 {
             if !covered[r0 * wide + k] { t.level[r0 * wide + k] = stronger(t.level[r0 * wide + k], g.border(styles, box, 0)) }
@@ -213,18 +217,22 @@ fn TableGrid.level_half(t: TableGrid, row: u32, from: u32, to: u32) -> f32 {
 
 /// The border widths of a cell in a table with collapsed borders.
 fn TableGrid.cell_border(t: TableGrid, c: GridCell) -> base.Edges {
-    let (bottom, right) = (c.row + c.rows, c.col + c.cols)
-    base.Edges { top: t.level_half(c.row, c.col, right), right: t.upright_half(right, c.row, bottom), bottom: t.level_half(bottom, c.col, right), left: t.upright_half(c.col, c.row, bottom) }
+    let (bottom, end) = (c.row + c.rows, c.col + c.cols)
+    t.edges(t.level_half(c.row, c.col, end), t.upright_half(c.col, c.row, bottom), t.level_half(bottom, c.col, end), t.upright_half(end, c.row, bottom))
 }
 
 /// The border widths of the table itself.
 fn TableGrid.outer_border(t: TableGrid) -> base.Edges {
     let rows = t.rows.len().to_u32()
-    base.Edges { top: t.level_half(0, 0, t.cols), right: t.upright_half(t.cols, 0, rows), bottom: t.level_half(rows, 0, t.cols), left: t.upright_half(0, 0, rows) }
+    t.edges(t.level_half(0, 0, t.cols), t.upright_half(0, 0, rows), t.level_half(rows, 0, t.cols), t.upright_half(t.cols, 0, rows))
 }
+
+/// Edges from those where columns start and end.
+fn TableGrid.edges(t: TableGrid, top: f32, start: f32, bottom: f32, end: f32) -> base.Edges { if t.rtl { base.Edges { top, right: start, bottom, left: end } } else { base.Edges { top, right: end, bottom, left: start } } }
 
 /// The painted borders, with columns starting at `xs` and rows at `ys`, each with one more at the end. Pieces in a row that look the same become one.
 fn TableGrid.rules(t: TableGrid, frag: u32, xs: Vec<f32>, ys: Vec<f32>, mut out: Vec<TableRule>) {
+    let from = out.len()
     let (cols, rows) = (t.cols.to_u64(), t.rows.len())
     let wide = cols + 1
     for c in 0..=cols {
@@ -253,6 +261,8 @@ fn TableGrid.rules(t: TableGrid, frag: u32, xs: Vec<f32>, ys: Vec<f32>, mut out:
             c = end
         }
     }
+    // Columns from the right: the same picture in a mirror.
+    if t.rtl { for i in from..out.len() { out[i].rect.x = xs[0] + xs[cols] - out[i].rect.right() } }
 }
 
 /// The widest vertical border that meets the corner above and left of a slot.

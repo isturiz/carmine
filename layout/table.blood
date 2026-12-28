@@ -60,9 +60,9 @@ priv fn layout_table(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
         pieces.push(layout(e, mut o, c.box, Space { base_w: inner_w, base_h: .None, room: 0.0, set_w: .Some(at_least(cell_w, 0.0)) }))
     }
     let (heights, baselines) = row_heights(e, o, t, pieces, gap.h, inner_h)
-    let captions = place_captions(e, mut o, b, t, w)
+    let captions = place_captions(e, mut o, t, w)
     let least = (set ?? 0.0).max(least_height(st, f, s.base_h))
-    if s.set_h.is_some() { least -= captions.h }
+    if s.set_h.is_some() { least -= captions.top + captions.bottom }
     let sum: f32 = if t.rows.is_empty() { 0.0 } else { gap.h * (t.rows.len() + 1).to_f32() }
     for h in heights { sum += h }
     if least - f.along() > sum { fill_rows(e, t, mut heights, least - f.along() - sum) }
@@ -82,18 +82,15 @@ priv fn layout_table(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     for a in t.absent { o.stack.push(static_link(e, b, a, Cb { x: f.left(), w: inner_w, h: .None }, f.top())) }
     let first: Option<f32> = if t.rows.is_empty() { .None } else { .Some(ys[0] + (if baselines[0] > 0.0 { baselines[0] } else { snap(heights[0]) })) }
     let id = o.close(mark, 0.0, 0.0, Frag { box: b, w, h, border: f.border, padding: f.padding, natural: h, baseline: first, last_baseline: first, firm: inner_h.is_some(), leans: true })
-    if t.collapsed() {
-        let edges = [at for at in xs]
-        if rtl { for i in 0..edges.len() { edges[i] = w - xs[edges.len() - 1 - i] } }
-        // In a table from right to left the first column is at the right, which `rules` doesn't know.
-        if !rtl { t.rules(id, edges, ys, mut o.rules) }
-    }
-    if captions.pieces.is_empty() { return id }
+    if t.collapsed() { t.rules(id, xs, ys, mut o.rules) }
+    if t.captions.is_empty() { return id }
     // The box around captions and table has no border; it takes the place of the table.
     let around = o.stack.len()
-    for c in captions.pieces { o.stack.push(c) }
-    o.stack.push(Link { frag: id, x: 0.0, y: captions.h })
-    o.close(around, 0.0, 0.0, Frag { box: b, w, h: h + captions.h, natural: h + captions.h, baseline: below(first, -captions.h), last_baseline: below(first, -captions.h), piece: Piece.Wrapper, leans: true })
+    for c in captions.over { o.stack.push(c) }
+    o.stack.push(Link { frag: id, x: 0.0, y: captions.top })
+    for c in captions.under { o.stack.push(Link { y: captions.top + h + c.y, ..c }) }
+    let all = captions.top + h + captions.bottom
+    o.close(around, 0.0, 0.0, Frag { box: b, w, h: all, natural: all, baseline: below(first, -captions.top), last_baseline: below(first, -captions.top), piece: Piece.Wrapper, leans: true })
 }
 
 /// What placing cells needs to know of their table.
@@ -103,17 +100,24 @@ struct Grid { b: u32, inner_w: f32, w: f32, rtl: bool, gap: base.Size, right: f3
 /// The left edge of something between two columns, which run from the right in right-to-left tables.
 fn Grid.left_of(g: Grid, from: f32, to: f32) -> f32 { if g.rtl { g.left + g.right - g.gap.w - to } else { from } }
 
-struct Captions { pieces: Vec<Link>, h: f32 }
+/// The captions above and below a table, with places that count from the start of each group, and the heights of the groups.
+struct Captions { over: Vec<Link>, under: Vec<Link>, top: f32, bottom: f32 }
 
-/// Captions are blocks as wide as the table, above it.
-priv fn place_captions(e: Env, mut o: Out, b: u32, t: TableGrid, w: f32) -> Captions {
-    let _ = b
-    let out = Captions { pieces: [], h: 0.0 }
+/// Captions are blocks as wide as the table (17.4).
+priv fn place_captions(e: Env, mut o: Out, t: TableGrid, w: f32) -> Captions {
+    let out = Captions { over: [], under: [], top: 0.0, bottom: 0.0 }
     for c in t.captions {
-        let m = margins_of(e.style(c), w)
+        let st = e.style(c)
+        let m = margins_of(st, w)
         let frag = layout(e, mut o, c, Space { base_w: w, room: w })
-        out.pieces.push(Link { frag, x: m.left, y: out.h + m.top })
-        out.h += o.frag(frag).h + along(m)
+        let h = o.frag(frag).h + along(m)
+        if st.text.caption_bottom {
+            out.under.push(Link { frag, x: m.left, y: out.bottom + m.top })
+            out.bottom += h
+        } else {
+            out.over.push(Link { frag, x: m.left, y: out.top + m.top })
+            out.top += h
+        }
     }
     out
 }

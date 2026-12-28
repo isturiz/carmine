@@ -89,6 +89,26 @@ test "captions are above the table" {
     assert p.at("a") == "360 40 80 20"
 }
 
+test "captions below the table" {
+    let p = page("<table id=t><caption id=c style='caption-side:bottom;margin-top:10px'>one</caption><caption id=d>two</caption><caption id=e style='caption-side:bottom'>three</caption><tr><td>aaaaa</td></tr></table><div id=z>z</div>")
+    assert p.at("d") == "0 0 50 20"
+    assert p.at("t") == "0 20 50 20"
+    assert p.at("c") == "0 50 50 20"
+    assert p.at("e") == "0 70 50 20"
+    assert p.at("z") == "0 90 800 20"
+}
+
+test "collapsed borders of a table from right to left" {
+    let p = page("<div style='direction:rtl;width:46px'><table id=t style='border-collapse:collapse'><tr><td id=a style='border:2px;border-right:8px'>a</td><td id=b style='border:4px'>b</td></tr></table></div>")
+    // From the right: 8 around the edge, 4 between the cells, 4 at the end; each side takes half.
+    assert p.at("t") == "10 0 36 28"
+    assert p.at("a") == "26 2 16 24"
+    assert p.at("b") == "12 2 14 24"
+    let a = p.fragment("a").border
+    assert (a.right, a.left) == (4.0, 2.0)
+    assert [show_rect(r.rect) for r in p.tree.rules if r.vertical] == ["38 2 8 24", "24 2 4 24", "10 2 4 24"]
+}
+
 test "tables without all their parts" {
     let p = page("<div id=o><div id=a style='display:table-cell'>aa</div> <div id=b style='display:table-cell;height:30px'>b</div></div>x<span style='display:inline-table'><span id=c style='display:table-cell'>c</span></span>y<table id=t>text</table>")
     assert p.at("a") == "0 0 20 30"
