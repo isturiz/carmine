@@ -71,7 +71,7 @@ priv fn some_from_page(which: u64, mut t: std.Tape) -> FromPage {
         2 => .Cancel { id: t.pick_any() },
         3 => .Frame { slot: small(mut t), w: small(mut t), h: small(mut t) },
         4 => .Title { text: words(mut t) },
-        5 => .Icon { url: words(mut t) },
+        5 => .FontWanted { path: words(mut t) },
         6 => .Scrolled { x: number(mut t), y: number(mut t), width: number(mut t), height: number(mut t) },
         7 => .Navigate { url: words(mut t), method: words(mut t), body: t.bytes(300), content_type: words(mut t), new_tab: t.bool(), replace: t.bool(), by_user: t.bool() },
         8 => {
@@ -83,7 +83,6 @@ priv fn some_from_page(which: u64, mut t: std.Tape) -> FromPage {
         11 => .Console { level: t.pick(5).to_u8(), text: words(mut t) },
         12 => .Found { at: small(mut t), of: small(mut t) },
         13 => .Selection { text: words(mut t) },
-        15 => .FontWanted { path: words(mut t) },
         14 => .Evaluated { id: t.pick_any(), value: words(mut t), failed: t.bool() },
         _ => .IconPixels { pixels: Vec.filled<u8>(ICON_BYTES, t.pick(256).to_u8()) },
     }

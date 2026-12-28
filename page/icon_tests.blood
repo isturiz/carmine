@@ -45,3 +45,12 @@ test "anything that isn't an icon is nothing, and hostile files end there" {
         match small_icon(bad) { .Some(px) => px.len() == 4096, .None => true }
     }
 }
+
+priv const GREEN: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\" fill=\"#00ff00\"/></svg>"
+
+test "SVG files make icons, and other text doesn't" {
+    let .Some(px) = small_icon(std.bytes.of_str(GREEN)) else { assert false; return }
+    assert px.len() == ipc.ICON_BYTES && (px[0], px[1], px[2], px[3]) == (0, 255, 0, 255)
+    for no in ["", "<svg", "<!doctype html><title>404</title>", "<svg width=\"-1\" height=\"1e99\"><use href=\"#a\" id=\"a\"/></svg"] { let _ = small_icon(std.bytes.of_str(no)) }
+    assert small_icon(std.bytes.of_str("<!doctype html><title>404</title>")) is .None
+}

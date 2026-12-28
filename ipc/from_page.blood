@@ -29,11 +29,6 @@ pub fn FromPage.into_frame(move m: FromPage) -> Frame fails { Bad } {
             put_text(mut out, text, MAX_NAME)?
             finish(move out)?
         }
-        .Icon { url } => {
-            let out = head(6)
-            put_text(mut out, url, MAX_URL)?
-            finish(move out)?
-        }
         .Scrolled { x, y, width, height } => {
             let out = head(7)
             for v in [x, y, width, height] { put_f32(mut out, v)? }
@@ -114,7 +109,6 @@ pub fn Frame.into_from_page(move f: Frame) -> FromPage fails { Bad } {
         3 => FromPage.Cancel { id: get_u64(mut r)? },
         4 => FromPage.Frame { slot: get_u32(mut r)?, w: get_u32(mut r)?, h: get_u32(mut r)? },
         5 => FromPage.Title { text: get_text(mut r, MAX_NAME)? },
-        6 => FromPage.Icon { url: get_text(mut r, MAX_URL)? },
         7 => FromPage.Scrolled { x: get_f32(mut r)?, y: get_f32(mut r)?, width: get_f32(mut r)?, height: get_f32(mut r)? },
         8 => {
             let url = get_text(mut r, MAX_URL)?

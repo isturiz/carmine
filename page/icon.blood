@@ -8,11 +8,18 @@ priv const MAX_ICON_SIDE: u32 = 1024
 pub fn small_icon(bytes: Vec<u8>) -> Option<Vec<u8>> {
     if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES { return .None }
     let caps = image.Caps { max_pixels: MAX_ICON_SIDE.to_u64() * MAX_ICON_SIDE.to_u64(), ..image.Caps.default() }
-    let picture = if is_ico(bytes) { best_of_ico(bytes, caps) } else { (try image.decode(bytes, caps)).ok() }
+    let picture: Option<image.Image> = if is_ico(bytes) { best_of_ico(bytes, caps) } else if (try image.decode(bytes, caps)) is .Ok(i) { .Some(i) } else { drawn(bytes) }
     let .Some(p) = picture else { return .None }
     if p.w == 0 || p.h == 0 || p.w > MAX_ICON_SIDE || p.h > MAX_ICON_SIDE { return .None }
     if p.w == ipc.ICON_SIDE && p.h == ipc.ICON_SIDE { return .Some(p.pixels.clone()) }
     if (try image.resize(p, ipc.ICON_SIDE, ipc.ICON_SIDE)) is .Ok(small) { .Some(small.pixels.clone()) } else { .None }
+}
+
+/// An SVG file at the size of an icon. Files don't say what they are, so this is for what no decoder knows.
+priv fn drawn(bytes: Vec<u8>) -> Option<image.Image> {
+    let start = bytes.slice(0, std.num.min(bytes.len(), 1024))
+    if !std.text.from_utf8_lossy(start).contains("<svg") { return .None }
+    if (try svg.render(bytes, ipc.ICON_SIDE.to_u64(), ipc.ICON_SIDE.to_u64())) is .Ok(s) { .Some(image.Image { w: ipc.ICON_SIDE, h: ipc.ICON_SIDE, pixels: s.pixels.clone() }) } else { .None }
 }
 
 priv fn u16_at(b: Vec<u8>, at: u64) -> u32 { if at + 1 < b.len() { b[at].to_u32() | (b[at + 1].to_u32() << 8) } else { 0 } }

@@ -202,8 +202,6 @@ test "a site's icon comes as pixels from its own page, and private ones go with 
         let _ = settle(mut b)
         let red = Vec.filled<u8>(ipc.ICON_BYTES, 200)
         Pages.Log.say(page(b), .IconPixels { pixels: red.clone() })
-        // An address alone does nothing: the window neither loads nor decodes pictures.
-        Pages.Log.say(page(b), .Icon { url: "https://a.test/favicon.ico" })
         let needs_list = settle(mut b)
         assert needs_list.any({ n => n is .Icon { site, .. } && site == "https://a.test" })
         assert Loader.Log.started().len() == 1
