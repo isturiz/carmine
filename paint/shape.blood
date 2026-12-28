@@ -1,0 +1,361 @@
+/// How much of each pixel in a row a shape covers.
+namespace paint
+
+/// Coverage bytes of a `Seg` are in the row's mask.
+priv const MASKED: u32 = 256
+/// Lines across a pixel row on which the curve of a corner is evaluated. Horizontally the coverage is exact.
+priv const LINES: u64 = 16
+
+/// Pixels `x0..x1` of a row: all with the coverage `cover`, or each with its own byte of the mask.
+@derive(Copy, Eq, Show)
+struct Seg { x0: i32, x1: i32, cover: u32 }
+
+/// The covered pixels of one row, from left to right. `mask` starts at pixel 0.
+struct Row { segs: Vec<Seg>, mask: Vec<u8> }
+
+fn Row.new(w: i32) -> Row { Row { segs: Vec.with_capacity<Seg>(16), mask: Vec.filled<u8>(std.num.max(w, 0).to_u64(), 0u8) } }
+
+fn Row.push(mut r: Row, x0: i32, x1: i32, cover: u32) {
+    let a = std.num.max(x0, 0)
+    let b = std.num.min(x1, r.mask.len().to_i32())
+    if a < b && cover != 0u32 { r.segs.push(Seg { x0: a, x1: b, cover }) }
+}
+
+/// A rectangle with elliptic corners, in device pixels. Corners go clockwise from the top left.
+@derive(Copy, Eq, Show)
+struct Round { x0: f64, y0: f64, x1: f64, y1: f64, rx: [f64; 4] = [0.0, 0.0, 0.0, 0.0], ry: [f64; 4] = [0.0, 0.0, 0.0, 0.0] }
+
+fn Round.of(p: Pixels) -> Round { Round { x0: p.x0.to_f64(), y0: p.y0.to_f64(), x1: p.x1.to_f64(), y1: p.y1.to_f64() } }
+fn Round.is_empty(r: Round) -> bool { !(r.x1 > r.x0) || !(r.y1 > r.y0) }
+fn Round.is_square(r: Round) -> bool {
+    for i in 0..4 { if r.rx[i] > 0.0 && r.ry[i] > 0.0 { return false } }
+    true
+}
+fn Round.bounds(r: Round) -> Span2 { Span2 { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 } }
+
+/// Makes the corners fit: when two on one side are longer than the side, all shrink by the same factor (CSS Backgrounds 3, section 4.5).
+fn Round.fitted(r: Round) -> Round {
+    let out = r
+    let (w, h) = (r.x1 - r.x0, r.y1 - r.y0)
+    for i in 0..4 {
+        // A corner with one radius of zero is square.
+        if !(out.rx[i] > 0.0) || !(out.ry[i] > 0.0) || !std.f64.is_finite(out.rx[i]) || !std.f64.is_finite(out.ry[i]) { out.rx[i] = 0.0; out.ry[i] = 0.0 }
+    }
+    let f = 1.0
+    f = std.f64.min(f, share(w, out.rx[0] + out.rx[1]))
+    f = std.f64.min(f, share(w, out.rx[3] + out.rx[2]))
+    f = std.f64.min(f, share(h, out.ry[0] + out.ry[3]))
+    f = std.f64.min(f, share(h, out.ry[1] + out.ry[2]))
+    if f < 1.0 { for i in 0..4 { out.rx[i] = out.rx[i] * f; out.ry[i] = out.ry[i] * f } }
+    out
+}
+priv fn share(side: f64, sum: f64) -> f64 { if sum > side && sum > 0.0 { std.f64.max(side, 0.0) / sum } else { 1.0 } }
+
+/// The shape inside `r` after taking `top`, `right`, `bottom` and `left` away from its sides. Negative numbers make it larger.
+fn Round.inset(r: Round, top: f64, right: f64, bottom: f64, left: f64) -> Round {
+    let out = Round { x0: r.x0 + left, y0: r.y0 + top, x1: r.x1 - right, y1: r.y1 - bottom, ..r }
+    let (dx, dy) = ([left, right, right, left], [top, top, bottom, bottom])
+    for i in 0..4 {
+        if r.rx[i] > 0.0 && r.ry[i] > 0.0 { out.rx[i] = std.f64.max(r.rx[i] - dx[i], 0.0); out.ry[i] = std.f64.max(r.ry[i] - dy[i], 0.0) }
+        if out.rx[i] == 0.0 || out.ry[i] == 0.0 { out.rx[i] = 0.0; out.ry[i] = 0.0 }
+    }
+    if out.x1 < out.x0 { out.x1 = out.x0 }
+    if out.y1 < out.y0 { out.y1 = out.y0 }
+    out
+}
+
+/// Whether a point is inside, corners considered.
+fn Round.has(r: Round, x: f64, y: f64) -> bool {
+    if !(x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1) { return false }
+    for i in 0..4 {
+        let (rx, ry) = (r.rx[i], r.ry[i])
+        if rx <= 0.0 || ry <= 0.0 { continue }
+        let dx = if i == 0 || i == 3 { r.x0 + rx - x } else { x - (r.x1 - rx) }
+        let dy = if i < 2 { r.y0 + ry - y } else { y - (r.y1 - ry) }
+        if dx > 0.0 && dy > 0.0 && (dx / rx) * (dx / rx) + (dy / ry) * (dy / ry) > 1.0 { return false }
+    }
+    true
+}
+
+/// A pixel row of a `Round`: nothing before `a`, part of each pixel up to `b`, `full` up to `c`, part of each up to `d`.
+@derive(Copy, Eq, Show)
+struct Zones { a: i32 = 0, b: i32 = 0, c: i32 = 0, d: i32 = 0, full: u32 = 0 }
+
+/// The parts of the lines across one pixel row that are inside a `Round`.
+@derive(Copy)
+struct Lines { n: u64 = 0, weight: f64 = 0.0, from: [f64; 16] = [0.0; 16], to: [f64; 16] = [0.0; 16] }
+
+/// The inset of the curve of a corner at height `y`, which is inside the corner's box.
+@inline
+priv fn curve(rx: f64, ry: f64, above: f64) -> f64 {
+    let t = above / ry
+    rx - rx * std.f64.sqrt(std.f64.max(1.0 - t * t, 0.0))
+}
+
+fn Round.cut(r: Round, y: i32, mut lines: Lines) -> Zones {
+    let top = std.f64.max(y.to_f64(), r.y0)
+    let bottom = std.f64.min(y.to_f64() + 1.0, r.y1)
+    lines.n = 0
+    if !(bottom > top) || !(r.x1 > r.x0) { return Zones {} }
+    let in_corner = top < r.y0 + std.f64.max(r.ry[0], r.ry[1]) || bottom > r.y1 - std.f64.max(r.ry[2], r.ry[3])
+    let n = if in_corner { LINES } else { 1u64 }
+    let step = (bottom - top) / n.to_f64()
+    let (min_l, max_l, min_r, max_r) = (r.x1, r.x0, r.x1, r.x0)
+    for i in 0..n {
+        let at = top + (i.to_f64() + 0.5) * step
+        let left = r.x0
+        let right = r.x1
+        if in_corner {
+            if at < r.y0 + r.ry[0] { left += curve(r.rx[0], r.ry[0], r.y0 + r.ry[0] - at) }
+            else if at > r.y1 - r.ry[3] { left += curve(r.rx[3], r.ry[3], at - (r.y1 - r.ry[3])) }
+            if at < r.y0 + r.ry[1] { right -= curve(r.rx[1], r.ry[1], r.y0 + r.ry[1] - at) }
+            else if at > r.y1 - r.ry[2] { right -= curve(r.rx[2], r.ry[2], at - (r.y1 - r.ry[2])) }
+            if right < left { right = left }
+        }
+        lines.from[i] = left
+        lines.to[i] = right
+        min_l = std.f64.min(min_l, left); max_l = std.f64.max(max_l, left)
+        min_r = std.f64.min(min_r, right); max_r = std.f64.max(max_r, right)
+    }
+    lines.n = n
+    lines.weight = step
+    let z = Zones { a: limited(std.f64.floor(min_l)), b: limited(std.f64.ceil(max_l)), c: limited(std.f64.floor(min_r)), d: limited(std.f64.ceil(max_r)), full: ((bottom - top) * 255.0 + 0.5).to_u32() }
+    if z.b >= z.c { z.b = z.d; z.c = z.d }
+    z
+}
+
+/// The part of pixel `x` that is inside, from 0 to 1.
+@inline
+fn Lines.at(l: Lines, x: i32) -> f64 {
+    let (left, right) = (x.to_f64(), x.to_f64() + 1.0)
+    let sum = 0.0
+    for i in 0..l.n {
+        let w = std.f64.min(right, l.to[i]) - std.f64.max(left, l.from[i])
+        if w > 0.0 { sum += w }
+    }
+    sum * l.weight
+}
+
+@inline
+priv fn byte_of(part: f64) -> u8 { (part * 255.0 + 0.5).to_u8() }
+
+/// The row `y` of a `Round`.
+fn Row.round(mut row: Row, r: Round, y: i32) {
+    row.segs.clear()
+    let lines = Lines {}
+    let z = r.cut(y, mut lines)
+    row.edge(lines, z.a, z.b)
+    row.push(z.b, z.c, z.full)
+    row.edge(lines, z.c, z.d)
+}
+
+priv fn Row.edge(mut row: Row, lines: Lines, from: i32, to: i32) {
+    let a = std.num.max(from, 0)
+    let b = std.num.min(to, row.mask.len().to_i32())
+    if a >= b { return }
+    for x in a..b { row.mask[x.to_u64()] = byte_of(lines.at(x)) }
+    row.segs.push(Seg { x0: a, x1: b, cover: MASKED })
+}
+
+/// The row `y` of what is inside `outer` and not inside `inner`, which lies in `outer`.
+fn Row.ring(mut row: Row, outer: Round, inner: Round, y: i32) {
+    row.segs.clear()
+    let (ol, il) = (Lines {}, Lines {})
+    let o = outer.cut(y, mut ol)
+    let i = inner.cut(y, mut il)
+    if i.a >= i.d {
+        row.edge(ol, o.a, o.b)
+        row.push(o.b, o.c, o.full)
+        row.edge(ol, o.c, o.d)
+        return
+    }
+    let whole_hole = i.full == 255u32
+    // Without a part of the row where the hole is complete there is one zone from edge to edge.
+    if i.b >= i.c || !whole_hole || o.full != 255u32 { row.between(ol, il, o.a, o.d); return }
+    if o.b <= i.a { row.edge(ol, o.a, o.b); row.push(o.b, i.a, 255u32); row.between(ol, il, i.a, i.b) }
+    else { row.between(ol, il, o.a, std.num.max(o.b, i.b)) }
+    if i.d <= o.c { row.between(ol, il, i.c, i.d); row.push(i.d, o.c, 255u32); row.edge(ol, o.c, o.d) }
+    else { row.between(ol, il, std.num.min(i.c, o.c), o.d) }
+}
+
+priv fn Row.between(mut row: Row, outer: Lines, inner: Lines, from: i32, to: i32) {
+    let a = std.num.max(from, 0)
+    let b = std.num.min(to, row.mask.len().to_i32())
+    if a >= b { return }
+    for x in a..b { row.mask[x.to_u64()] = byte_of(std.f64.max(outer.at(x) - inner.at(x), 0.0)) }
+    row.segs.push(Seg { x0: a, x1: b, cover: MASKED })
+}
+
+/// A side of a path, from its upper to its lower end. `dir` is 1 when the path went down and -1 when it went up.
+@derive(Copy, Eq, Show)
+struct Edge { x0: f32, y0: f32, x1: f32, y1: f32, dir: f32 }
+
+/// Collects the edges of closed paths.
+struct Outline { edges: Vec<Edge> = [], start_x: f64 = 0.0, start_y: f64 = 0.0, x: f64 = 0.0, y: f64 = 0.0 }
+
+fn Outline.move_to(mut o: Outline, x: f64, y: f64) { o.close(); o.start_x = x; o.start_y = y; o.x = x; o.y = y }
+fn Outline.line_to(mut o: Outline, x: f64, y: f64) {
+    let (ax, ay) = (o.x, o.y)
+    o.x = x
+    o.y = y
+    if !std.f64.is_finite(ax + ay + x + y) || ay == y { return }
+    let far = FAR.to_f64()
+    let (cx, cy) = (std.f64.clamp(ax, -far, far).to_f32(), std.f64.clamp(ay, -far, far).to_f32())
+    let (dx, dy) = (std.f64.clamp(x, -far, far).to_f32(), std.f64.clamp(y, -far, far).to_f32())
+    if cy < dy { o.edges.push(Edge { x0: cx, y0: cy, x1: dx, y1: dy, dir: 1.0 }) }
+    else if dy < cy { o.edges.push(Edge { x0: dx, y0: dy, x1: cx, y1: cy, dir: -1.0 }) }
+}
+fn Outline.close(mut o: Outline) { if o.x != o.start_x || o.y != o.start_y { o.line_to(o.start_x, o.start_y) } }
+
+/// How many straight pieces a quarter of an ellipse needs to stay within a fiftieth of a pixel, which is 5 levels of 255.
+priv fn pieces(radius: f64) -> u64 {
+    if !(radius > 0.25) { return 1 }
+    let n = std.f64.ceil(std.f64.HALF_PI / (2.0 * std.f64.acos(1.0 - std.f64.min(0.02 / radius, 0.5))))
+    std.num.clamp(n.to_u64(), 2, 200)
+}
+
+/// Adds a `Round` given in the coordinates before `m`. `back` turns it the other way, to cut a hole.
+fn Outline.round(mut o: Outline, r: Round, m: Matrix, back: bool) {
+    if r.is_empty() { return }
+    let n: [u64; 4] = [0, 0, 0, 0]
+    let total: u64 = 0
+    for i in 0..4 { n[i] = if r.rx[i] > 0.0 { pieces(std.f64.max(r.rx[i], r.ry[i]) * m.stretch()) } else { 0u64 }; total += n[i] + 1 }
+    let first = true
+    for k in 0..total {
+        let at = if back { total - 1 - k } else { k }
+        let corner: u64 = 0
+        while at > n[corner] { at -= n[corner] + 1; corner += 1 }
+        let (sin, cos) = std.f64.sin_cos(if n[corner] == 0 { 0.0 } else { at.to_f64() / n[corner].to_f64() * std.f64.HALF_PI })
+        let (rx, ry) = (r.rx[corner], r.ry[corner])
+        let (x, y) = if corner == 0 { (r.x0 + rx - rx * cos, r.y0 + ry - ry * sin) }
+            else if corner == 1 { (r.x1 - rx + rx * sin, r.y0 + ry - ry * cos) }
+            else if corner == 2 { (r.x1 - rx + rx * cos, r.y1 - ry + ry * sin) }
+            else { (r.x0 + rx - rx * sin, r.y1 - ry + ry * cos) }
+        let (px, py) = m.apply(x, y)
+        if first { o.move_to(px, py); first = false } else { o.line_to(px, py) }
+    }
+    o.close()
+}
+
+/// Signed areas of the edges in some rows of pixels: a running sum along a row gives the coverage.
+struct Areas { w: u64 = 0, rows: u64 = 0, sums: Vec<f32> = [], lo: Vec<u32> = [], hi: Vec<u32> = [] }
+
+/// Prepares for `rows` rows of `w` pixels. The sums are zero whenever no path is being drawn.
+fn Areas.fit(mut a: Areas, w: u64, rows: u64) {
+    a.w = w
+    a.rows = rows
+    let need = (w + 2) * rows
+    if a.sums.len() < need { a.sums = Vec.filled<f32>(need, 0.0) }
+    a.lo.clear()
+    a.hi.clear()
+    for _ in 0..rows { a.lo.push(0xffffffffu32); a.hi.push(0u32) }
+}
+
+/// Adds one edge. `left` and `top` are the pixel at which the rows begin.
+fn Areas.add(mut a: Areas, e: Edge, left: f32, top: f32) {
+    let (y0, y1) = (e.y0 - top, e.y1 - top)
+    let rows = a.rows.to_f32()
+    if !(y1 > 0.0) || !(y0 < rows) || !(y1 > y0) { return }
+    let slope = (e.x1 - e.x0) / (y1 - y0)
+    let from = std.f32.max(y0, 0.0)
+    let to = std.f32.min(y1, rows)
+    let row = from.to_u64()
+    let y = from
+    let (low, high) = (std.f32.min(e.x0, e.x1) - left, std.f32.max(e.x0, e.x1) - left)
+    while y < to && row < a.rows {
+        let next = std.f32.min((row + 1).to_f32(), to)
+        // From the end each time, so that rounding doesn't add up, and never past the edge's own ends.
+        let xa = std.f32.min(std.f32.max(e.x0 - left + (y - y0) * slope, low), high)
+        let xb = std.f32.min(std.f32.max(e.x0 - left + (next - y0) * slope, low), high)
+        a.piece(row, xa, xb, (next - y) * e.dir)
+        y = next
+        row += 1
+    }
+}
+
+@overflow(wrap)
+priv fn Areas.piece(mut a: Areas, row: u64, xa: f32, xb: f32, height: f32) {
+    let w = a.w.to_f32()
+    let lo = std.f32.min(xa, xb)
+    let hi = std.f32.max(xa, xb)
+    let d = height
+    if lo >= w { return }
+    let base_at = row * (a.w + 2)
+    if hi <= 0.0 { a.sums[base_at] += d; a.mark(row, 0, 1); return }
+    if lo < 0.0 {
+        let part = d * (-lo / (hi - lo))
+        a.sums[base_at] += part
+        a.mark(row, 0, 1)
+        d -= part
+        lo = 0.0
+    }
+    if hi > w { d *= (w - lo) / (hi - lo); hi = w }
+    let first = lo.to_u64()
+    let last = hi.to_u64()
+    a.mark(row, first, last + 2)
+    if first == last {
+        let mid = (lo + hi) * 0.5 - first.to_f32()
+        a.sums[base_at + first] += d * (1.0 - mid)
+        a.sums[base_at + first + 1] += d * mid
+        return
+    }
+    let per = d / (hi - lo)
+    let x = lo
+    let at = first
+    while at <= last {
+        let end = std.f32.min((at + 1).to_f32(), hi)
+        let part = (end - x) * per
+        let mid = (x + end) * 0.5 - at.to_f32()
+        a.sums[base_at + at] += part * (1.0 - mid)
+        a.sums[base_at + at + 1] += part * mid
+        x = end
+        at += 1
+    }
+}
+
+@inline
+priv fn Areas.mark(mut a: Areas, row: u64, from: u64, to: u64) {
+    if from.to_u32() < a.lo[row] { a.lo[row] = from.to_u32() }
+    if to.to_u32() > a.hi[row] { a.hi[row] = to.to_u32() }
+}
+
+/// Turns the sums of `line` into the row of a path that is filled wherever it winds around, and clears them. `left` is the pixel of the first sum.
+@overflow(wrap)
+fn Row.path(mut row: Row, mut a: Areas, line: u64, left: i32) {
+    row.segs.clear()
+    let lo = a.lo[line].to_u64()
+    let hi = std.num.min(a.hi[line].to_u64(), a.w + 2)
+    if lo >= hi { return }
+    let base_at = line * (a.w + 2)
+    let sum: f32 = 0.0
+    let end = std.num.min(hi, a.w)
+    let from = lo
+    // A run of pixels without any edge has one coverage.
+    let quiet: u64 = 0
+    let x = lo
+    while x < end {
+        let d = a.sums[base_at + x]
+        a.sums[base_at + x] = 0.0
+        if d == 0.0 { quiet += 1 } else {
+            if quiet >= 16 {
+                row.masked(left, from, x - quiet)
+                row.push(left + (x - quiet).to_i32(), left + x.to_i32(), winding(sum).to_u32())
+                from = x
+            }
+            quiet = 0
+            sum += d
+        }
+        let at = left + x.to_i32()
+        if at >= 0 && at.to_u64() < row.mask.len() { row.mask[at.to_u64()] = winding(sum) }
+        x += 1
+    }
+    row.masked(left, from, end)
+    for i in end..hi { a.sums[base_at + i] = 0.0 }
+    let rest = winding(sum).to_u32()
+    if end < a.w && rest != 0u32 { row.push(left + end.to_i32(), left + a.w.to_i32(), rest) }
+}
+
+priv fn Row.masked(mut row: Row, left: i32, from: u64, to: u64) { if from < to { row.push(left + from.to_i32(), left + to.to_i32(), MASKED) } }
+
+@inline
+priv fn winding(sum: f32) -> u8 { (std.f32.min(std.f32.abs(sum), 1.0) * 255.0 + 0.5).to_u8() }

@@ -1,0 +1,130 @@
+/// 2D matrices, and whole device pixels.
+namespace paint
+
+/// `x' = a x + c y + e` and `y' = b x + d y + f`, the order of CSS `matrix()`.
+@derive(Copy, Eq, Show)
+struct Matrix { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 1.0, e: f64 = 0.0, f: f64 = 0.0 }
+
+priv const IDENTITY: Matrix = Matrix {}
+
+/// The matrix that does `m` first and `outer` after it.
+fn Matrix.then(m: Matrix, outer: Matrix) -> Matrix {
+    Matrix {
+        a: outer.a * m.a + outer.c * m.b
+        b: outer.b * m.a + outer.d * m.b
+        c: outer.a * m.c + outer.c * m.d
+        d: outer.b * m.c + outer.d * m.d
+        e: outer.a * m.e + outer.c * m.f + outer.e
+        f: outer.b * m.e + outer.d * m.f + outer.f
+    }
+}
+
+fn Matrix.moved(m: Matrix, dx: f64, dy: f64) -> Matrix { Matrix { e: m.a * dx + m.c * dy + m.e, f: m.b * dx + m.d * dy + m.f, ..m } }
+fn Matrix.scaled(m: Matrix, by: f64) -> Matrix { Matrix { a: m.a * by, b: m.b * by, c: m.c * by, d: m.d * by, e: m.e * by, f: m.f * by } }
+
+fn Matrix.apply(m: Matrix, x: f64, y: f64) -> (f64, f64) { (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f) }
+
+/// Whether rectangles stay upright and unmirrored, so that their edges can lie on whole pixels.
+fn Matrix.is_upright(m: Matrix) -> bool { m.b == 0.0 && m.c == 0.0 && m.a > 0.0 && m.d > 0.0 }
+
+fn Matrix.is_finite(m: Matrix) -> bool {
+    std.f64.is_finite(m.a) && std.f64.is_finite(m.b) && std.f64.is_finite(m.c) && std.f64.is_finite(m.d) && std.f64.is_finite(m.e) && std.f64.is_finite(m.f)
+}
+
+/// `None` when the matrix flattens the plane, or is so close to it that nothing could be seen.
+fn Matrix.inverse(m: Matrix) -> Option<Matrix> {
+    let det = m.a * m.d - m.b * m.c
+    if !(std.f64.abs(det) > 1.0e-12) || !m.is_finite() { return .None }
+    let (a, b, c, d) = (m.d / det, -m.b / det, -m.c / det, m.a / det)
+    let out = Matrix { a, b, c, d, e: -(a * m.e + c * m.f), f: -(b * m.e + d * m.f) }
+    if out.is_finite() { .Some(out) } else { .None }
+}
+
+/// The most a length can grow, which is the size that masks and pictures need.
+fn Matrix.stretch(m: Matrix) -> f64 {
+    let x = m.a * m.a + m.b * m.b
+    let y = m.c * m.c + m.d * m.d
+    let s = std.f64.sqrt(std.f64.max(x, y))
+    if std.f64.is_finite(s) { s } else { 0.0 }
+}
+
+/// A rectangle by its edges. Empty when it has no inside.
+@derive(Copy, Eq, Show)
+struct Span2 { x0: f64 = 0.0, y0: f64 = 0.0, x1: f64 = 0.0, y1: f64 = 0.0 }
+
+fn Span2.of(r: base.Rect) -> Span2 {
+    let (x, y) = (r.x.to_f64(), r.y.to_f64())
+    Span2 { x0: x, y0: y, x1: x + std.f64.max(r.w.to_f64(), 0.0), y1: y + std.f64.max(r.h.to_f64(), 0.0) }
+}
+fn Span2.is_empty(s: Span2) -> bool { !(s.x1 > s.x0) || !(s.y1 > s.y0) }
+fn Span2.grown(s: Span2, by: f64) -> Span2 { Span2 { x0: s.x0 - by, y0: s.y0 - by, x1: s.x1 + by, y1: s.y1 + by } }
+fn Span2.moved(s: Span2, dx: f64, dy: f64) -> Span2 { Span2 { x0: s.x0 + dx, y0: s.y0 + dy, x1: s.x1 + dx, y1: s.y1 + dy } }
+fn Span2.join(a: Span2, b: Span2) -> Span2 {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Span2 { x0: std.f64.min(a.x0, b.x0), y0: std.f64.min(a.y0, b.y0), x1: std.f64.max(a.x1, b.x1), y1: std.f64.max(a.y1, b.y1) }
+}
+fn Span2.meet(a: Span2, b: Span2) -> Span2 {
+    Span2 { x0: std.f64.max(a.x0, b.x0), y0: std.f64.max(a.y0, b.y0), x1: std.f64.min(a.x1, b.x1), y1: std.f64.min(a.y1, b.y1) }
+}
+fn Span2.has(s: Span2, x: f64, y: f64) -> bool { x >= s.x0 && x < s.x1 && y >= s.y0 && y < s.y1 }
+
+/// The upright rectangle around `s` after `m`.
+fn Matrix.around(m: Matrix, s: Span2) -> Span2 {
+    if m.is_upright() { return Span2 { x0: m.a * s.x0 + m.e, y0: m.d * s.y0 + m.f, x1: m.a * s.x1 + m.e, y1: m.d * s.y1 + m.f } }
+    let (ax, ay) = m.apply(s.x0, s.y0)
+    let (bx, by) = m.apply(s.x1, s.y0)
+    let (cx, cy) = m.apply(s.x1, s.y1)
+    let (dx, dy) = m.apply(s.x0, s.y1)
+    Span2 {
+        x0: std.f64.min(std.f64.min(ax, bx), std.f64.min(cx, dx))
+        y0: std.f64.min(std.f64.min(ay, by), std.f64.min(cy, dy))
+        x1: std.f64.max(std.f64.max(ax, bx), std.f64.max(cx, dx))
+        y1: std.f64.max(std.f64.max(ay, by), std.f64.max(cy, dy))
+    }
+}
+
+/// Device coordinates stop here, so that sums of a few of them can't overflow. At 2 device pixels to a CSS pixel that is a page 4 million pixels long.
+priv const FAR: i32 = 8_388_608
+
+/// The nearest whole pixel. A number that isn't one gives 0.
+@inline
+priv fn whole(v: f64) -> i32 { limited(std.f64.floor(v + 0.5)) }
+@inline
+priv fn limited(v: f64) -> i32 {
+    let far = FAR.to_f64()
+    if v >= far { FAR } else if v <= -far { -FAR } else { v.to_i32() }
+}
+
+/// Whole device pixels, without the right and bottom edge.
+@derive(Copy, Eq, Show)
+struct Pixels { x0: i32 = 0, y0: i32 = 0, x1: i32 = 0, y1: i32 = 0 }
+
+fn Pixels.is_empty(p: Pixels) -> bool { p.x0 >= p.x1 || p.y0 >= p.y1 }
+fn Pixels.meet(a: Pixels, b: Pixels) -> Pixels {
+    Pixels { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) }
+}
+fn Pixels.join(a: Pixels, b: Pixels) -> Pixels {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Pixels { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}
+fn Pixels.grown(p: Pixels, by: i32) -> Pixels { Pixels { x0: p.x0 - by, y0: p.y0 - by, x1: p.x1 + by, y1: p.y1 + by } }
+fn Pixels.width(p: Pixels) -> i32 { p.x1 - p.x0 }
+fn Pixels.height(p: Pixels) -> i32 { p.y1 - p.y0 }
+fn Pixels.holds(p: Pixels, q: Pixels) -> bool { q.x0 >= p.x0 && q.y0 >= p.y0 && q.x1 <= p.x1 && q.y1 <= p.y1 }
+
+/// Every pixel that `s` touches.
+priv fn touched(s: Span2) -> Pixels {
+    if s.is_empty() { return Pixels {} }
+    Pixels { x0: limited(std.f64.floor(s.x0)), y0: limited(std.f64.floor(s.y0)), x1: limited(std.f64.ceil(s.x1)), y1: limited(std.f64.ceil(s.y1)) }
+}
+
+/// `s` with its edges on the nearest pixel edges. Something thinner than a pixel keeps one, so that thin lines don't vanish at some positions.
+priv fn snapped(s: Span2) -> Pixels {
+    if s.is_empty() { return Pixels {} }
+    let p = Pixels { x0: whole(s.x0), y0: whole(s.y0), x1: whole(s.x1), y1: whole(s.y1) }
+    if p.x1 == p.x0 { p.x0 = limited(std.f64.floor(s.x0)); p.x1 = p.x0 + 1 }
+    if p.y1 == p.y0 { p.y0 = limited(std.f64.floor(s.y0)); p.y1 = p.y0 + 1 }
+    p
+}

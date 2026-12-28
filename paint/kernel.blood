@@ -1,0 +1,170 @@
+// Kernel: rows of premultiplied BGRA pixels are blended four at a time in 32-bit lanes, with 8-bit results rounded as in div255.
+// Reference: paint/kernel_tests.blood#ref_over
+// Test: paint/kernel_tests.blood#the kernels blend as the scalar formula does, at every length
+namespace paint
+
+/// `x / 255` rounded to the nearest, for `x` up to 65535.
+@inline(always)
+@overflow(wrap)
+priv fn div255(x: u32) -> u32 { let t = x + 128u32; (t + (t >> 8u32)) >> 8u32 }
+
+/// All four channels of a pixel times `by / 255`.
+@inline(always)
+@overflow(wrap)
+priv fn dim(px: u32, by: u32) -> u32 {
+    let rb = (px & 0x00FF00FFu32) * by + 0x00800080u32
+    let ag = ((px >> 8u32) & 0x00FF00FFu32) * by + 0x00800080u32
+    (((rb + ((rb >> 8u32) & 0x00FF00FFu32)) >> 8u32) & 0x00FF00FFu32) | ((ag + ((ag >> 8u32) & 0x00FF00FFu32)) & 0xFF00FF00u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn over(dst: u32, src: u32) -> u32 { src + dim(dst, 255u32 - (src >> 24u32)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn dim4(px: simd<u32, 4>, by: simd<u32, 4>) -> simd<u32, 4> {
+    let m = std.simd.u32x4.splat(0x00FF00FFu32)
+    let half = std.simd.u32x4.splat(0x00800080u32)
+    let rb = (px & m) * by + half
+    let ag = ((px >> 8u32) & m) * by + half
+    (((rb + ((rb >> 8u32) & m)) >> 8u32) & m) | ((ag + ((ag >> 8u32) & m)) & std.simd.u32x4.splat(0xFF00FF00u32))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn over4(dst: simd<u32, 4>, src: simd<u32, 4>) -> simd<u32, 4> { src + dim4(dst, std.simd.u32x4.splat(255u32) - (src >> 24u32)) }
+
+/// Four coverage bytes from `at`, one to a lane.
+@inline(always)
+priv fn spread(m: simd<u8, 16>, at: simd<u8, 16>) -> simd<u32, 4> {
+    let bytes = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(m, at))
+    std.simd.u32x4.load(bytes, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lanes_at(k: u8) -> simd<u8, 16> { std.simd.u8x16.from_array([k, 16u8, 16u8, 16u8, k + 1u8, 16u8, 16u8, 16u8, k + 2u8, 16u8, 16u8, 16u8, k + 3u8, 16u8, 16u8, 16u8]) }
+
+/// Straight sRGB to premultiplied BGRA, as a little-endian word.
+priv fn premultiplied(c: base.Color) -> u32 {
+    let a = c.a.to_u32()
+    div255(c.b.to_u32() * a) | (div255(c.g.to_u32() * a) << 8u32) | (div255(c.r.to_u32() * a) << 16u32) | (a << 24u32)
+}
+
+/// Sets every pixel of `dst`.
+@overflow(wrap)
+priv fn fill_row(mut dst: [u8], color: u32) {
+    let v = std.simd.u32x4.splat(color)
+    let n = dst.len
+    let i: u64 = 0
+    while n - i >= 64 {
+        std.simd.u32x4.store(v, mut dst, i)
+        std.simd.u32x4.store(v, mut dst, i + 16)
+        std.simd.u32x4.store(v, mut dst, i + 32)
+        std.simd.u32x4.store(v, mut dst, i + 48)
+        i += 64
+    }
+    while n - i >= 4 { std.bytes.store_u32_le_slice(mut dst, i, color); i += 4 }
+}
+
+/// One colour over every pixel of `dst`.
+@overflow(wrap)
+priv fn blend_flat(mut dst: [u8], color: u32) {
+    let alpha = color >> 24u32
+    if alpha == 255u32 { fill_row(mut dst, color); return }
+    if color == 0u32 { return }
+    let v = std.simd.u32x4.splat(color)
+    let inv = std.simd.u32x4.splat(255u32 - alpha)
+    let n = dst.len
+    let i: u64 = 0
+    while n - i >= 16 { std.simd.u32x4.store(v + dim4(std.simd.u32x4.load(dst, i), inv), mut dst, i); i += 16 }
+    while n - i >= 4 { std.bytes.store_u32_le_slice(mut dst, i, over(std.bytes.load_u32_le(dst, i), color)); i += 4 }
+}
+
+/// One colour over `dst`, where `cover` has a byte for each pixel.
+@overflow(wrap)
+priv fn blend_mask(mut dst: [u8], cover: [u8], color: u32) {
+    let n = std.num.min(cover.len, dst.len >> 2u32)
+    let v = std.simd.u32x4.splat(color)
+    let (l0, l1, l2, l3) = (lanes_at(0u8), lanes_at(4u8), lanes_at(8u8), lanes_at(12u8))
+    let i: u64 = 0
+    while n - i >= 16 {
+        let m = std.simd.u8x16.load(cover, i)
+        let o = i << 2u32
+        std.simd.u32x4.store(over4(std.simd.u32x4.load(dst, o), dim4(v, spread(m, l0))), mut dst, o)
+        std.simd.u32x4.store(over4(std.simd.u32x4.load(dst, o + 16), dim4(v, spread(m, l1))), mut dst, o + 16)
+        std.simd.u32x4.store(over4(std.simd.u32x4.load(dst, o + 32), dim4(v, spread(m, l2))), mut dst, o + 32)
+        std.simd.u32x4.store(over4(std.simd.u32x4.load(dst, o + 48), dim4(v, spread(m, l3))), mut dst, o + 48)
+        i += 16
+    }
+    while i < n {
+        let c = cover[i].to_u32()
+        if c != 0u32 { let o = i << 2u32; std.bytes.store_u32_le_slice(mut dst, o, over(std.bytes.load_u32_le(dst, o), dim(color, c))) }
+        i += 1
+    }
+}
+
+/// Premultiplied pixels over `dst`, all with the same coverage.
+@overflow(wrap)
+priv fn blend_row(mut dst: [u8], src: [u8], cover: u32) {
+    let n = std.num.min(src.len, dst.len)
+    let c = std.simd.u32x4.splat(cover)
+    let i: u64 = 0
+    while n - i >= 16 {
+        let s = std.simd.u32x4.load(src, i)
+        std.simd.u32x4.store(over4(std.simd.u32x4.load(dst, i), if cover == 255u32 { s } else { dim4(s, c) }), mut dst, i)
+        i += 16
+    }
+    while n - i >= 4 { std.bytes.store_u32_le_slice(mut dst, i, over(std.bytes.load_u32_le(dst, i), dim(std.bytes.load_u32_le(src, i), cover))); i += 4 }
+}
+
+/// Premultiplied pixels over `dst`, with a coverage byte for each.
+@overflow(wrap)
+priv fn blend_row_mask(mut dst: [u8], src: [u8], cover: [u8]) {
+    let n = std.num.min(cover.len, std.num.min(src.len, dst.len) >> 2u32)
+    let l0 = lanes_at(0u8)
+    let i: u64 = 0
+    while n - i >= 4 {
+        let c = std.simd.u8x16.from_array([cover[i], cover[i + 1], cover[i + 2], cover[i + 3], 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+        let o = i << 2u32
+        std.simd.u32x4.store(over4(std.simd.u32x4.load(dst, o), dim4(std.simd.u32x4.load(src, o), spread(c, l0))), mut dst, o)
+        i += 4
+    }
+    while i < n { let o = i << 2u32; std.bytes.store_u32_le_slice(mut dst, o, over(std.bytes.load_u32_le(dst, o), dim(std.bytes.load_u32_le(src, o), cover[i].to_u32()))); i += 1 }
+}
+
+/// `cover = cover * by / 255`, byte by byte.
+@overflow(wrap)
+priv fn mask_row(mut cover: [u8], by: [u8]) {
+    let n = std.num.min(cover.len, by.len)
+    let i: u64 = 0
+    while i < n { cover[i] = div255(cover[i].to_u32() * by[i].to_u32()).to_u8(); i += 1 }
+}
+
+/// Straight RGBA, as `image` decodes it, to premultiplied BGRA. Says whether every pixel is opaque.
+@overflow(wrap)
+priv fn premultiply(mut dst: [u8], src: [u8]) -> bool {
+    let n = std.num.min(dst.len, src.len) & ~3u64
+    let all = std.simd.u32x4.splat(0xFFFFFFFFu32)
+    let i: u64 = 0
+    while n - i >= 16 {
+        let s = std.simd.u32x4.load(src, i)
+        all = all & s
+        let a = s >> 24u32
+        let bgr = ((s >> 16u32) & std.simd.u32x4.splat(0xFFu32)) | (s & std.simd.u32x4.splat(0xFF00u32)) | ((s & std.simd.u32x4.splat(0xFFu32)) << 16u32)
+        std.simd.u32x4.store((dim4(bgr, a) & std.simd.u32x4.splat(0x00FFFFFFu32)) | (a << 24u32), mut dst, i)
+        i += 16
+    }
+    let lanes = std.simd.u32x4.to_array(all)
+    let every = lanes[0] & lanes[1] & lanes[2] & lanes[3]
+    while i < n {
+        let s = std.bytes.load_u32_le(src, i)
+        every &= s
+        let a = s >> 24u32
+        let bgr = ((s >> 16u32) & 0xFFu32) | (s & 0xFF00u32) | ((s & 0xFFu32) << 16u32)
+        std.bytes.store_u32_le_slice(mut dst, i, (dim(bgr, a) & 0x00FFFFFFu32) | (a << 24u32))
+        i += 4
+    }
+    (every >> 24u32) == 255u32
+}
