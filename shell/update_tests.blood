@@ -108,7 +108,7 @@ test "stopping keeps the page that was there" {
 test "a reload adds no stop, also when the first load is still on its way" {
     let s = at_home()
     let out = run(mut s, .ReloadFresh)
-    assert out[0] is .Load { request, .. } && request.fresh && request.url == HOME
+    assert out[0] is .Load { request, .. } && request.reuse is .None && request.url == HOME
     let _ = arrive(mut s)
     assert front(s).stops.len() == 1
     let _ = run(mut s, .Open { url: "https://slow.test/" })

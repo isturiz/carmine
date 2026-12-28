@@ -5,22 +5,57 @@ namespace shell
 @derive(Copy, Eq, Hash, Show) pub struct TabId { pub n: u64 }
 @derive(Copy, Eq, Hash, Show) pub struct WindowId { pub n: u64 }
 
-@derive(Copy, Eq, Show) pub enum Certificate { Expired, WrongHost, SelfSigned, UnknownIssuer, Invalid }
+/// What is wrong with a certificate.
+@derive(Copy, Eq, Show)
+pub enum Certificate {
+    Expired
+    NotYetValid
+    WrongHost
+    /// Nobody this Mac trusts has signed it. The site may have done it itself.
+    Untrusted
+    /// Signed by someone who may not vouch for this site, or for any.
+    IssuerNotAllowed
+    /// Changed or forged.
+    BadSignature
+    /// Made for something else than a website.
+    WrongUse
+    /// Damaged, or with something in it that Carmine doesn't know.
+    Unreadable
+}
 
 /// Why a page couldn't be shown.
 @derive(Copy, Eq, Show)
 pub enum Failure {
+    /// Not an address that can be opened.
+    BadAddress
     /// The name doesn't exist.
     NoSuchHost
+    /// The name couldn't be looked up, which says nothing about the site.
+    LookupFailed
     Refused
+    Unreachable
+    /// The connection ended before there was an answer.
+    Closed
     TimedOut
     Offline
     BadCertificate { why: Certificate }
+    /// The site speaks only older versions of TLS than Carmine.
+    OldEncryption
+    /// No encrypted connection came about, for a reason other than the certificate.
+    NoEncryption
     TooManyRedirects
-    /// The answer made no sense, or was cut off.
+    /// The answer isn't HTTP, or is damaged.
     BadAnswer
+    /// The answer stopped before its end.
+    CutOff
+    TooLarge
+    NoSuchFile
+    /// The rules for pages don't allow it.
+    NotAllowed
     /// The kind of address or file isn't something Carmine can show.
     Unsupported
+    /// Something in Carmine itself doesn't work.
+    Internal
 }
 
 /// How the page in a tab came here.
@@ -184,8 +219,22 @@ pub struct Request {
     pub content_type: str = ""
     /// Uses the cookies and the cache of private windows.
     pub private: bool = false
-    /// Doesn't use the cache.
-    pub fresh: bool = false
+    pub reuse: Reuse = .Usual
+    /// A click or a key set it off, and not a script.
+    pub by_user: bool = true
+}
+
+/// How far a stored answer may stand in for a new one.
+@derive(Copy, Eq, Show)
+pub enum Reuse {
+    /// As the server allows.
+    Usual
+    /// Only after the server says that it still holds, as with a reload.
+    Checked
+    /// Not at all.
+    None
+    /// Whatever its age, as when going back.
+    Any
 }
 
 /// A state with one window and one new tab.

@@ -79,7 +79,7 @@ pub fn State.said(mut s: State, tab: TabId, move message: ipc.FromPage, mut out:
         }
         .Fetch { id, url, method, headers, body, purpose } => out.push(.Fetch { tab, id, url, method, headers, body, purpose })
         .Cancel { id } => out.push(.CancelFetch { tab, id })
-        .Navigate { url, method, body, content_type, new_tab, replace, by_user } => s.follow(w, t, Request { url, method, body, content_type, private: s.windows[w].private }, new_tab, replace, by_user, mut out)
+        .Navigate { url, method, body, content_type, new_tab, replace, by_user } => s.follow(w, t, Request { url, method, body, content_type, private: s.windows[w].private, by_user }, new_tab, replace, by_user, mut out)
         .Ready | .Frame { .. } | .Console { .. } | .Evaluated { .. } => ()
     }
 }

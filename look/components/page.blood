@@ -107,15 +107,29 @@ priv fn prompt(mut v: ui.View<Msg>, l: Look, p: shell.Prompt) {
 priv fn failure(mut v: ui.View<Msg>, l: Look, t: shell.Tab, why: shell.Failure) {
     let site = end_of(shell.short_site(t.url), NAME_MOST)
     let (which, title, text): (Icon, Word, Word) = match why {
+        .BadAddress => (.Search, .BadAddress, .BadAddressText)
         .NoSuchHost => (.Search, .NoSuchHost, .NoSuchHostText)
+        .LookupFailed => (.Globe, .LookupFailed, .LookupFailedText)
         .Refused => (.Bolt, .Refused, .RefusedText)
+        .Unreachable => (.Globe, .Unreachable, .UnreachableText)
+        .Closed => (.Bolt, .Closed, .ClosedText)
         .TimedOut => (.History, .TimedOut, .TimedOutText)
         .Offline => (.Globe, .Offline, .OfflineText)
+        .OldEncryption => (.Unlocked, .OldEncryption, .OldEncryptionText)
+        .NoEncryption => (.Unlocked, .NoEncryption, .NoEncryptionText)
         .TooManyRedirects => (.Reload, .Redirects, .RedirectsText)
         .BadAnswer => (.Broken, .BadAnswer, .BadAnswerText)
+        .CutOff => (.Broken, .CutOff, .CutOffText)
+        .TooLarge => (.Broken, .TooLarge, .TooLargeText)
+        .NoSuchFile => (.Search, .NoSuchFile, .NoSuchFileText)
+        .NotAllowed => (.Shield, .NotAllowed, .NotAllowedText)
         .Unsupported => (.Broken, .Unsupported, .UnsupportedText)
+        .Internal => (.Broken, .Internal, .InternalText)
         .BadCertificate { why: fault } => {
-            let reason: Word = match fault { .Expired => .Expired, .WrongHost => .WrongHost, .SelfSigned => .SelfSigned, .UnknownIssuer => .UnknownIssuer, .Invalid => .InvalidCertificate }
+            let reason: Word = match fault {
+                .Expired => .Expired, .NotYetValid => .NotYetValid, .WrongHost => .WrongHost, .Untrusted => .Untrusted
+                .IssuerNotAllowed => .IssuerNotAllowed, .BadSignature => .BadSignature, .WrongUse => .WrongUse, .Unreadable => .Unreadable
+            }
             message(mut v, l, .Warning, l.ink.danger, l.say(.BadCertificate), l.lang.fill(reason, site), l.say(.BadCertificateText), t)
             return
         }

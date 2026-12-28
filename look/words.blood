@@ -18,9 +18,12 @@ pub enum Word {
     SecureTitle, SecureText, PlainTitle, PlainText, LocalTitle, LocalText, NotSecure
     NotBlocked, NotBlockedText, IsolatedTitle, IsolatedText
     AskOpen, AskOpenText, Allow, DontAllow
-    NoSuchHost, NoSuchHostText, Refused, RefusedText, TimedOut, TimedOutText, Offline, OfflineText
-    BadCertificate, Expired, WrongHost, SelfSigned, UnknownIssuer, InvalidCertificate, BadCertificateText
-    Redirects, RedirectsText, BadAnswer, BadAnswerText, Unsupported, UnsupportedText, Ended, EndedText, TryAgain, GoBack
+    BadAddress, BadAddressText, NoSuchHost, NoSuchHostText, LookupFailed, LookupFailedText, Refused, RefusedText, Unreachable, UnreachableText
+    Closed, ClosedText, TimedOut, TimedOutText, Offline, OfflineText
+    BadCertificate, Expired, NotYetValid, WrongHost, Untrusted, IssuerNotAllowed, BadSignature, WrongUse, Unreadable, BadCertificateText
+    OldEncryption, OldEncryptionText, NoEncryption, NoEncryptionText, Redirects, RedirectsText, BadAnswer, BadAnswerText, CutOff, CutOffText
+    TooLarge, TooLargeText, NoSuchFile, NoSuchFileText, NotAllowed, NotAllowedText, Unsupported, UnsupportedText, Internal, InternalText
+    Ended, EndedText, TryAgain, GoBack
     Look, Classic, ClassicText, Side, SideText, Appearance, System, Light, Dark
     SearchEngine, SearchEngineText, OnStart, StartNewTab, StartLastTabs, Data, ForgetAll, ForgetAllText, Forget
     About, AboutText, PrivateText, Today, Yesterday, Earlier
@@ -97,6 +100,34 @@ priv fn both(w: Word) -> (str, str) {
         .AskOpenText => ("{1} quiere abrir este enlace fuera de Carmine:", "{1} wants to open this link outside Carmine:")
         .Allow => ("Abrir", "Open")
         .DontAllow => ("No abrir", "Don't open")
+        .BadAddress => ("Esta dirección no se puede abrir", "This address can't be opened")
+        .BadAddressText => ("Carmine no entiende {1} como dirección. Revisa si hay un error.", "Carmine doesn't understand {1} as an address. Check it for typing errors.")
+        .LookupFailed => ("No se pudo buscar este sitio", "This site couldn't be looked up")
+        .LookupFailedText => ("La red no respondió dónde está {1}. Revisa la conexión y vuelve a intentarlo.", "The network didn't say where {1} is. Check the connection and try again.")
+        .Unreachable => ("No se puede llegar a este sitio", "This site can't be reached")
+        .UnreachableText => ("Desde esta red no hay camino hasta {1}. Revisa la conexión, la VPN o el cortafuegos.", "There is no way from this network to {1}. Check the connection, a VPN or a firewall.")
+        .Closed => ("El sitio cortó la conexión", "The site closed the connection")
+        .ClosedText => ("{1} cerró la conexión antes de responder. Vuelve a intentarlo en un rato.", "{1} closed the connection before it answered. Try again in a while.")
+        .NotYetValid => ("El certificado de {1} todavía no es válido, o el reloj de este Mac está mal.", "The certificate of {1} isn't valid yet, or this Mac's clock is wrong.")
+        .Untrusted => ("Nadie en quien este Mac confíe responde por el certificado de {1}. Quizá lo firmó el propio sitio.", "Nobody that this Mac trusts vouches for the certificate of {1}. The site may have signed it itself.")
+        .IssuerNotAllowed => ("Quien firmó el certificado de {1} no tiene permiso para hacerlo.", "Whoever signed the certificate of {1} isn't allowed to.")
+        .BadSignature => ("La firma del certificado de {1} es falsa o fue alterada.", "The signature on the certificate of {1} is forged or was changed.")
+        .WrongUse => ("El certificado de {1} no se emitió para sitios web.", "The certificate of {1} wasn't issued for websites.")
+        .Unreadable => ("El certificado de {1} está dañado o usa algo que Carmine no conoce, así que no se puede comprobar.", "The certificate of {1} is damaged or uses something that Carmine doesn't know, so it can't be checked.")
+        .OldEncryption => ("Este sitio usa un cifrado demasiado antiguo para Carmine", "This site's encryption is too old for Carmine")
+        .OldEncryptionText => ("{1} no acepta TLS 1.3, la única versión que Carmine habla por ahora. En otro navegador puede funcionar.", "{1} doesn't accept TLS 1.3, the only version that Carmine speaks so far. It may work in another browser.")
+        .NoEncryption => ("No se pudo cifrar la conexión", "The connection couldn't be encrypted")
+        .NoEncryptionText => ("{1} interrumpió o confundió el inicio de la conexión segura. No se envió nada.", "{1} broke off or garbled the start of the secure connection. Nothing was sent.")
+        .CutOff => ("La página llegó incompleta", "The page arrived incomplete")
+        .CutOffText => ("{1} dejó de enviar antes de terminar.", "{1} stopped sending before the end.")
+        .TooLarge => ("Esto es demasiado grande", "This is too large")
+        .TooLargeText => ("{1} envió más de lo que Carmine acepta para una página.", "{1} sent more than Carmine accepts for a page.")
+        .NoSuchFile => ("No se encuentra este archivo", "This file can't be found")
+        .NoSuchFileText => ("Puede que lo hayan movido o renombrado, o que no tengas permiso para leerlo.", "It may have been moved or renamed, or you may not be allowed to read it.")
+        .NotAllowed => ("Carmine no permite abrir esto", "Carmine doesn't allow opening this")
+        .NotAllowedText => ("Esta dirección pertenece a algo que no es una página web.", "This address belongs to something that isn't a web page.")
+        .Internal => ("Algo falló en Carmine", "Something failed in Carmine")
+        .InternalText => ("No se pudo poner en marcha una parte del navegador. Ciérralo y ábrelo de nuevo.", "A part of the browser couldn't be started. Quit it and open it again.")
         .NoSuchHost => ("No se encuentra este sitio", "This site can't be found")
         .NoSuchHostText => ("No existe ningún servidor llamado {1}. Revisa si hay un error en la dirección.", "There is no server called {1}. Check the address for a typing error.")
         .Refused => ("El sitio rechazó la conexión", "The site refused to connect")
@@ -106,11 +137,8 @@ priv fn both(w: Word) -> (str, str) {
         .Offline => ("No hay conexión a Internet", "No Internet connection")
         .OfflineText => ("Revisa la red Wi-Fi o el cable y vuelve a intentarlo.", "Check the Wi-Fi or the cable and try again.")
         .BadCertificate => ("Carmine no abrió este sitio porque la conexión no es segura", "Carmine didn't open this site because the connection isn't secure")
-        .Expired => ("El certificado de {1} está vencido.", "The certificate of {1} has expired.")
+        .Expired => ("El certificado de {1} está vencido, o el reloj de este Mac está mal.", "The certificate of {1} has expired, or this Mac's clock is wrong.")
         .WrongHost => ("El certificado que envió el servidor pertenece a otro sitio, no a {1}.", "The certificate that the server sent belongs to another site, not to {1}.")
-        .SelfSigned => ("El certificado de {1} está firmado por el propio sitio, así que nadie responde por él.", "The certificate of {1} is signed by the site itself, so nobody vouches for it.")
-        .UnknownIssuer => ("El certificado de {1} viene de una entidad en la que este Mac no confía.", "The certificate of {1} comes from an authority that this Mac doesn't trust.")
-        .InvalidCertificate => ("El certificado de {1} no es válido.", "The certificate of {1} isn't valid.")
         .BadCertificateText => ("Alguien podría estar haciéndose pasar por el sitio para leer lo que escribes. No se envió nada.", "Someone could be posing as the site to read what you type. Nothing was sent.")
         .Redirects => ("La página lleva en círculos", "The page leads in circles")
         .RedirectsText => ("{1} envió a otra dirección demasiadas veces.", "{1} sent on to another address too many times.")

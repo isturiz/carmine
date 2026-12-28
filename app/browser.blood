@@ -296,7 +296,7 @@ priv fn Browser.take(mut b: Browser, id: u64, move what: Loaded) needs { Pages, 
 }
 
 /// Whether an answer is something a page process can make a page of.
-priv fn can_show(headers: Vec<(str, str)>) -> bool {
+fn can_show(headers: Vec<(str, str)>) -> bool {
     for (name, value) in headers {
         let low = std.text.lower(value).trim()
         if std.text.eq_ignore_ascii_case(name, "content-disposition") && low.starts_with("attachment") { return false }
@@ -376,7 +376,7 @@ priv fn Browser.carry_out(mut b: Browser, mut out: Vec<Need>) needs { Pages, Loa
             .Load { tab, load, request } => {
                 let page = if b.state.place(tab) is .Some((w, t)) && b.state.windows[w].tabs[t].going is .Some(g) && !g.ours { b.state.windows[w].tabs[t].url.clone() } else { "" }
                 let id = b.begin(.Page { tab, load })
-                Loader.start(id, Wanted { url: request.url.clone(), purpose: .Page, method: request.method.clone(), body: request.body.clone(), content_type: request.content_type.clone(), page, private: request.private, fresh: request.fresh })
+                Loader.start(id, Wanted { url: request.url.clone(), purpose: .Page, method: request.method.clone(), body: request.body.clone(), content_type: request.content_type.clone(), page, private: request.private, reuse: request.reuse, by_user: request.by_user })
             }
             .CancelLoad { tab, load } => b.end_jobs() { r => r == .Page { tab, load } }
             .Send { tab, message } => if b.held_by(tab) is .Some(at) && b.newest(at) is .Some(page) { Pages.send(page, message.clone()) }
@@ -466,6 +466,13 @@ priv const MAX_ICONS: u64 = 300
 fn open_tab(mut b: Browser, url: str) {
     let id = b.state.windows[0].id
     b.state.run(id, .OpenInTab { url: url.clone(), behind: false }, mut b.effects)
+}
+
+/// Types `text` into the address bar of the first window and presses Enter.
+fn enter(mut b: Browser, text: str) {
+    let id = b.state.windows[0].id
+    b.state.run(id, .TypeAddress { text: text.clone() }, mut b.effects)
+    b.state.run(id, .Enter { new_tab: false }, mut b.effects)
 }
 
 /// Puts what someone pasted into a page.

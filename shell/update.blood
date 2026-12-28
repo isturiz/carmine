@@ -261,7 +261,8 @@ fn State.go_to_stop(mut s: State, w: u64, t: u64, at: u64, mut out: Vec<Effect>)
 
 /// Starts to load an address in a tab. The window's own pages are there at once.
 priv fn State.go(mut s: State, w: u64, t: u64, url: str, place: Place, mut out: Vec<Effect>) {
-    s.start(w, t, Request { url: url.clone(), private: s.windows[w].private }, place, true, mut out)
+    let reuse: Reuse = if place is .At { .. } { .Any } else { .Usual }
+    s.start(w, t, Request { url: url.clone(), private: s.windows[w].private, reuse }, place, true, mut out)
 }
 
 fn State.start(mut s: State, w: u64, t: u64, move request: Request, place: Place, ours: bool, mut out: Vec<Effect>) {
@@ -325,7 +326,7 @@ priv fn State.reload(mut s: State, w: u64, t: u64, fresh: bool, mut out: Vec<Eff
     let url = if s.windows[w].tabs[t].going is .Some(g) { g.url.clone() } else { s.windows[w].tabs[t].url.clone() }
     if url.is_empty() || url.starts_with("carmine:") { return }
     let place: Place = if s.windows[w].tabs[t].going is .Some(g) { g.place } else { .Same }
-    s.start(w, t, Request { url, private: s.windows[w].private, fresh }, place, true, mut out)
+    s.start(w, t, Request { url, private: s.windows[w].private, reuse: if fresh { .None } else { .Checked } }, place, true, mut out)
     s.focus(w, .Page)
 }
 

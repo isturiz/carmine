@@ -85,7 +85,7 @@ priv fn chip(l: Look) -> ui.Style {
 /// The lock, or the warning in words when nothing is encrypted. It opens what there is to say about the connection.
 fn connection_mark(mut v: ui.View<Msg>, l: Look, w: shell.Window, t: shell.Tab) {
     let z = l.size
-    let bad = t.content is .Failed { why: .BadCertificate { .. } }
+    let bad = t.content is .Failed { why: .BadCertificate { .. } | .OldEncryption | .NoEncryption }
     let plain = t.shown_connection() is .Plain
     let (which, ink): (Icon, Ink) = if bad { (.Warning, l.ink.danger) } else {
         match t.shown_connection() {
