@@ -59,7 +59,8 @@ Edítalos con el piloto parado, y haz commit.
 
 - Trabaja en modo auto dentro del sandbox de Claude Code. Solo escribe en esta carpeta, en las de Blood y en la temporal.
 - No carga tus servidores MCP ni conectores.
-- No puede hacer `git push` ni leer `~/.ssh`. Sus commits van sin firmar. Tu configuración de Git no cambia.
+- Puede hacer `git push`, pero no forzarlo, y no puede leer `~/.ssh`. Tu configuración de Git no cambia.
+- Los commits del piloto automático van sin firmar, porque trabaja sin nadie delante y el sandbox le oculta la clave. En una sesión normal van siempre firmados. Si quieres firmar los del piloto antes de subirlos: `git rebase -S --force-rebase origin/main`.
 - Algunas pruebas tienen que salir del sandbox: ventanas, aislamiento de páginas y webs reales. Cada una la revisa el clasificador del modo auto.
 
 El sandbox y las reglas reducen el riesgo, pero no son una garantía. Para aislarlo del todo, ejecútalo en otra cuenta de macOS o en una máquina virtual.
