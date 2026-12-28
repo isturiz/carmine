@@ -38,6 +38,8 @@ struct Frag {
     leans: bool = false
     /// Its lines in `Out.grids`, if it's a grid that absolutely positioned boxes count from.
     grid: u32 = NIL
+    /// Its lines in `Out.tops`, if there are columns on the page.
+    tops: u32 = NIL
 }
 
 @derive(Copy, Eq, Show) enum Edge { Start, Center, End }
@@ -113,6 +115,8 @@ struct Out {
     plans: Map<u32, GridPlan> = Map.new<u32, GridPlan>()
     /// The lines of grids that hold absolutely positioned boxes, by `Frag.grid`.
     grids: Vec<GridLines> = []
+    /// Where the lines of paragraphs start and end, by `Frag.tops`.
+    tops: Vec<Vec<(f32, f32)>> = []
     /// Kept from line to line, so that not every one allocates.
     bits: Vec<Bit> = []
     carried: Vec<f32> = []

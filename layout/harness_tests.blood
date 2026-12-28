@@ -402,6 +402,10 @@ fn declare(mut st: css.Computed, css_text: str) {
             "flex-shrink" => st.shrink = number_from(v)
             "flex-basis" => st.basis = extent_from(v)
             "order" => st.order = number_from(v).to_i32()
+            "column-count" => st.column_count = .Some(number_from(v).to_u32())
+            "column-width" => st.column_width = .Some(length(v).px)
+            "column-rule" => st.column_rule = css.Border { width: length(v).px, style: css.LineStyle.Solid }
+            "column-span" => st.span_all = v == "all"
             "gap" => { let p = v.split(" "); st.row_gap = length(p[0]); st.column_gap = length(p[if p.len() > 1 { 1u64 } else { 0u64 }]) }
             "justify-content" => st.justify_content = align_from(v)
             "justify-items" => st.justify_items = align_from(v)

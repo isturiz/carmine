@@ -15,6 +15,7 @@ pub struct Layout {
     fonts: Vec<Font> = []
     dots: Map<u32, Dots> = Map.new<u32, Dots>()
     quirks: dom.Quirks = dom.Quirks.No
+    columned: bool = false
     /// The boxes. One that is still there keeps its place.
     boxes: Vec<Box> = []
     /// By box, the text of a text box.
@@ -61,8 +62,12 @@ pub fn Layout.update_with<M: Measure>(mut l: Layout, doc: dom.Document, styles: 
     let own = css.Styles { list: std.mem.take(mut l.styles), of: [], before: Map.new<u32, u32>(), after: Map.new<u32, u32>(), marker: Map.new<u32, u32>() }
     l.measure(mut g, doc, own, mut m, lined, fresh)
     let edges = l.read_tables(mut g, doc, own, mut fresh)
+    let columned = g.boxes.any({ x => x.kind == .Block && has_columns(own.list[x.style.to_u64()]) })
     let Gen { boxes, strings, .. } = move g
-    let e = Env { doc, styles: own, images, window, boxes: move boxes, extra: [], strings: move strings, paragraphs: std.mem.take(mut l.paragraphs), fonts: std.mem.take(mut l.fonts), dots: std.mem.take(mut l.dots), tables: std.mem.take(mut l.tables), edges: move edges }
+    let e = Env { doc, styles: own, images, window, boxes: move boxes, extra: [], strings: move strings, paragraphs: std.mem.take(mut l.paragraphs), fonts: std.mem.take(mut l.fonts), dots: std.mem.take(mut l.dots), tables: std.mem.take(mut l.tables), edges: move edges, columned }
+    // Lines keep their places only if there are columns.
+    if columned != l.columned { l.first = 0 }
+    l.columned = columned
     l.look_at_controls(e, mut fresh)
     // Too many pieces that nobody needs any more: then all of them are made again.
     let anew = l.first == 0 || l.out.frags.len() > l.first * 4 + 20000

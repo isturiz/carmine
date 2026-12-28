@@ -58,7 +58,10 @@ priv fn content_range(e: Env, mut o: Out, b: u32, own: f32) -> Range {
             let r = table_width_range(e, mut o, b)
             Range { min: r.min - own, max: r.max - own }
         }
-        _ => if x.paragraph == NIL { block_range(e, mut o, b) } else { paragraph_range(e, mut o, b) }
+        _ => {
+            let r = if x.paragraph == NIL { block_range(e, mut o, b) } else { paragraph_range(e, mut o, b) }
+            if x.kind == .Block && x.control == .None && has_columns(e.style(b)) { columns_range(e.style(b), r) } else { r }
+        }
     }
 }
 

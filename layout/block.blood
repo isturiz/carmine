@@ -5,6 +5,7 @@ namespace layout
 priv fn layout_block(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     let st = e.style(b)
     let x = e.box(b)
+    if x.kind == .Block && x.control == .None && has_columns(st) { return layout_columns(e, mut o, b, s) }
     let fr = e.frame(b, s.base_w)
     let w = used_width(e, mut o, b, s)
     // The height of a cell is up to its row.
@@ -299,7 +300,8 @@ priv fn flow_inside(e: Env, mut o: Out, mut f: Flow, b: u32, c: u32, cb: Cb, mut
     f.sealed = false
     f.strut.add(m.bottom)
     lines.join(Frag { baseline: own.first, last_baseline: own.last, ..piece }, 0.0)
-    let id = o.close(mark, left, at, Frag { h, baseline: below(own.first, at), last_baseline: below(own.last, at), ..piece })
+    let tops = if x.paragraph != NIL { o.keep_lines(e, std.mem.take(mut f.lines), at) } else { NIL }
+    let id = o.close(mark, left, at, Frag { h, tops, baseline: below(own.first, at), last_baseline: below(own.last, at), ..piece })
     o.stack.push(Link { frag: id, x: left, y: at })
     if !was && f.cut.is_some() { f.cut = .Some(f.state()) }
 }

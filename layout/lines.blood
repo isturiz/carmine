@@ -60,6 +60,7 @@ priv fn flow_lines(e: Env, mut o: Out, mut f: Flow, b: u32, cb: Cb, mut top: Opt
     let shown = NIL.to_u64()
     let was = f.cut.is_some()
     let strut = line_height(e.style(b), e.font(b))
+    let all: Vec<(f32, f32)> = []
     while l.spot.item < count {
         if f.cut.is_some() && !was && shown == NIL.to_u64() { shown = o.stack.len() }
         // What comes first: something that makes a line, or a block, or nothing?
@@ -95,6 +96,7 @@ priv fn flow_lines(e: Env, mut o: Out, mut f: Flow, b: u32, cb: Cb, mut top: Opt
         l.stay = false
         if f.cut.is_none() { lines.note(y + line.baseline) }
         f.y = y + line.h
+        if e.columned { all.push((y, f.y)) }
         if f.left > 0 { f.left -= 1 }
         l.advance(p, cut.end)
         l.first = false
@@ -109,6 +111,7 @@ priv fn flow_lines(e: Env, mut o: Out, mut f: Flow, b: u32, cb: Cb, mut top: Opt
         l.clamped = false
     }
     if shown < o.stack.len() { o.hide(shown) }
+    f.lines = move all
 }
 
 /// Moves on to `end` and keeps track of the inline boxes that are open there.

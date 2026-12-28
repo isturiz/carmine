@@ -1,0 +1,82 @@
+namespace layout
+
+/// Something 30 px high that can't be cut.
+priv const BRICK: str = "style='margin:0;height:30px;overflow:hidden'"
+
+test "columns share the content evenly and leave a gap between them" {
+    let p = page("<div id=c style='column-count:2;gap:20px;width:220px'><p id=a $BRICK></p><p id=b $BRICK></p><p id=d $BRICK></p></div><div id=z>x</div>")
+    assert p.at("a") == "0 0 100 30"
+    assert p.at("b") == "0 30 100 30"
+    assert p.at("d") == "120 0 100 30"
+    assert p.at("c") == "0 0 220 60"
+    assert p.at("z") == "0 60 800 20"
+}
+
+test "as many columns as fit" {
+    // 3.4: (430 + 10) / (100 + 10) is 4, and each is as wide as it can be.
+    let p = page("<div style='column-width:100px;gap:10px;width:450px'><p id=a style='margin:0;height:10px;overflow:hidden'></p><p id=b style='margin:0;height:10px;overflow:hidden'></p><p id=c style='margin:0;height:10px;overflow:hidden'></p><p id=d style='margin:0;height:10px;overflow:hidden'></p></div>")
+    assert p.at("a") == "0 0 105 10"
+    assert p.at("d") == "345 0 105 10"
+    // `normal` is 1em.
+    let q = page("<div style='column-count:3;width:340px'><p id=a style='margin:0;height:10px;overflow:hidden'></p><p id=b style='margin:0;height:10px;overflow:hidden'></p></div>")
+    assert q.at("b") == "120 0 100 10"
+}
+
+test "a paragraph goes on in the next column, with its border and padding cut" {
+    let p = page("<div id=c style='column-count:2;gap:20px;width:120px'><p id=a style='margin:0;border:1px solid;padding:3px 0'>aaaa bbbb cccc dddd</p></div>")
+    // Four lines in 100 px with 8 px of frame: two in each column.
+    assert p.at("a") == "0 0 50 44, 70 0 50 44"
+    assert p.words("a") == "aaaa@1,4 | bbbb@1,24 | cccc@71,0 | dddd@71,20"
+    assert p.at("c") == "0 0 120 44"
+}
+
+test "lines stay together in twos" {
+    let p = page("<div style='column-count:2;gap:20px;width:120px'><p id=a style='margin:0'>aaaa bbbb cccc</p></div>")
+    assert p.words("a") == "aaaa@0,0 | bbbb@0,20 | cccc@0,40"
+}
+
+test "margins at the top of a column go away when it isn't the first" {
+    let p = page("<div id=c style='column-count:2;gap:20px;width:220px'><p id=a style='margin:10px 0;height:30px;overflow:hidden'></p><p id=b style='margin:10px 0;height:30px;overflow:hidden'></p></div>")
+    assert p.at("a") == "0 10 100 30"
+    assert p.at("b") == "120 0 100 30"
+}
+
+test "a height that is set makes more columns, side by side" {
+    let p = page("<div id=c style='column-count:2;gap:20px;width:220px;height:30px'><p id=a style='margin:0;height:30px;overflow:hidden'></p><p id=b style='margin:0;height:30px;overflow:hidden'></p><p id=d style='margin:0;height:30px;overflow:hidden'></p></div>")
+    assert p.at("b") == "120 0 100 30"
+    assert p.at("d") == "240 0 100 30"
+    assert p.at("c") == "0 0 220 30"
+}
+
+test "boxes that go across all columns" {
+    let p = page("<div id=c style='column-count:2;gap:20px;width:220px;padding:5px'><p style='margin:0;height:20px;overflow:hidden'></p><p id=b style='margin:0;height:20px;overflow:hidden'></p><h2 id=h style='margin:10px 0;height:40px;column-span:all'></h2><p id=d style='margin:0;height:10px;overflow:hidden'></p></div>")
+    assert p.at("b") == "125 5 100 20"
+    assert p.at("h") == "5 35 220 40"
+    assert p.at("d") == "5 85 100 10"
+    assert p.at("c") == "0 0 230 100"
+}
+
+test "floats, pictures and positioned boxes go along" {
+    let p = page("<div style='position:relative;column-count:2;gap:20px;width:220px'><div style='height:50px;overflow:hidden'></div><div><img id=f src=p style='float:left'>text<b id=o style='position:absolute;width:5px;height:5px'></b></div></div>", .{ images: [("p", 30.0, 40.0)] })
+    assert p.at("f") == "120 0 30 40"
+    assert p.at("o") == "190 0 5 5"
+}
+
+test "a line between columns" {
+    let p = page("<div id=c style='column-count:2;gap:20px;width:220px;column-rule:2px'><p style='margin:0;height:30px;overflow:hidden'></p><p style='margin:0;height:30px;overflow:hidden'></p></div>")
+    assert p.tree.rules.len() == 1
+    assert p.tree.rules[0].rect == (base.Rect { x: 109.0, y: 0.0, w: 2.0, h: 30.0 })
+    assert p.tree.fragments[p.tree.rules[0].table.to_u64()].node == p.node("c")
+}
+
+test "from right to left the first column is on the right" {
+    let p = page("<div style='direction:rtl;column-count:2;gap:20px;width:220px'><p id=a style='margin:0;height:30px;overflow:hidden'></p><p id=b style='margin:0;height:30px;overflow:hidden'></p></div>")
+    assert p.at("a") == "120 0 100 30"
+    assert p.at("b") == "0 0 100 30"
+}
+
+test "an empty box is cut anywhere" {
+    let p = page("<div id=c style='column-count:2;gap:20px;width:220px'><p id=a style='margin:0;height:90px'></p></div>")
+    assert p.at("a") == "0 0 100 45, 120 0 100 45"
+    assert p.at("c") == "0 0 220 45"
+}

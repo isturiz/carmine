@@ -1,0 +1,290 @@
+/// Columns (CSS Multi-column Layout 1). The content is laid out as one tall column first. Then it's cut where lines and boxes end, and the parts go side by side.
+namespace layout
+
+/// More columns than this aren't made.
+priv const MOST_COLUMNS: f32 = 1000.0
+
+/// Whether a style asks for columns.
+priv fn has_columns(st: css.Computed) -> bool { st.column_count.is_some() || st.column_width.is_some() }
+
+/// How many columns there are in a width, how wide they are, and the gap between them (3.4).
+@derive(Copy)
+struct Columns { count: u32, w: f32, gap: f32 }
+
+priv fn columns_of(st: css.Computed, room: f32) -> Columns {
+    // `normal` is 1em here. It can't be told from 0 in the style, but it's what nearly every page has.
+    let normal = st.column_gap == css.Length {}
+    let gap = if normal { snap(font_size(st.text)) } else { at_least(px(st.column_gap, room), 0.0) }
+    let most = within((st.column_count ?? 1).to_f32(), 1.0, MOST_COLUMNS)
+    let count = most
+    if st.column_width is .Some(w) {
+        let fits = within(floor((room + gap) / (at_least(w, 0.0) + gap).max(1.0)), 1.0, MOST_COLUMNS)
+        count = if st.column_count.is_some() { fits.min(most) } else { fits }
+    }
+    Columns { count: count.to_u32(), w: at_least(snap((room - (count - 1.0) * gap) / count), 0.0), gap }
+}
+
+/// The widths that columns want: each as much as the content of one.
+priv fn columns_range(st: css.Computed, r: Range) -> Range {
+    let c = columns_of(st, 0.0)
+    let least = if st.column_width is .Some(w) { at_least(w, 0.0) } else { 0.0 }
+    let count = (if st.column_count is .Some(n) { within(n.to_f32(), 1.0, MOST_COLUMNS) } else { 1.0 })
+    let gaps = (count - 1.0) * c.gap
+    if st.column_width.is_some() { Range { min: r.min.min(least.max(r.min)), max: r.max.max(least) * count + gaps } } else { Range { min: r.min * count + gaps, max: r.max * count + gaps } }
+}
+
+/// Lays out a block container with columns. A child with `column-span: all` goes across them, between those before it and those after it (6).
+priv fn layout_columns(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
+    let st = e.style(b)
+    let fr = e.frame(b, s.base_w)
+    let w = used_width(e, mut o, b, s)
+    let set = first_of(s.set_h, given_height(st, fr, w, s.base_h))
+    let inner_h = inside_height(e, b, s, fr, set)
+    let inner_w = at_least(w - fr.across(), 0.0)
+    let c = columns_of(st, inner_w)
+    let rtl = st.text.direction == .Rtl
+    // The most that the columns may be high together.
+    let most = if inner_h is .Some(h) { h } else { at_least(most_height(st, fr, s.base_h) - fr.along(), 0.0) }
+    let parts: Vec<Link> = []
+    let lines = Baselines {}
+    let y: f32 = 0.0
+    let at = e.box(b).first
+    let is_lined = e.box(b).paragraph != NIL
+    let bars: Vec<base.Rect> = []
+    while at != NIL {
+        if !is_lined && e.box(at).in_flow() && e.style(at).span_all {
+            let f = Flow { y }
+            let mark = o.stack.len()
+            let floats = o.floats.len()
+            let top: Option<f32> = .Some(0.0)
+            flow_child(e, mut o, mut f, b, at, Cb { x: 0.0, w: inner_w, h: inner_h }, mut top, mut lines)
+            let whole = o.close(mark, 0.0, 0.0, Frag { box: b, w: inner_w, h: 0.0 })
+            f.land(mut o, floats)
+            o.take_links(whole, fr.left(), fr.top(), mut parts)
+            y = f.y + f.strut.sum()
+            at = e.box(at).next
+            continue
+        }
+        // One tall column of what comes before the next box across all of them.
+        let f = Flow {}
+        let mark = o.stack.len()
+        let floats = o.floats.len()
+        let top: Option<f32> = .Some(0.0)
+        let cb = Cb { x: 0.0, w: c.w, h: inner_h }
+        let own = Baselines {}
+        if is_lined { flow_children(e, mut o, mut f, b, cb, mut top, mut own) } else {
+            while at != NIL && !(e.box(at).in_flow() && e.style(at).span_all) {
+                flow_child(e, mut o, mut f, b, at, cb, mut top, mut own)
+                at = e.box(at).next
+            }
+        }
+        let end = (f.y + f.strut.sum()).max(f.low_left).max(f.low_right)
+        let tall = o.close(mark, 0.0, 0.0, Frag { box: b, w: c.w, h: end, tops: o.keep_lines(e, f.lines, 0.0) })
+        f.land(mut o, floats)
+        let cuts = columns_at(o.sections(e, tall), end, c.count, at_least(most - y, 1.0))
+        let slices: Vec<Slice> = []
+        for i in 0..cuts.len() {
+            let (from, to) = cuts[i]
+            let step = i.to_f32() * (c.w + c.gap)
+            let dx = fr.left() + (if rtl { inner_w - c.w - step } else { step })
+            slices.push(Slice { from, to, dx, dy: fr.top() + y - from })
+        }
+        let high: f32 = 0.0
+        for i in 0..slices.len() {
+            let Slice { from, to, dx, .. } = slices[i]
+            let g = o.frag(tall)
+            for k in g.first..g.first + g.count {
+                let l = o.links[k.to_u64()]
+                if o.sliced(e, l, 0.0, slices, i, 0, slices.len() - 1, g.tops != NIL) is .Some(piece) { parts.push(Link { x: piece.x + (if piece.how is .Float { .. } { 0.0 } else { dx }), y: piece.y + (if piece.how is .Float { .. } { 0.0 } else { fr.top() + y }), ..piece }) }
+            }
+            high = high.max(to - from)
+            if i > 0 && st.column_rule.width > 0.0 && !(st.column_rule.style is .None | .Hidden) {
+                let side = if rtl { dx + c.w } else { dx - c.gap }
+                bars.push(base.Rect { x: side + (c.gap - st.column_rule.width) / 2.0, y: fr.top() + y, w: st.column_rule.width, h: NOWHERE })
+            }
+        }
+        for k in 0..bars.len() { if bars[k].h == NOWHERE { bars[k].h = high } }
+        if own.first is .Some(l) && lines.first.is_none() { lines.first = .Some(y + l) }
+        if own.last is .Some(l) && cuts.len() > 0 { lines.last = .Some(y + l - cuts[cuts.len() - 1].0) }
+        y += high
+        if is_lined { break }
+    }
+    let natural = y + fr.along()
+    let h = if s.set_h is .Some(h) { at_least(h, 0.0) } else { settled_height(st, fr, set, natural, s.base_h) }
+    let mark = o.stack.len()
+    place_marker(e, mut o, b, fr, w, 0.0, -fr.top(), mut lines)
+    while o.stack.len() > mark { if o.stack.try_pop() is .Some(l) { parts.push(Link { y: l.y + fr.top(), ..l }) } }
+    let first = o.links.len().to_u32()
+    for l in parts { o.links.push(l) }
+    let id = o.add(Frag { box: b, w, h, border: fr.border, padding: fr.padding, first, count: parts.len().to_u32(), natural, baseline: below(lines.first, -fr.top()), last_baseline: below(lines.last, -fr.top()), firm: inner_h.is_some(), leans: true })
+    for r in bars { o.rules.push(TableRule { frag: id, rect: r, vertical: true, border: st.column_rule }) }
+    id
+}
+
+/// The part of the tall column that goes into one of them, from `from` to `to`, and how far that moves it.
+@derive(Copy)
+struct Slice { from: f32, to: f32, dx: f32, dy: f32 }
+
+/// The column that something at `y` belongs in, out of those from `lo` to `hi`.
+priv fn column_at(all: Vec<Slice>, y: f32, lo: u64, hi: u64) -> u64 {
+    let (a, b) = (lo, hi)
+    while a < b {
+        let mid = (a + b + 1) / 2
+        if all[mid].from <= y + SLACK { a = mid } else { b = mid - 1 }
+    }
+    a
+}
+
+/// The part of a child that belongs in column `i` of `all`, placed in the part of its parent there. The parent starts at `y` of the tall column, has parts in the columns from `lo` to `hi`, and is `lined` if its children lie in lines. What sticks out of the parent goes with its first or its last part, so that nothing is lost and nothing comes twice.
+fn Out.sliced(mut o: Out, e: Env, l: Link, y: f32, all: Vec<Slice>, i: u64, lo: u64, hi: u64, lined: bool) -> Option<Link> {
+    if l.how is .Float { .. } {
+        // Floats count from the corner of the box with the columns, and may lie further down than the box that they're in. So that one has them all in its first part.
+        if i != lo { return .None }
+        let own = all[column_at(all, l.y, 0, all.len() - 1)]
+        return .Some(Link { x: l.x + own.dx, y: l.y + own.dy, ..l })
+    }
+    let top = if i == lo { y } else { all[i].from }
+    let at = y + l.y
+    let is_out = l.how is .Out { .. }
+    let g = if is_out { Frag { box: l.frag, w: 0.0, h: 0.0 } } else { o.frag(l.frag) }
+    let first = column_at(all, if lined && !is_out && !o.can_cut(e, g) { at + g.h / 2.0 } else { at }, lo, hi)
+    if is_out || !o.can_cut(e, g) { return if i == first { .Some(Link { y: at - top, ..l }) } else { .None } }
+    let last = std.num.max(column_at(all, at + g.h - 2.0 * SLACK, lo, hi), first)
+    if i < first || i > last { return .None }
+    if first == last && !e.box(g.box).tangled { return .Some(Link { y: at - top, ..l }) }
+    let kids: Vec<Link> = []
+    for n in g.first..g.first + g.count {
+        let k = o.links[n.to_u64()]
+        if o.sliced(e, k, at, all, i, first, last, g.tops != NIL) is .Some(kid) { kids.push(kid) }
+    }
+    // An inline box around blocks is nothing but them.
+    if kids.is_empty() && e.box(g.box).kind == .Inline && i > first { return .None }
+    let from = if i == first { 0.0f32 } else { at_least(all[i].from - at, 0.0) }
+    let to = if i == last { g.h } else { g.h.min(all[i].to - at) }
+    let part = Frag { h: at_least(to - from, 0.0), first: o.links.len().to_u32(), count: kids.len().to_u32(), tops: NIL, ..g }
+    // `box-decoration-break: slice`.
+    if i > first { part.border.top = 0.0; part.padding.top = 0.0 }
+    if i < last { part.border.bottom = 0.0; part.padding.bottom = 0.0 }
+    for k in kids { o.links.push(k) }
+    .Some(Link { frag: o.add(part), x: l.x, y: at + from - top })
+}
+
+/// Copies the children of a piece, moved.
+fn Out.take_links(o: Out, f: u32, dx: f32, dy: f32, mut into: Vec<Link>) {
+    let g = o.frag(f)
+    for i in g.first..g.first + g.count {
+        let l = o.links[i.to_u64()]
+        into.push(Link { x: l.x + dx, y: l.y + dy, ..l })
+    }
+}
+
+/// Keeps where the lines of a paragraph are, from the top of its piece, if there are columns on the page.
+fn Out.keep_lines(mut o: Out, e: Env, lines: Vec<(f32, f32)>, top: f32) -> u32 {
+    if !e.columned || lines.is_empty() { return NIL }
+    o.tops.push([(l.0 - top, l.1 - top) for l in lines])
+    o.tops.len().to_u32() - 1
+}
+
+/// Whether a column may end inside of a piece: between its lines or its children.
+fn Out.can_cut(o: Out, e: Env, g: Frag) -> bool {
+    let x = e.box(g.box)
+    g.piece is .Box && !x.scrolls && ((x.kind == .Block && !x.alone && x.control == .None) || (x.kind == .Inline && g.h == 0.0))
+}
+
+/// A stretch of the tall column that no column may end in, or that is `empty`: the inside of a box without content there, which can be cut anywhere. What lies between two stretches is margins, which go away at the end of a column.
+@derive(Copy)
+struct Section { from: f32, to: f32, empty: bool = false }
+
+/// The stretches of a tall column, from the top down.
+fn Out.sections(o: Out, e: Env, tall: u32) -> Vec<Section> {
+    let out: Vec<Section> = []
+    o.add_sections(e, tall, 0.0, true, mut out)
+    out.sort_by({ a, b => if a.from < b.from { Ordering.Less } else if a.from > b.from { Ordering.Greater } else { Ordering.Equal } })
+    let merged: Vec<Section> = []
+    for a in out {
+        let n = merged.len()
+        if n > 0 && a.from < merged[n - 1].to - SLACK {
+            // Beside each other: together no place to cut, unless both are empty.
+            if merged[n - 1].empty && !a.empty {
+                merged[n - 1].to = a.from
+                merged.push(a)
+            } else if merged[n - 1].empty == a.empty { merged[n - 1].to = merged[n - 1].to.max(a.to) } else if a.to > merged[n - 1].to { merged.push(Section { from: merged[n - 1].to, ..a }) }
+        } else { merged.push(a) }
+    }
+    merged
+}
+
+fn Out.add_sections(o: Out, e: Env, f: u32, y: f32, whole: bool, mut out: Vec<Section>) {
+    let g = o.frag(f)
+    let start = out.len()
+    // How far the content reaches.
+    let reach = y + g.border.top + g.padding.top
+    if g.tops != NIL {
+        // At least two lines stay together at each end (`orphans` and `widows`).
+        let lines = o.tops[g.tops.to_u64()]
+        let n = lines.len()
+        for i in 0..n {
+            if n > 1 && (i == 1 || i + 1 == n) && out.len() > start { let k = out.len() - 1; out[k].to = y + lines[i].1 } else { out.push(Section { from: y + lines[i].0, to: y + lines[i].1 }) }
+            reach = reach.max(y + lines[i].1)
+        }
+    }
+    for i in g.first..g.first + g.count {
+        let l = o.links[i.to_u64()]
+        if l.how is .Out { .. } { continue }
+        let c = o.frag(l.frag)
+        if l.how is .Float { .. } { out.push(Section { from: l.y, to: l.y + c.h }); continue }
+        if o.can_cut(e, c) { o.add_sections(e, l.frag, y + l.y, false, mut out) } else if g.tops == NIL { out.push(Section { from: y + l.y, to: y + l.y + c.h }) }
+        if g.tops == NIL { reach = reach.max(y + l.y + c.h) }
+    }
+    if whole || g.h <= 0.0 { return }
+    // Borders and padding stay with what is next to them.
+    let (top, bottom) = (g.border.top + g.padding.top, g.border.bottom + g.padding.bottom)
+    let end = y + g.h - bottom
+    if end > reach + SLACK { out.push(Section { from: reach, to: end, empty: true }) }
+    if top > 0.0 { if out.len() > start && !out[start].empty { out[start].from = out[start].from.min(y) } else { out.push(Section { from: y, to: y + top }) } }
+    if bottom > 0.0 {
+        let k = out.len() - 1
+        if out.len() > start && !out[k].empty && out[k].to >= end - SLACK { out[k].to = out[k].to.max(y + g.h) } else { out.push(Section { from: end, to: y + g.h }) }
+    }
+}
+
+/// Where each column starts and ends, so that they are as even as they can be (7.1), but no higher than `most`.
+priv fn columns_at(all: Vec<Section>, end: f32, count: u32, most: f32) -> Vec<(f32, f32)> {
+    if all.is_empty() { return if end > 0.0 { [(0.0, end.min(most))] } else { [] } }
+    let high = end / count.to_f32()
+    for a in all { if !a.empty { high = high.max(a.to - a.from) } }
+    let out: Vec<(f32, f32)> = []
+    for _ in 0..500 {
+        high = high.min(most).max(1.0)
+        out.clear()
+        // The least height that would have made a column end later.
+        let next = FAR
+        let (from, to) = (0.0f32, 0.0f32)
+        for a in all {
+            if a.to - from <= high + SLACK { to = to.max(a.to); continue }
+            if a.empty {
+                to = to.max(a.from)
+                while a.to - from > high + SLACK && out.len() < 1000 {
+                    to = to.max(from + high)
+                    out.push((from, to))
+                    from = to
+                }
+                to = a.to
+                continue
+            }
+            if to > from {
+                next = next.min(a.to - from)
+                out.push((from, to))
+                from = a.from
+            }
+            to = to.max(a.to)
+        }
+        // The last margin stays inside if there's room.
+        out.push((from, to.max(end.min(from + high))))
+        if out.len().to_u32() <= count || high >= most { break }
+        let over: f32 = 0.0
+        for c in out[count.to_u64()..] { over += c.1 - c.0 }
+        high = next.min(high + (over / count.to_f32()).max(1.0 / 64.0))
+    }
+    out
+}
