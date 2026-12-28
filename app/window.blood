@@ -47,7 +47,7 @@ fn turn(mut b: Browser, mut r: ui.app.Runner<shell.WindowId, look.Msg>, mut pixe
     if !r.next(mut b, declare, { id, s, mut v => s.draw(id, mut v) }, { mut s, move msg, mut cmds => s.on(move msg, mut cmds) }) { return false }
     for need in b.work() { fulfil(mut b, mut r, mut pixels, need) }
     for w in b.state.windows { compose(b, mut r, w) }
-    true
+    !b.quitting
 }
 
 /// Does what only a window can.

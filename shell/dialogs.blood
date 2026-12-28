@@ -1,0 +1,154 @@
+/// Questions that a tab or a window has for its reader: the dialogs of scripts, whether to leave a page with changes in it, and whether to stop what is being downloaded.
+///
+/// A dialog belongs to its tab. The others go on, and so do the address bar and the buttons. Nothing here can keep someone from leaving: whoever tries a second time is not asked again.
+namespace shell
+
+pub const MAX_DIALOG: u64 = 2000
+priv const MAX_DIALOG_LINES: u64 = 40
+/// From this one on, a page's dialogs come with a way to have no more of them.
+pub const MANY_DIALOGS: u32 = 2
+
+@derive(Copy, Eq, Show)
+pub enum DialogKind {
+    Alert
+    Confirm
+    Prompt
+    /// The page has changes that may be lost. The words are ours.
+    Leave
+}
+
+@derive(Eq, Show)
+pub struct Dialog {
+    /// The page's number for it.
+    pub id: u64
+    pub kind: DialogKind
+    pub text: str = ""
+    /// What is in the field of a prompt.
+    pub value: str = ""
+}
+
+/// What waits until a page has said whether it minds being left.
+@derive(Eq, Show)
+pub enum Pending {
+    Run { window: WindowId, command: Command }
+    Start { request: Request, place: Place, ours: bool }
+}
+
+/// A window that would stop downloads by closing, or the end of the program that would.
+@derive(Eq, Show)
+pub struct Leaving { pub window: WindowId, pub command: Command }
+
+/// Text of a page over several lines, without what could upset ours.
+fn clean_lines(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for line in text.lines() {
+        if n == MAX_DIALOG_LINES || out.len() >= most { break }
+        if n > 0 { out.push("\n") }
+        out.push(clean(line, most))
+        n += 1
+    }
+    if out.len() <= most { out } else { out[0..out.floor_char_boundary(most)].clone() }
+}
+
+/// A script asks something. Only one question of a page is open at a time, and each gets exactly one answer.
+fn State.page_asks(mut s: State, w: u64, t: u64, id: u64, kind: ipc.Question, text: str, value: str, mut out: Vec<Effect>) {
+    let tab = s.windows[w].tabs[t].id
+    if s.windows[w].tabs[t].dialog is .Some(_) || s.windows[w].tabs[t].is_muted || !(s.windows[w].tabs[t].content is .Site) {
+        out.push(.Send { tab, message: .Answer { id, yes: false, text: "" } })
+        return
+    }
+    let mine: DialogKind = match kind { .Alert => .Alert, .Confirm => .Confirm, .Prompt => .Prompt }
+    s.windows[w].tabs[t].dialogs = s.windows[w].tabs[t].dialogs.saturating_add(1)
+    s.windows[w].tabs[t].dialog = .Some(Dialog { id, kind: mine, text: clean_lines(text, MAX_DIALOG), value: clean(value, MAX_DIALOG) })
+    // Whoever is typing an address isn't interrupted.
+    if s.windows[w].active == tab && s.windows[w].focus is .Page { s.focus(w, .Page) }
+}
+
+fn State.answer_dialog(mut s: State, w: u64, t: u64, yes: bool, mut out: Vec<Effect>) {
+    let .Some(d) = std.mem.take(mut s.windows[w].tabs[t].dialog) else { return }
+    s.focus(w, .Page)
+    match d.kind {
+        .Leave => if yes { s.go_on(w, t, mut out) } else { s.windows[w].tabs[t].pending = .None }
+        .Alert => out.push(.Send { tab: s.windows[w].tabs[t].id, message: .Answer { id: d.id, yes: true, text: "" } })
+        .Confirm => out.push(.Send { tab: s.windows[w].tabs[t].id, message: .Answer { id: d.id, yes, text: "" } })
+        .Prompt => out.push(.Send { tab: s.windows[w].tabs[t].id, message: .Answer { id: d.id, yes, text: if yes { d.value } else { "" } } })
+    }
+}
+
+/// Asks the page whether it minds being left, if it has said that it might. Says `true` when `what` has to wait for that. Whoever tries again doesn't wait.
+fn State.holds(mut s: State, w: u64, t: u64, move what: Pending, mut out: Vec<Effect>) -> bool {
+    let tab = s.windows[w].tabs[t].id
+    if !s.windows[w].tabs[t].guards || !(s.windows[w].tabs[t].content is .Site) { return false }
+    if s.windows[w].tabs[t].pending is .Some(_) { s.let_go(w, t); return false }
+    let id = s.number()
+    s.windows[w].tabs[t].pending = .Some((id, move what))
+    out.push(.Send { tab, message: .MayLeave { id } })
+    true
+}
+
+/// The first tab of a window that wants to be asked, for closing all of it.
+fn State.holds_any(mut s: State, w: u64, command: Command, mut out: Vec<Effect>) -> bool {
+    let window = s.windows[w].id
+    for t in 0..s.windows[w].tabs.len() { if s.holds(w, t, .Run { window, command: command.clone() }, mut out) { return true } }
+    false
+}
+
+/// The page has answered `MayLeave`, or hasn't in time.
+pub fn State.leaves(mut s: State, tab: TabId, id: u64, minds: bool, mut out: Vec<Effect>) {
+    let .Some((w, t)) = s.place(tab) else { return }
+    if !(s.windows[w].tabs[t].pending is .Some(p) && p.0 == id) { return }
+    if !minds { s.go_on(w, t, mut out); return }
+    if s.windows[w].tabs[t].dialog is .Some(d) && d.kind != .Leave { out.push(.Send { tab, message: .Answer { id: d.id, yes: false, text: "" } }) }
+    s.windows[w].tabs[t].dialog = .Some(Dialog { id, kind: .Leave })
+    // The question is about what someone sees.
+    s.pick(tab, mut out)
+    s.focus(w, .Page)
+}
+
+/// The page is about to go and isn't asked any more.
+priv fn State.let_go(mut s: State, w: u64, t: u64) {
+    s.windows[w].tabs[t].guards = false
+    s.windows[w].tabs[t].pending = .None
+    s.windows[w].tabs[t].dialog = .None
+}
+
+/// The document is gone, and its questions with it.
+fn State.forget_dialogs(mut s: State, w: u64, t: u64) {
+    s.let_go(w, t)
+    s.windows[w].tabs[t].dialogs = 0
+    s.windows[w].tabs[t].is_muted = false
+    if s.windows[w].active == s.windows[w].tabs[t].id && s.windows[w].focus is .Dialog { s.focus(w, .Page) }
+}
+
+/// Does what had to wait.
+priv fn State.go_on(mut s: State, w: u64, t: u64, mut out: Vec<Effect>) {
+    let .Some((_, what)) = std.mem.take(mut s.windows[w].tabs[t].pending) else { return }
+    s.let_go(w, t)
+    match move what {
+        .Run { window, command } => s.run(window, move command, mut out)
+        .Start { request, place, ours } => s.start(w, t, request, place, ours, mut out)
+    }
+}
+
+/// Asks before a window closes, or the program ends, while files are coming that would be lost by it. Says `true` when it does. The same command a second time is an answer.
+fn State.minds_files(mut s: State, w: u64, command: Command) -> bool {
+    let window = s.windows[w].id
+    let is_last = command is .Quit || s.windows.len() == 1
+    let lost = s.files.any({ f => f.step is .Coming && (is_last || f.private && f.window == window) })
+    if !lost || s.leaving is .Some(l) && l.window == window && l.command == command { s.leaving = .None; return false }
+    s.leaving = .Some(Leaving { window, command: command.clone() })
+    s.focus(w, .Page)
+    true
+}
+
+fn State.answer_leaving(mut s: State, yes: bool, mut out: Vec<Effect>) {
+    let .Some(l) = s.leaving else { return }
+    let (window, command) = (l.window, l.command.clone())
+    if yes { s.run(window, move command, mut out); return }
+    s.leaving = .None
+    if s.window_at(window) is .Some(w) { s.focus(w, .Page) }
+}
+
+/// Whether something in front of the page of this window wants an answer.
+pub fn State.has_question(s: State, w: Window) -> bool { w.tab().dialog is .Some(_) || s.leaving is .Some(l) && l.window == w.id }

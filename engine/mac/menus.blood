@@ -27,7 +27,7 @@ pub struct MenuBar {
     pub hide: str
     pub hide_others: str
     pub show_all: str
-    pub quit: str
+    pub quit: MenuLine
     pub file: MenuList
     pub edit: MenuList
     /// In front of the line for full screen.
@@ -111,7 +111,8 @@ priv fn put(bar: MenuBar) -> Option<Object> needs { MenuKit, std.mem.Arena } {
     retitle(app, "hide:", bar.hide)
     retitle(app, "hideOtherApplications:", bar.hide_others)
     retitle(app, "unhideAllApplications:", bar.show_all)
-    retitle(app, "cmdQuit:", bar.quit)
+    // Quitting goes through us, because there may be something to ask first.
+    if place_of(app, "cmdQuit:") is .Some(at) { MenuKit.remove(app, at); MenuKit.insert(app, line_for(bar.quit, target), at) }
     MenuKit.insert(app, MenuKit.between(MenuKit.lines()), 0)
     MenuKit.insert(app, line_for(bar.settings, target), 0)
     MenuKit.insert(app, MenuKit.between(MenuKit.lines()), 0)

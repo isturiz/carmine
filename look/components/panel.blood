@@ -1,4 +1,4 @@
-/// The side panel with bookmarks and history.
+/// The side panel with bookmarks, history and what was downloaded.
 namespace look
 
 fn side_panel(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Shown) {
@@ -10,11 +10,12 @@ fn side_panel(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, sho
             v.row("head", ui.Box { h: .Fixed(z.bar), align: .Center, gap: z.gap_small, pad: ui.Insets { left: z.gap, top: 0.0, right: z.gap, bottom: 0.0 } }) { mut v =>
                 choice(mut v, l, "bookmarks", l.say(.Bookmarks), w.panel is .Bookmarks, l.run(.TogglePanel { panel: .Bookmarks }))
                 choice(mut v, l, "history", l.say(.History), w.panel is .History, l.run(.TogglePanel { panel: .History }))
+                choice(mut v, l, "files", l.say(.Files), w.panel is .Files, l.run(.TogglePanel { panel: .Files }))
                 v.space()
                 small_button(mut v, l, "close", .Close, l.say(.Close), l.ink.dim, l.ink.bar, l.run(.TogglePanel { panel: w.panel }))
             }
             v.scroll("list", ui.Box { h: .Fill, gap: z.edge, pad: ui.Insets { left: z.gap, top: 0.0, right: z.gap, bottom: z.gap } }) { mut v =>
-                if w.panel is .Bookmarks { bookmark_lines(mut v, l, s, shown) } else { history_lines(mut v, l, s, shown) }
+                match w.panel { .Bookmarks => bookmark_lines(mut v, l, s, shown), .Files => file_lines(mut v, l, s), .History | .None => history_lines(mut v, l, s, shown) }
             }
         }
         if l.plan.page is .Flush && l.plan.panel is .Left { edge_line(mut v, l) }
@@ -56,6 +57,26 @@ priv fn history_lines(mut v: ui.View<Msg>, l: Look, s: shell.State, shown: Shown
             before = .Some(when)
         }
         site_line(mut v, l, at, e.url, e.title, shown, l.run(.RemoveVisited { url: e.url.clone() }))
+    }
+}
+
+priv fn file_lines(mut v: ui.View<Msg>, l: Look, s: shell.State) {
+    let z = l.size
+    if s.kept_files.is_empty() { empty_text(mut v, l, .NoFiles) }
+    for i in 0..std.num.min(s.kept_files.len(), HISTORY_LINES) {
+        let f = s.kept_files[i]
+        v.row_ix(i, ui.Box { h: .Fixed(z.row_tall), gap: z.gap + z.gap_small, align: .Center, style: v.style(row_style(l, false, l.ink.bar)) }) { mut v =>
+            icon(mut v, "icon", .Download, z.icon, z.stroke, l.ink.dim)
+            v.col("text", ui.Box { gap: z.edge }) { mut v =>
+                body_text(mut v, l, "title", shorten(f.name, PANEL_NAME_MOST))
+                dim_text(mut v, l, "from", l.lang.fill(.SizeFrom, l.lang.size_text(f.size), end_of(f.site, NAME_MOST)))
+            }
+            v.row("end", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true }) }) { mut v =>
+                small_button(mut v, l, "remove", .Close, l.say(.Remove), l.ink.dim, over(l.ink.hover, l.ink.bar), l.run(.RemoveKept { path: f.path.clone() }))
+            }
+        }
+        v.on_click(l.run(.ShowKept { path: f.path.clone() }))
+        v.describe_click_label(f.name)
     }
 }
 

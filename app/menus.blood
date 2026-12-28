@@ -34,7 +34,7 @@ priv fn rows() -> Vec<(look.Word, Vec<Row>)> {
         ])
         (.History, [
             run_row(.Back, .Back), run_row(.Forward, .Forward), Row.Between
-            run_row(.History, .TogglePanel { panel: .History })
+            run_row(.History, .TogglePanel { panel: .History }), run_row(.Files, .TogglePanel { panel: .Files })
         ])
         (.Bookmarks, [
             run_row(.Bookmark, .ToggleBookmark)
@@ -45,6 +45,7 @@ priv fn rows() -> Vec<(look.Word, Vec<Row>)> {
 /// What the line with this number does.
 fn choice_of(number: u32) -> Option<Choice> {
     if number == SETTINGS_LINE { return .Some(.Run { command: .OpenSettings }) }
+    if number == QUIT_LINE { return .Some(.Run { command: .Quit }) }
     let n: u32 = 0
     for (_, list) in rows() { for r in list {
         if r is .Do { choice, .. } { n += 1; if n == number { return .Some(choice.clone()) } }
@@ -53,6 +54,7 @@ fn choice_of(number: u32) -> Option<Choice> {
 }
 
 priv const SETTINGS_LINE: u32 = 1000
+priv const QUIT_LINE: u32 = 1001
 
 fn menu_bar(lang: look.Lang) -> mac.MenuBar {
     let n: u32 = 0
@@ -69,7 +71,7 @@ fn menu_bar(lang: look.Lang) -> mac.MenuBar {
     }
     mac.MenuBar {
         about: said(lang, .MenuAbout), settings: line_of("${said(lang, .Settings)}…", SETTINGS_LINE, .Run { command: .OpenSettings })
-        hide: said(lang, .MenuHide), hide_others: said(lang, .MenuHideOthers), show_all: said(lang, .MenuShowAll), quit: said(lang, .Quit)
+        hide: said(lang, .MenuHide), hide_others: said(lang, .MenuHideOthers), show_all: said(lang, .MenuShowAll), quit: line_of(said(lang, .Quit), QUIT_LINE, .Run { command: .Quit })
         file: lists[0].clone(), edit: lists[1].clone(), view: lists[2].clone(), fullscreen: said(lang, .Fullscreen), more: [lists[3].clone(), lists[4].clone()]
         window: said(lang, .MenuWindow), minimize: said(lang, .Minimize), zoom: said(lang, .MenuZoom)
     }

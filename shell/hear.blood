@@ -62,6 +62,7 @@ pub fn State.ended(mut s: State, tab: TabId) {
     s.windows[w].tabs[t].hover = ""
     s.windows[w].tabs[t].pointer = .Default
     s.windows[w].tabs[t].find = .None
+    s.forget_dialogs(w, t)
     s.windows[w].tabs[t].copying = false
 }
 
@@ -89,6 +90,9 @@ pub fn State.said(mut s: State, tab: TabId, move message: ipc.FromPage, mut out:
                 if !s.windows[w].private { out.push(.Save { what: .Session }) }
             }
         }
+        .Ask { id, kind, text, value } => s.page_asks(w, t, id, kind, text, value, mut out)
+        .Guards { on } => s.windows[w].tabs[t].guards = on
+        .Leaves { id, minds } => s.leaves(tab, id, minds, mut out)
         .Moved { url, replace } => s.move_inside(w, t, url, replace, mut out)
         .Pointer { shape } => s.windows[w].tabs[t].pointer = shape
         .Hover { url } => s.windows[w].tabs[t].hover = clean(url, MAX_TITLE)
@@ -119,7 +123,13 @@ priv fn State.follow(mut s: State, w: u64, t: u64, move request: Request, into: 
         return
     }
     if into is .This { s.start(w, t, request, if replace { .Same } else { .Next }, false, mut out); return }
-    if !by_user || s.windows[w].tabs.len() >= MAX_TABS { return }
+    if s.windows[w].tabs.len() >= MAX_TABS { return }
+    if !by_user {
+        if s.windows[w].tabs[t].asked_for_tab || s.windows[w].tabs[t].prompt is .Some(_) { return }
+        s.windows[w].tabs[t].asked_for_tab = true
+        s.windows[w].tabs[t].prompt = .Some(.OpenTab { site: short_site(s.windows[w].tabs[t].url), request })
+        return
+    }
     let front = s.windows[w].tabs[t].id
     let at = s.add_child(w, t)
     s.start(w, at, request, .Next, true, mut out)

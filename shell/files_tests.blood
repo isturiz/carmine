@@ -32,19 +32,19 @@ test "a file is kept only when someone says so, and once" {
     let (s, load) = with_file(false)
     let id = s.windows[0].id
     let out: Vec<Effect> = []
-    s.file_news(load, .Progress { received: 4, total: .Some(9) })
+    s.file_news(load, .Progress { received: 4, total: .Some(9) }, mut out)
     assert s.files[0].step is .Asked && s.files[0].received == 4
     s.run(id, .KeepFile { id: load }, mut out)
     s.run(id, .KeepFile { id: load }, mut out)
     assert out == [Effect.KeepFile { id: load, name: "x.zip" }]
     s.run(id, .ShowFile { id: load }, mut out)
     assert out.len() == 1
-    s.file_news(load, .Kept { path: "/d/x.zip" })
+    s.file_news(load, .Kept { path: "/d/x.zip" }, mut out)
     s.run(id, .ShowFile { id: load }, mut out)
-    assert out[1] == .ShowFile { path: "/d/x.zip" }
+    assert out[1] == .Save { what: .Files } && out[2] == .ShowFile { path: "/d/x.zip" }
     // Putting the card away touches nothing on the disk.
     s.run(id, .DropFile { id: load }, mut out)
-    assert out.len() == 2 && s.files.is_empty()
+    assert out.len() == 3 && s.files.is_empty()
 }
 
 test "no is no, also in the middle, and by closing the window" {
@@ -55,6 +55,8 @@ test "no is no, also in the middle, and by closing the window" {
             let out: Vec<Effect> = []
             if wanted { s.run(id, .KeepFile { id: load }, mut out) }
             s.run(id, if closes { .CloseWindow } else { .DropFile { id: load } }, mut out)
+            // A window asks first when something is coming that someone wants.
+            if closes && wanted { s.run(id, .AnswerLeaving { yes: true }, mut out) }
             assert out.contains(.DropFile { id: load }) && s.files.is_empty()
         }
     }

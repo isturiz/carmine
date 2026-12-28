@@ -21,6 +21,8 @@ pub layer Store.InFolder(folder: str): Store needs { std.sys.Fs, std.sys.Clock, 
     fn save_bookmarks(list: Vec<shell.Bookmark>) { shelf.with { mut s => s.profile.set_bookmarks(profile.BAR, [(m.url.clone(), m.title.clone()) for m in list]) ?? () } }
     fn save_history(list: Vec<shell.Visited>) { shelf.with { mut s => s.profile.set_places([place_of(v) for v in list]) ?? () } }
     fn save_session(windows: Vec<shell.SavedWindow>) { shelf.with { mut s => s.profile.save_session([saved_of(w) for w in windows]) ?? () } }
+    // The profile has no place for them yet, so they last as long as the program runs.
+    fn save_files(list: Vec<shell.KeptFile>) { let _ = list.len() }
     fn sites() -> Sites { shelf.with { mut s => Sites { cookies: s.profile.cookies() ?? [], hosts: s.profile.secure_hosts() ?? [] } } }
     fn save_sites(changes: SiteChanges) { shelf.with { mut s => s.save_sites(changes) } }
     fn settle() { shelf.with { mut s => s.profile.drop_expired() ?? (); s.profile.settle() ?? () } }

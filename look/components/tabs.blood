@@ -67,7 +67,7 @@ priv fn tab(mut v: ui.View<Msg>, l: Look, w: shell.Window, i: u64, shown: Shown,
     let (window, id) = (w.id, t.id)
     v.row_at("tab", id.n, ui.Box { w: across, h: .Fixed(z.tab), gap: z.gap, align: .Center, justify: if bare { .Center } else { .Start }, style: v.style(st) }) { mut v =>
         if t.is_loading() { spinner(mut v, l, "busy", z.site_icon, l.ink.accent) }
-        else { tab_icon(mut v, l, t, shown.pictures, ink) }
+        else { tab_icon(mut v, l, t, front, shown.pictures, ink) }
         let tight = width < z.tab_tight
         if !bare && !(tight && front) { line_of(mut v, "title", name, l.letters.body, ui.FACE_REGULAR, ink, .Fill) }
         if !bare && tight && front { v.space() }
@@ -106,8 +106,10 @@ fn tab_name(l: Look, t: shell.Tab) -> str {
     }
 }
 
-priv fn tab_icon(mut v: ui.View<Msg>, l: Look, t: shell.Tab, pictures: Pictures, ink: Ink) {
+priv fn tab_icon(mut v: ui.View<Msg>, l: Look, t: shell.Tab, front: bool, pictures: Pictures, ink: Ink) {
     let z = l.size
+    // Whoever looks at another tab sees that this one is waiting.
+    if !front && t.dialog is .Some(_) { icon(mut v, "icon", .Warning, z.site_icon, z.stroke, l.ink.warning); return }
     match t.content {
         .NewTab => icon(mut v, "icon", .Plus, z.site_icon, z.stroke, ink)
         .Settings => icon(mut v, "icon", .Gear, z.site_icon, z.stroke, ink)

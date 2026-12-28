@@ -195,6 +195,7 @@ pub layer Store.Memory(move first: Kept): Store, Store.Log {
     fn save_bookmarks(list: Vec<shell.Bookmark>) { all.with { mut m => m.kept.bookmarks = list.clone() } }
     fn save_history(list: Vec<shell.Visited>) { all.with { mut m => m.kept.visited = list.clone() } }
     fn save_session(windows: Vec<shell.SavedWindow>) { all.with { mut m => m.kept.session = windows.clone() } }
+    fn save_files(list: Vec<shell.KeptFile>) { all.with { mut m => m.kept.files = list.clone() } }
     fn sites() -> Sites { Sites {} }
     fn save_sites(changes: SiteChanges) { all.with { mut m => m.changes.push(changes.clone()) } }
     fn settle() { all.with { mut m => m.settled += 1 } }
@@ -225,7 +226,7 @@ pub layer Desk.Fixed: Desk, Desk.Log {
     fn ticks() -> u64 { all.with { mut d => d.ticks += 1; d.ticks - 1 } }
     fn is_dark() -> bool { false }
     fn language() -> str { "es-CO" }
-    fn show_menus(bar: mac.MenuBar) -> bool { !bar.quit.is_empty() }
+    fn show_menus(bar: mac.MenuBar) -> bool { bar.quit.number != 0 }
     fn chosen(mut into: Vec<u32>) { all.with { mut d => into.append_move(std.mem.take(mut d.chosen)) } }
     fn press(letter: str, shift: bool) { all.with { mut d => d.pressed.push((letter.clone(), shift)) } }
     fn before_windows() {}

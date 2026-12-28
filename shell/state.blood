@@ -107,7 +107,13 @@ pub struct Scroll { pub x: f32 = 0.0, pub y: f32 = 0.0, pub width: f32 = 0.0, pu
 @derive(Eq, Show) pub struct Find { pub text: str = "", pub at: u32 = 0, pub of: u32 = 0 }
 
 /// Something a page wants that a person has to allow.
-@derive(Eq, Show) pub enum Prompt { OpenElsewhere { site: str, url: str } }
+@derive(Eq, Show)
+pub enum Prompt {
+    /// An address for another app.
+    OpenElsewhere { site: str, url: str }
+    /// A script wants another tab, and nobody has clicked.
+    OpenTab { site: str, request: Request }
+}
 
 @derive(Eq, Show)
 pub struct Tab {
@@ -136,6 +142,16 @@ pub struct Tab {
     pub scroll: Scroll = Scroll {}
     pub find: Option<Find> = .None
     pub prompt: Option<Prompt> = .None
+    pub dialog: Option<Dialog> = .None
+    /// How many the page has shown, and whether someone has had enough of them.
+    pub dialogs: u32 = 0
+    pub is_muted: bool = false
+    /// The page wants to be asked before it's left.
+    pub guards: bool = false
+    /// What waits for its answer, with the number of the question.
+    pub pending: Option<(u64, Pending)> = .None
+    /// The page has asked for a tab once. That's enough.
+    pub asked_for_tab: bool = false
     /// Whether a copy was asked for, without which a page's selection isn't let into the clipboard.
     pub copying: bool = false
 }
@@ -153,8 +169,8 @@ pub enum Menu {
     Tabs
 }
 
-@derive(Copy, Eq, Show) pub enum Panel { None, Bookmarks, History }
-@derive(Copy, Eq, Show) pub enum Focus { Page, Address, Find }
+@derive(Copy, Eq, Show) pub enum Panel { None, Bookmarks, History, Files }
+@derive(Copy, Eq, Show) pub enum Focus { Page, Address, Find, Dialog }
 
 @derive(Copy, Eq, Show) pub enum Origin { Search, Address, Tab { tab: TabId }, Bookmark, History }
 
@@ -193,6 +209,10 @@ pub struct State {
     pub keeping: Keeping = .Kept
     /// The newest last.
     pub files: Vec<File> = []
+    /// Files that were kept, also in earlier runs, the newest first.
+    pub kept_files: Vec<KeptFile> = []
+    /// A window that asks whether to stop downloads.
+    pub leaving: Option<Leaving> = .None
     priv next: u64 = 1
 }
 
@@ -237,7 +257,7 @@ pub enum Effect {
     Quit
 }
 
-@derive(Copy, Eq, Show) pub enum Kept { Settings, Bookmarks, History, Session }
+@derive(Copy, Eq, Show) pub enum Kept { Settings, Bookmarks, History, Session, Files }
 
 @derive(Eq, Show)
 pub struct Request {

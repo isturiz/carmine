@@ -7,7 +7,7 @@ priv const NOW: u64 = 1_798_400_460
 
 @derive(Copy)
 priv enum Setup {
-    Page, NewTab, MainMenu, SiteCard, PlainSiteCard, TabMenu, LinkMenu, Suggestions, Bookmarks, History, Find, Prompt, Certificate, NoSuchHost, Ended, Settings, Private, Loading, TabList, Files
+    Page, NewTab, MainMenu, SiteCard, PlainSiteCard, TabMenu, LinkMenu, Suggestions, Bookmarks, History, Find, Prompt, Certificate, NoSuchHost, Ended, Settings, Private, Loading, TabList, Files, Dialog, Leaving, KeptFiles
 }
 
 /// What one picture shows.
@@ -43,6 +43,9 @@ priv fn shots() -> Vec<Shot> {
         out.push(Shot { name: "$style-no-such-host", style: style.clone(), dark: true, setup: .NoSuchHost })
         out.push(Shot { name: "$style-ended", style: style.clone(), setup: .Ended })
         out.push(Shot { name: "$style-files", style: style.clone(), dark: style == "side", setup: .Files })
+        out.push(Shot { name: "$style-dialog", style: style.clone(), dark: style == "side", setup: .Dialog })
+        out.push(Shot { name: "$style-leaving", style: style.clone(), dark: style == "classic", setup: .Leaving })
+        out.push(Shot { name: "$style-downloads", style: style.clone(), setup: .KeptFiles })
         out.push(Shot { name: "$style-loading", style: style.clone(), setup: .Loading })
         out.push(Shot { name: "$style-english-menu", style: style.clone(), lang: .En, setup: .MainMenu })
     }
@@ -138,6 +141,21 @@ priv fn stage(shot: Shot) -> Stage {
         .Settings => s.run(id, .OpenSettings, mut out)
         .Loading => s.run(id, .Open { url: "https://docs.quillstone.example/en/guides/splices" }, mut out)
         .TabList => s.run(id, .OpenMenu { menu: .Tabs }, mut out)
+        .Dialog => {
+            s.said(front, .Ask { id: 1, kind: .Alert, text: "", value: "" }, mut out)
+            s.run(id, .AnswerDialog { yes: true }, mut out)
+            s.said(front, .Ask { id: 2, kind: .Prompt, text: "What shall we call your collection?\nYou can change the name later.", value: "Reds of the north" }, mut out)
+        }
+        .Leaving => {
+            s.files.push(shell.File { id: 1, window: id, name: "harbour-tide-tables.zip", site: "harbour.example", received: 31_700_000, total: .Some(48_200_000), step: .Coming })
+            s.run(id, .Quit, mut out)
+        }
+        .KeptFiles => {
+            for (name, site, size) in [("winter-mosaic.pdf", "tessera.example", 1_310_000u64), ("knots-and-hitches.epub", "docs.quillstone.example", 2_400_000), ("harbour-tide-tables-for-the-whole-winter.zip", "harbour.example", 48_200_000)] {
+                s.kept_files.push(shell.KeptFile { name: name.clone(), site: site.clone(), path: "/$name", size, at: NOW })
+            }
+            s.run(id, .TogglePanel { panel: .Files }, mut out)
+        }
         .Files => for (name, total, got, step) in [
             ("knots-and-hitches.epub", 2_400_000u64, 2_400_000u64, shell.FileStep.Kept { path: "/knots-and-hitches.epub" })
             ("harbour-tide-tables-for-the-whole-winter.zip", 48_200_000, 31_700_000, .Coming)

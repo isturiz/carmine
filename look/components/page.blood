@@ -12,6 +12,7 @@ fn body(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, shown: Sh
         v.stack("sheet", ui.Box { w: .Fill, h: .Fill, style: v.style(st) }) { mut v =>
             content(mut v, l, s, w, shown)
             files(mut v, l, s, w)
+            dialogs(mut v, l, s, w, shown)
         }
         if l.plan.panel is .Right && !(w.panel is .None) { side_panel(mut v, l, s, w, shown) }
     }
@@ -55,7 +56,7 @@ priv fn hint(mut v: ui.View<Msg>, l: Look, t: shell.Tab) {
     v.decorative()
 }
 
-priv fn card_style(l: Look) -> ui.Style {
+fn card_style(l: Look) -> ui.Style {
     ui.Style {
         bg: .Some(l.ink.raised.color()), border: .Some(l.ink.raised_line.color()), border_w: l.size.edge, radius: l.radius.menu
         shadow_blur: l.raised.blur, shadow_dy: l.raised.drop, shadow_alpha: l.raised.alpha
@@ -88,19 +89,19 @@ priv fn find_bar(mut v: ui.View<Msg>, l: Look, w: shell.Window, f: shell.Find, s
 /// What a page asks for and only a person can allow. The site that asks is named first, and doing nothing means no.
 priv fn prompt(mut v: ui.View<Msg>, l: Look, p: shell.Prompt) {
     let z = l.size
-    match p {
-        .OpenElsewhere { site, url } => v.row("prompt", ui.Box { h: .Hug, pad: ui.Insets.all(z.gap_large) }) { mut v =>
-            v.col("card", ui.Box { w: .Fixed(z.card), h: .Hug, gap: z.gap + z.gap_small, style: v.style(ui.Style { pad: ui.Insets.all(z.card_pad), ..card_style(l) }) }) { mut v =>
-                v.row("head", ui.Box { gap: z.gap, align: .Center }) { mut v =>
-                    icon(mut v, "icon", .Window, z.icon, z.stroke, l.ink.accent)
-                    line_of(mut v, "title", l.say(.AskOpen), l.letters.body, ui.FACE_SEMIBOLD, l.ink.text, .Fill)
-                }
-                paragraph(mut v, l, "text", l.lang.fill(.AskOpenText, end_of(site, NAME_MOST)), l.letters.body, l.ink.text)
-                line_of(mut v, "url", shell.clean(url, MAX_REST), l.letters.small, ui.FACE_MONO, l.ink.dim, .Fill)
-                v.row("answers", ui.Box { gap: z.gap, justify: .End }) { mut v =>
-                    word_button(mut v, l, "no", l.say(.DontAllow), .Outlined, l.ink.raised, l.run(.Answer { yes: false }))
-                    word_button(mut v, l, "yes", l.say(.Allow), .Filled, l.ink.raised, l.run(.Answer { yes: true }))
-                }
+    let (title, text, url): (Word, Word, str) = match p { .OpenElsewhere { url, .. } => (.AskOpen, .AskOpenText, url.clone()), .OpenTab { request, .. } => (.AskTab, .AskTabText, request.url.clone()) }
+    let site = match p { .OpenElsewhere { site, .. } | .OpenTab { site, .. } => site.clone() }
+    v.row("prompt", ui.Box { h: .Hug, pad: ui.Insets.all(z.gap_large) }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(z.card), h: .Hug, gap: z.gap + z.gap_small, style: v.style(ui.Style { pad: ui.Insets.all(z.card_pad), ..card_style(l) }) }) { mut v =>
+            v.row("head", ui.Box { gap: z.gap, align: .Center }) { mut v =>
+                icon(mut v, "icon", .Window, z.icon, z.stroke, l.ink.accent)
+                line_of(mut v, "title", l.say(title), l.letters.body, ui.FACE_SEMIBOLD, l.ink.text, .Fill)
+            }
+            paragraph(mut v, l, "text", l.lang.fill(text, end_of(site, NAME_MOST)), l.letters.body, l.ink.text)
+            line_of(mut v, "url", shell.clean(url, MAX_REST), l.letters.small, ui.FACE_MONO, l.ink.dim, .Fill)
+            v.row("answers", ui.Box { gap: z.gap, justify: .End }) { mut v =>
+                word_button(mut v, l, "no", l.say(.DontAllow), .Outlined, l.ink.raised, l.run(.Answer { yes: false }))
+                word_button(mut v, l, "yes", l.say(.Allow), .Filled, l.ink.raised, l.run(.Answer { yes: true }))
             }
         }
     }
