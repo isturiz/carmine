@@ -1,6 +1,6 @@
 /// Loads addresses, all at the same time, and prints what the loader says about them.
 ///
-///     blood run net.get.main -- [-v] [-o FILE] [-a USER-AGENT] URL...
+///     blood run net.get.main -- [-v] [-o FILE] [-a USER-AGENT] [-r ROOT.der] URL...
 namespace net.get
 
 pub fn main() -> u8 fails { std.sys.IoError } {
@@ -15,6 +15,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             match args[i] {
                 "-v" => verbose = true
                 "-o" if i + 1 < args.len() => { output = args[i + 1].clone(); i += 1 }
+                "-r" if i + 1 < args.len() => { config.roots.push(std.sys.Fs.read(args[i + 1])?); i += 1 }
                 "-a" if i + 1 < args.len() => { config.user_agent = args[i + 1].clone(); i += 1 }
                 _ => urls.push(args[i].clone())
             }

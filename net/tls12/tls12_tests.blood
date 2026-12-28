@@ -1,0 +1,239 @@
+namespace net.tls12
+
+priv const NOW: i64 = 1800000000
+
+priv fn at(seconds: i64) -> std.time.Timestamp { std.time.Timestamp { ns: seconds * 1000000000 } }
+
+/// An authority, and a chain for example.test whose key is 3, repeated. They are made anew in every run.
+priv fn test_chain() -> (tls.TrustStore, Vec<Vec<u8>>) fails { tls.CertWriteError, tls.CertRejected } {
+    let validity = tls.CertValidity { not_before: at(NOW - 1000), not_after: at(NOW + 1000) }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "Test", key: [1; 32], serial: [1; 16], validity })?
+    let leaf = tls.cert_leaf_p256("example.test", validity, ca, [1; 32], [3; 32], [2; 16])?
+    let roots = tls.TrustStore.new()
+    roots.insert_der(ca)?
+    (roots, [leaf, ca])
+}
+
+priv fn noise(seed: u64, n: u64) -> Vec<u8> { let r = std.rand.seeded(seed); [r.below(256).to_u8() for _ in 0..n] }
+
+priv fn client(alpn: Vec<str>) -> Handshake { Handshake.new(Config { server_name: .Dns { name: "example.test" }, alpn: alpn.clone(), now: at(NOW) }, noise(1, ENTROPY)) }
+
+/// Moves at most `piece` bytes from one side to the other.
+priv fn carry(mut from: std.bytes.Bytes, mut to: std.bytes.Bytes, piece: u64) {
+    let n = std.num.min(piece, from.len())
+    to.push_bytes(from.view_range(0, n))
+    from.consume(n)
+}
+
+/// How a handshake between the client and a server of that kind ends.
+priv fn meet(move plan: net.tls12.server.Plan, alpn: Vec<str>, piece: u64) -> Result<(Session, net.tls12.server.Server, Option<str>), tls.Error> fails { tls.CertWriteError, tls.CertRejected } {
+    let (roots, chain) = test_chain()?
+    let c = client(alpn)
+    let s = net.tls12.server.Server.new(move plan, chain, [3; 32], noise(2, 64))
+    let up = std.bytes.Bytes.new()
+    let up_here = std.bytes.Bytes.new()
+    let down = std.bytes.Bytes.new()
+    let down_here = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    for _ in 0..20000 {
+        match (try c.step(roots, mut down_here, mut up)) {
+            .Err(e) => return .Err(e)
+            .Ok(.Done { session, alpn: chosen }) => return .Ok((session, s, chosen))
+            .Ok(.Waiting) => ()
+        }
+        carry(mut up, mut up_here, piece)
+        let _ = s.step(mut up_here, mut down, mut plain) ?? false
+        carry(mut down, mut down_here, piece)
+    }
+    .Err(.Truncated { at: .Finished })
+}
+
+test "the pseudorandom function" {
+    // `openssl kdf -kdfopt digest:.. -kdfopt hexsecret:.. -kdfopt hexseed:.. TLS1-PRF` of OpenSSL 4.1. The first is also the vector that the working group published.
+    let secret = std.enc.hex_decode_vec("9bbe436ba940f017b17652849a71db35")?
+    let seed = std.enc.hex_decode_vec("a0ba9f936cda311827a6f796ffd5198c")?
+    let out: [u8; 100] = [0; 100]
+    prf(.Sha256, secret, "test label", seed, mut out)
+    assert std.enc.hex_str(out) == "e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff70187347b66"
+    prf(.Sha384, secret, "test label", seed, mut out)
+    assert std.enc.hex_str(out) == "dd88775cd827187b67a3f7652b5c13f715791cc46e0274a6d3fb16651103defc544cd8afb68369a219bb918b8b21ddb1764af0a70339e6dec085e574f655851ba692513203536bdfc3675e53768210f0a2389dd324311a440c7c30ef44b391d914c3b0c7"
+}
+
+test "every suite and group, in pieces of any size, both ways" {
+    let long: Vec<u8> = [(i % 251).to_u8() for i in 0..40000]
+    for (suite, group, piece) in [(0xc02bu16, 29u16, 1u64), (0xc02b, 23, 100000), (0xc02c, 24, 7), (0xc02c, 29, 1000), (0xcca9, 23, 333), (0xcca9, 24, 100000)] {
+        let plan = net.tls12.server.Plan { suite, group, alpn: "h2", asks_for_certificate: group == 24 }
+        let .Ok((c, s, alpn)) = meet(move plan, ["h2", "http/1.1"], piece)? else { assert false; return }
+        assert (suite, group, alpn) == (suite, group, .Some("h2")) && s.saw_fallback
+        let up = std.bytes.Bytes.new()
+        let down = std.bytes.Bytes.new()
+        let got = std.bytes.Bytes.new()
+        c.seal(long, mut up)?
+        assert s.step(mut up, mut down, mut got)? && got.view_of() == long.view_of()
+        s.write(long, mut down)
+        let back = std.bytes.Bytes.new()
+        while c.open(mut down, mut back, mut up)? is .Data { () }
+        assert back.view_of() == long.view_of() && down.len() == 0
+        c.close(mut up)
+        assert !s.step(mut up, mut down, mut got)? && !c.is_alive()
+        assert (try c.seal([1], mut up)) is .Err
+    }
+}
+
+priv fn ends(move plan: net.tls12.server.Plan) -> str fails { tls.CertWriteError, tls.CertRejected } {
+    match meet(move plan, ["h2"], 100000)? { .Ok(_) => "open", .Err(.Protocol { rule, .. }) => "$rule", .Err(e) => "$e" }
+}
+
+test "servers that can't be trusted, or can't do what is needed" {
+    assert ends(net.tls12.server.Plan {})? == "open"
+    let cases: Vec<(net.tls12.server.Plan, str)> = [
+        (.{ extended: false }, "Rule.MissingExtension"), (.{ could_do_better: true }, "Rule.IllegalParameter"), (.{ refuses_fallback: true }, "Error.Alert { code: 86, at: Phase.ServerHello }"),
+        (.{ version: 0x0302 }, "Rule.VersionDowngrade"), (.{ version: 0x0304 }, "Rule.VersionDowngrade"),
+        // RSA key exchange, CBC, and RSA's suite with a key that isn't RSA.
+        (.{ suite: 0x009c }, "Rule.IllegalParameter"), (.{ suite: 0xc023 }, "Rule.IllegalParameter"), (.{ suite: 0xc02f }, "Rule.BadSignatureScheme"),
+        (.{ group: 25 }, "Rule.IllegalParameter"), (.{ alpn: "spdy/3" }, "Rule.IllegalParameter"),
+        (.{ wrong_signature: true }, "Rule.BadCertificateVerify"), (.{ signs_as: 0x0203 }, "Rule.BadSignatureScheme"), (.{ signs_as: 0x0503 }, "Rule.BadCertificateVerify"), (.{ signs_as: 0x0401 }, "Rule.BadCertificateVerify"),
+        (.{ wrong_finished: true }, "Rule.BadFinished"), (.{ no_change_cipher: true }, "Rule.IllegalParameter"),
+        // A ticket that nobody asked for, and an extension twice.
+        (.{ extra_extension: [0, 35, 0, 0] }, "Rule.UnsupportedExtension"), (.{ extra_extension: [0, 0x17, 0, 0] }, "Rule.IllegalParameter"),
+        (.{ extra_extension: [0, 0, 0, 1, 0] }, "Rule.Decode"), (.{ extra_extension: [0, 0, 0, 9] }, "Rule.Decode"),
+    ]
+    for (plan, want) in move cases {
+        let got = ends(move plan)?
+        // Without the switch, the last word looks like a message that isn't encrypted.
+        let fine = got == want || (want == "Rule.IllegalParameter" && got.starts_with("Rule."))
+        assert (want.clone(), got.clone(), fine) == (want.clone(), got.clone(), true)
+    }
+}
+
+test "the certificate is checked like everywhere else" {
+    let (roots, chain) = test_chain()?
+    let nobody = tls.TrustStore.new()
+    for (name, time, trusted, want) in [("example.test", NOW, true, "ok"), ("other.test", NOW, true, "NameMismatch"), ("example.test", NOW + 2000, true, "Expired"), ("example.test", NOW, false, "UnknownIssuer")] {
+        let c = Handshake.new(Config { server_name: .Dns { name: name.clone() }, now: at(time) }, noise(1, ENTROPY))
+        let s = net.tls12.server.Server.new(net.tls12.server.Plan {}, chain, [3; 32], noise(2, 64))
+        let up = std.bytes.Bytes.new()
+        let down = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let _ = c.step(if trusted { roots } else { nobody }, mut down, mut up)?
+        let _ = s.step(mut up, mut down, mut plain)?
+        let got = match (try c.step(if trusted { roots } else { nobody }, mut down, mut up)) { .Ok(_) => "ok", .Err(.Cert { fault, .. }) => "$fault".replace("CertError.", ""), .Err(e) => "$e" }
+        assert (name.clone(), got) == (name.clone(), want.clone())
+        // The server hears why.
+        if want != "ok" { assert up.view_of()[0..3] == [21, 3, 3] }
+    }
+}
+
+test "the server can read why its last word was refused" {
+    let (roots, chain) = test_chain()?
+    let c = client(["h2"])
+    let s = net.tls12.server.Server.new(net.tls12.server.Plan { wrong_finished: true }, chain, [3; 32], noise(2, 64))
+    let up = std.bytes.Bytes.new()
+    let down = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    for _ in 0..2 {
+        let _ = c.step(roots, mut down, mut up)?
+        let _ = s.step(mut up, mut down, mut plain)?
+    }
+    assert (try c.step(roots, mut down, mut up)) is .Err(.Protocol { rule: .BadFinished, .. })
+    // decrypt_error, and encrypted, since both sides have switched.
+    assert (try s.step(mut up, mut down, mut plain)) == .Err(net.tls12.server.Broken { what: "alert [2, 51]" })
+}
+
+test "what may happen on an open connection" {
+    let hello: Vec<u8> = [0, 0, 0, 0]
+    let cases: Vec<(u8, Vec<u8>, str)> = [
+        (23, [], "Data"), (21, [1, 90], "Handled"), (21, [1, 0], "PeerClosed"), (22, hello.clone(), "Handled"), (21, [2, 40], "Alert"), (21, [1], "Protocol"), (22, [1, 0, 0, 0], "Protocol"), (22, [], "Protocol"), (20, [1], "Protocol"),
+    ]
+    for (kind, content, want) in cases {
+        let .Ok((c, s, _)) = meet(net.tls12.server.Plan {}, [], 100000)? else { assert false; return }
+        let down = std.bytes.Bytes.new()
+        let up = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        s.send(kind, content, mut down)
+        let got = match (try c.open(mut down, mut plain, mut up)) { .Ok(o) => "$o".replace("Opened.", ""), .Err(.Alert { .. }) => "Alert", .Err(.Protocol { .. }) => "Protocol", .Err(_) => "other" }
+        assert (kind, content.clone(), got.clone()) == (kind, content.clone(), want.clone())
+        assert c.is_alive() == !(want == "Alert" || want == "Protocol")
+        // To HelloRequest it says no, and to a goodbye goodbye.
+        if want == "PeerClosed" || content == hello { assert up.len() > 0 }
+    }
+    let .Ok((c, s, _)) = meet(net.tls12.server.Plan { suite: 0xcca9 }, [], 100000)? else { assert false; return }
+    let down = std.bytes.Bytes.new()
+    let up = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    s.write("secret", mut down)
+    // A record that comes twice has the wrong number the second time.
+    down.push_bytes(down.view_of().to_vec())
+    assert c.open(mut down, mut plain, mut up)? is .Data
+    assert (try c.open(mut down, mut plain, mut up)) == .Err(.Protocol { rule: .BadRecordMac, at: .Connected }) && plain.view_of() == b"secret"
+    // Nothing without content forever.
+    let .Ok((d, t, _)) = meet(net.tls12.server.Plan {}, [], 100000)? else { assert false; return }
+    for _ in 0..101 { t.send(23, [], mut down) }
+    let taken: u64 = 0
+    while (try d.open(mut down, mut plain, mut up)) is .Ok(.Data) { taken += 1 }
+    assert taken == 100
+}
+
+test "the greeting" {
+    for size in [4u64, 60, 100, 240] {
+        let name = "${"a".repeat(size)}.test"
+        let h = Handshake.new(Config { server_name: .Dns { name: name.clone() }, alpn: ["h2", "http/1.1"], now: at(NOW), fallback: size == 4 }, noise(1, ENTROPY))
+        let up = std.bytes.Bytes.new()
+        let none = std.bytes.Bytes.new()
+        assert h.step(tls.TrustStore.new(), mut none, mut up)? is .Waiting
+        let b = up.view_of()
+        // No length that old servers hang on.
+        let length = up.len() - 5
+        assert length < 256 || length >= 512
+        assert b[0..6] == [22, 3, 3, b[3], b[4], 1] && (b[3].to_u64() << 8) + b[4].to_u64() == length
+        assert std.bytes.find(b, 0, b.len(), name) < b.len()
+        let suites = b[44..46]
+        assert suites == [0, if size == 4 { 14 } else { 12 }]
+    }
+}
+
+/// The server's half of a good handshake, with bytes changed, cut off or put in.
+test "a changed handshake never opens a connection" (seed: u64) {
+    let (roots, chain) = test_chain()?
+    let r = std.rand.seeded(seed)
+    let c = client(["h2"])
+    let s = net.tls12.server.Server.new(net.tls12.server.Plan { alpn: "h2" }, chain, [3; 32], noise(2, 64))
+    let up = std.bytes.Bytes.new()
+    let flight = std.bytes.Bytes.new()
+    let last = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let none = std.bytes.Bytes.new()
+    let _ = c.step(roots, mut none, mut up)?
+    let _ = s.step(mut up, mut flight, mut plain)?
+    let copy = std.bytes.Bytes.from_vec(flight.view_of().to_vec())
+    let _ = c.step(roots, mut copy, mut up)?
+    let _ = s.step(mut up, mut last, mut plain)?
+    for _ in 0..60 {
+        let d = client(["h2"])
+        let first = r.below(4) > 0
+        let bad = if first { flight.view_of().to_vec() } else { last.view_of().to_vec() }
+        // The version in front of the first record is the one byte that means nothing.
+        let where = r.below(bad.len())
+        if first && where == 2 { continue }
+        match r.below(4) {
+            0 => bad.truncate(where)
+            1 => bad.insert(where, r.below(256).to_u8()) ?? ()
+            2 => { let _ = bad.try_remove(where) }
+            _ => bad[where] = bad[where] ^ (1 + r.below(255)).to_u8()
+        }
+        let out = std.bytes.Bytes.new()
+        let start = std.bytes.Bytes.new()
+        let _ = d.step(roots, mut start, mut out)?
+        let opened = false
+        if !first {
+            let good = std.bytes.Bytes.from_vec(flight.view_of().to_vec())
+            let _ = d.step(roots, mut good, mut out)?
+        }
+        let input = std.bytes.Bytes.from_vec(bad)
+        if (try d.step(roots, mut input, mut out)) is .Ok(.Done { .. }) { opened = true }
+        // After a failure, or with half a flight, the rest of the good one doesn't help.
+        let rest = std.bytes.Bytes.from_vec(last.view_of().to_vec())
+        if first && !opened && (try d.step(roots, mut rest, mut out)) is .Ok(.Done { .. }) { opened = true }
+        assert !opened
+    }
+}

@@ -1,0 +1,85 @@
+/// An open connection: content in and out of records.
+namespace net.tls12
+
+pub struct Session {
+    priv read: HalfKey
+    priv write: HalfKey
+    priv peer_closed: bool = false
+    priv dead: bool = false
+    /// Records in a row that brought nothing.
+    priv idle: u32 = 0
+}
+
+/// Records without content that a server may send in a row. Honest ones hardly send any.
+priv const MAX_IDLE: u32 = 100
+
+/// Encrypts `plain` and appends it to `tx`.
+pub fn Session.seal(mut s: Session, plain: [u8], mut tx: std.bytes.Bytes) fails { tls.Error } {
+    if s.dead { fail tls.Error.Protocol { rule: .SeqOverflow, at: .Connected } }
+    if plain.len() > 0 { seal_records(mut s.write, 23, plain, mut tx)? }
+}
+
+/// Reads one record off `rx`. Content goes to the end of `plain`, answers that the protocol wants to `tx`. After a failure the connection is dead, and `tx` holds the alert that says why.
+pub fn Session.open(mut s: Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> tls.Opened fails { tls.Error } {
+    if s.dead { fail tls.Error.Protocol { rule: .SeqOverflow, at: .Connected } }
+    let got = try s.read_record(mut rx, mut plain, mut tx)
+    match got {
+        .Ok(o) => o
+        .Err(e) => {
+            if e.alert() is .Some(a) { seal_records(mut s.write, 21, [2, a.code()], mut tx) ?? () }
+            s.kill()
+            fail e
+        }
+    }
+}
+
+priv fn Session.read_record(mut s: Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> tls.Opened fails { tls.Error } {
+    if s.peer_closed { return .PeerClosed }
+    let .Some((kind, body)) = take_record(mut rx, true, .Connected)? else { return .NeedMore }
+    let content = std.bytes.Bytes.new()
+    open_record(mut s.read, kind, body, .Connected, mut content)?
+    s.idle += 1
+    if s.idle > MAX_IDLE { fail tls.Error.Protocol { rule: .UnexpectedMessage, at: .Connected } }
+    match kind {
+        23 => {
+            if content.len() > 0 { s.idle = 0 }
+            plain.push_bytes(content)
+            .Data
+        }
+        21 => {
+            if content.len() != 2 { fail tls.Error.Protocol { rule: .Decode, at: .Connected } }
+            let code = content.byte(1)
+            if code == 0 {
+                s.peer_closed = true
+                seal_records(mut s.write, 21, [1, 0], mut tx)?
+                return .PeerClosed
+            }
+            if content.byte(0) != 1 { fail tls.Error.Alert { code, at: .Connected } }
+            .Handled
+        }
+        22 => {
+            // HelloRequest: the server would like to negotiate anew. That was a hole once, so the answer is no (RFC 5746, section 5).
+            if content.len() != 4 || content.view_of().any({ b => b != 0 }) { fail tls.Error.Protocol { rule: .Renegotiation, at: .Connected } }
+            seal_records(mut s.write, 21, [1, 100], mut tx)?
+            .Handled
+        }
+        _ => fail tls.Error.Protocol { rule: .BadChangeCipherSpec, at: .Connected }
+    }
+}
+
+pub fn Session.is_alive(s: Session) -> bool { !s.dead }
+
+pub fn Session.has_peer_closed(s: Session) -> bool { s.peer_closed }
+
+/// Says goodbye and forgets the keys.
+pub fn Session.close(mut s: Session, mut tx: std.bytes.Bytes) {
+    if !s.dead && !s.peer_closed { seal_records(mut s.write, 21, [1, 0], mut tx) ?? () }
+    s.kill()
+}
+
+/// Forgets the keys. Nothing goes in or out after that.
+pub fn Session.kill(mut s: Session) {
+    s.dead = true
+    wipe_key(mut s.read)
+    wipe_key(mut s.write)
+}

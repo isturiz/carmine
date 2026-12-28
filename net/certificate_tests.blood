@@ -14,7 +14,7 @@ priv fn visit(chain: Vec<Vec<u8>>, root: Vec<u8>, host: str) -> Result<(), Error
     provide { Tls.Blood(roots) } {
         let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port), .None)?
         std.sys.Net.set_nonblocking(fd, true) ?? ()
-        let link = Tls.start(move fd, host, ["http/1.1"])
+        let link = Tls.start(move fd, host, ["http/1.1"], .Newest)
         let end: Result<(), Error> = loop (left: u64 = 2000) {
             match Tls.advance(mut link) {
                 .Open { .. } => break .Ok(())

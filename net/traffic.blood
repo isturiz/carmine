@@ -331,12 +331,21 @@ priv fn conn_failed(mut e: Engine, i: u64, error: Error) needs { Tls, std.sys.Ne
     let ids = loads_on(e.conns[i])
     let key = e.conns[i].group.clone()
     let was_open = e.conns[i].stage is .Ready
+    let server = server_name(e.conns[i])
+    let version = e.conns[i].version
     free_conn(mut e, i)
     for id in ids { fail_load(mut e, id, error) }
     let others = false
     for c in 0..e.conns.len_linear() { if e.conns[c].stage is .Ready && e.conns[c].group == key { others = true } }
     if !was_open && !others {
         let g = group_index(mut e, key)
+        if error is .Secure { fault: .OldVersion, .. } && version is .Newest {
+            // A server that knows TLS 1.3 would say so when it's asked for 1.2, so nobody can bring us here unnoticed.
+            if e.old_servers.len() >= 1000 { e.old_servers.clear() }
+            e.old_servers.insert(server, true)
+            return dispatch(mut e, key)
+        }
+        if version is .Older && !is_stumble(error) { let _ = e.old_servers.remove(server) }
         // Once in a while a server or something on the way breaks off the start of a connection, and the next one works.
         if is_stumble(error) && !e.groups[g].stumbled { e.groups[g].stumbled = true; return dispatch(mut e, key) }
         e.groups[g].stumbled = false
@@ -349,7 +358,7 @@ priv fn conn_failed(mut e: Engine, i: u64, error: Error) needs { Tls, std.sys.Ne
 /// Whether the start of a connection failed in a way that says nothing about the server. A bad certificate does, and so does a refusal.
 priv fn is_stumble(error: Error) -> bool {
     match error {
-        .Secure { fault, .. } => !(fault is .OldVersion)
+        .Secure { fault, .. } => !(fault is .OldVersion | .Downgraded)
         .Connect { fault, .. } => fault is .Closed
         _ => false
     }

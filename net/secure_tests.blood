@@ -32,6 +32,11 @@ priv fn end_secure(move s: SecureServer) {
     std.sync.Shared.release_mutex(move log)
 }
 
+/// Waits until the server has got so many connections, or for two seconds.
+priv fn until_connections(s: SecureServer, n: u64) needs { std.sys.Clock } {
+    for _ in 0..2000 { if std.sync.Shared.with_mutex(s.log, { g => g.connections }) >= n { return }; std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
 /// Every connection gets a thread of its own.
 priv fn run_secure(move a: SecureArgs) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Threads } {
     let SecureArgs { listener, http2, chain, log } = a
@@ -197,7 +202,8 @@ test "nothing is sent to a server with a bad certificate" {
     }
 }
 
-test "a server that only speaks TLS 1.2" {
+test "a server whose TLS 1.2 is the unsafe kind" {
+    // macOS's own `openssl` doesn't know the extended master secret.
     provide { std.sys.Host, std.sys.Threads.Live } {
         let now = std.sys.Clock.wall()
         let dir = std.r#test.TempDir.with_prefix("carmine-tls")?
@@ -349,10 +355,94 @@ test "a connection is there before the page asks for it" {
         defer Loader.close(move l)
         let page = "http://a.test:${front.port}/"
         let _ = l.load(Request.page(page, .None))
-        for _ in 0..2000 { if std.sync.Shared.with_mutex(s.log, { g => g.connections }) > 0 { break }; std.sys.Clock.sleep(std.time.millis(1)) }
+        until_connections(s, 1)
         assert std.sync.Shared.with_mutex(s.log, { g => g.connections }) == 1
         // What the page asks for then goes over that connection.
         assert load_one(l, Request.resource("https://example.test:${s.port}/style", .Style, page)).result is .Ok
         assert std.sync.Shared.with_mutex(s.log, { g => g.connections }) == 1
+    }
+}
+
+/// Serves example.test with TLS 1.2 only, one connection after the other, and closes each after its answer.
+priv struct OldArgs { priv listener: std.os.Fd, priv chain: Vec<Vec<u8>>, priv could_do_better: bool, priv log: std.sync.Shared<std.sync.Mutex<Seen>> }
+
+priv fn serve_old(chain: Vec<Vec<u8>>, could_do_better: bool) -> SecureServer needs { std.sys.Net, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let log = std.sync.Shared.new_mutex(Seen { requests: [], connections: 0, most: 0, stop: false })
+    match std.sys.Thread.spawn(OldArgs { listener, chain: chain.clone(), could_do_better, log: std.sync.Shared.share(log) }, std.sys.Thread.Options {}, { move a => run_old(move a) }) {
+        .Ok(thread) => SecureServer { port, log, thread }
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error } = failed
+            let OldArgs { listener, log: other, .. } = arg
+            std.sys.Net.close(move listener) ?? ()
+            std.sync.Shared.release_mutex(move other)
+            std.sync.Shared.release_mutex(move log)
+            fail error
+        }
+    }
+}
+
+priv fn run_old(move a: OldArgs) needs { std.sys.Net, std.sys.Clock } {
+    let OldArgs { listener, chain, could_do_better, log } = a
+    let noise: u64 = 0
+    while !std.sync.Shared.with_mutex(log, { l => l.stop }) {
+        match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1))
+            .Ok(fd) => {
+                std.sync.Shared.with_mutex(log, { mut l => l.connections += 1 })
+                noise += 1
+                let r = std.rand.seeded(noise)
+                let random: Vec<u8> = [r.below(256).to_u8() for _ in 0..64]
+                let s = net.tls12.server.Server.new(net.tls12.server.Plan { could_do_better }, chain, [SITE_KEY; 32], random)
+                answer_old(fd, mut s)
+                std.sys.Net.close(move fd) ?? ()
+            }
+        }
+    }
+    std.sys.Net.close(move listener) ?? ()
+    std.sync.Shared.release_mutex(move log)
+}
+
+/// Until the client leaves, or for two seconds.
+priv fn answer_old(fd: std.os.Fd, mut s: net.tls12.server.Server) needs { std.sys.Net, std.sys.Clock } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    for _ in 0..2000 {
+        let got = try std.sys.Net.recv_upto(fd, mut rx, 65536)
+        if got is .Ok(0) { return }
+        if got is .Err { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        let stands = s.step(mut rx, mut tx, mut plain) ?? false
+        let answered = std.bytes.find(plain, 0, plain.len(), "\r\n\r\n") < plain.len()
+        // Longer than a record.
+        if answered { s.write(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 40000\r\nConnection: close\r\n\r\n${"o".repeat(40000)}"), mut tx) }
+        if tx.len() > 0 { std.sys.Net.set_nonblocking(fd, false) ?? (); std.sys.Net.send(fd, tx) ?? (); std.sys.Net.set_nonblocking(fd, true) ?? (); tx.clear() }
+        if answered || !stands { std.sys.Net.shutdown_write(fd) ?? (); return }
+    }
+}
+
+test "a server that has nothing newer than TLS 1.2" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let now = std.sys.Clock.wall()
+        let chain: Vec<Vec<u8>> = [forge(Forged {}, now), forge(test_middle(), now)]
+        let s = serve_old(chain, false)?
+        defer end_secure(move s)
+        let l = Loader.start(secure_config(now))?
+        defer Loader.close(move l)
+        let page = Request.page("https://example.test:${s.port}/", .None)
+        // Refused once, and then remembered: two connections for the first answer, one for each after it.
+        for connections in [2u64, 3, 4] {
+            assert said(load_one(l, page)).len() == 40000
+            assert std.sync.Shared.with_mutex(s.log, { g => g.connections }) == connections
+        }
+        let strangers = Loader.start(Config { roots: [], ..secure_config(now) })?
+        defer Loader.close(move strangers)
+        assert load_one(strangers, page).result == .Err(.Certificate { host: "example.test", fault: .Untrusted })
+        // One that knows TLS 1.3 and was refused all the same: someone may have made it look older.
+        let better = serve_old(chain, true)?
+        defer end_secure(move better)
+        assert load_one(l, Request.page("https://example.test:${better.port}/", .None)).result == .Err(.Secure { host: "example.test", fault: .Downgraded })
     }
 }

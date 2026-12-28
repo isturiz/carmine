@@ -1,0 +1,418 @@
+/// The handshake of a client (RFC 5246, section 7; RFC 8422). It takes bytes and gives bytes, and knows neither sockets nor clocks.
+///
+/// What isn't here, on purpose: RSA key exchange, CBC and RC4, SHA-1, compression, renegotiation, resumption, client certificates. A server has to know the extended master secret (RFC 7627), which ties the keys to this very handshake.
+///
+/// A server that speaks TLS 1.3 says so in its answer when it is asked for 1.2 (RFC 8446, section 4.1.3), and refuses a client that says it has fallen back (RFC 7507). Both end the handshake, so that nobody in the middle can talk the two into the older version.
+namespace net.tls12
+
+pub struct Config {
+    pub server_name: tls.ServerName
+    /// Protocols to offer, the preferred one first (RFC 7301).
+    pub alpn: Vec<str> = []
+    /// For the certificate.
+    pub now: std.time.Timestamp
+    /// TLS 1.3 was tried before and failed.
+    pub fallback: bool = true
+}
+
+/// Fresh random bytes: 32 for the greeting, 32 and 48 for the keys. Never use them twice.
+pub const ENTROPY: u64 = 112
+
+@derive(Copy, Eq)
+priv enum Wait { ServerHello, Certificate, KeyExchange, HelloDone, ChangeCipher, Finished }
+
+pub struct Handshake {
+    priv config: Config
+    priv random: [u8; 32]
+    priv short_key: [u8; 32]
+    priv long_key: [u8; 48]
+    priv greeted: bool = false
+    priv wait: Wait = .ServerHello
+    /// All messages so far, which both sides sign for at the end.
+    priv transcript: Vec<u8> = []
+    /// The start of a message whose end hasn't arrived.
+    priv held: std.bytes.Bytes
+    priv suite: Suite
+    priv server_random: [u8; 32] = [0; 32]
+    priv alpn: Option<str> = .None
+    priv leaf: Vec<u8> = []
+    priv leaf_key: Option<tls.PublicKey> = .None
+    priv group: u16 = 0
+    priv point: Vec<u8> = []
+    priv asked_for_certificate: bool = false
+    priv master: [u8; 48] = [0; 48]
+    /// Blank until we have said our last word.
+    priv read: HalfKey
+    priv write: HalfKey
+    priv warnings: u32 = 0
+    priv downgraded: bool = false
+}
+
+pub enum Step {
+    /// Send what is in `tx`, and come back with more in `rx`.
+    Waiting
+    /// The server has proved who it is. Send what is in `tx`.
+    Done { session: Session, alpn: Option<str> }
+}
+
+priv const X25519: u16 = 29
+priv const P256: u16 = 23
+priv const P384: u16 = 24
+
+/// Longer messages are refused. Chains of certificates are the longest.
+priv const MAX_MESSAGE: u64 = 131072
+
+pub fn Handshake.new(move config: Config, entropy: [u8]) -> Handshake requires entropy.len() == ENTROPY {
+    let h = Handshake { config, random: [0; 32], short_key: [0; 32], long_key: [0; 48], held: std.bytes.Bytes.new(), suite: SUITES[0], read: blank_key(), write: blank_key() }
+    for i in 0..32 { h.random[i] = entropy[i]; h.short_key[i] = entropy[32 + i] }
+    for i in 0..48 { h.long_key[i] = entropy[64 + i] }
+    // Once in 2^32 times a number is over the order of P-256. A smaller one is as good.
+    if !tls.p256_scalar_valid(h.short_key) { h.short_key[0] = h.short_key[0] & 0x7f; h.short_key[31] = h.short_key[31] | 1 }
+    if !tls.p384_scalar_valid(h.long_key) { h.long_key[0] = h.long_key[0] & 0x7f; h.long_key[47] = h.long_key[47] | 1 }
+    h
+}
+
+/// Goes on as far as the bytes in `rx` allow. After a failure, `tx` holds the alert for the server, and the handshake is over.
+pub fn Handshake.step(mut h: Handshake, roots: tls.TrustStore, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Step fails { tls.Error } {
+    match (try h.advance(roots, mut rx, mut tx)) {
+        .Ok(s) => s
+        .Err(e) => {
+            if e.alert() is .Some(a) {
+                // Once we have switched to encryption, the server can't read anything else.
+                if h.wait is .ChangeCipher | .Finished { seal_records(mut h.write, 21, [2, a.code()], mut tx) ?? () } else { push_header(mut tx, 21, 2); tx.push_byte(2); tx.push_byte(a.code()) }
+            }
+            h.wipe()
+            fail e
+        }
+    }
+}
+
+/// Whether the handshake ended because the server knows a newer version than the one it was asked for.
+pub fn Handshake.is_downgraded(h: Handshake) -> bool { h.downgraded }
+
+/// Forgets the secrets. A handshake that is given up needs it.
+pub fn Handshake.wipe(mut h: Handshake) {
+    std.mem.volatile_zero(mut h.short_key)
+    std.mem.volatile_zero(mut h.long_key)
+    std.mem.volatile_zero(mut h.master)
+    wipe_key(mut h.read)
+    wipe_key(mut h.write)
+}
+
+priv fn Handshake.phase(h: Handshake) -> tls.Phase {
+    match h.wait { .ServerHello => .ServerHello, .Certificate => .Certificate, .KeyExchange | .HelloDone => .CertificateVerify, .ChangeCipher | .Finished => .Finished }
+}
+
+priv fn Handshake.broken(h: Handshake, rule: tls.Rule) -> tls.Error { .Protocol { rule, at: h.phase() } }
+
+priv fn Handshake.advance(mut h: Handshake, roots: tls.TrustStore, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Step fails { tls.Error } {
+    if !h.greeted { h.greet(mut tx); h.greeted = true }
+    loop {
+        let .Some((kind, body)) = take_record(mut rx, h.wait is .Finished, h.phase())? else { return .Waiting }
+        let content = std.bytes.Bytes.new()
+        if h.wait is .Finished {
+            open_record(mut h.read, kind, body, .Finished, mut content)?
+        } else { content.push_bytes(body) }
+        match kind {
+            20 => {
+                // It stands between two messages, never inside one.
+                if !(h.wait is .ChangeCipher) || h.held.len() > 0 || content.len() != 1 || content.byte(0) != 1 { fail h.broken(.BadChangeCipherSpec) }
+                h.wait = .Finished
+            }
+            21 => {
+                if content.len() != 2 { fail h.broken(.Decode) }
+                h.warnings += 1
+                // `unrecognized_name` is a warning that servers send and then go on.
+                // 86 is `inappropriate_fallback` (RFC 7507).
+                if content.byte(1) == 86 { h.downgraded = true }
+                if content.byte(0) != 1 || content.byte(1) == 0 || h.warnings > 4 { fail tls.Error.Alert { code: content.byte(1), at: h.phase() } }
+            }
+            22 => {
+                if content.len() == 0 { fail h.broken(.BadRecord) }
+                h.held.push_bytes(content)
+                while h.next_message()? is .Some((what, message)) {
+                    if h.take(roots, what, message, mut tx)? is .Some(session) { return .Done { session, alpn: h.alpn.clone() } }
+                }
+            }
+            _ => fail h.broken(.UnexpectedMessage)
+        }
+    }
+}
+
+/// One message off the front of what has arrived: its kind, and all of it with its head.
+priv fn Handshake.next_message(mut h: Handshake) -> Option<(u8, Vec<u8>)> fails { tls.Error } {
+    if h.held.len() < 4 { return .None }
+    let b = h.held.view_range(0, 4)
+    let kind = b[0]
+    let length = (b[1].to_u64() << 16) | (b[2].to_u64() << 8) | b[3].to_u64()
+    if length > MAX_MESSAGE { fail h.broken(.ChainTooLarge) }
+    if h.held.len() < 4 + length { return .None }
+    let message = h.held.view_range(0, 4 + length).to_vec()
+    h.held.consume(4 + length)
+    .Some((kind, message))
+}
+
+/// Takes one message in its turn. The last one gives the session.
+priv fn Handshake.take(mut h: Handshake, roots: tls.TrustStore, kind: u8, message: Vec<u8>, mut tx: std.bytes.Bytes) -> Option<Session> fails { tls.Error } {
+    // HelloRequest while we are at it already means nothing, and isn't part of the transcript.
+    if kind == 0 && message.len() == 4 { return .None }
+    let body: [u8] = message[4..message.len()]
+    if kind == 20 && h.wait is .Finished { return .Some(h.finish(body)?) }
+    h.transcript.push_bytes(message)
+    match (h.wait, kind) {
+        (.ServerHello, 2) => { h.server_hello(body)?; h.wait = .Certificate }
+        (.Certificate, 11) => { h.certificate(roots, body)?; h.wait = .KeyExchange }
+        (.KeyExchange, 12) => { h.key_exchange(body)?; h.wait = .HelloDone }
+        (.HelloDone, 13) => {
+            if h.asked_for_certificate { fail h.broken(.UnexpectedMessage) }
+            h.asked_for_certificate = true
+        }
+        (.HelloDone, 14) => {
+            if body.len() != 0 { fail h.broken(.Decode) }
+            if h.held.len() > 0 { fail h.broken(.UnexpectedMessage) }
+            h.answer(mut tx)?
+            h.wait = .ChangeCipher
+        }
+        _ => fail h.broken(.UnexpectedMessage)
+    }
+    .None
+}
+
+priv fn Handshake.greet(mut h: Handshake, mut tx: std.bytes.Bytes) {
+    let m = std.bytes.Bytes.new()
+    m.push_u16_be(0x0303)
+    m.push_bytes(h.random)
+    m.push_byte(0)
+    m.push_u16_be((2 * SUITES.len() + (if h.config.fallback { 2 } else { 0 })).to_u16())
+    for s in SUITES { m.push_u16_be(s.code) }
+    // TLS_FALLBACK_SCSV.
+    if h.config.fallback { m.push_u16_be(0x5600) }
+    m.push_u16_be(0x0100)
+    let e = std.bytes.Bytes.new()
+    if h.config.server_name is .Dns { name } {
+        e.push_u16_be(0)
+        e.push_u16_be((name.len() + 5).to_u16())
+        e.push_u16_be((name.len() + 3).to_u16())
+        e.push_byte(0)
+        e.push_u16_be(name.len().to_u16())
+        e.push_str(name)
+    }
+    // Extended master secret, and a renegotiation that never happens (RFC 5746, section 3.4).
+    e.push_bytes([0, 0x17, 0, 0, 0xff, 0x01, 0, 1, 0])
+    e.push_bytes([0, 10, 0, 8, 0, 6, 0, 29, 0, 23, 0, 24])
+    e.push_bytes([0, 11, 0, 2, 1, 0])
+    e.push_u16_be(13)
+    e.push_u16_be((2 * SIGNATURES.len() + 2).to_u16())
+    e.push_u16_be((2 * SIGNATURES.len()).to_u16())
+    for s in SIGNATURES { e.push_u16_be(s) }
+    if !h.config.alpn.is_empty() {
+        let list = std.bytes.Bytes.new()
+        for p in h.config.alpn { list.push_byte(p.len().to_u8()); list.push_str(p) }
+        e.push_u16_be(16)
+        e.push_u16_be((list.len() + 2).to_u16())
+        e.push_u16_be(list.len().to_u16())
+        e.push_bytes(list)
+    }
+    // Some old servers hang on greetings of 256 to 511 bytes (RFC 7685).
+    let size = 4 + m.len() + 2 + e.len()
+    if size > 255 && size < 512 {
+        let pad = if size + 4 < 512 { 512 - size - 4 } else { 0 }
+        e.push_u16_be(21)
+        e.push_u16_be(pad.to_u16())
+        for _ in 0..pad { e.push_byte(0) }
+    }
+    m.push_u16_be(e.len().to_u16())
+    m.push_bytes(e)
+    h.say(1, m, mut tx)
+}
+
+/// Puts a message into the transcript and into records that aren't encrypted.
+priv fn Handshake.say(mut h: Handshake, kind: u8, body: [u8], mut tx: std.bytes.Bytes) {
+    let m = framed(kind, body)
+    h.transcript.push_bytes(m)
+    push_header(mut tx, 22, m.len())
+    tx.push_bytes(m)
+}
+
+priv fn framed(kind: u8, body: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = [kind, (body.len() >> 16).to_u8(), (body.len() >> 8).to_u8(), body.len().to_u8()]
+    m.push_bytes(body)
+    m
+}
+
+/// The signatures we can check, by their codes (RFC 8446, section 4.2.3): ECDSA, Ed25519, and RSA in both paddings, with SHA-2 only.
+priv const SIGNATURES: [u16; 9] = [0x0403, 0x0503, 0x0807, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]
+
+priv fn signature_of(code: u16) -> Option<tls.SigAlg> {
+    match code {
+        0x0403 => .Some(.Ecdsa { hash: .Sha256 })
+        0x0503 => .Some(.Ecdsa { hash: .Sha384 })
+        0x0807 => .Some(.Ed25519)
+        0x0804 => .Some(.RsaPss { hash: .Sha256 })
+        0x0805 => .Some(.RsaPss { hash: .Sha384 })
+        0x0806 => .Some(.RsaPss { hash: .Sha512 })
+        0x0401 => .Some(.RsaPkcs1 { hash: .Sha256 })
+        0x0501 => .Some(.RsaPkcs1 { hash: .Sha384 })
+        0x0601 => .Some(.RsaPkcs1 { hash: .Sha512 })
+        _ => .None
+    }
+}
+
+priv fn Handshake.server_hello(mut h: Handshake, body: [u8]) fails { tls.Error } {
+    let bad = h.broken(.Decode)
+    let r = std.bytes.Reader.new(body)
+    let version = r.u16_be() ?? fail bad
+    if version != 0x0303 { fail h.broken(.VersionDowngrade) }
+    let random = r.take(32) ?? fail bad
+    for i in 0..32 { h.server_random[i] = random[i] }
+    // The mark of a server that could do better, or that was made to believe we can't.
+    if std.bytes.eq(random[24..31], "DOWNGRD") && random[31] <= 1 { h.downgraded = true; fail h.broken(.IllegalParameter) }
+    let id = r.u8() ?? fail bad
+    if id > 32 { fail bad }
+    let _ = r.take(id.to_u64()) ?? fail bad
+    let code = r.u16_be() ?? fail bad
+    let found = false
+    for s in SUITES { if s.code == code { h.suite = s; found = true } }
+    if !found || (r.u8() ?? fail bad) != 0 { fail h.broken(.IllegalParameter) }
+    let extended = false
+    if r.remaining() > 0 {
+        let length = r.u16_be() ?? fail bad
+        if length.to_u64() != r.remaining() { fail bad }
+        let seen: Vec<u16> = []
+        while r.remaining() > 0 {
+            let kind = r.u16_be() ?? fail bad
+            let n = r.u16_be() ?? fail bad
+            let value = r.take(n.to_u64()) ?? fail bad
+            if seen.contains(kind) { fail h.broken(.IllegalParameter) }
+            seen.push(kind)
+            match kind {
+                0 => if value.len() != 0 { fail bad }
+                0x17 => { if value.len() != 0 { fail bad }; extended = true }
+                0xff01 => if value.len() != 1 || value[0] != 0 { fail h.broken(.IllegalParameter) }
+                11 => if value.len() < 2 || value[0].to_u64() != value.len() - 1 || !value[1..value.len()].any({ b => b == 0 }) { fail h.broken(.IllegalParameter) }
+                16 => {
+                    if value.len() < 4 || value[0] != 0 || value[1].to_u64() != value.len() - 2 || value[2].to_u64() != value.len() - 3 { fail bad }
+                    let name = std.text.from_utf8_lossy(value[3..value.len()])
+                    if !h.config.alpn.contains(name) { fail h.broken(.IllegalParameter) }
+                    h.alpn = .Some(name)
+                }
+                _ => fail h.broken(.UnsupportedExtension)
+            }
+        }
+    }
+    if !extended { fail h.broken(.MissingExtension) }
+}
+
+priv fn Handshake.certificate(mut h: Handshake, roots: tls.TrustStore, body: [u8]) fails { tls.Error } {
+    let bad = h.broken(.Decode)
+    if body.len() < 3 || u24(body, 0) != body.len() - 3 { fail bad }
+    let spans: Vec<std.bytes.Span> = []
+    let at: u64 = 3
+    while at < body.len() {
+        if body.len() - at < 3 { fail bad }
+        let n = u24(body, at)
+        at += 3
+        if n == 0 || n > body.len() - at { fail bad }
+        if spans.len() >= 32 { fail h.broken(.ChainTooLarge) }
+        spans.push(std.bytes.Span { off: at.to_u32(), len: n.to_u32() })
+        at += n
+    }
+    if spans.is_empty() { fail bad }
+    let checked = tls.verify_server_chain(roots, body, spans, h.config.server_name, h.config.now) catch { tls.CertRejected { fault, depth } => fail tls.Error.Cert { fault, depth } }
+    let first = spans[0]
+    h.leaf = body[first.off.to_u64()..first.off.to_u64() + first.len.to_u64()].to_vec()
+    // The suite says which kind of key signs (RFC 8422, section 2).
+    if (checked.leaf.key is .Rsa) != h.suite.rsa { fail h.broken(.BadSignatureScheme) }
+    h.leaf_key = .Some(checked.leaf.key)
+}
+
+priv fn u24(b: [u8], at: u64) -> u64 { (b[at].to_u64() << 16) | (b[at + 1].to_u64() << 8) | b[at + 2].to_u64() }
+
+/// The server's half of the keys, signed with the certificate's key (RFC 8422, section 5.4).
+priv fn Handshake.key_exchange(mut h: Handshake, body: [u8]) fails { tls.Error } {
+    let bad = h.broken(.Decode)
+    let r = std.bytes.Reader.new(body)
+    if (r.u8() ?? fail bad) != 3 { fail h.broken(.IllegalParameter) }
+    h.group = r.u16_be() ?? fail bad
+    let n = r.u8() ?? fail bad
+    let point = r.take(n.to_u64()) ?? fail bad
+    let want: u64 = match h.group { 29 => 32, 23 => 65, 24 => 97, _ => fail h.broken(.IllegalParameter) }
+    if point.len() != want { fail h.broken(.BadKeyShare) }
+    h.point = point.to_vec()
+    let signed: Vec<u8> = h.random.to_vec()
+    signed.push_bytes(h.server_random)
+    signed.push_bytes(body[0..r.pos()])
+    let code = r.u16_be() ?? fail bad
+    let length = r.u16_be() ?? fail bad
+    let signature = r.take(length.to_u64()) ?? fail bad
+    if r.remaining() != 0 { fail bad }
+    let .Some(alg) = signature_of(code) else { fail h.broken(.BadSignatureScheme) }
+    let .Some(key) = h.leaf_key else { fail h.broken(.InternalError) }
+    if (try tls.verify_signature(alg, key, h.leaf, signed, signature)) is .Err { fail h.broken(.BadCertificateVerify) }
+}
+
+/// Our half of the keys, and the end of our side of the handshake.
+priv fn Handshake.answer(mut h: Handshake, mut tx: std.bytes.Bytes) fails { tls.Error } {
+    if h.asked_for_certificate { h.say(11, [0, 0, 0], mut tx) }
+    let secret: [u8; 48] = [0; 48]
+    let size: u64 = 32
+    let ours = std.bytes.Bytes.new()
+    match h.group {
+        29 => {
+            ours.push_bytes(std.crypto.x25519_public(h.short_key))
+            let shared = std.crypto.x25519_shared(h.short_key, tls.array32(h.point)) catch { _ => fail h.broken(.BadKeyShare) }
+            for i in 0..32 { secret[i] = shared[i] }
+            std.mem.volatile_zero(mut shared)
+        }
+        23 => {
+            tls.p256_public(h.short_key, mut ours)
+            let shared = tls.p256_shared(h.short_key, h.point) catch { _ => fail h.broken(.BadKeyShare) }
+            let x = shared.expose()
+            for i in 0..32 { secret[i] = x[i] }
+            std.mem.volatile_zero(mut x)
+            shared.wipe()
+        }
+        _ => {
+            tls.p384_public(h.long_key, mut ours)
+            let shared = tls.p384_shared(h.long_key, h.point) catch { _ => fail h.broken(.BadKeyShare) }
+            let x = shared.expose()
+            for i in 0..48 { secret[i] = x[i] }
+            std.mem.volatile_zero(mut x)
+            size = 48
+            shared.wipe()
+        }
+    }
+    let share: Vec<u8> = [ours.len().to_u8()]
+    share.push_bytes(ours)
+    h.say(16, share, mut tx)
+    // The master secret hangs on everything said so far (RFC 7627, section 4).
+    prf(h.suite.hash, secret[0..size], "extended master secret", h.digest(), mut h.master)
+    std.mem.volatile_zero(mut secret)
+    let (client, server) = split_keys(h.suite, h.master, h.random, h.server_random)
+    push_header(mut tx, 20, 1)
+    tx.push_byte(1)
+    let verify: [u8; 12] = [0; 12]
+    prf(h.suite.hash, h.master, "client finished", h.digest(), mut verify)
+    let last = framed(20, verify)
+    h.transcript.push_bytes(last)
+    seal_records(mut client, 22, last, mut tx)?
+    h.write = client
+    h.read = server
+}
+
+priv fn Handshake.digest(h: Handshake) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(h.suite.hash.len(), 0u8)
+    tls.hash_into(h.suite.hash, h.transcript, mut out.view_of_mut())
+    out
+}
+
+/// The server's last word, which proves that both have seen the same handshake.
+priv fn Handshake.finish(mut h: Handshake, body: [u8]) -> Session fails { tls.Error } {
+    if h.held.len() > 0 { fail h.broken(.UnexpectedMessage) }
+    let want: [u8; 12] = [0; 12]
+    prf(h.suite.hash, h.master, "server finished", h.digest(), mut want)
+    if body.len() != 12 || !std.crypto.ct_eq(want, body) { fail h.broken(.BadFinished) }
+    let session = Session { read: std.mem.replace(mut h.read, blank_key()), write: std.mem.replace(mut h.write, blank_key()) }
+    h.wipe()
+    session
+}

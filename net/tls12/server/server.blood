@@ -1,0 +1,307 @@
+/// A TLS 1.2 server for tests only. It shares no code with the client, so that a mistake has to be made twice to go unnoticed. ECDSA with P-256 is the only signature it can make.
+namespace net.tls12.server
+
+/// How it behaves. The defaults make a good server.
+pub struct Plan {
+    pub suite: u16 = 0xc02b
+    /// 29 is X25519, 23 P-256, 24 P-384.
+    pub group: u16 = 29
+    /// The version in its first answer.
+    pub version: u16 = 0x0303
+    pub extended: bool = true
+    /// Marks its random number like a server that speaks TLS 1.3 (RFC 8446, section 4.1.3).
+    pub could_do_better: bool = false
+    /// Refuses clients that say they have fallen back (RFC 7507).
+    pub refuses_fallback: bool = false
+    pub alpn: str = ""
+    /// Sent along with its extensions as it stands.
+    pub extra_extension: Vec<u8> = []
+    pub asks_for_certificate: bool = false
+    /// The code in front of the signature. The signature itself is always ECDSA with SHA-256.
+    pub signs_as: u16 = 0x0403
+    pub wrong_signature: bool = false
+    pub wrong_finished: bool = false
+    /// Leaves out the switch to encryption before its last word.
+    pub no_change_cipher: bool = false
+}
+
+pub struct Server {
+    priv plan: Plan
+    priv chain: Vec<Vec<u8>>
+    /// The certificate's key, and a key for this handshake.
+    priv key: [u8; 32]
+    priv own: [u8; 48]
+    priv random: [u8; 32]
+    priv client_random: Vec<u8> = []
+    priv log: Vec<u8> = []
+    priv held: Vec<u8> = []
+    priv encrypted: bool = false
+    priv open: bool = false
+    priv client: Direction
+    priv server: Direction
+    priv master: Vec<u8> = []
+    /// Whether the client said that it has fallen back.
+    pub saw_fallback: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Broken { pub what: str }
+
+priv struct Direction { priv alg: tls.AeadAlg, priv key: Vec<u8>, priv iv: Vec<u8>, priv n: u64 }
+
+/// `chain` begins with the server's own certificate, whose private key is `key`. `noise` has 64 bytes.
+pub fn Server.new(move plan: Plan, chain: Vec<Vec<u8>>, key: [u8; 32], noise: [u8]) -> Server requires noise.len() == 64 {
+    let s = Server { plan, chain: chain.clone(), key, own: [0; 48], random: [0; 32], client: no_direction(), server: no_direction() }
+    for i in 0..32 { s.random[i] = noise[i]; s.own[i + 16] = noise[32 + i] }
+    s
+}
+
+/// Whether the handshake is over.
+pub fn Server.is_open(s: Server) -> bool { s.open }
+
+/// Takes what the client sent and answers. Content of the open connection goes to `plain`. `false` once the client has said goodbye.
+pub fn Server.step(mut s: Server, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> bool fails { Broken } {
+    while rx.len() >= 5 {
+        let length = (rx.byte(3).to_u64() << 8) | rx.byte(4).to_u64()
+        if rx.len() < 5 + length { break }
+        let kind = rx.byte(0)
+        let body = rx.view_range(5, 5 + length).to_vec()
+        rx.consume(5 + length)
+        let content = if s.encrypted { opened(mut s.client, kind, body)? } else { body }
+        match kind {
+            20 => s.encrypted = true
+            21 => if content.len() == 2 && content[1] == 0 { return false } else { fail Broken { what: "alert ${content}" } }
+            22 => {
+                s.held.push_bytes(content)
+                while s.held.len() >= 4 {
+                    let n = 4 + ((s.held[1].to_u64() << 16) | (s.held[2].to_u64() << 8) | s.held[3].to_u64())
+                    if s.held.len() < n { break }
+                    let message = s.held.view_of()[0..n].to_vec()
+                    s.held.consume(n)
+                    s.take(message, mut tx)?
+                }
+            }
+            _ => plain.push_bytes(content)
+        }
+    }
+    true
+}
+
+/// Sends content.
+pub fn Server.write(mut s: Server, content: [u8], mut tx: std.bytes.Bytes) { s.send(23, content, mut tx) }
+
+/// Sends a record of any kind over the open connection.
+pub fn Server.send(mut s: Server, kind: u8, content: [u8], mut tx: std.bytes.Bytes) {
+    let at: u64 = 0
+    loop {
+        let end = std.num.min(at + 16384, content.len())
+        sealed(mut s.server, kind, content[at..end], mut tx)
+        at = end
+        if at == content.len() { break }
+    }
+}
+
+priv fn Server.say(mut s: Server, kind: u8, body: [u8], mut tx: std.bytes.Bytes) {
+    let m: Vec<u8> = [kind]
+    m.push_bytes(be(body.len(), 3))
+    m.push_bytes(body)
+    s.log.push_bytes(m)
+    // In pieces, since records needn't end where messages do.
+    let at: u64 = 0
+    while at < m.len() {
+        let end = std.num.min(at + 1000, m.len())
+        tx.push_bytes([22, 3, 3])
+        tx.push_bytes(be(end - at, 2))
+        tx.push_bytes(m.view_of()[at..end])
+        at = end
+    }
+}
+
+priv fn be(n: u64, size: u64) -> Vec<u8> { [if size - 1 - i < 8 { (n >> (8 * (size - 1 - i))).to_u8() } else { 0u8 } for i in 0..size] }
+
+priv fn Server.take(mut s: Server, message: Vec<u8>, mut tx: std.bytes.Bytes) fails { Broken } {
+    let body = message.view_of()[4..message.len()].to_vec()
+    match message[0] {
+        1 => { s.log.push_bytes(message); s.greet(body, mut tx)? }
+        11 => s.log.push_bytes(message)
+        16 => { s.log.push_bytes(message); s.agree(body)? }
+        20 => {
+            if body != s.last_word("client finished") { fail Broken { what: "the client's last word is wrong" } }
+            s.log.push_bytes(message)
+            if !s.plan.no_change_cipher { tx.push_bytes([20, 3, 3, 0, 1, 1]) }
+            let word = s.last_word("server finished")
+            if s.plan.wrong_finished { word[3] = word[3] ^ 1 }
+            let last: Vec<u8> = [20, 0, 0, 12]
+            last.push_bytes(word)
+            sealed(mut s.server, 22, last, mut tx)
+            s.open = true
+        }
+        other => fail Broken { what: "message $other" }
+    }
+}
+
+priv fn Server.greet(mut s: Server, hello: Vec<u8>, mut tx: std.bytes.Bytes) fails { Broken } {
+    s.client_random = hello.view_of()[2..34].to_vec()
+    let at = 35 + hello[34].to_u64()
+    let suites = (hello[at].to_u64() << 8) | hello[at + 1].to_u64()
+    let i = at + 2
+    let known = false
+    while i < at + 2 + suites {
+        if hello[i] == 0x56 && hello[i + 1] == 0 { s.saw_fallback = true }
+        // Any suite of TLS 1.2 will do, so that a plan may choose one that wasn't offered.
+        if hello[i] == 0xc0 || hello[i] == 0xcc { known = true }
+        i += 2
+    }
+    // A client that offers TLS 1.3 only.
+    if !known { tx.push_bytes([21, 3, 3, 0, 2, 2, 70]); fail Broken { what: "nothing in common" } }
+    if s.saw_fallback && s.plan.refuses_fallback { tx.push_bytes([21, 3, 3, 0, 2, 2, 86]); fail Broken { what: "fallback refused" } }
+    if s.plan.could_do_better { let mark = b"DOWNGRD\x01"; for k in 0..8 { s.random[24 + k] = mark[k] } }
+    let extensions: Vec<u8> = [0xff, 1, 0, 1, 0]
+    if s.plan.extended { extensions.push_bytes([0, 0x17, 0, 0]) }
+    if !s.plan.alpn.is_empty() {
+        extensions.push_bytes([0, 16])
+        extensions.push_bytes(be(s.plan.alpn.len() + 3, 2))
+        extensions.push_bytes(be(s.plan.alpn.len() + 1, 2))
+        extensions.push(s.plan.alpn.len().to_u8())
+        extensions.push_bytes(s.plan.alpn)
+    }
+    extensions.push_bytes(s.plan.extra_extension)
+    let m: Vec<u8> = be(s.plan.version.to_u64(), 2)
+    m.push_bytes(s.random)
+    m.push_bytes([3, 9, 9, 9])
+    m.push_bytes(be(s.plan.suite.to_u64(), 2))
+    m.push(0)
+    m.push_bytes(be(extensions.len(), 2))
+    m.push_bytes(extensions)
+    s.say(2, m, mut tx)
+
+    let list: Vec<u8> = []
+    for c in s.chain { list.push_bytes(be(c.len(), 3)); list.push_bytes(c) }
+    let certificates = be(list.len(), 3)
+    certificates.push_bytes(list)
+    s.say(11, certificates, mut tx)
+
+    let point = std.bytes.Bytes.new()
+    match s.plan.group {
+        29 => point.push_bytes(std.crypto.x25519_public(s.short()))
+        24 => tls.p384_public(s.own, mut point)
+        _ => tls.p256_public(s.short(), mut point)
+    }
+    let half: Vec<u8> = [3]
+    half.push_bytes(be(s.plan.group.to_u64(), 2))
+    half.push(point.len().to_u8())
+    half.push_bytes(point)
+    let signed = s.client_random.clone()
+    signed.push_bytes(s.random)
+    signed.push_bytes(half)
+    let digest: [u8; 32] = [0; 32]
+    tls.hash_into(.Sha256, signed, mut digest)
+    let signature = tls.ecdsa_p256_sign(s.key, digest)
+    if s.plan.wrong_signature { let last = signature.len() - 1; signature[last] = signature[last] ^ 1 }
+    half.push_bytes(be(s.plan.signs_as.to_u64(), 2))
+    half.push_bytes(be(signature.len(), 2))
+    half.push_bytes(signature)
+    s.say(12, half, mut tx)
+    if s.plan.asks_for_certificate { s.say(13, [1, 64, 0, 2, 4, 3, 0, 0], mut tx) }
+    s.say(14, [], mut tx)
+}
+
+priv fn Server.short(s: Server) -> [u8; 32] { let k: [u8; 32] = [0; 32]; for i in 0..32 { k[i] = s.own[i + 16] }; k }
+
+priv fn Server.hash(s: Server) -> tls.HashAlg { if s.plan.suite == 0xc02c || s.plan.suite == 0xc030 { .Sha384 } else { .Sha256 } }
+
+/// Works out the keys from the client's half.
+priv fn Server.agree(mut s: Server, body: Vec<u8>) fails { Broken } {
+    let point = body.view_of()[1..body.len()]
+    let secret: Vec<u8> = match s.plan.group {
+        29 => (std.crypto.x25519_shared(s.short(), tls.array32(point)) catch { _ => fail Broken { what: "bad share" } }).to_vec()
+        24 => { let x = tls.p384_shared(s.own, point) catch { _ => fail Broken { what: "bad share" } }; let v = x.expose().to_vec(); x.wipe(); v }
+        _ => { let x = tls.p256_shared(s.short(), point) catch { _ => fail Broken { what: "bad share" } }; let v = x.expose().to_vec(); x.wipe(); v }
+    }
+    s.master = if s.plan.extended { expand(s.hash(), secret, "extended master secret", s.digest(), 48) } else {
+        let seed = s.client_random.clone()
+        seed.push_bytes(s.random)
+        expand(s.hash(), secret, "master secret", seed, 48)
+    }
+    let alg: tls.AeadAlg = match s.plan.suite { 0xc02b | 0xc02f => .Aes128Gcm, 0xc02c | 0xc030 => .Aes256Gcm, _ => .ChaCha20Poly1305 }
+    let k = if alg is .Aes128Gcm { 16u64 } else { 32u64 }
+    let v = if alg is .ChaCha20Poly1305 { 12u64 } else { 4u64 }
+    let seed = s.random.to_vec()
+    seed.push_bytes(s.client_random)
+    let block = expand(s.hash(), s.master, "key expansion", seed, 2 * k + 2 * v)
+    let part = block.view_of()
+    s.client = Direction { alg, key: part[0..k].to_vec(), iv: part[2 * k..2 * k + v].to_vec(), n: 0 }
+    s.server = Direction { alg, key: part[k..2 * k].to_vec(), iv: part[2 * k + v..2 * k + 2 * v].to_vec(), n: 0 }
+}
+
+priv fn Server.digest(s: Server) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(s.hash().len(), 0u8)
+    tls.hash_into(s.hash(), s.log, mut out.view_of_mut())
+    out
+}
+
+priv fn Server.last_word(s: Server, label: str) -> Vec<u8> { expand(s.hash(), s.master, label, s.digest(), 12) }
+
+/// P_hash, written down as RFC 5246 has it: A(0) is the seed, and A(i) the code of A(i-1).
+priv fn expand(hash: tls.HashAlg, secret: Vec<u8>, label: str, seed: Vec<u8>, size: u64) -> Vec<u8> {
+    let start = std.bytes.of_str(label)
+    start.push_bytes(seed)
+    let a = start.clone()
+    let out: Vec<u8> = []
+    while out.len() < size {
+        a = code(hash, secret, a)
+        let both = a.clone()
+        both.push_bytes(start)
+        out.push_bytes(code(hash, secret, both))
+    }
+    out.truncate(size)
+    out
+}
+
+priv fn code(hash: tls.HashAlg, key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(hash.len(), 0u8)
+    tls.hmac_into(hash, key, data, mut out.view_of_mut())
+    out
+}
+
+priv fn no_direction() -> Direction { Direction { alg: .Aes128Gcm, key: [], iv: [], n: 0 } }
+
+priv fn nonce_of(d: Direction, sent: Vec<u8>) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    let all = d.iv.clone()
+    if all.len() == 4 { all.push_bytes(sent) } else { let count = be(d.n, 12); for i in 0..12 { all[i] = all[i] ^ count[i] } }
+    for i in 0..12 { n[i] = all[i] }
+    n
+}
+
+priv fn aad_of(d: Direction, kind: u8, size: u64) -> Vec<u8> {
+    let a = be(d.n, 8)
+    a.push_bytes([kind, 3, 3])
+    a.push_bytes(be(size, 2))
+    a
+}
+
+priv fn sealed(mut d: Direction, kind: u8, content: [u8], mut tx: std.bytes.Bytes) {
+    // Any number will do as long as it's new, and this one isn't the count.
+    let sent = if d.iv.len() == 4 { be(d.n * 3 + 7, 8) } else { [] }
+    tx.push_bytes([kind, 3, 3])
+    tx.push_bytes(be(sent.len() + content.len() + 16, 2))
+    tx.push_bytes(sent)
+    let key = tls.AeadKey.new(d.alg, d.key)
+    key.seal(nonce_of(d, sent), aad_of(d, kind, content.len()), content, mut tx)
+    key.wipe()
+    d.n += 1
+}
+
+priv fn opened(mut d: Direction, kind: u8, body: Vec<u8>) -> Vec<u8> fails { Broken } {
+    let front = if d.iv.len() == 4 { 8u64 } else { 0u64 }
+    if body.len() < front + 16 { fail Broken { what: "short record" } }
+    let sent = body.view_of()[0..front].to_vec()
+    let out = std.bytes.Bytes.new()
+    let key = tls.AeadKey.new(d.alg, d.key)
+    let done = try key.open(nonce_of(d, sent), aad_of(d, kind, body.len() - front - 16), body.view_of()[front..body.len()], mut out)
+    key.wipe()
+    if done is .Err { fail Broken { what: "a record that doesn't open" } }
+    d.n += 1
+    out.into_vec()
+}

@@ -1,0 +1,152 @@
+/// The key schedule and the protection of records (RFC 5246, sections 5, 6.2.3.3 and 6.3; RFC 5288; RFC 7905). Every cipher and hash is Blood's.
+namespace net.tls12
+
+/// A cipher suite: ECDHE for the keys, and a cipher that encrypts and authenticates in one go. There are no others here.
+@derive(Copy, Eq, Show)
+priv struct Suite { priv code: u16, priv aead: tls.AeadAlg, priv hash: tls.HashAlg, priv rsa: bool }
+
+priv const SUITES: [Suite; 6] = [
+    Suite { code: 0xc02b, aead: .Aes128Gcm, hash: .Sha256, rsa: false }
+    Suite { code: 0xc02f, aead: .Aes128Gcm, hash: .Sha256, rsa: true }
+    Suite { code: 0xc02c, aead: .Aes256Gcm, hash: .Sha384, rsa: false }
+    Suite { code: 0xc030, aead: .Aes256Gcm, hash: .Sha384, rsa: true }
+    Suite { code: 0xcca9, aead: .ChaCha20Poly1305, hash: .Sha256, rsa: false }
+    Suite { code: 0xcca8, aead: .ChaCha20Poly1305, hash: .Sha256, rsa: true }
+]
+
+/// The pseudorandom function (RFC 5246, section 5), which fills `out`.
+priv fn prf(hash: tls.HashAlg, secret: [u8], label: str, seed: [u8], mut out: [u8]) {
+    let n = hash.len()
+    let labelled: Vec<u8> = []
+    labelled.push_bytes(label)
+    labelled.push_bytes(seed)
+    let a: [u8; 64] = [0; 64]
+    tls.hmac_into(hash, secret, labelled, mut a[0..n])
+    let at: u64 = 0
+    while at < out.len() {
+        let input: Vec<u8> = a[0..n].to_vec()
+        input.push_bytes(labelled)
+        let block: [u8; 64] = [0; 64]
+        tls.hmac_into(hash, secret, input, mut block[0..n])
+        for i in 0..std.num.min(n, out.len() - at) { out[at + i] = block[i] }
+        at += n
+        let next: [u8; 64] = [0; 64]
+        tls.hmac_into(hash, secret, a[0..n], mut next[0..n])
+        a = next
+        std.mem.volatile_zero(mut block)
+    }
+    std.mem.volatile_zero(mut a)
+}
+
+/// One direction of a connection.
+priv struct HalfKey { priv alg: tls.AeadAlg, priv key: [u8; 32], priv iv: [u8; 12], priv count: u64 = 0 }
+
+priv fn blank_key() -> HalfKey { HalfKey { alg: .Aes128Gcm, key: [0; 32], iv: [0; 12] } }
+
+/// The keys of both directions, the client's first (RFC 5246, section 6.3).
+priv fn split_keys(suite: Suite, master: [u8], client_random: [u8], server_random: [u8]) -> (HalfKey, HalfKey) {
+    let k = suite.aead.key_len()
+    let v = iv_len(suite.aead)
+    let seed: Vec<u8> = server_random.to_vec()
+    seed.push_bytes(client_random)
+    let block: [u8; 88] = [0; 88]
+    prf(suite.hash, master, "key expansion", seed, mut block[0..2 * k + 2 * v])
+    let client = HalfKey { alg: suite.aead, key: [0; 32], iv: [0; 12] }
+    let server = HalfKey { alg: suite.aead, key: [0; 32], iv: [0; 12] }
+    for i in 0..k { client.key[i] = block[i]; server.key[i] = block[k + i] }
+    for i in 0..v { client.iv[i] = block[2 * k + i]; server.iv[i] = block[2 * k + v + i] }
+    std.mem.volatile_zero(mut block)
+    (client, server)
+}
+
+/// GCM's nonce is part secret and part sent along; ChaCha20's is all secret.
+priv fn iv_len(a: tls.AeadAlg) -> u64 { if a is .ChaCha20Poly1305 { 12 } else { 4 } }
+
+priv fn HalfKey.nonce(h: HalfKey, sent: [u8]) -> [u8; 12] {
+    let n = h.iv
+    let count = h.count
+    for i in 0..8 {
+        let at = 11 - i
+        if h.alg is .ChaCha20Poly1305 { n[at] = n[at] ^ (count >> (8 * i)).to_u8() } else { n[at] = sent[7 - i] }
+    }
+    n
+}
+
+/// What is authenticated besides the content: its number, kind, version and length.
+priv fn HalfKey.extra(h: HalfKey, kind: u8, length: u64) -> [u8; 13] {
+    let a: [u8; 13] = [0; 13]
+    for i in 0..8 { a[i] = (h.count >> (8 * (7 - i))).to_u8() }
+    a[8] = kind
+    a[9] = 3
+    a[10] = 3
+    a[11] = (length >> 8).to_u8()
+    a[12] = length.to_u8()
+    a
+}
+
+/// Records of this size at most (RFC 5246, section 6.2.1).
+priv const MAX_PLAIN: u64 = 16384
+/// Far below where the ciphers wear out. A connection that gets there ends, since TLS 1.2 has no safe way to change its keys.
+priv const MAX_RECORDS: u64 = 16777216
+
+/// Appends `plain` as encrypted records.
+priv fn seal_records(mut h: HalfKey, kind: u8, plain: [u8], mut out: std.bytes.Bytes) fails { tls.Error } {
+    let at: u64 = 0
+    let key = tls.AeadKey.new(h.alg, h.key[0..h.alg.key_len()])
+    let worn = false
+    loop {
+        if h.count >= MAX_RECORDS { worn = true; break }
+        let end = std.num.min(at + MAX_PLAIN, plain.len())
+        let explicit: [u8; 8] = [0; 8]
+        for i in 0..8 { explicit[i] = (h.count >> (8 * (7 - i))).to_u8() }
+        let sends = if h.alg is .ChaCha20Poly1305 { 0u64 } else { 8u64 }
+        push_header(mut out, kind, sends + end - at + tls.AEAD_TAG_LEN)
+        out.push_bytes(explicit[0..sends])
+        key.seal(h.nonce(explicit), h.extra(kind, end - at), plain[at..end], mut out)
+        h.count += 1
+        at = end
+        if at >= plain.len() { break }
+    }
+    key.wipe()
+    if worn { fail tls.Error.Protocol { rule: .SeqOverflow, at: .Connected } }
+}
+
+/// Appends the content of one encrypted record to `out`.
+priv fn open_record(mut h: HalfKey, kind: u8, body: [u8], at: tls.Phase, mut out: std.bytes.Bytes) fails { tls.Error } {
+    let sends = if h.alg is .ChaCha20Poly1305 { 0u64 } else { 8u64 }
+    if body.len() < sends + tls.AEAD_TAG_LEN { fail tls.Error.Protocol { rule: .BadRecordMac, at } }
+    if h.count >= MAX_RECORDS { fail tls.Error.Protocol { rule: .SeqOverflow, at } }
+    let length = body.len() - sends - tls.AEAD_TAG_LEN
+    if length > MAX_PLAIN { fail tls.Error.Protocol { rule: .RecordOverflow, at } }
+    let key = tls.AeadKey.new(h.alg, h.key[0..h.alg.key_len()])
+    let opened = try key.open(h.nonce(body[0..sends]), h.extra(kind, length), body[sends..body.len()], mut out)
+    key.wipe()
+    if opened is .Err { fail tls.Error.Protocol { rule: .BadRecordMac, at } }
+    h.count += 1
+}
+
+priv fn wipe_key(mut h: HalfKey) {
+    std.mem.volatile_zero(mut h.key)
+    std.mem.volatile_zero(mut h.iv)
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, kind: u8, length: u64) {
+    out.push_byte(kind)
+    out.push_u16_be(0x0303)
+    out.push_u16_be(length.to_u16())
+}
+
+/// One record off the front of `rx`, or `None` when it hasn't arrived whole.
+priv fn take_record(mut rx: std.bytes.Bytes, encrypted: bool, at: tls.Phase) -> Option<(u8, Vec<u8>)> fails { tls.Error } {
+    if rx.len() < 5 { return .None }
+    let head = rx.view_range(0, 5)
+    let kind = head[0]
+    // Until the server has chosen, the version in front of a record may be any (RFC 5246, appendix E.1).
+    if kind < 20 || kind > 23 || head[1] != 3 || (head[2] != 3 && !(at is .ServerHello)) { fail tls.Error.Protocol { rule: .BadRecord, at } }
+    let length = (head[3].to_u64() << 8) | head[4].to_u64()
+    if length > MAX_PLAIN + (if encrypted { 2048 } else { 0 }) { fail tls.Error.Protocol { rule: .RecordOverflow, at } }
+    if rx.len() < 5 + length { return .None }
+    let body = rx.view_range(5, 5 + length).to_vec()
+    rx.consume(5 + length)
+    .Some((kind, body))
+}
