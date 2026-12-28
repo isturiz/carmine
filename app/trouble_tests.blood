@@ -1,0 +1,80 @@
+/// Pages that die or hang, with the whole browser around them. The processes are real and are stopped from outside, which the page can do nothing about.
+namespace app
+
+/// The page processes of this test's own program.
+priv fn processes(program: str) -> Vec<u64> needs { std.sys.Process } fails { std.sys.IoError } {
+    let search = std.sys.command("/usr/bin/pgrep")
+    for a in ["-f", "$program $PAGE_ARGUMENT"] { std.sys.arg(mut search, a) }
+    let found = std.sys.Process.run_status(search)?
+    let out: Vec<u64> = []
+    for line in found.stdout.lines() {
+        let pid: Option<u64> = try std.num.parse_u64(line.trim())
+        if pid is .Some(n) { out.push(n) }
+    }
+    out
+}
+
+@timeout(ms: 180000)
+test "a page that dies or hangs costs neither the window nor another tab" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, ui.WindowHost, Desk.Session } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-trouble")?
+        defer dir.close_quiet()
+        let program = build_probe(dir)?
+        let site = open_site()?
+        defer close_site(move site)
+        let start = "http://site.test:${site.port}/"
+        provide { Store.Memory(Kept {}), Pages.With(PagesConfig { program: .Some(program.clone()), spare: false, hang_ms: 8_000 }), Loader.Net(network_of(site)) } {
+            let p = sit_down()
+            p.go_to("${start}long")
+            p.until("the first tab", { b => shows(b, "Long") })
+            let first = processes(program)?
+            p.command('t')
+            p.go_to(start)
+            p.until("the second tab", { b => shows(b, "Start") })
+            let second = [pid for pid in processes(program)? if !first.contains(pid)]
+            assert first.len() == 1 && second.len() == 1
+
+            // It dies. The tab says so, and loads again when it is told to.
+            std.sys.Process.kill(second[0], std.sys.SIGKILL)?
+            p.until("the tab says that its page ended", { b => b.state.windows[0].tab().content is .Ended })
+            p.command('1')
+            p.press(ui.engine.HOST_KEY_DOWN)
+            p.until("the other tab goes on", { b => shows(b, "Long") && b.state.windows[0].tab().scroll.y == 40.0 })
+            p.command('2')
+            p.command('r')
+            p.until("the page is back", { b => shows(b, "Start") })
+
+            // It hangs. The window and the other tab don't notice.
+            let third = [pid for pid in processes(program)? if !first.contains(pid)]
+            assert third.len() == 1
+            std.sys.Process.kill(third[0], std.os.SIGSTOP)?
+            p.wheel(100.0)
+            let longest: u64 = 0
+            let began = std.sys.Clock.now()
+            while std.sys.Clock.now() - began < 2_500_000_000 {
+                let from = std.sys.Clock.now()
+                p.turn()
+                longest = std.num.max(longest, std.sys.Clock.now() - from)
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            assert longest < 500_000_000
+            p.command('1')
+            p.press(ui.engine.HOST_KEY_DOWN)
+            p.until("the other tab still goes on", { b => shows(b, "Long") && b.state.windows[0].tab().scroll.y == 80.0 })
+            // Loading it again doesn't wait for the one that hangs.
+            p.command('2')
+            p.command('r')
+            let asked = std.sys.Clock.now()
+            p.until("another process shows the page", { b => shows(b, "Start") })
+            assert std.sys.Clock.now() - asked < 4_000_000_000
+            p.until("the one that hung is gone", { b => b.held.all({ h => h.coming is .None }) })
+            assert !processes(program)?.contains(third[0])
+
+            // One that nobody loads again is ended after a while.
+            let fourth = [pid for pid in processes(program)? if !first.contains(pid)]
+            std.sys.Process.kill(fourth[0], std.os.SIGSTOP)?
+            p.until("the tab says that its page ended", { b => b.state.windows[0].tab().content is .Ended })
+            p.b.finish()
+        }
+    }
+}

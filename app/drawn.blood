@@ -114,6 +114,7 @@ pub layer Pages.Drawn: Pages, Pages.Log {
             true
         }
     }
+    fn reacts(page: PageId) -> bool { all.with { d => d.find(page) is .Some(at) && !d.pages[at].hangs } }
     fn close(page: PageId) { all.with { mut d => d.pages.retain { p => p.id != page }; d.closed.push(page) } }
 
     fn sent() -> Vec<(PageId, ipc.ToPage)> { all.with { mut d => d.sent.clone() } }

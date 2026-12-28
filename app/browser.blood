@@ -361,7 +361,7 @@ fn can_show(headers: Vec<(str, str)>) -> bool {
     true
 }
 
-/// Gives a page to the tab's process, or to a new one when the site is another. The picture that is there stays until the new page has one.
+/// Gives a page to the tab's process, or to a new one when the site is another or the process hangs. The picture that is there stays until the new page has one.
 priv fn Browser.open_page(mut b: Browser, tab: shell.TabId, move reply: ipc.Reply) needs { Pages, Desk } {
     let .Some((w, t)) = b.state.place(tab) else { return }
     let private = b.state.windows[w].private
@@ -370,7 +370,7 @@ priv fn Browser.open_page(mut b: Browser, tab: shell.TabId, move reply: ipc.Repl
     let .Some(at) = b.held_by(tab) else { return }
     if b.held[at].coming is .Some(never) { Pages.close(never); b.drop_jobs_of(never); b.held[at].coming = .None }
     let load: ipc.ToPage = .Load { url: url.clone(), status: reply.status, headers: reply.headers.clone(), body: reply.body, y: b.state.windows[w].tabs[t].returns_to }
-    if b.held[at].page is .Some(page) && shell.same_site(b.held[at].site, url) && b.held[at].private == private {
+    if b.held[at].page is .Some(page) && shell.same_site(b.held[at].site, url) && b.held[at].private == private && Pages.reacts(page) {
         b.drop_jobs_of(page)
         b.held[at].icons_left = MAX_ICONS_OF_PAGE
         Pages.send(page, load)

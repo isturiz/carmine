@@ -11,6 +11,8 @@ priv const SOCKET_BYTES: i32 = 1024 * 1024
 priv const SIDE_BYTES: i32 = 8192
 priv const MEMORY_EVERY_MS: u64 = 250
 priv const ASK_EVERY_MS: u64 = 1_000
+/// How long an answer may take from a page that does its work. A long layout takes less.
+priv const SLOW_MS: u64 = 1_500
 /// The last bytes of what a page process writes about its own end.
 priv const MAX_NOTE: u64 = 2_000
 
@@ -123,6 +125,9 @@ priv fn Process.read_side(mut p: Process) needs { mac.System } {
         if p.note.len() > MAX_NOTE { p.note.consume(p.note.len() - MAX_NOTE) }
     }
 }
+
+/// Whether it has answered the last question, or still has time to.
+fn Process.reacts(p: Process) -> bool { p.end.is_none() && !(p.asked_ms is .Some(asked) && clock_ms() - asked > SLOW_MS) }
 
 /// Notes why the process has to end. The first reason counts.
 priv fn Process.stop(mut p: Process, why: str) { if p.end.is_none() { p.end = .Some(why.clone()) } }
