@@ -17,7 +17,7 @@ struct Mouse {
 /// How far an arrow key scrolls, in CSS pixels.
 priv const LINE: f32 = 40.0
 
-fn Page.input(mut p: Page, event: ipc.Input) needs { Wire, Engine, Scripts } {
+fn Page.input(mut p: Page, event: ipc.Input) needs { Wire, Engine } {
     if !p.has_started || p.pattern.is_some() || p.tree.fragments.is_empty() { return }
     match event {
         .Move { x, y } => p.mouse_to(x, y)
@@ -30,7 +30,7 @@ fn Page.input(mut p: Page, event: ipc.Input) needs { Wire, Engine, Scripts } {
         }
         .Wheel { x, y, dx, dy, keys } => p.wheel(x / p.window.zoom, y / p.window.zoom, if keys.shift && dx == 0.0 { dy } else { dx }, if keys.shift && dx == 0.0 { 0.0 } else { dy })
         .KeyDown { key, text: typed, keys, repeat: _ } => p.key(key, typed, keys)
-        .KeyUp { key: _, keys: _ } => { let _ = Scripts.event(mut p.doc, p.key_target(), "keyup") }
+        .KeyUp { key: _, keys: _ } => { let _ = p.event(p.key_target(), "keyup") }
         .Insert { text: typed } => p.type_text(typed)
         .Marked { text: marked, caret } => p.mark_text(marked, caret)
         .Focus { on } => {
@@ -97,12 +97,12 @@ priv fn Page.target_of(p: Page, node: dom.NodeId) -> dom.NodeId {
     dom.NONE
 }
 
-priv fn Page.press(mut p: Page, x: f32, y: f32, button: u8, clicks: u8, keys: ipc.Keys) needs { Wire, Engine, Scripts } {
+priv fn Page.press(mut p: Page, x: f32, y: f32, button: u8, clicks: u8, keys: ipc.Keys) needs { Wire, Engine } {
     p.mouse_to(x, y)
     let (cx, cy) = (x / p.window.zoom, y / p.window.zoom)
     let node = if p.hit(cx, cy) is .Some(h) { p.element(h.node) } else { dom.NONE }
     p.mouse.pressed = p.target_of(node)
-    if !Scripts.event(mut p.doc, if node.is_none() { dom.DOCUMENT } else { node }, "mousedown") || button != 0 { return }
+    if !p.event(if node.is_none() { dom.DOCUMENT } else { node }, "mousedown") || button != 0 { return }
     p.moved(css.Interaction { active: node, ..p.at })
     let target = p.mouse.pressed
     if !target.is_none() && is_text_field(p.doc, target) && !is_off(p.doc, target) {
@@ -120,13 +120,13 @@ priv fn Page.press(mut p: Page, x: f32, y: f32, button: u8, clicks: u8, keys: ip
     p.mouse.is_selecting = p.drag.is_some()
 }
 
-priv fn Page.release(mut p: Page, x: f32, y: f32, button: u8, keys: ipc.Keys) needs { Wire, Engine, Scripts } {
+priv fn Page.release(mut p: Page, x: f32, y: f32, button: u8, keys: ipc.Keys) needs { Wire, Engine } {
     let was_selecting = p.mouse.is_selecting
     p.mouse.is_selecting = false
     p.mouse_to(x, y)
     p.moved(css.Interaction { active: dom.NONE, ..p.at })
     let node = if p.hit(x / p.window.zoom, y / p.window.zoom) is .Some(h) { p.element(h.node) } else { dom.NONE }
-    let _ = Scripts.event(mut p.doc, if node.is_none() { dom.DOCUMENT } else { node }, "mouseup")
+    let _ = p.event(if node.is_none() { dom.DOCUMENT } else { node }, "mouseup")
     let target = p.target_of(node)
     let pressed = p.mouse.pressed
     p.mouse.pressed = dom.NONE
@@ -134,13 +134,13 @@ priv fn Page.release(mut p: Page, x: f32, y: f32, button: u8, keys: ipc.Keys) ne
     if target != pressed || was_selecting && p.has_selection() { return }
     if button == 1 && !target.is_none() && p.doc.is(target, "a") { p.follow(target, if keys.shift { .Front } else { .Behind }); return }
     if button != 0 { return }
-    if target.is_none() { let _ = Scripts.event(mut p.doc, if node.is_none() { dom.DOCUMENT } else { node }, "click"); return }
+    if target.is_none() { let _ = p.event(if node.is_none() { dom.DOCUMENT } else { node }, "click"); return }
     p.click(target, keys)
 }
 
 /// Does what a click on an element does by itself, unless a script says no.
-fn Page.click(mut p: Page, node: dom.NodeId, keys: ipc.Keys) needs { Wire, Engine, Scripts } {
-    if is_off(p.doc, node) || !Scripts.event(mut p.doc, node, "click") { return }
+fn Page.click(mut p: Page, node: dom.NodeId, keys: ipc.Keys) needs { Wire, Engine } {
+    if is_off(p.doc, node) || !p.event(node, "click") { return }
     if p.doc.is(node, "a") || p.doc.is(node, "area") { p.follow(node, into_of(keys)); return }
     if p.doc.is(node, "label") {
         let to = p.labelled(node)
@@ -168,7 +168,7 @@ fn Page.click(mut p: Page, node: dom.NodeId, keys: ipc.Keys) needs { Wire, Engin
             let on = p.doc.attr(node, "checked").is_none()
             set_flag(mut p.doc, node, "checked", on)
             p.edited(node)
-            let _ = Scripts.event(mut p.doc, node, "change")
+            let _ = p.event(node, "change")
         }
         "radio" => p.choose_radio(node)
         kind => if kind == "reset" || std.text.eq_ignore_ascii_case(attribute(p.doc, node, "type"), "reset") {
@@ -197,7 +197,7 @@ priv fn Page.labelled(p: Page, label: dom.NodeId) -> dom.NodeId {
 }
 
 /// One of a group is on, and the others go off.
-priv fn Page.choose_radio(mut p: Page, node: dom.NodeId) needs { Scripts } {
+priv fn Page.choose_radio(mut p: Page, node: dom.NodeId) needs { Wire } {
     if p.doc.attr(node, "checked").is_some() { return }
     let name = attribute(p.doc, node, "name")
     let form = form_of(p.doc, node)
@@ -210,11 +210,11 @@ priv fn Page.choose_radio(mut p: Page, node: dom.NodeId) needs { Scripts } {
     p.keep_default(node)
     set_flag(mut p.doc, node, "checked", true)
     p.edited(node)
-    let _ = Scripts.event(mut p.doc, node, "change")
+    let _ = p.event(node, "change")
 }
 
 /// Takes another option of a list, so many further on. There is no menu yet, so a click goes through them.
-priv fn Page.choose(mut p: Page, select: dom.NodeId, step: i64, goes_round: bool) needs { Scripts } {
+priv fn Page.choose(mut p: Page, select: dom.NodeId, step: i64, goes_round: bool) needs { Wire } {
     if p.doc.attr(select, "multiple").is_some() { return }
     let options = [o for o in options_of(p.doc, select) if !is_disabled(p.doc, o.0)]
     if options.is_empty() { return }
@@ -228,7 +228,7 @@ priv fn Page.choose(mut p: Page, select: dom.NodeId, step: i64, goes_round: bool
     }
     set_flag(mut p.doc, options[next.to_u64()].0, "selected", true)
     p.edited(select)
-    let _ = Scripts.event(mut p.doc, select, "change")
+    let _ = p.event(select, "change")
 }
 
 /// Where a click with these keys opens something: Command opens it behind, and Shift as well brings it to the front.
@@ -276,9 +276,9 @@ priv fn Page.wheel(mut p: Page, x: f32, y: f32, dx: f32, dy: f32) needs { Wire, 
     p.want_near()
 }
 
-priv fn Page.key(mut p: Page, key: str, typed: str, keys: ipc.Keys) needs { Wire, Engine, Scripts } {
+priv fn Page.key(mut p: Page, key: str, typed: str, keys: ipc.Keys) needs { Wire, Engine } {
     let target = p.key_target()
-    if !Scripts.event(mut p.doc, target, "keydown") { return }
+    if !p.event(target, "keydown") { return }
     if key == "Tab" && !keys.command && !keys.control && !keys.option { p.tab(keys.shift); return }
     if key == "Escape" { p.focus(dom.NONE, true); p.select(.None); return }
     if p.edit_key(key, typed, keys) { return }
@@ -339,7 +339,7 @@ priv fn tab_index(doc: dom.Document, node: dom.NodeId) -> Option<i64> {
 }
 
 /// Moves the focus to the next element that can have it, and after the last to the first (HTML, "sequential focus navigation").
-priv fn Page.tab(mut p: Page, back: bool) needs { Wire, Scripts } {
+priv fn Page.tab(mut p: Page, back: bool) needs { Wire } {
     let stops: Vec<(i64, dom.NodeId, u64)> = []
     let at = p.doc.flat_following(dom.DOCUMENT, dom.DOCUMENT)
     while !at.is_none() {

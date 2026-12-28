@@ -23,6 +23,9 @@ struct SheetFile {
     rules: Option<css.Sheet> = .None
 }
 
+/// A sheet of the page itself, and the element that it's there for. `made_of` changes with everything that the sheet comes from.
+@derive(Copy) struct Top { serial: u64, node: dom.NodeId, made_of: u64 }
+
 /// Every tree of the document that is shown: its own, and those of its shadow roots.
 fn trees_of(doc: dom.Document) -> Vec<dom.NodeId> {
     let out = [dom.DOCUMENT]
@@ -32,11 +35,12 @@ fn trees_of(doc: dom.Document) -> Vec<dom.NodeId> {
     all
 }
 
-/// Loads the sheets of the document, when they aren't the ones that are there already.
-fn Page.collect_sheets(mut p: Page) needs { Wire, Engine, Scripts } {
+/// Finds the sheets of the document and the address that its links start from. A sheet that is there already keeps what it has, also when others come before it.
+fn Page.collect_sheets(mut p: Page) needs { Wire, Engine } {
     let found: Vec<dom.NodeId> = []
     // Of the sheets with a title only those with the first one count; the others are alternatives.
     let chosen = ""
+    let base: Option<str> = .None
     for root in trees_of(p.doc) {
         let at = p.doc.following(root, root)
         while !at.is_none() {
@@ -44,18 +48,42 @@ fn Page.collect_sheets(mut p: Page) needs { Wire, Engine, Scripts } {
                 let title = if root == dom.DOCUMENT { attribute(p.doc, at, "title") } else { "" }
                 if chosen.is_empty() { chosen = title.clone() }
                 if title.is_empty() || title == chosen { found.push(at) }
-            }
+            } else if base.is_none() && root == dom.DOCUMENT && p.doc.is(at, "base") && p.doc.attr(at, "href") is .Some(href) { base = .Some(href.to_owned()) }
             at = p.doc.following(at, root)
         }
     }
-    let now = [p.loading.tops[n].1 for n in 0..p.loading.tops.len()]
-    if now == found { return }
-    // A page rarely moves its sheets, so it's simplest to begin again.
-    p.loading.sheets = []
-    p.loading.tops = []
-    p.loading.parsed = []
-    for node in found { p.want_sheet(node) }
+    // "Document base URL", HTML section 2.4.3
+    p.base = if base is .Some(href) && join(p.url, href) is .Some(url) && can_be_asked(url) { url } else { p.url.clone() }
+    let now = [(node, p.made_of(node)) for node in found]
+    if now == [(t.node, t.made_of) for t in p.loading.tops] { return }
+    let before = std.mem.take(mut p.loading.tops)
+    let rules = Map.new<u64, css.Sheet>()
+    for sheet in move std.mem.take(mut p.loading.parsed) { rules.insert(before[rules.len()].serial, move sheet) }
+    for (node, made_of) in now {
+        if before.find_index({ t => t.node == node && t.made_of == made_of }) is .Some(at) && move rules.remove(before[at].serial) is .Some(sheet) {
+            p.loading.tops.push(before[at])
+            p.loading.parsed.push(move sheet)
+        } else { p.want_sheet(node, made_of) }
+    }
+    let gone = [p.loading.sheets[n].serial for n in 0..p.loading.sheets.len() if !p.loading.has_top(p.loading.sheets[n].serial)]
+    p.loading.sheets.retain({ s => !gone.contains(s.serial) })
     p.mark(.Style)
+}
+
+/// A number for all that makes a sheet what it is, so that a script that writes into a `<style>` gets another one.
+priv fn Page.made_of(p: Page, node: dom.NodeId) -> u64 {
+    let what = if p.doc.is(node, "link") { join(p.base, attribute(p.doc, node, "href")) ?? "" } else { "${p.base} ${text_in(p.doc, node)}" }
+    p.key.hash13("${p.doc.tree_root(node).ix} ${attribute(p.doc, node, "media")} $what")
+}
+
+/// Whether a sheet is one of the page itself, or imported by one.
+priv fn Loading.has_top(l: Loading, serial: u64) -> bool {
+    let at = l.sheet_at(serial)
+    while at is .Some(n) {
+        if l.sheets[n].parent == 0 { return l.tops.any({ t => t.serial == l.sheets[n].serial }) }
+        at = l.sheet_at(l.sheets[n].parent)
+    }
+    false
 }
 
 priv fn is_sheet(doc: dom.Document, node: dom.NodeId) -> bool {
@@ -77,10 +105,10 @@ priv fn Page.new_sheet(mut p: Page, node: dom.NodeId, url: str) -> u64 {
     serial
 }
 
-priv fn Page.want_sheet(mut p: Page, node: dom.NodeId) needs { Wire, Engine, Scripts } {
+priv fn Page.want_sheet(mut p: Page, node: dom.NodeId, made_of: u64) needs { Wire, Engine } {
     if p.loading.sheets.len() >= MAX_SHEETS { return }
     let serial = p.new_sheet(node, p.base.clone())
-    p.loading.tops.push((serial, node))
+    p.loading.tops.push(Top { serial, node, made_of })
     p.loading.parsed.push(Engine.sheet("", .Page, mut p.doc.names, false))
     let media = attribute(p.doc, node, "media").trim()
     if !media.is_empty() && !std.text.eq_ignore_ascii_case(media, "all") {
@@ -89,7 +117,7 @@ priv fn Page.want_sheet(mut p: Page, node: dom.NodeId) needs { Wire, Engine, Scr
         let last = p.loading.sheets.len() - 1
         p.loading.sheets[last].parent = serial
         p.loading.sheets[last].is_waiting = true
-        p.loading.sheets[last].is_urgent = css.media_matches(media, p.media(Scripts.on()))
+        p.loading.sheets[last].is_urgent = css.media_matches(media, p.media(p.is_scripted))
         p.put_rules(serial, "@import \"only\" $media;")
         serial = own
     }
@@ -138,7 +166,7 @@ priv fn Page.put_rules(mut p: Page, serial: u64, text: str) -> Vec<str> needs { 
     sheet.tree = p.doc.tree_root(p.loading.sheets[at].node)
     let imports = sheet.imports.clone()
     p.note_fonts(sheet.fonts)
-    if p.loading.tops.find_index({ t => t.0 == serial }) is .Some(top) { p.loading.parsed[top] = move sheet } else { p.loading.sheets[at].rules = .Some(move sheet) }
+    if p.loading.tops.find_index({ t => t.serial == serial }) is .Some(top) { p.loading.parsed[top] = move sheet } else { p.loading.sheets[at].rules = .Some(move sheet) }
     p.mark(.Style)
     imports
 }
@@ -163,7 +191,7 @@ priv fn Page.sheet_is_done(mut p: Page, serial: u64) {
         if parent == 0 { return }
         let .Some(file) = p.loading.sheets.try_remove(at) else { return }
         if move file.rules is .Some(rules) {
-            if p.loading.tops.find_index({ t => t.0 == parent }) is .Some(top) { p.loading.parsed[top].attach(file.nth, move rules) }
+            if p.loading.tops.find_index({ t => t.serial == parent }) is .Some(top) { p.loading.parsed[top].attach(file.nth, move rules) }
             else if p.loading.sheet_at(parent) is .Some(up) && std.mem.take(mut p.loading.sheets[up].rules) is .Some(whole) {
                 whole.attach(file.nth, move rules)
                 p.loading.sheets[up].rules = .Some(move whole)

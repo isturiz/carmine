@@ -27,10 +27,11 @@ priv struct Running {
     /// A page has opened since the last spare one was started.
     wants_spare: bool
     next: u64
+    zone: Vec<(i64, i32)>
 }
 
 /// Page processes in the shipped program. All of them end with the `provide`.
-pub layer Pages.Live: Pages needs { mac.System, std.sys.Process } {
+pub layer Pages.Live: Pages needs { mac.System, std.sys.Process, std.sys.Clock } {
     let config: PagesConfig = PagesConfig {}
     let running: std.sync.Mutex<Running> = std.sync.Mutex.new<Running>(none_running())
     defer end_all(move running)
@@ -45,7 +46,7 @@ pub layer Pages.Live: Pages needs { mac.System, std.sys.Process } {
 }
 
 /// The same with another program or other limits.
-pub layer Pages.With(move config: PagesConfig): Pages needs { mac.System, std.sys.Process } {
+pub layer Pages.With(move config: PagesConfig): Pages needs { mac.System, std.sys.Process, std.sys.Clock } {
     let running: std.sync.Mutex<Running> = std.sync.Mutex.new<Running>(none_running())
     defer end_all(move running)
 
@@ -58,7 +59,7 @@ pub layer Pages.With(move config: PagesConfig): Pages needs { mac.System, std.sy
     fn wakes(mut into: Vec<i32>) { running.with { mut r => for p in r.pages { into.push(p.wire.borrow().raw_fd()); into.push(p.side.borrow().raw_fd()) } } }
 }
 
-priv fn none_running() -> Running { Running { pages: Vec.new_linear<Process>(), spare: Vec.new_linear<Process>(), wants_spare: false, next: 1 } }
+priv fn none_running() -> Running { Running { pages: Vec.new_linear<Process>(), spare: Vec.new_linear<Process>(), wants_spare: false, next: 1, zone: [] } }
 
 priv fn end_all(move running: std.sync.Mutex<Running>) needs { mac.System } {
     let Running { pages, spare, .. } = std.sync.Mutex.into_inner<Running>(move running)
@@ -70,7 +71,7 @@ priv fn clock_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
 
 priv fn Running.find(r: Running, page: PageId) -> Option<u64> { r.pages.find_index({ p => p.id == page }) }
 
-priv fn Running.open(mut r: Running, config: PagesConfig, w: u32, h: u32) -> PageId needs { mac.System, std.sys.Process } fails { std.sys.IoError } {
+priv fn Running.open(mut r: Running, config: PagesConfig, w: u32, h: u32) -> PageId needs { mac.System, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     if ipc.place(0, w, h).is_none() { fail std.sys.io(.Invalid, "a page of $w by $h") }
     let p = r.locked_process(config)?
     p.id = PageId { n: r.next }
@@ -82,7 +83,7 @@ priv fn Running.open(mut r: Running, config: PagesConfig, w: u32, h: u32) -> Pag
 }
 
 /// The spare process, or a new one when there is none or it has ended.
-priv fn Running.locked_process(mut r: Running, config: PagesConfig) -> Process needs { mac.System, std.sys.Process } fails { std.sys.IoError } {
+priv fn Running.locked_process(mut r: Running, config: PagesConfig) -> Process needs { mac.System, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     while !r.spare.is_empty() {
         let p = r.spare.pop() ?? { break }
         if p.wait_until_locked(config) { return move p }
@@ -95,12 +96,43 @@ priv fn Running.locked_process(mut r: Running, config: PagesConfig) -> Process n
     fail std.sys.io(.Denied, "a page process: $why")
 }
 
-priv fn Running.send(mut r: Running, page: PageId, move message: ipc.ToPage) needs { mac.System } {
+priv fn Running.send(mut r: Running, page: PageId, move message: ipc.ToPage) needs { mac.System, std.sys.Clock } {
     let .Some(at) = r.find(page) else { return }
+    if message is .Start { seed, width, height, scale, dark, scripts, zone } && zone.is_empty() {
+        r.zone = time_zone(r.zone)
+        r.pages[at].send(.Start { seed, width, height, scale, dark, scripts, zone: r.zone.clone() })
+        return
+    }
     r.pages[at].send(move message)
 }
 
-priv fn Running.poll(mut r: Running, config: PagesConfig, mut into: Vec<(PageId, PageEvent)>) needs { mac.System, std.sys.Process } {
+/// The changes of the time zone of this Mac from 1970 to 2100, for `ipc.ToPage.Start`. `known` is the last answer, which stays right unless the Mac is in another zone now.
+fn time_zone(known: Vec<(i64, i32)>) -> Vec<(i64, i32)> needs { std.sys.Clock } {
+    let now = std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000_000)
+    if !known.is_empty() && ipc.minutes_ahead(known, now) == minutes_at(now) { return known.clone() }
+    let out: Vec<(i64, i32)> = [(std.i64.MIN, minutes_at(0))]
+    // Some zones leave summer time for the month of Ramadan only, so the steps are smaller than that.
+    let step: i64 = 14 * 86_400
+    let before: i64 = 0
+    while before < 4_102_444_800 {
+        let after = before + step
+        let was = out[out.len() - 1].1
+        if minutes_at(after) != was {
+            let (low, high) = (before, after)
+            while high - low > 1 {
+                let middle = low + (high - low) / 2
+                if minutes_at(middle) == was { low = middle } else { high = middle }
+            }
+            out.push((high, minutes_at(high)))
+        }
+        before = after
+    }
+    out
+}
+
+fn minutes_at(second: i64) -> i32 needs { std.sys.Clock } { ((std.sys.Clock.zone_offset(std.time.Timestamp { ns: second * 1_000_000_000 }) ?? 0) / 60).to_i32() }
+
+priv fn Running.poll(mut r: Running, config: PagesConfig, mut into: Vec<(PageId, PageEvent)>) needs { mac.System, std.sys.Process, std.sys.Clock } {
     let at = 0u64
     while at < r.pages.len() {
         r.pages[at].pump(config, mut into)

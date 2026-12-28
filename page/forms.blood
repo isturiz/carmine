@@ -142,7 +142,7 @@ priv fn Page.border(mut p: Page, entries: Vec<Entry>) -> str {
 }
 
 /// Enter in a field sends its form with the first button that sends it, or without one when there is only this field.
-fn Page.submit_from(mut p: Page, field: dom.NodeId) needs { Wire, Engine, Scripts } {
+fn Page.submit_from(mut p: Page, field: dom.NodeId) needs { Wire, Engine } {
     let form = form_of(p.doc, field)
     if form.is_none() { return }
     let fields = 0u64
@@ -165,8 +165,8 @@ fn sends(doc: dom.Document, node: dom.NodeId) -> bool {
 }
 
 /// Sends a form. `submitter` is the button that was clicked, whose own attributes come first.
-fn Page.submit(mut p: Page, form: dom.NodeId, submitter: dom.NodeId, into: ipc.Into) needs { Wire, Scripts } {
-    if !Scripts.event(mut p.doc, form, "submit") { return }
+fn Page.submit(mut p: Page, form: dom.NodeId, submitter: dom.NodeId, into: ipc.Into) needs { Wire } {
+    if !p.event(form, "submit") { return }
     let method = std.text.ascii_lower_str(p.form_attribute(form, submitter, "formmethod", "method")).trim()
     if method == "dialog" { return }
     let kind = std.text.ascii_lower_str(p.form_attribute(form, submitter, "formenctype", "enctype")).trim()

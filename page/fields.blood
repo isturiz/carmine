@@ -90,17 +90,17 @@ priv fn rules_of(doc: dom.Document, node: dom.NodeId) -> edit.Rules {
 }
 
 /// Moves the focus to an element, or away from all with `dom.NONE`.
-fn Page.focus(mut p: Page, node: dom.NodeId, by_key: bool) needs { Wire, Scripts } {
+fn Page.focus(mut p: Page, node: dom.NodeId, by_key: bool) needs { Wire } {
     if p.at.focus == node { return }
     let old = p.at.focus
     if std.mem.take(mut p.field) is .Some(f) {
         p.damage_field(f.node)
-        if f.is_changed { let _ = Scripts.event(mut p.doc, f.node, "change") }
+        if f.is_changed { let _ = p.event(f.node, "change") }
     }
-    if !old.is_none() { let _ = Scripts.event(mut p.doc, old, "blur") }
+    if !old.is_none() { let _ = p.event(old, "blur") }
     p.moved(css.Interaction { focus: node, focus_visible: by_key || !node.is_none() && is_text_field(p.doc, node), ..p.at })
     if node.is_none() { return }
-    let _ = Scripts.event(mut p.doc, node, "focus")
+    let _ = p.event(node, "focus")
     if is_text_field(p.doc, node) {
         let rules = rules_of(p.doc, node)
         let field = edit.Field.new(value_of(p.doc, node), rules)
@@ -156,7 +156,7 @@ priv fn Page.damage_field(mut p: Page, node: dom.NodeId) {
 }
 
 /// A key in the focused field. Says `false` when the field has no use for it.
-fn Page.edit_key(mut p: Page, key: str, typed: str, keys: ipc.Keys) -> bool needs { Wire, Engine, Scripts } {
+fn Page.edit_key(mut p: Page, key: str, typed: str, keys: ipc.Keys) -> bool needs { Wire, Engine } {
     if p.field.is_none() { return false }
     let .Some(command) = edit.command_for(key, typed, edit.Keys { shift: keys.shift, control: keys.control, option: keys.option, command: keys.command }) else { return false }
     // Pasting comes back as `Insert` from the browser process, which has the clipboard.
@@ -167,17 +167,17 @@ fn Page.edit_key(mut p: Page, key: str, typed: str, keys: ipc.Keys) -> bool need
 }
 
 /// Text from the keyboard, the clipboard or an input method. It takes the place of a marked one.
-fn Page.type_text(mut p: Page, typed: str) needs { Wire, Engine, Scripts } { p.command(if p.field is .Some(f) && f.edit.marked.is_some() { .Commit { text: typed.clone() } } else { .Insert { text: typed.clone() } }) }
+fn Page.type_text(mut p: Page, typed: str) needs { Wire, Engine } { p.command(if p.field is .Some(f) && f.edit.marked.is_some() { .Commit { text: typed.clone() } } else { .Insert { text: typed.clone() } }) }
 
 /// Text that an input method is still working on, such as an accent before its letter. An empty one ends it.
-fn Page.mark_text(mut p: Page, marked: str, caret: u32) needs { Wire, Engine, Scripts } {
+fn Page.mark_text(mut p: Page, marked: str, caret: u32) needs { Wire, Engine } {
     if marked.is_empty() && !(p.field is .Some(f) && f.edit.marked.is_some()) { return }
     let at = std.num.min(caret.to_u64(), marked.len())
     p.command(.Mark { text: marked.clone(), from: at, to: at })
 }
 
 /// Carries out what a key or a menu asks of the focused field.
-priv fn Page.command(mut p: Page, command: edit.Command) needs { Wire, Engine, Scripts } {
+priv fn Page.command(mut p: Page, command: edit.Command) needs { Wire, Engine } {
     if command.needs_lines() && p.is_stale() { p.update() }
     let copies = command is .Copy | .Cut
     let .Some(f) = std.mem.take(mut p.field) else { return }
@@ -191,7 +191,7 @@ priv fn Page.command(mut p: Page, command: edit.Command) needs { Wire, Engine, S
     if copies { Wire.send(.Selection { text: clipped(outcome.copy ?? "", ipc.MAX_TEXT) }) }
     if outcome.changed {
         p.set_value(node, text)
-        let _ = Scripts.event(mut p.doc, node, "input")
+        let _ = p.event(node, "input")
     }
     if outcome.changed || outcome.moved {
         p.damage_field(node)

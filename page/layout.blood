@@ -14,15 +14,16 @@ struct Index {
 }
 
 /// Brings everything up to date as far as it is out of date, once there is something that may be shown. Before the first address there isn't: a picture of nothing would take the place of the page that the window still shows.
-fn Page.update(mut p: Page) needs { Wire, Engine, Scripts } {
+fn Page.update(mut p: Page) needs { Wire, Engine } {
     if !p.has_started || p.url.is_empty() || p.pattern.is_some() { return }
-    if p.loading.is_hidden() && Wire.now_ms() < p.loading.show_by { return }
+    if p.is_hidden() && Wire.now_ms() < p.loading.show_by { return }
     if p.doc.revision != p.seen {
-        // A script has changed the document, and nobody knows where.
+        // The parser or a script has changed the document, and nobody knows where.
         p.seen = p.doc.revision
         p.restyles = std.num.max(p.restyles, .Again)
         p.needs_layout = true
         p.collect()
+        p.introduce()
     }
     if !p.is_stale() { return }
     let view = p.view()
@@ -48,12 +49,17 @@ fn Page.update(mut p: Page) needs { Wire, Engine, Scripts } {
     p.tell_scroll()
 }
 
+/// Whether the page hasn't been shown and still lacks what it can't be shown without.
+fn Page.is_hidden(p: Page) -> bool { p.loading.is_hidden() || p.loading.is_new && p.has_no_body() }
+
 /// Brings the styles up to date. Says whether any node looks different now.
-priv fn Page.restyle(mut p: Page) -> bool needs { Wire, Engine, Scripts } {
+priv fn Page.restyle(mut p: Page) -> bool needs { Wire, Engine } {
     let slots = p.doc.assign_slots()
     p.seen = p.doc.revision
+    // A script can make nodes without putting them anywhere, which is no change of the document. Layout still needs an entry for each.
+    if p.restyles == .Nothing && p.styles().of.len() != p.doc.nodes.len() { p.restyles = .Again }
     let has_news = if p.restyles == .Again || p.restyles == .Everything {
-        if p.restyles == .Everything { p.styler = Engine.styler(p.doc, p.loading.parsed, p.media(Scripts.on())) }
+        if p.restyles == .Everything { p.styler = Engine.styler(p.doc, p.loading.parsed, p.media(p.is_scripted)) }
         Engine.style(mut p.styler, p.doc, p.loading.parsed, p.at)
         true
     } else if !p.touched.is_empty() || !slots.is_empty() || p.at != p.styled_at {

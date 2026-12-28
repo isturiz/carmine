@@ -1,29 +1,87 @@
-/// The one place where scripts come in. The page calls this at each `<script>`, for events and for timers, and has no other knowledge of them.
+/// The one place where a page and its scripts meet. `web` runs them; this is what they can ask of the page, and how the page calls them.
 ///
-/// A script may change the document. The page notices by `Document.revision` and brings styles, layout, pictures and resources up to date afterwards.
+/// The document has one owner at a time. Between scripts that is the page. While one runs it is `web`, and the page itself lies in a box of `std.hot`. `web` gives the handle of that box back with every question, so a script can ask for anything in the middle of its work.
 namespace page
 
-pub service Scripts {
-    /// Whether scripts run at all. It decides how `<noscript>` is parsed, and whether files of scripts are asked for.
-    fn on() -> bool
-    /// The script of the element `node`, whose text comes from `address`. Called in the order of the document.
-    fn run(mut doc: dom.Document, node: dom.NodeId, source: str, address: str)
-    /// Something happened at `target`, before the page does what it does by itself. `false` says that a listener called `preventDefault`.
-    fn event(mut doc: dom.Document, target: dom.NodeId, name: str) -> bool
-    /// The time at which the next timer is due, on the clock of `Wire.now_ms`.
-    fn next_timer() -> Option<u64>
-    /// Runs the timers that are due.
-    fn timers(mut doc: dom.Document, now_ms: u64)
-    /// Runs a script for the command line and the tests. The error is its message.
-    fn evaluate(mut doc: dom.Document, source: str) -> std.Result<str, str>
+/// How long a script may run before it is stopped, in milliseconds. The browser process ends a page that says nothing for much longer.
+priv const MAX_SCRIPT_MS: u64 = 10_000
+/// The longest line for the console, in bytes.
+priv const MAX_LINE: u64 = 16_384
+
+/// What `web` asks while a script runs.
+layer web.Page.Loop: web.Page needs { Wire } {
+    fn now(_page: u64) -> f64 { Wire.unix_ms() }
+    fn utc_offset(page: u64, at: f64) -> f64 { std.hot.with_box<Page, f64>(page) { p => if at.is_finite() { ipc.minutes_ahead(p.zone, (at / 1000.0).floor().to_i64()).to_f64() } else { 0.0 } } }
+    fn is_overdue(page: u64) -> bool { Wire.now_ms() >= std.hot.with_box<Page, u64>(page) { p => p.overdue_at } }
+    fn console(_page: u64, level: str, text: str) { Wire.send(.Console { level: level_of(level), text: clipped(text, MAX_LINE) }) }
 }
 
-/// A page without scripts.
-pub layer Scripts.None: Scripts {
-    fn on() -> bool { false }
-    fn run(mut _doc: dom.Document, _node: dom.NodeId, _source: str, _address: str) {}
-    fn event(mut _doc: dom.Document, _target: dom.NodeId, _name: str) -> bool { true }
-    fn next_timer() -> Option<u64> { .None }
-    fn timers(mut _doc: dom.Document, _now_ms: u64) {}
-    fn evaluate(mut _doc: dom.Document, _source: str) -> std.Result<str, str> { .Err("scripts don't run yet") }
+/// From 0, what only helps with looking for mistakes, to 3, an error.
+priv fn level_of(name: str) -> u8 { match name { "debug" | "trace" => 0, "warn" => 2, "error" | "assert" => 3, _ => 1 } }
+
+/// Gives the document its scripts, when it has none yet. Most of what that costs is spared for a page without any.
+priv fn Page.open_scripts(mut p: Page) needs { Wire } {
+    if p.scripts.is_some() { return }
+    if p.box == 0 {
+        p.box = std.hot.box_new<Page>(Page.new(p.key))
+        let box = p.box
+        std.hot.with_box_mut<Page, ()>(box) { mut other => other.box = box }
+    }
+    p.opened += 1
+    // Guessing `Math.random` must not lead to the key.
+    let random = p.key.hash24(std.bytes.of_str("scripts ${p.opened}"))
+    let (doc, key, url, box) = (std.mem.replace(mut p.doc, dom.Document.new(p.key)), p.key, p.url.clone(), p.box)
+    p.change_places()
+    let scripts = web.open(move doc, box, url, key, random)
+    p.change_places()
+    scripts.document() { mut d => std.mem.swap(mut d, mut p.doc) }
+    p.scripts = .Some(move scripts)
+}
+
+/// Ends the scripts of a page that is left. What they still wanted to do isn't done.
+fn Page.close_scripts(mut p: Page) { if move std.mem.take(mut p.scripts) is .Some(s) { let _ = web.close(move s) } }
+
+/// Puts the page into its box and takes out the one that kept the place, or the other way round.
+priv fn Page.change_places(mut p: Page) {
+    let box = p.box
+    std.hot.with_box_mut<Page, ()>(box) { mut other => std.mem.swap(mut other, mut p) }
+}
+
+/// Hands document and page over, for one call. `take_back` has to follow.
+priv fn Page.hand_over(mut p: Page) -> Option<web.Scripts> needs { Wire } {
+    let .Some(s) = move std.mem.take(mut p.scripts) else { return .None }
+    s.document() { mut d => std.mem.swap(mut d, mut p.doc) }
+    p.overdue_at = Wire.now_ms() + MAX_SCRIPT_MS
+    p.change_places()
+    .Some(move s)
+}
+
+priv fn Page.take_back(mut p: Page, move s: web.Scripts) {
+    p.change_places()
+    s.document() { mut d => std.mem.swap(mut d, mut p.doc) }
+    p.scripts = .Some(move s)
+}
+
+/// Runs the text of a `<script>`.
+fn Page.run_script(mut p: Page, source: str, url: str) needs { Wire } {
+    p.open_scripts()
+    let .Some(s) = move p.hand_over() else { return }
+    provide { web.Page.Loop } { s.run(source, url) }
+    p.take_back(move s)
+}
+
+/// Runs a script for the command line and the tests. The error is its message.
+fn Page.evaluate(mut p: Page, source: str) -> std.Result<str, str> needs { Wire } {
+    if !p.is_scripted { return .Err("scripts are turned off for this page") }
+    p.open_scripts()
+    let .Some(s) = move p.hand_over() else { return .Err("scripts are turned off for this page") }
+    let result = provide { web.Page.Loop } { s.evaluate(source) }
+    p.take_back(move s)
+    result
+}
+
+/// Something happened at `target`, before the page does what it does by itself. `false` says that a script doesn't want that.
+fn Page.event(mut _p: Page, _target: dom.NodeId, _name: str) -> bool {
+    // `web` has no events yet.
+    true
 }

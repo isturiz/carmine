@@ -5,23 +5,23 @@ priv const W: u32 = 400
 priv const H: u32 = 200
 
 /// A page in a window of 400 by 200 with this content, after its first turn.
-priv fn opened(source: str) -> Page needs { Wire, Engine, Scripts } { opened_at("https://a.test/dir/page?q=1", source) }
+fn opened(source: str) -> Page needs { Wire, Engine } { opened_at("https://a.test/dir/page?q=1", source) }
 
-priv fn opened_at(url: str, source: str) -> Page needs { Wire, Engine, Scripts } {
+fn opened_at(url: str, source: str) -> Page needs { Wire, Engine } {
     let p = started(1.0)
     p.take(.Load { url: url.clone(), status: 200, headers: [("Content-Type", "text/html; charset=utf-8")], body: std.bytes.of_str(source), y: .None })
     p.turn()
     p
 }
 
-priv fn started(scale: f32) -> Page needs { Wire, Engine, Scripts } {
+fn started(scale: f32, scripts: bool = false) -> Page needs { Wire, Engine } {
     let p = Page.new(base.fixed_key())
-    p.take(.Start { seed: [3; 16], width: W, height: H, scale, dark: false })
+    p.take(.Start { seed: [3; 16], width: W, height: H, scale, dark: false, scripts })
     p
 }
 
 /// The window takes a picture as soon as it's there. Returns how many there were.
-priv fn show(mut p: Page) -> u64 needs { Wire, Engine, Scripts, Desk } {
+fn show(mut p: Page) -> u64 needs { Wire, Engine, Desk } {
     let count = 0u64
     loop {
         let slots = [slot for m in Desk.sent() if m is .Frame { slot, .. }]
@@ -32,32 +32,32 @@ priv fn show(mut p: Page) -> u64 needs { Wire, Engine, Scripts, Desk } {
 }
 
 /// What the page asks for, but for the icon that every site may have.
-priv fn fetches(sent: Vec<ipc.FromPage>) -> Vec<(u64, str, ipc.Purpose)> { [f.clone() for f in all_fetches(sent) if f.1 != "https://a.test/favicon.ico"] }
+fn fetches(sent: Vec<ipc.FromPage>) -> Vec<(u64, str, ipc.Purpose)> { [f.clone() for f in all_fetches(sent) if f.1 != "https://a.test/favicon.ico"] }
 
-priv fn all_fetches(sent: Vec<ipc.FromPage>) -> Vec<(u64, str, ipc.Purpose)> {
+fn all_fetches(sent: Vec<ipc.FromPage>) -> Vec<(u64, str, ipc.Purpose)> {
     let out: Vec<(u64, str, ipc.Purpose)> = []
     for m in sent { if m is .Fetch { id, url, purpose, .. } { out.push((id, url.clone(), purpose)) } }
     out
 }
 
-priv fn answer(id: u64, body: str) -> ipc.ToPage { .Fetched { id, reply: .Some(ipc.Reply { url: "https://a.test/answer", status: 200, headers: [], body: std.bytes.of_str(body) }) } }
+fn answer(id: u64, body: str) -> ipc.ToPage { .Fetched { id, reply: .Some(ipc.Reply { url: "https://a.test/answer", status: 200, headers: [], body: std.bytes.of_str(body) }) } }
 
-priv fn press_at(mut p: Page, x: f32, y: f32) needs { Wire, Engine, Scripts } { click_with(mut p, x, y, 0, 1, ipc.Keys {}) }
+fn press_at(mut p: Page, x: f32, y: f32) needs { Wire, Engine } { click_with(mut p, x, y, 0, 1, ipc.Keys {}) }
 
-priv fn click_with(mut p: Page, x: f32, y: f32, button: u8, clicks: u8, keys: ipc.Keys) needs { Wire, Engine, Scripts } {
+fn click_with(mut p: Page, x: f32, y: f32, button: u8, clicks: u8, keys: ipc.Keys) needs { Wire, Engine } {
     p.take(.Input { event: .Move { x, y } })
     p.take(.Input { event: .Down { x, y, button, clicks, keys } })
     p.take(.Input { event: .Up { x, y, button, keys } })
     p.turn()
 }
 
-priv fn hit_key(mut p: Page, key: str, keys: ipc.Keys = ipc.Keys {}) needs { Wire, Engine, Scripts } {
+fn hit_key(mut p: Page, key: str, keys: ipc.Keys = ipc.Keys {}) needs { Wire, Engine } {
     p.take(.Input { event: .KeyDown { key: key.clone(), text: if key.len() == 1 && !keys.command { key.clone() } else { "" }, keys, repeat: false } })
     p.take(.Input { event: .KeyUp { key: key.clone(), keys } })
     p.turn()
 }
 
-priv fn write(mut p: Page, words: str) needs { Wire, Engine, Scripts } { for at in 0..words.len() { hit_key(mut p, words[at..at + 1].clone()) } }
+fn write(mut p: Page, words: str) needs { Wire, Engine } { for at in 0..words.len() { hit_key(mut p, words[at..at + 1].clone()) } }
 
 @derive(Eq, Show) struct Went { url: str, method: str = "GET", body: str = "", kind: str = "", into: ipc.Into = .This }
 
@@ -69,7 +69,7 @@ priv fn target(sent: Vec<ipc.FromPage>) -> Option<Went> {
 }
 
 /// The element with an `id`.
-priv fn named(p: Page, id: str) -> dom.NodeId {
+fn named(p: Page, id: str) -> dom.NodeId {
     for n in 0..p.doc.nodes.len() { if attribute(p.doc, dom.NodeId { ix: n.to_u32() }, "id") == id { return dom.NodeId { ix: n.to_u32() } } }
     dom.NONE
 }
@@ -77,26 +77,26 @@ priv fn named(p: Page, id: str) -> dom.NodeId {
 priv fn is_on(p: Page, id: str) -> bool { p.doc.attr(named(p, id), "checked").is_some() }
 
 /// Clicks in the middle of an element's first line.
-priv fn press_on(mut p: Page, id: str) needs { Wire, Engine, Scripts } {
+fn press_on(mut p: Page, id: str) needs { Wire, Engine } {
     let r = p.box_of(named(p, id)) ?? base.Rect {}
     press_at(mut p, 5.0, r.y + 10.0 - p.scroll.y)
 }
 
 test "a page says its title and its icon, and asks for what it needs with whole addresses" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened("<head><title> One\n two </title><base href=\"/b/\"><link rel=\"stylesheet\" href=\"s.css\"><link rel=\"icon\" href=\"i.png\"></head><p><img src=\"../x.png\"><img src=\"../x.png#again\"></p>")
         let sent = Desk.sent()
         assert sent[0] == .Ready
         assert sent.contains(.Title { text: "One two" })
         let asked = fetches(sent)
-        assert [a.1.clone() for a in asked] == ["https://a.test/b/i.png", "https://a.test/b/s.css", "https://a.test/x.png"]
-        assert [a.2 for a in asked] == [ipc.Purpose.Image, .Style, .Image]
+        assert [a.1.clone() for a in asked] == ["https://a.test/b/s.css", "https://a.test/x.png", "https://a.test/b/i.png"]
+        assert [a.2 for a in asked] == [ipc.Purpose.Style, .Image, .Image]
         assert !p.doc.nodes.is_empty()
     }
 }
 
 test "the icon comes as pixels, or the usual one, and nothing waits for it" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened("<link rel=\"icon\" href=\"i.svg\"><p>x</p>")
         let sent = Desk.sent()
         assert sent.contains(.Settled)
@@ -116,7 +116,7 @@ test "the icon comes as pixels, or the usual one, and nothing waits for it" {
 }
 
 test "the test pattern is settled although it never stops" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened_at(PATTERN_URL, "")
         assert Desk.sent().contains(.Settled)
         p.turn()
@@ -125,7 +125,7 @@ test "the test pattern is settled although it never stops" {
 }
 
 test "a page is at once where it was left, and goes on trying until it is long enough" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = started(1.0)
         let lines = std.text.repeat("<p>line</p>", 50)
         p.take(.Load { url: "https://a.test/#there", status: 200, headers: [("content-type", "text/html")], body: std.bytes.of_str("<img src=\"i.png\">$lines<p id=there>x</p>"), y: .Some(300.0) })
@@ -146,7 +146,7 @@ test "a page is at once where it was left, and goes on trying until it is long e
 }
 
 test "a link to a place in the page gives it another address, and going back undoes both" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let lines = std.text.repeat("<p>line</p>", 30)
         let p = opened("<a href=\"#there\">down</a>$lines<h1 id=\"there\">Here</h1>$lines")
         let _ = Desk.sent()
@@ -172,7 +172,7 @@ priv fn in_field(p: Page) -> (str, str) {
 }
 
 test "an accent waits for its letter in the field" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened("<input id=\"a\" value=\"yz\" maxlength=\"4\"><p>x</p>")
         press_on(mut p, "a")
         hit_key(mut p, "Home")
@@ -201,7 +201,7 @@ test "an accent waits for its letter in the field" {
 }
 
 test "a page waits a moment for its style sheets, and then shows itself anyway" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened("<link rel=\"stylesheet\" href=\"s.css\"><p>Hello</p>")
         let first = Desk.sent()
         assert !first.any({ m => m is .Frame { .. } })
@@ -224,7 +224,7 @@ test "a page waits a moment for its style sheets, and then shows itself anyway" 
 }
 
 test "an empty page isn't shown before the first one" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = started(1.0)
         p.turn()
         assert Desk.sent() == [ipc.FromPage.Ready]
@@ -233,7 +233,7 @@ test "an empty page isn't shown before the first one" {
 }
 
 test "the first picture comes at once when nothing is missing, and Settled after it" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened("<style>p { color: red }</style><p>Hello</p>")
         let sent = Desk.sent()
         let frame = sent.find_index({ m => m is .Frame { .. } })
@@ -245,7 +245,7 @@ test "the first picture comes at once when nothing is missing, and Settled after
 }
 
 test "imports come before their sheet, start from where it was found, and don't go round in circles" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened("<link rel=\"stylesheet\" href=\"s.css\" media=\"(min-width: 1px)\"><p>x</p>")
         let first = fetches(Desk.sent())
         assert first.len() == 1
@@ -271,7 +271,7 @@ test "addresses in a style sheet are written out, and nothing else is touched" {
 }
 
 test "data needs no answer from outside" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened("<link rel=\"stylesheet\" href=\"data:text/css;base64,cCB7fQ==\"><p><img src=\"data:image/x,PIC%2030%2020\"></p>")
         assert fetches(Desk.sent()).is_empty()
         assert Toy.sheets().contains("p {}")
@@ -285,7 +285,7 @@ test "data needs no answer from outside" {
 }
 
 test "SVG files are shown as they are, and masks and markers are loaded" {
-    provide { Wire.Taped, Engine.Live, Scripts.None } {
+    provide { Wire.Taped, Engine.Live } {
         let p = opened("<html><body style=\"margin:0\"><img src=\"a.svg\"><img src=\"a.svg\" width=\"10\"><i style=\"mask:url(m.svg)\">x</i><ul style=\"list-style-image:url(d.png)\"><li>y</li></ul></body></html>")
         let asked = fetches(Desk.sent())
         assert [f.1.clone() for f in asked] == ["https://a.test/dir/a.svg", "https://a.test/dir/m.svg", "https://a.test/dir/d.png"]
@@ -310,7 +310,7 @@ test "the sharpest picture that the screen needs is taken" {
 }
 
 test "only the fonts that the page has text for are asked for, and another source when one fails" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let rules = "@font-face{font-family:A;src:local(x),url(a.eot) format('embedded-opentype'),url(a.woff2) format('woff2'),url(a.ttf);unicode-range:U+0-ff}"
         let more = "@font-face{font-family:A;src:url(cyr.woff2);unicode-range:U+400-4ff}@font-face{font-family:A;font-weight:700;src:url(bold.woff2)}@font-face{font-family:B;src:url(b.woff2)}"
         let p = opened("<style>$rules$more</style><p style=\"font-family:a;font-weight:300\">Text</p><p>x</p>")
@@ -349,7 +349,7 @@ test "candidates are read as the standard says" {
 }
 
 test "pictures that can wait are asked for when they come near" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let lines = std.text.repeat("<p>line</p>", 60)
         let p = opened("<img src=\"a.png\" loading=\"lazy\">$lines<img src=\"b.png\" loading=\"lazy\">")
         assert [f.1.clone() for f in fetches(Desk.sent())] == ["https://a.test/dir/a.png"]
@@ -359,7 +359,7 @@ test "pictures that can wait are asked for when they come near" {
 }
 
 test "a link is followed, in a new tab when asked, and one in the page scrolls" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let lines = std.text.repeat("<p>line</p>", 30)
         let p = opened("<a href=\"next?x\">go</a><a href=\"#there\">down</a><a href=\"javascript:x()\">no</a>$lines<h1 id=\"there\">Here</h1>$lines")
         let _ = Desk.sent()
@@ -389,7 +389,7 @@ test "a link is followed, in a new tab when asked, and one in the page scrolls" 
 }
 
 test "an address with a place in the page opens there" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let lines = std.text.repeat("<p>line</p>", 30)
         let p = opened_at("https://a.test/#a%20b", "$lines<a name=\"a b\"></a><p>Here</p>$lines")
         assert p.scroll.y == 600.0
@@ -399,7 +399,7 @@ test "an address with a place in the page opens there" {
 }
 
 test "a form is filled with keys and sent with Enter" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened("<form action=\"/find?old=1#keep\"><input name=\"q\" placeholder=\"Search\"><input type=\"hidden\" name=\"h\" value=\"\u{e9}&=\"><input type=\"checkbox\" name=\"c\"><input type=\"checkbox\" name=\"d\" value=\"2\" checked><button name=\"b\" value=\"go\">Go</button><input type=\"submit\" name=\"other\" value=\"no\"></form>")
         let _ = Desk.sent()
         press_at(mut p, 50.0, 10.0)
@@ -411,7 +411,7 @@ test "a form is filled with keys and sent with Enter" {
 }
 
 test "a form is sent with POST in each of the three ways" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let fields = "<textarea name=\"t\">a\nb</textarea><input type=\"file\" name=\"f\"><select name=\"s\"><option>One</option><option value=\"2\" selected>Two</option></select><input type=\"radio\" name=\"r\" value=\"x\"><input name=\"off\" value=\"1\" disabled><input type=\"submit\" value=\"Send\">"
         for kind in ["", "multipart/form-data", "text/plain"] {
             let p = opened("<form method=\"post\" enctype=\"$kind\">$fields</form>")
@@ -433,7 +433,7 @@ test "a form is sent with POST in each of the three ways" {
 }
 
 test "keys edit a field" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened("<input value=\"h\u{e9}llo w\u{f6}rld\" maxlength=\"14\"><textarea>one\ntwo</textarea><input type=\"password\" value=\"p\u{fc}w\">")
         let word = ipc.Keys { option: true }
         let all = ipc.Keys { command: true }
@@ -481,7 +481,7 @@ test "keys edit a field" {
 }
 
 test "Tab goes through links and controls and round again" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened("<a href=\"/1\">1</a><a>no</a><input id=\"two\"><input type=\"hidden\"><button disabled>no</button><button id=\"three\">3</button><p tabindex=\"5\" id=\"first\">p</p><p tabindex=\"-1\">no</p>")
         let seen: Vec<str> = []
         for _ in 0..5 { hit_key(mut p, "Tab"); seen.push("${attribute(p.doc, p.at.focus, "id")}${attribute(p.doc, p.at.focus, "href")}") }
@@ -498,7 +498,7 @@ test "Tab goes through links and controls and round again" {
 }
 
 test "boxes, buttons and lists change with a click, and a reset takes it back" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened("<form><label id=\"l\">Yes<input type=\"checkbox\" id=\"c\"></label><input type=\"radio\" name=\"r\" id=\"a\" checked><input type=\"radio\" name=\"r\" id=\"b\"><select id=\"s\"><option>1</option><option>2</option></select><input id=\"t\" value=\"old\"><button type=\"reset\" id=\"again\">Again</button></form><details id=\"d\"><summary id=\"more\">More</summary></details>")
         press_on(mut p, "c")
         assert is_on(p, "c")
@@ -528,7 +528,7 @@ test "boxes, buttons and lists change with a click, and a reset takes it back" {
 }
 
 test "text is selected by dragging, by words and as a whole, and copied as it's shown" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened("<p>One  two\n three</p><p>Four <b>five</b></p>")
         let _ = Desk.sent()
         p.take(.Input { event: .Down { x: 52.0, y: 10.0, button: 0, clicks: 1, keys: ipc.Keys {} } })
@@ -555,7 +555,7 @@ test "text is selected by dragging, by words and as a whole, and copied as it's 
 }
 
 test "text is found over the borders of elements, and the page goes there" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let lines = std.text.repeat("<p>line</p>", 30)
         let p = opened("<p>Straße \u{c9}t<b>\u{e9}</b> x</p>$lines<p>an \u{e9}T\u{c9}!</p><p>\u{e9}t</p><p>\u{e9}</p>")
         let _ = Desk.sent()
@@ -574,7 +574,7 @@ test "text is found over the borders of elements, and the page goes there" {
 }
 
 test "nothing is drawn when nothing changed, and only the part that did" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened("<html><body><input value=\"abc\"><p>line</p><style>.hot:hover{opacity:.5}</style><p class=\"hot\">hot</p></body></html>")
         p.take(.Input { event: .Move { x: 5.0, y: 10.0 } })
         p.turn()
@@ -606,7 +606,7 @@ test "nothing is drawn when nothing changed, and only the part that did" {
 }
 
 test "a page doesn't draw faster than its pictures are taken" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened(std.text.repeat("<p>line</p>", 100))
         let frames = 0u64
         for step in 0..50 {
@@ -634,7 +634,7 @@ test "a page doesn't draw faster than its pictures are taken" {
 }
 
 test "a shadow tree is shown with its own sheets, and the page works in it" {
-    provide { Wire.Taped, Engine.Live, Scripts.None } {
+    provide { Wire.Taped, Engine.Live } {
         let p = opened("<html><style>p{height:50px;margin:0;background:red}</style><body style=\"margin:0\"><div><template shadowrootmode=\"open\"><link rel=\"stylesheet\" href=\"in.css\"><style>p{height:30px;background:blue} ::slotted(a){display:block;height:20px}</style><p></p><slot></slot><input id=\"in\"></template><a href=\"/x\">link</a></div><p></p></body></html>")
         let asked = fetches(Desk.sent())
         assert [f.1.clone() for f in asked] == ["https://a.test/dir/in.css"]
@@ -652,7 +652,7 @@ test "a shadow tree is shown with its own sheets, and the page works in it" {
 }
 
 test "after any scrolling the picture is the one that drawing it anew gives" (seed: u64) {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let rng = std.rand.seeded(seed)
         let lines = std.text.repeat("<p>some line</p><img src=\"x\">", 40)
         let fixed = if seed % 4 == 3 { "<p style=\"position:fixed\">stays</p>" } else { "" }
@@ -686,7 +686,7 @@ test "after any scrolling the picture is the one that drawing it anew gives" (se
 }
 
 test "a picture of the whole page is as tall as the page" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened(std.text.repeat("<p>line</p>", 100))
         let _ = show(mut p)
         p.take(.Input { event: .Wheel { x: 5.0, y: 5.0, dx: 0.0, dy: 100.0, keys: ipc.Keys {} } })
@@ -702,7 +702,7 @@ test "a picture of the whole page is as tall as the page" {
 }
 
 test "zoom keeps the place, and a new window size lays the page out again" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened(std.text.repeat("<p>line</p>", 100))
         p.take(.Input { event: .Wheel { x: 5.0, y: 5.0, dx: 0.0, dy: 1000.0, keys: ipc.Keys {} } })
         assert p.scroll.y == 1000.0
@@ -724,7 +724,7 @@ test "zoom keeps the place, and a new window size lays the page out again" {
 }
 
 test "text and pictures are pages too" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = started(1.0)
         p.take(.Load { url: "https://a.test/a.txt", status: 200, headers: [("content-type", "text/plain")], body: std.bytes.of_str("<b>1</b>"), y: .None })
         p.turn()
@@ -736,7 +736,7 @@ test "text and pictures are pages too" {
 }
 
 test "a page can send its reader on after a while" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         let p = opened("<meta http-equiv=\"Refresh\" content=\" 3; URL='/next'\"><p>x</p>")
         assert !Desk.sent().any({ m => m is .Navigate { .. } })
         assert p.patience(Wire.now_ms()) == .Some(3_000)
@@ -747,109 +747,17 @@ test "a page can send its reader on after a while" {
 }
 
 test "the loop runs from a list of messages to its end" {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+    provide { Wire.Taped, Engine.Toy } {
         Desk.queue([
-            .Start { seed: [1; 16], width: 100, height: 50, scale: 1.0, dark: true },
+            .Start { seed: [1; 16], width: 100, height: 50, scale: 1.0, dark: true, scripts: true },
             .Load { url: "https://a.test/", status: 200, headers: [], body: std.bytes.of_str("<p>x</p>"), y: .None },
             .Evaluate { id: 4, source: "1 + 1" },
         ])
         run()
         let sent = Desk.sent()
         assert sent[0] == .Ready
-        assert sent.contains(.Evaluated { id: 4, value: "scripts don't run yet", failed: true })
+        assert sent.contains(.Evaluated { id: 4, value: "2", failed: false })
         assert sent.any({ m => m is .Frame { w: 100, h: 50, .. } })
         assert sent[sent.len() - 1] == .Settled
-    }
-}
-
-priv fn one_of(mut rng: std.rand.Rng, words: Vec<str>) -> str {
-    let at = rng.below(words.len())
-    words[at].clone()
-}
-
-/// A coordinate, sometimes one that nothing reaches.
-priv fn somewhere(mut rng: std.rand.Rng) -> f32 {
-    match rng.below(8) { 0 => 0.0, 1 => -5.0, 2 => 10.0, 3 => 30.0, 4 => 95.0, 5 => 399.0, 6 => 1.0e30, _ => -1.0e30 }
-}
-
-priv fn some_input(mut rng: std.rand.Rng) -> ipc.Input {
-    let x = somewhere(mut rng)
-    let y = somewhere(mut rng)
-    let button = rng.below(3).to_u8()
-    let keys = ipc.Keys { shift: rng.below(3) == 0, control: rng.below(9) == 0, option: rng.below(4) == 0, command: rng.below(4) == 0 }
-    match rng.below(10) {
-        0 => .Insert { text: one_of(mut rng, ["", "\u{1f600}\r\n", "abc"]) },
-        1 => {
-            let dx = somewhere(mut rng)
-            let dy = somewhere(mut rng)
-            .Wheel { x, y, dx, dy, keys }
-        }
-        2 => .Move { x, y },
-        3 => .Down { x, y, button, clicks: rng.below(5).to_u8(), keys },
-        4 => .Up { x, y, button, keys },
-        5 => if rng.below(3) == 0 { .Leave } else { .Focus { on: rng.below(2) == 0 } }
-        _ => {
-            let key = one_of(mut rng, ["Tab", "Tab", "Enter", " ", "a", "c", "x", "Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageDown", "PageUp", "Escape", "\u{e9}", ""])
-            if rng.below(6) == 0 { .Marked { text: one_of(mut rng, ["", "x", "\u{b4}", "\u{1f600}\n"]), caret: 3 } } else { .KeyDown { text: if key.len() < 3 { key.clone() } else { "" }, key, keys, repeat: false } }
-        }
-    }
-}
-
-priv fn some_message(mut rng: std.rand.Rng) -> ipc.ToPage {
-    match rng.below(15) {
-        14 => .Return { url: one_of(mut rng, ["https://a.test/#x", "https://b.test/", ""]), y: 30.0 }
-        0 => .Start { seed: [0; 16], width: 50, height: 50, scale: 1.0, dark: false },
-        1 | 2 => {
-            let page = one_of(mut rng, [
-                "", "<", "<<p>>", "<p>", "</p></p>x", "<p a=\"\u{e9}", "<p =>\u{1f600}</p>"
-                "<form><input value=\"\u{1f600}a\"><textarea>\u{e9}\n\n</textarea><input type=\"password\" value=\"\u{e9}\"><select><option>a<option>b</select><input type=\"radio\"><button>b</button></form>"
-                "<div scroll=\"30\"><p>one</p><p>two</p><p>three</p></div><a href=\"#x\">a</a><a href=\"::\">b</a><p id=\"x\">\u{e9}\u{1f600}</p>"
-                "<link rel=\"stylesheet\" href=\"a\"><style>@import \"b\"</style><img src=\"c\" loading=\"lazy\"><p style=\"background:url(d)\" tabindex=\"99999999999999999999\">e</p>"
-            ])
-            let url = one_of(mut rng, ["https://a.test/#x", "", "about:blank", "::", "https://a.test/a.txt"])
-            let kind = one_of(mut rng, ["", "text/plain", "image/png", "text/html"])
-            .Load { url, status: 200, headers: [("content-type", kind)], body: std.bytes.of_str(page), y: if rng.below(2) == 0 { .Some(1.0e9) } else { .None } }
-        }
-        3 | 4 => {
-            let id = rng.below(12)
-            let body = one_of(mut rng, ["PIC 3 4", "PIC 0 0", "@import \"z\"", "\u{e9}"])
-            .Fetched { id, reply: if rng.below(3) == 0 { .None } else { .Some(ipc.Reply { url: "x", status: 200, headers: [], body: std.bytes.of_str(body) }) } }
-        }
-        5 => {
-            let scale = somewhere(mut rng)
-            .Resize { width: rng.below(300).to_u32(), height: rng.below(300).to_u32(), scale }
-        }
-        6 => { let factor = somewhere(mut rng); .Zoom { factor } }
-        7 => { let wanted = one_of(mut rng, ["", "e", "\u{e9}", "two", " "]); .Find { text: wanted, step: rng.below(3).to_i32() - 1 } }
-        8 => .FrameShown { slot: rng.below(5).to_u32() },
-        9 => .Visible { on: rng.below(3) > 0 },
-        10 => .Picture { slot: rng.below(6).to_u32() },
-        _ => { let event = some_input(mut rng); .Input { event } }
-    }
-}
-
-test "messages in any order never trap, and what the page says can always be sent" (seed: u64) {
-    provide { Wire.Taped, Engine.Toy, Scripts.None } {
-        let rng = std.rand.seeded(seed + 77)
-        for _ in 0..12 {
-            let p = started(1.0)
-            for _ in 0..250 {
-                p.take(some_message(mut rng))
-                if rng.below(3) == 0 { Desk.pass(rng.below(700)); p.turn() }
-                for m in Desk.sent() { assert (try m.clone().into_frame()).is_ok() }
-            }
-        }
-    }
-}
-
-test "the real engine's packages take the same messages" (seed: u64) {
-    provide { Wire.Taped, Engine.Live, Scripts.None } {
-        let rng = std.rand.seeded(seed + 177)
-        let p = started(1.0)
-        for _ in 0..300 {
-            p.take(some_message(mut rng))
-            p.turn()
-            for m in Desk.sent() { assert (try m.clone().into_frame()).is_ok() }
-        }
     }
 }

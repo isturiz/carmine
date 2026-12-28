@@ -3,26 +3,29 @@ namespace app.probe
 
 /// Then comes the file of the page. What it asks for is looked up by its name in the same folder, else it's missing.
 pub const WORK: str = "--work"
+/// Comes last when the page should run no scripts.
+pub const PLAIN: str = "--no-scripts"
 
 /// What the page has said and not been answered yet.
 service Heard { fn heard() -> Vec<ipc.FromPage> }
 
-layer Wire.Kept: page.Wire, Heard {
+layer Wire.Kept: page.Wire, Heard needs { std.sys.Clock } {
     let said: std.sync.Mutex<Vec<ipc.FromPage>> = std.sync.Mutex.new<Vec<ipc.FromPage>>([])
     fn receive(_wait_ms: Option<u64>) -> page.Arrival { .Nothing }
     fn send(move what: ipc.FromPage) { said.with { mut s => s.push(what.clone()) } }
     fn put(slot: u32, w: u32, h: u32, _top: u32, _rows: [u8]) -> bool { ipc.place(slot, w, h).is_some() }
     fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+    fn unix_ms() -> f64 { std.sys.Clock.wall().ns.to_f64() / 1e6 }
     fn heard() -> Vec<ipc.FromPage> { said.with { mut s => std.mem.take(mut s) } }
 }
 
-priv fn work(file: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    provide { Wire.Kept, page.Engine.Live, page.Scripts.None } { work_on(file)? }
+priv fn work(file: str, without: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Wire.Kept, page.Engine.Live } { work_on(file, without)? }
 }
 
-priv fn work_on(file: str) needs { page.Wire, page.Engine, page.Scripts, Heard, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn work_on(file: str, without: bool) needs { page.Wire, page.Engine, Heard, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let p = page.Page.new(std.crypto.SipKey.from_bytes([7; 16]))
-    p.take(.Start { seed: [7; 16], width: W, height: H, scale: 2.0, dark: false })
+    p.take(.Start { seed: [7; 16], width: W, height: H, scale: 2.0, dark: false, scripts: !without })
     for f in text.system_fonts() { if f.at_start && !f.path.contains("Emoji") { p.take(.Font { bytes: std.sys.Fs.read(f.path) ?? [] }) } }
     p.turn()
     let folder = std.path.parent(file) ?? "."
@@ -32,7 +35,12 @@ priv fn work_on(file: str) needs { page.Wire, page.Engine, page.Scripts, Heard, 
     let pictures = 0u64
     // Files are answered at once, so what is left is the page's own work.
     let messages: Vec<ipc.ToPage> = [.Load { url: "https://page.test/", status: 200, headers: [("content-type", "text/html; charset=utf-8")], body, y: .None }]
-    while !messages.is_empty() && turns < 50 {
+    while turns < 200 {
+        if messages.is_empty() {
+            // Then the page only goes on by itself, at once or after a while.
+            let .Some(ms) = p.patience(page.Wire.now_ms()) else { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: ms.to_i64() * 1_000_000 })
+        }
         let began = std.perf.now_ns()
         for m in move messages { p.take(m) }
         p.turn()
@@ -48,6 +56,7 @@ priv fn work_on(file: str) needs { page.Wire, page.Engine, page.Scripts, Heard, 
                     messages.push(.Fetched { id, reply: if bytes.is_empty() { .None } else { .Some(ipc.Reply { url: url.clone(), status: 200, headers: [], body: bytes }) } })
                 }
                 .FontWanted { path } => { if text.system_fonts().any({ f => f.path == path }) && !path.contains("Emoji") { messages.push(.Font { bytes: std.sys.Fs.read(path) ?? [] }) } }
+                .Console { level, text } => if level >= 2 { std.sys.Stdio.write_out("console: ${text[0..text.floor_char_boundary(std.num.min(text.len(), 200))]}\n")? }
                 _ => (),
             }
         }
@@ -62,7 +71,7 @@ priv fn work_on(file: str) needs { page.Wire, page.Engine, page.Scripts, Heard, 
 }
 
 /// Times one turn for each event. The window takes every picture at once.
-priv fn time(mut p: page.Page, what: str, times: u64, event: (u64) -> ipc.Input) needs { page.Wire, page.Engine, page.Scripts, Heard, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn time(mut p: page.Page, what: str, times: u64, event: (u64) -> ipc.Input) needs { page.Wire, page.Engine, Heard, std.sys.Stdio } fails { std.sys.IoError } {
     let took: Vec<u64> = []
     let pictures = 0u64
     for n in 0..times {

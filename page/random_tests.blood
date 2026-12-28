@@ -1,0 +1,96 @@
+/// Messages by chance: nothing that comes may make a page trap, in whatever order.
+namespace page
+
+priv fn one_of(mut rng: std.rand.Rng, words: Vec<str>) -> str {
+    let at = rng.below(words.len())
+    words[at].clone()
+}
+
+/// A coordinate, sometimes one that nothing reaches.
+priv fn somewhere(mut rng: std.rand.Rng) -> f32 {
+    match rng.below(8) { 0 => 0.0, 1 => -5.0, 2 => 10.0, 3 => 30.0, 4 => 95.0, 5 => 399.0, 6 => 1.0e30, _ => -1.0e30 }
+}
+
+priv fn some_input(mut rng: std.rand.Rng) -> ipc.Input {
+    let x = somewhere(mut rng)
+    let y = somewhere(mut rng)
+    let button = rng.below(3).to_u8()
+    let keys = ipc.Keys { shift: rng.below(3) == 0, control: rng.below(9) == 0, option: rng.below(4) == 0, command: rng.below(4) == 0 }
+    match rng.below(10) {
+        0 => .Insert { text: one_of(mut rng, ["", "\u{1f600}\r\n", "abc"]) },
+        1 => {
+            let dx = somewhere(mut rng)
+            let dy = somewhere(mut rng)
+            .Wheel { x, y, dx, dy, keys }
+        }
+        2 => .Move { x, y },
+        3 => .Down { x, y, button, clicks: rng.below(5).to_u8(), keys },
+        4 => .Up { x, y, button, keys },
+        5 => if rng.below(3) == 0 { .Leave } else { .Focus { on: rng.below(2) == 0 } }
+        _ => {
+            let key = one_of(mut rng, ["Tab", "Tab", "Enter", " ", "a", "c", "x", "Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageDown", "PageUp", "Escape", "\u{e9}", ""])
+            if rng.below(6) == 0 { .Marked { text: one_of(mut rng, ["", "x", "\u{b4}", "\u{1f600}\n"]), caret: 3 } } else { .KeyDown { text: if key.len() < 3 { key.clone() } else { "" }, key, keys, repeat: false } }
+        }
+    }
+}
+
+priv fn some_message(mut rng: std.rand.Rng) -> ipc.ToPage {
+    match rng.below(16) {
+        15 => .Evaluate { id: 1, source: one_of(mut rng, ["", "(", "document.body.innerHTML = '<p>1<input value=2><script src=e></script>'", "let e = document.querySelector('input, p'); if (e) e.remove()"]) }
+        14 => .Return { url: one_of(mut rng, ["https://a.test/#x", "https://b.test/", ""]), y: 30.0 }
+        0 => .Start { seed: [0; 16], width: 50, height: 50, scale: 1.0, dark: false, scripts: false },
+        1 | 2 => {
+            let page = one_of(mut rng, [
+                "", "<", "<<p>>", "<p>", "</p></p>x", "<p a=\"\u{e9}", "<p =>\u{1f600}</p>"
+                "<form><input value=\"\u{1f600}a\"><textarea>\u{e9}\n\n</textarea><input type=\"password\" value=\"\u{e9}\"><select><option>a<option>b</select><input type=\"radio\"><button>b</button></form>"
+                "<div scroll=\"30\"><p>one</p><p>two</p><p>three</p></div><a href=\"#x\">a</a><a href=\"::\">b</a><p id=\"x\">\u{e9}\u{1f600}</p>"
+                "<script>document.body</script><p id=\"x\">a</p><script src=\"a\"></script><script async src=\"b\"></script><script defer src=\"c\"></script><link rel=\"stylesheet\" href=\"d\"><script>document.querySelector('p').remove(); throw 1</script>"
+                "<link rel=\"stylesheet\" href=\"a\"><style>@import \"b\"</style><img src=\"c\" loading=\"lazy\"><p style=\"background:url(d)\" tabindex=\"99999999999999999999\">e</p>"
+            ])
+            let url = one_of(mut rng, ["https://a.test/#x", "", "about:blank", "::", "https://a.test/a.txt"])
+            let kind = one_of(mut rng, ["", "text/plain", "image/png", "text/html"])
+            .Load { url, status: 200, headers: [("content-type", kind)], body: std.bytes.of_str(page), y: if rng.below(2) == 0 { .Some(1.0e9) } else { .None } }
+        }
+        3 | 4 => {
+            let id = rng.below(12)
+            let body = one_of(mut rng, ["PIC 3 4", "PIC 0 0", "@import \"z\"", "\u{e9}", "document.body.textContent = 'n'", "document.documentElement.remove()"])
+            .Fetched { id, reply: if rng.below(3) == 0 { .None } else { .Some(ipc.Reply { url: "x", status: 200, headers: [], body: std.bytes.of_str(body) }) } }
+        }
+        5 => {
+            let scale = somewhere(mut rng)
+            .Resize { width: rng.below(300).to_u32(), height: rng.below(300).to_u32(), scale }
+        }
+        6 => { let factor = somewhere(mut rng); .Zoom { factor } }
+        7 => { let wanted = one_of(mut rng, ["", "e", "\u{e9}", "two", " "]); .Find { text: wanted, step: rng.below(3).to_i32() - 1 } }
+        8 => .FrameShown { slot: rng.below(5).to_u32() },
+        9 => .Visible { on: rng.below(3) > 0 },
+        10 => .Picture { slot: rng.below(6).to_u32() },
+        _ => { let event = some_input(mut rng); .Input { event } }
+    }
+}
+
+test "messages in any order never trap, and what the page says can always be sent" (seed: u64) {
+    provide { Wire.Taped, Engine.Toy } {
+        let rng = std.rand.seeded(seed + 77)
+        for _ in 0..12 {
+            let p = started(1.0)
+            for _ in 0..250 {
+                p.take(some_message(mut rng))
+                if rng.below(3) == 0 { Desk.pass(rng.below(700)); p.turn() }
+                for m in Desk.sent() { assert (try m.clone().into_frame()).is_ok() }
+            }
+        }
+    }
+}
+
+test "the real engine's packages take the same messages, with scripts and without" (seed: u64) {
+    provide { Wire.Taped, Engine.Live } {
+        let rng = std.rand.seeded(seed + 177)
+        let p = started(1.0, seed % 4 != 0)
+        for _ in 0..300 {
+            p.take(some_message(mut rng))
+            p.turn()
+            for m in Desk.sent() { assert (try m.clone().into_frame()).is_ok() }
+        }
+    }
+}

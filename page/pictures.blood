@@ -36,8 +36,8 @@ priv fn vector_size(n: paint.Natural) -> base.Size {
 struct PictureFile { nodes: Vec<(dom.NodeId, f32)>, shown: Option<Picture> = .None }
 
 /// An element that shows a picture: asks for it, unless it is far away and the page says that it can wait.
-fn Page.want_picture(mut p: Page, node: dom.NodeId) needs { Wire, Engine, Scripts } {
-    let .Some((address, density)) = picture_source(p.doc, node, p.base, p.media(Scripts.on())) else { return }
+fn Page.want_picture(mut p: Page, node: dom.NodeId) needs { Wire, Engine } {
+    let .Some((address, density)) = picture_source(p.doc, node, p.base, p.media(p.is_scripted)) else { return }
     // The same file under two names is one file. Data may have a `#` that belongs to it.
     let url = if address.starts_with("data:") { address } else { without_fragment(address) }
     if std.text.eq_ignore_ascii_case(attribute(p.doc, node, "loading"), "lazy") {

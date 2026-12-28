@@ -419,6 +419,48 @@ test "a page is loaded, laid out and shown from inside the cell" {
     }
 }
 
+@timeout(ms: 180000)
+test "scripts run from inside the cell, with much memory, and know what time it is" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-scripts")?
+        defer dir.close()?
+        let program = build_probe(dir)?
+        provide { Pages.With(PagesConfig { program: .Some(program), spare: false }) } {
+            let id = Pages.open(300, 200)?
+            Pages.send(id, .Start { seed: [1; 16], width: 300, height: 200, scale: 2.0, dark: false, scripts: true })
+            Pages.send(id, .Load { url: "https://a.test/", status: 200, headers: [("content-type", "text/html")], body: std.bytes.of_str("<title>a</title><p id=p>x</p><script>document.title = 'b' + document.getElementById('p').textContent</script>"), y: .None })
+            assert probe.ask(id, "document.title") == "bx"
+            // Some gigabytes of objects that nobody keeps, so the collector has to work.
+            assert probe.ask(id, "let n = 0; for (let i = 0; i < 3e6; i++) { let o = { i, a: [i, i + 1], s: 'x' + i }; n += o.a.length } n") == "6000000"
+            assert probe.ask(id, "let b = []; for (let i = 0; i < 40; i++) b.push(new Uint8Array(1 << 22).fill(i)); b.reduce((s, x) => s + x[4194303], 0)") == "780"
+            assert probe.ask(id, "let t = ''; for (let i = 0; i < 2e5; i++) t += 'words '; t.replace(/w(or)d/g, '$1').length") == "800000"
+            assert probe.ask(id, "function f() { return f() + 1 } try { f() } catch (e) { e.name }") == "RangeError"
+            assert probe.ask(id, "for (let i = 0; i < 5000; i++) { let e = document.createElement('div'); e.innerHTML = '<b>' + i + '</b>'; document.body.append(e) } document.querySelectorAll('b').length") == "5000"
+            let now = std.sys.Clock.wall()
+            let there = std.num.parse_u64(probe.ask(id, "String(Date.now())"))?.to_i64()
+            assert (there - now.ns / 1_000_000).abs() < 60_000
+            for second in [now.ns / 1_000_000_000, 1_750_000_000, 1_765_000_000, 100_000_000] {
+                let ahead = std.sys.Clock.zone_offset(std.time.Timestamp { ns: second * 1_000_000_000 })? / 60
+                assert probe.ask(id, "String(-new Date(${second * 1_000}).getTimezoneOffset() + 0)") == "$ahead"
+            }
+        }
+    }
+}
+
+test "the time zone is told by its changes" {
+    provide { std.sys.Clock.Live } {
+        let zone = time_zone([])
+        assert zone[0].0 == std.i64.MIN && zone.len() <= ipc.MAX_CHANGES
+        for at in 1..zone.len() { assert zone[at].0 > zone[at - 1].0 && zone[at].1 != zone[at - 1].1 }
+        let rng = std.rand.seeded(4)
+        for _ in 0..2_000 {
+            let second = rng.below(4_000_000_000).to_i64()
+            assert ipc.minutes_ahead(zone, second) == minutes_at(second)
+        }
+        assert time_zone(zone) == zone
+    }
+}
+
 priv fn next_frame(id: PageId) -> (u32, u32, u32) needs { Pages, std.test.Asserts } {
     loop {
         let events: Vec<(PageId, PageEvent)> = []

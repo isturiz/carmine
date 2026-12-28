@@ -27,7 +27,8 @@ pub enum Input {
 @derive(Eq, Show)
 pub enum ToPage {
     /// Always first. `seed` keys the hash tables. The shared memory for frames is already open.
-    Start { seed: [u8; 16], width: u32, height: u32, scale: f32, dark: bool }
+    /// `scripts` says whether scripts run. They don't by default while `web` lacks much of what sites count on: a page whose script gives up halfway shows less than one that knows it has none. `zone` is the time zone, which a page process can't look up: from which second since 1970 on local time is how many minutes ahead of UTC, in order. `Pages` fills it in when it is empty.
+    Start { seed: [u8; 16], width: u32, height: u32, scale: f32, dark: bool, scripts: bool = false, zone: Vec<(i64, i32)> = [] }
     /// A system font file with all faces in it: before the first `Load`, or as the answer to `FontWanted`.
     Font { bytes: Vec<u8> }
     /// A page to show. `url` is the address after redirects. `y` is how far down it was when it was left, in CSS pixels, if someone comes back to it.
@@ -89,4 +90,14 @@ pub enum FromPage {
     /// The answer to a copy: what is selected.
     Selection { text: str }
     Evaluated { id: u64, value: str, failed: bool }
+}
+
+/// Minutes that local time is ahead of UTC at a second since 1970, by the `zone` of `Start`.
+pub fn minutes_ahead(zone: Vec<(i64, i32)>, second: i64) -> i32 {
+    let (low, high) = (0u64, zone.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if zone[middle].0 <= second { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { 0 } else { zone[low - 1].1 }
 }

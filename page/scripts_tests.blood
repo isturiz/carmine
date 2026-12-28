@@ -1,0 +1,185 @@
+/// Scripts in pages: when they run, what they see then, and what the page does about what they change. The engine and `web` are the real ones.
+namespace page
+
+/// A page with scripts, after its first turn.
+priv fn scripted(source: str) -> Page needs { Wire, Engine } { scripted_from(std.bytes.of_str(source), "text/html; charset=utf-8") }
+
+priv fn scripted_from(move body: Vec<u8>, kind: str) -> Page needs { Wire, Engine } {
+    let p = started(1.0, true)
+    p.take(.Load { url: "https://a.test/dir/page", status: 200, headers: [("content-type", kind.clone())], body: move body, y: .None })
+    p.turn()
+    p
+}
+
+/// What an expression gives, or its error after "!".
+priv fn eval(mut p: Page, source: str) -> str needs { Wire } { match p.evaluate(source) { .Ok(v) => v, .Err(e) => "!$e" } }
+
+/// Answers a fetch of this file with a text, and lets the page go on.
+priv fn give(mut p: Page, asked: Vec<(u64, str, ipc.Purpose)>, name: str, body: str) needs { Wire, Engine } {
+    let ids = [f.0 for f in asked if f.1.ends_with(name)]
+    assert ids.len() == 1
+    p.take(answer(ids[0], body))
+    p.turn()
+}
+
+/// Each script adds its letter, and how many paragraphs there are when it runs.
+priv const NOTE: str = "<body><script>window.log = ''; function note(x) { log += x + document.querySelectorAll('p').length }</script>"
+
+test "a script runs where it stands and sees only what is before it" {
+    provide { Wire.Taped, Engine.Live } {
+        let p = scripted("$NOTE<p>1</p><script>note('a')</script><p>2</p><p>3</p><script>note('b')</script><p>4</p>")
+        assert eval(mut p, "log") == "a1b3"
+        assert eval(mut p, "document.querySelectorAll('p').length") == "4"
+        assert Desk.sent().contains(.Settled)
+        assert p.parsing.is_none()
+    }
+}
+
+test "async scripts run when they come, others in their order, and deferred ones at the end" {
+    provide { Wire.Taped, Engine.Live } {
+        let p = scripted("$NOTE<p>1</p><script defer src=d1></script><script defer src=d2></script><script async src=n></script><script src=a></script><script>note('b')</script><p>2</p>")
+        let asked = fetches(Desk.sent())
+        assert asked.all({ f => f.2 == .Script }) && asked.len() == 4
+        give(mut p, asked, "d2", "note('e')")
+        assert eval(mut p, "log") == ""
+        give(mut p, asked, "n", "note('n')")
+        assert eval(mut p, "log") == "n1"
+        assert !Desk.sent().contains(.Settled)
+        give(mut p, asked, "a", "note('a')")
+        assert eval(mut p, "log") == "n1a1b1"
+        give(mut p, asked, "d1", "note('d')")
+        assert eval(mut p, "log") == "n1a1b1d2e2"
+        assert Desk.sent().contains(.Settled)
+    }
+}
+
+test "what the rest of the page needs is asked for while the parser waits, and only once" {
+    provide { Wire.Taped, Engine.Live } {
+        let p = scripted("<base href=\"/b/\"><link rel=stylesheet href=1.css>$NOTE<script src=a.js></script><link rel=stylesheet href=2.css><script src=b.js></script><script src=b.js></script><script type=module src=m.js></script><script type=text/template src=t.js></script>")
+        let asked = fetches(Desk.sent())
+        assert [f.1.clone() for f in asked] == ["https://a.test/b/1.css", "https://a.test/b/a.js", "https://a.test/b/2.css", "https://a.test/b/b.js"]
+        // An answer that comes before its element is kept for it.
+        give(mut p, asked, "b.js", "note('b')")
+        give(mut p, asked, "2.css", "p { color: red }")
+        give(mut p, asked, "1.css", "p { width: 50px }")
+        assert eval(mut p, "log") == ""
+        give(mut p, asked, "a.js", "note('a')")
+        let more = fetches(Desk.sent())
+        // The second element with the same address asks again, as nothing is known about how long an answer is good for.
+        assert [f.1.clone() for f in more] == ["https://a.test/b/b.js"]
+        assert eval(mut p, "log") == "a0b0"
+        give(mut p, more, "b.js", "note('c')")
+        assert eval(mut p, "log") == "a0b0c0"
+        assert p.loading.parsed.len() == 2 && p.loading.parsed.all({ s => !s.rules.is_empty() })
+    }
+}
+
+test "a script waits for the style sheets before it, and one that never comes doesn't stop it" {
+    provide { Wire.Taped, Engine.Live } {
+        let p = scripted("<link rel=stylesheet href=s.css><link rel=stylesheet href=p.css media=print>$NOTE<script>note('a')</script><p>x</p>")
+        let asked = fetches(Desk.sent())
+        assert eval(mut p, "typeof log") == "undefined"
+        p.take(.Fetched { id: asked[0].0, reply: .None })
+        p.turn()
+        assert eval(mut p, "log") == "a0"
+    }
+}
+
+test "the page shows what a script has changed" {
+    provide { Wire.Taped, Engine.Live } {
+        let p = scripted("<title>one</title><body><p id=a>x</p><script>document.title = 'two'</script>")
+        assert Desk.sent().contains(.Title { text: "two" })
+        assert eval(mut p, "let a = document.getElementById('a'); a.setAttribute('style', 'height: 77px'); let i = document.createElement('img'); i.src = 'i.png'; a.after(i); document.title = 'three'") == "three"
+        p.turn()
+        let sent = Desk.sent()
+        assert sent.contains(.Title { text: "three" }) && [f.1.clone() for f in fetches(sent)] == ["https://a.test/dir/i.png"]
+        assert (p.box_of(named(p, "a")) ?? base.Rect {}).h == 77.0
+        // A sheet that a script writes, and then writes again.
+        let _ = eval(mut p, "let s = document.createElement('style'); s.textContent = '#a { width: 30px }'; document.head.append(s)")
+        p.turn()
+        assert (p.box_of(named(p, "a")) ?? base.Rect {}).w == 30.0
+        let _ = eval(mut p, "s.textContent = '#a { width: 40px }'")
+        p.turn()
+        assert (p.box_of(named(p, "a")) ?? base.Rect {}).w == 40.0
+    }
+}
+
+test "nodes that a script only makes don't disturb the page" {
+    provide { Wire.Taped, Engine.Live } {
+        let p = scripted("<body style=\"margin:0\"><p id=a style=\"height:40px\">x</p><img src=i.png>")
+        let picture = fetches(Desk.sent())
+        let _ = eval(mut p, "window.kept = document.createElement('video')")
+        // That is no change of the document, but what comes next needs a new layout.
+        give(mut p, picture, "i.png", "<svg width='30' height='20'></svg>")
+        assert (p.box_of(named(p, "a")) ?? base.Rect {}).h == 40.0
+        assert p.tree.fragments.len() > 3
+    }
+}
+
+test "a mistake in a script is told, and the others run" {
+    provide { Wire.Taped, Engine.Live } {
+        let p = scripted("$NOTE<script>note('a'); nothing.x</script><script>note('b'); (</script><script>note('c'); console.log('hello', 1)</script><script src=e></script><p>x</p>")
+        let sent = Desk.sent()
+        let lines = [(level, text.clone()) for m in sent if m is .Console { level, text }]
+        assert lines.len() >= 2 && lines[0].0 == 3 && lines[0].1.contains("nothing") && lines[1].1.contains("SyntaxError")
+        p.take(.Fetched { id: fetches(sent)[0].0, reply: .None })
+        p.turn()
+        assert eval(mut p, "log + document.querySelectorAll('p').length") == "a0c01"
+        assert eval(mut p, "nothing").contains("nothing")
+    }
+}
+
+test "a script without end is stopped, and the page lives on" {
+    provide { Wire.Taped, Engine.Live } {
+        Desk.tick(100)
+        let p = scripted("$NOTE<script>while (true) {}</script><script>note('b')</script><p>x</p>")
+        // Each took its time, so the page looks at its messages between them.
+        let turns = 1u64
+        while p.has_more && turns < 20 { p.turn(); turns += 1 }
+        assert turns > 5 && turns < 20
+        Desk.tick(0)
+        assert eval(mut p, "log") == "b0"
+        assert p.is_parsed()
+    }
+}
+
+test "a page that turns out to be in another encoding begins again" {
+    provide { Wire.Taped, Engine.Live } {
+        let start = "<body><script>window.runs = (window.runs || 0) + 1</script><p>"
+        let body = std.bytes.of_str(start)
+        body.push(0xE9)
+        // Later than the parser looks for it beforehand.
+        body.append_move(std.bytes.of_str("</p><!--${std.text.repeat("x", 1100)}--><meta charset=windows-1251><script src=a.js></script>"))
+        let p = scripted_from(move body, "text/html")
+        assert eval(mut p, "document.querySelector('p').textContent") == "\u{439}"
+        assert eval(mut p, "runs") == "1"
+        assert fetches(Desk.sent()).len() == 1
+    }
+}
+
+test "without scripts there is what a page has for that, and nothing runs" {
+    provide { Wire.Taped, Engine.Live } {
+        let page = "<body><script src=a.js></script><script>document.body.remove()</script><noscript><p id=n>x</p></noscript>"
+        let p = started(1.0, false)
+        p.take(.Load { url: "https://a.test/", status: 200, headers: [("content-type", "text/html")], body: std.bytes.of_str(page), y: .None })
+        p.turn()
+        assert fetches(Desk.sent()).is_empty() && p.box_of(named(p, "n")).is_some()
+        assert eval(mut p, "1").starts_with("!")
+        let q = scripted(page)
+        assert q.box_of(named(q, "n")).is_none()
+    }
+}
+
+test "scripts of the page before are gone, and local time is that of the browser" {
+    provide { Wire.Taped, Engine.Live } {
+        let p = Page.new(base.fixed_key())
+        p.take(.Start { seed: [3; 16], width: 400, height: 200, scale: 1.0, dark: false, scripts: true, zone: [(std.i64.MIN, 60), (1_000, 120)] })
+        for n in 0..3 {
+            p.take(.Load { url: "https://a.test/$n", status: 200, headers: [], body: std.bytes.of_str("<body><script>window.x = (window.x || 0) + 1</script>"), y: .None })
+            p.turn()
+            assert eval(mut p, "x") == "1"
+        }
+        assert eval(mut p, "[new Date(999999).getTimezoneOffset(), new Date(1000000).getTimezoneOffset()].join()") == "-60,-120"
+        assert eval(mut p, "Date.now()") == "1798329601000"
+    }
+}

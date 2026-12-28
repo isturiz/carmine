@@ -7,9 +7,9 @@ namespace app
 pub const PAGE_ARGUMENT: str = "--page-process"
 
 /// The whole life of a page process. Returns the exit status, when it returns at all.
-pub fn page_main() -> u8 needs { mac.System } {
+pub fn page_main() -> u8 needs { mac.System, std.sys.Clock } {
     let .Some(cell) = enter_cell() else { return 3 }
-    provide { Socket(cell), page.Engine.Live, page.Scripts.None } { page.run() }
+    provide { Socket(cell), page.Engine.Live } { page.run() }
     cell.leave()
     0
 }
@@ -97,7 +97,7 @@ pub fn Cell.leave(move c: Cell) needs { mac.System } {
 priv fn say(side: std.os.Fd, text: str) needs { mac.System } { let _ = mac.System.write(side, text) }
 
 /// The messages of a page process over its socket, and its pictures in shared memory.
-pub layer Socket(cell: Cell): page.Wire needs { mac.System } {
+pub layer Socket(cell: Cell): page.Wire needs { mac.System, std.sys.Clock } {
     let inbox: std.sync.Mutex<ipc.Inbox> = std.sync.Mutex.new<ipc.Inbox>(ipc.Inbox.new())
 
     fn receive(wait_ms: Option<u64>) -> page.Arrival { inbox.with { mut i => cell.receive(mut i, wait_ms) } }
@@ -112,6 +112,7 @@ pub layer Socket(cell: Cell): page.Wire needs { mac.System } {
     }
 
     fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+    fn unix_ms() -> f64 { std.sys.Clock.wall().ns.to_f64() / 1e6 }
 }
 
 priv fn Cell.receive(c: Cell, mut inbox: ipc.Inbox, wait_ms: Option<u64>) -> page.Arrival needs { mac.System } {

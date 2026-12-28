@@ -267,13 +267,15 @@ priv fn toy_hit(tree: layout.Tree, parents: Vec<u32>, scrolls: paint.Scrolls, at
     found
 }
 
-struct Tape { now: u64, sent: Vec<ipc.FromPage>, coming: Vec<ipc.ToPage>, slots: Vec<Vec<u8>>, puts: Vec<(u32, u32, u32)> }
+struct Tape { now: u64, tick: u64, sent: Vec<ipc.FromPage>, coming: Vec<ipc.ToPage>, slots: Vec<Vec<u8>>, puts: Vec<(u32, u32, u32)> }
 
 /// What the page has sent, and the time, which only moves when a test says so.
 service Desk {
     /// The messages since the last time.
     fn sent() -> Vec<ipc.FromPage>
     fn pass(ms: u64)
+    /// From now on every look at the clock takes this long.
+    fn tick(ms: u64)
     fn queue(move messages: Vec<ipc.ToPage>)
     /// The picture in a slot.
     fn slot(at: u32) -> Vec<u8>
@@ -301,12 +303,14 @@ layer Wire.Taped: Wire, Desk {
         }
         true
     }
-    fn now_ms() -> u64 { tape.with { mut t => t.now } }
+    fn now_ms() -> u64 { tape.with { mut t => t.now += t.tick; t.now } }
+    fn unix_ms() -> f64 { 1_798_329_600_000.0 + tape.with { mut t => t.now }.to_f64() }
     fn sent() -> Vec<ipc.FromPage> { tape.with { mut t => std.mem.take(mut t.sent) } }
     fn pass(ms: u64) { tape.with { mut t => t.now += ms } }
+    fn tick(ms: u64) { tape.with { mut t => t.tick = ms } }
     fn queue(move messages: Vec<ipc.ToPage>) { tape.with { mut t => for m in messages { t.coming.push(m.clone()) } } }
     fn slot(at: u32) -> Vec<u8> { tape.with { mut t => t.slots[at.to_u64()].clone() } }
     fn puts() -> Vec<(u32, u32, u32)> { tape.with { mut t => std.mem.take(mut t.puts) } }
 }
 
-priv fn new_tape() -> Tape { Tape { now: 1_000, sent: [], coming: [], slots: [[] for _ in 0..4], puts: [] } }
+priv fn new_tape() -> Tape { Tape { now: 1_000, tick: 0, sent: [], coming: [], slots: [[] for _ in 0..4], puts: [] } }

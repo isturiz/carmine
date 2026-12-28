@@ -38,7 +38,7 @@ priv fn some_to_page(which: u64, mut t: std.Tape) -> ToPage {
         0 => {
             let seed: [u8; 16] = [0; 16]
             for at in 0..16u64 { seed[at] = t.pick(256).to_u8() }
-            .Start { seed, width: small(mut t), height: small(mut t), scale: number(mut t), dark: t.bool() }
+            .Start { seed, width: small(mut t), height: small(mut t), scale: number(mut t), dark: t.bool(), scripts: t.bool(), zone: [(t.pick(1u64 << 40).to_i64() - (1i64 << 39), t.pick(3000).to_i32() - 1500) for _ in 0..t.pick(4)] }
         }
         1 => .Font { bytes: t.bytes(300) },
         2 => .Load { url: words(mut t), status: t.pick(65536).to_u16(), headers: some_headers(mut t), body: t.bytes(300), y: if t.bool() { .Some(number(mut t)) } else { .None } },
