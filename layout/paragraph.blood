@@ -116,8 +116,9 @@ fn Gen.collect(g: Gen, doc: dom.Document, styles: css.Styles, b: u32) -> Paragra
         if x.is_out() { c.items.push(item_for(t.text, .Out, at, here, here)) } else if x.is_floating() { c.items.push(item_for(t.text, .Float, at, here, here)) } else {
             match x.kind {
                 .Inline => {
-                    c.items.push(item_for(t.text, .Open, at, here, here))
-                    if x.first == NIL { c.items.push(item_for(t.text, .Close, at, here, here)) } else { down = true }
+                    let turned = g.style(styles, x.parent).text.direction != t.text.direction
+                    c.edge(t.text, .Open, at, turned)
+                    if x.first == NIL { c.edge(t.text, .Close, at, turned) } else { down = true }
                 }
                 .Text => {
                     let raw: view str = if x.string == NIL { doc.node(x.node).text } else { g.strings[x.string.to_u64()] }
@@ -152,8 +153,8 @@ fn Gen.collect(g: Gen, doc: dom.Document, styles: css.Styles, b: u32) -> Paragra
         while g.boxes[at.to_u64()].next == NIL {
             at = g.boxes[at.to_u64()].parent
             if at == b { break }
-            let end = c.text.len()
-            c.items.push(item_for(g.style(styles, at).text, .Close, at, end, end))
+            let closing = g.style(styles, at).text
+            c.edge(closing, .Close, at, g.style(styles, g.boxes[at.to_u64()].parent).text.direction != closing.direction)
         }
         if at == b { break }
         at = g.boxes[at.to_u64()].next
@@ -161,6 +162,13 @@ fn Gen.collect(g: Gen, doc: dom.Document, styles: css.Styles, b: u32) -> Paragra
     let Collector { text, items, origins, .. } = move c
     let x = Vec.filled<f64>(text.len() + 1, 0.0)
     Paragraph { text: move text, items: move items, x: move x, origins: move origins }
+}
+
+/// Adds the start or end of an inline box. One that runs the other way than its parent is an isolate (HTML, 15.3.6): a control character on each side keeps its text from mixing with the text around it (UAX #9, 2.4).
+fn Collector.edge(mut c: Collector, t: css.Inherited, kind: ItemKind, b: u32, turned: bool) {
+    let here = c.text.len()
+    if turned { c.text.push(if kind == .Close { "\u{2069}" } else if t.direction == .Rtl { "\u{2067}" } else { "\u{2066}" }) }
+    c.items.push(item_for(t, kind, b, here, c.text.len()))
 }
 
 /// Adds the text of one box.

@@ -25,11 +25,17 @@ impl Measure for text.Fonts {
         let _ = m
         text.breaks(words)
     }
-    /// `text` doesn't tell levels yet, so a paragraph runs one way.
     fn levels(mut m: text.Fonts, words: str, rtl: bool) -> Vec<Level> {
         let _ = m
-        if rtl { [Level { start: 0, end: words.len().to_u32(), level: 2 }] } else { [] }
+        levels_of(words, rtl)
     }
+}
+
+/// The levels that UAX #9 gives a paragraph, or nothing when all of it runs from left to right.
+priv fn levels_of(words: str, rtl: bool) -> Vec<Level> {
+    let found = text.levels(words, if rtl { text.Direction.Rtl } else { text.Direction.Ltr })
+    if found.level == 0 && (found.runs.is_empty() || (found.runs.len() == 1 && found.runs[0].level == 0)) { return [] }
+    [Level { start: r.start, end: r.end, level: r.level } for r in found.runs]
 }
 
 /// What the measured text of a document leaves behind.
