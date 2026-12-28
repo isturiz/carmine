@@ -14,9 +14,11 @@ pub fn ToPage.into_frame(move m: ToPage) -> Frame fails { Bad } {
             finish(move out)?
         }
         .Font { bytes } => finish(head(2), move bytes)?
-        .Load { url, status, headers, body } => {
+        .Load { url, status, headers, body, y } => {
             let out = head(3)
             put_reply(mut out, url, status, headers)?
+            put_bool(mut out, y.is_some())
+            if y is .Some(v) { put_f32(mut out, v)? }
             finish(move out, move body)?
         }
         .Fetched { id, reply } => {
@@ -77,6 +79,12 @@ pub fn ToPage.into_frame(move m: ToPage) -> Frame fails { Bad } {
             out.push_u32_le(slot)
             finish(move out)?
         }
+        .Return { url, y } => {
+            let out = head(14)
+            put_text(mut out, url, MAX_URL)?
+            put_f32(mut out, y)?
+            finish(move out)?
+        }
     }
 }
 
@@ -98,8 +106,9 @@ pub fn Frame.into_to_page(move f: Frame) -> ToPage fails { Bad } {
         }
         3 => {
             let (url, status, headers) = get_reply(mut r)?
+            let y: Option<f32> = if get_bool(mut r)? { .Some(get_f32(mut r)?) } else { .None }
             finished(r)?
-            return ToPage.Load { url, status, headers, body: std.mem.take(mut f.body) }
+            return ToPage.Load { url, status, headers, body: std.mem.take(mut f.body), y }
         }
         4 => {
             let id = get_u64(mut r)?
@@ -121,6 +130,7 @@ pub fn Frame.into_to_page(move f: Frame) -> ToPage fails { Bad } {
         11 => ToPage.Visible { on: get_bool(mut r)? },
         12 => ToPage.Evaluate { id: get_u64(mut r)?, source: get_text(mut r, MAX_TEXT)? },
         13 => ToPage.Picture { slot: get_u32(mut r)? },
+        14 => ToPage.Return { url: get_text(mut r, MAX_URL)?, y: get_f32(mut r)? },
         _ => fail Bad.Unknown,
     }
     finished(r)?

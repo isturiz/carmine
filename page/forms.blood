@@ -154,7 +154,7 @@ fn Page.submit_from(mut p: Page, field: dom.NodeId) needs { Wire, Engine, Script
         }
         if p.doc.is(c, "input") && is_text_field(p.doc, c) { fields += 1 }
     }
-    if fields <= 1 { p.submit(form, dom.NONE, false) }
+    if fields <= 1 { p.submit(form, dom.NONE, .This) }
 }
 
 /// Whether a click on it sends the form.
@@ -165,13 +165,13 @@ fn sends(doc: dom.Document, node: dom.NodeId) -> bool {
 }
 
 /// Sends a form. `submitter` is the button that was clicked, whose own attributes come first.
-fn Page.submit(mut p: Page, form: dom.NodeId, submitter: dom.NodeId, new_tab: bool) needs { Wire, Scripts } {
+fn Page.submit(mut p: Page, form: dom.NodeId, submitter: dom.NodeId, into: ipc.Into) needs { Wire, Scripts } {
     if !Scripts.event(mut p.doc, form, "submit") { return }
     let method = std.text.ascii_lower_str(p.form_attribute(form, submitter, "formmethod", "method")).trim()
     if method == "dialog" { return }
     let kind = std.text.ascii_lower_str(p.form_attribute(form, submitter, "formenctype", "enctype")).trim()
     let action = p.form_attribute(form, submitter, "formaction", "action").trim()
-    let in_new = new_tab || std.text.eq_ignore_ascii_case(p.form_attribute(form, submitter, "formtarget", "target"), "_blank")
+    let to = into_target(into, p.form_attribute(form, submitter, "formtarget", "target"))
     let .Some(url) = (if action.is_empty() { Option.Some(p.url.clone()) } else { join(p.base, action) }) else { return }
     let entries = entries_of(p.doc, form, submitter)
     if method != "post" {
@@ -179,7 +179,7 @@ fn Page.submit(mut p: Page, form: dom.NodeId, submitter: dom.NodeId, new_tab: bo
         let rest = url[plain.len()..url.len()].clone()
         let question = std.bytes.find_byte(plain, 0, plain.len(), '?')
         let whole = "${plain[0..question].clone()}?${urlencoded(entries)}$rest"
-        if whole.len() <= ipc.MAX_URL { p.navigate(whole, "GET", [], "", in_new, true) }
+        if whole.len() <= ipc.MAX_URL { p.navigate(whole, "GET", [], "", to, true) }
         return
     }
     let (body, content_type) = match kind {
@@ -194,7 +194,7 @@ fn Page.submit(mut p: Page, form: dom.NodeId, submitter: dom.NodeId, new_tab: bo
         }
         _ => (std.bytes.of_str(urlencoded(entries)), "application/x-www-form-urlencoded"),
     }
-    p.navigate(url, "POST", move body, content_type, in_new, true)
+    p.navigate(url, "POST", move body, content_type, to, true)
 }
 
 priv fn Page.form_attribute(p: Page, form: dom.NodeId, submitter: dom.NodeId, own: str, common: str) -> str {
@@ -202,10 +202,10 @@ priv fn Page.form_attribute(p: Page, form: dom.NodeId, submitter: dom.NodeId, ow
 }
 
 /// Goes to an address by itself or because a person asked for it.
-fn Page.go(mut p: Page, url: str, new_tab: bool, by_user: bool) needs { Wire } { p.navigate(url, "GET", [], "", new_tab, by_user) }
+fn Page.go(mut p: Page, url: str, into: ipc.Into, by_user: bool) needs { Wire } { p.navigate(url, "GET", [], "", into, by_user) }
 
-priv fn Page.navigate(mut p: Page, url: str, method: str, move body: Vec<u8>, content_type: str, new_tab: bool, by_user: bool) needs { Wire } {
+priv fn Page.navigate(mut p: Page, url: str, method: str, move body: Vec<u8>, content_type: str, into: ipc.Into, by_user: bool) needs { Wire } {
     // An address of a script would need one that runs. The others are for the browser process to judge.
     if url.is_empty() || url.starts_with("javascript:") { return }
-    Wire.send(.Navigate { url: url.clone(), method: method.clone(), body: move body, content_type: content_type.clone(), new_tab, replace: !by_user, by_user })
+    Wire.send(.Navigate { url: url.clone(), method: method.clone(), body: move body, content_type: content_type.clone(), into, replace: !by_user, by_user })
 }

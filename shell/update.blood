@@ -47,8 +47,9 @@ pub fn State.run(mut s: State, window: WindowId, move command: Command, mut out:
         .Open { url } => { s.go(w, t, url, .Next, mut out); s.focus(w, .Page) }
         .OpenInTab { url, behind } => {
             if s.windows[w].tabs.len() >= MAX_TABS { return }
-            s.add_tab(w, t + 1, !behind)
-            s.go(w, t + 1, url, .Next, mut out)
+            let at = s.add_child(w, t)
+            if !behind { s.windows[w].active = s.windows[w].tabs[at].id }
+            s.go(w, at, url, .Next, mut out)
             if !behind { s.focus(w, .Page) }
         }
         .OpenInWindow { url, private } => {
@@ -169,6 +170,16 @@ priv fn State.add_tab(mut s: State, w: u64, at: u64, front: bool) {
     }
 }
 
+/// Makes a tab for a link of the tab at `t`, behind it and the others that it has opened already. Returns its place.
+fn State.add_child(mut s: State, w: u64, t: u64) -> u64 {
+    let opener = s.windows[w].tabs[t].id
+    let at = t + 1
+    while at < s.windows[w].tabs.len() && s.windows[w].tabs[at].opener == .Some(opener) { at += 1 }
+    let id = TabId { n: s.number() }
+    s.windows[w].tabs.insert(at, Tab { id, opener: .Some(opener) }) ?? ()
+    at
+}
+
 /// Shows another tab. What was typed in the address bar of the one before stays with it.
 fn State.pick(mut s: State, tab: TabId, mut out: Vec<Effect>) {
     let .Some((w, t)) = s.place(tab) else { return }
@@ -180,8 +191,6 @@ fn State.pick(mut s: State, tab: TabId, mut out: Vec<Effect>) {
     if untouched { s.windows[w].tabs[from].typed = .None }
     s.windows[w].active = tab
     s.focus(w, if s.windows[w].tabs[t].content is .NewTab { .Address } else { .Page })
-    out.push(.Send { tab: before, message: .Visible { on: false } })
-    out.push(.Send { tab, message: .Visible { on: true } })
     s.wake(w, t, mut out)
 }
 
@@ -192,15 +201,25 @@ priv fn State.move_tab(mut s: State, w: u64, tab: TabId, to: u64) {
     if s.windows[w].tabs.try_remove(from) is .Some(moved) { s.windows[w].tabs.insert(end, moved) ?? () }
 }
 
-/// Closes a tab. The one after it comes to the front, or the one before when it was the last. A window without tabs closes.
+/// Closes a tab. The next one from the same page comes to the front, or that page, or whatever is beside it. A window without tabs closes.
 priv fn State.close_tab(mut s: State, tab: TabId, mut out: Vec<Effect>) {
     let .Some((w, t)) = s.place(tab) else { return }
     if s.windows[w].tabs.len() == 1 { s.close_window(w, mut out); return }
     if s.windows[w].active == tab {
-        let next = if t + 1 < s.windows[w].tabs.len() { t + 1 } else { t - 1 }
+        let next = s.after(w, t)
         s.pick(s.windows[w].tabs[next].id, mut out)
     }
     s.drop_tab(w, t, mut out)
+}
+
+/// The place of the tab to show when the one at `t` closes. There is another one.
+priv fn State.after(s: State, w: u64, t: u64) -> u64 {
+    let tabs = s.windows[w].tabs
+    let beside = if t + 1 < tabs.len() { t + 1 } else { t - 1 }
+    let .Some(opener) = tabs[t].opener else { return beside }
+    if t + 1 < tabs.len() && tabs[t + 1].opener == .Some(opener) { return t + 1 }
+    if t > 0 && tabs[t - 1].opener == .Some(opener) { return t - 1 }
+    tabs.find_index({ x => x.id == opener }) ?? beside
 }
 
 /// Takes a tab out of its window and remembers it.
@@ -255,6 +274,18 @@ priv fn State.duplicate(mut s: State, tab: TabId, mut out: Vec<Effect>) {
 fn State.go_to_stop(mut s: State, w: u64, t: u64, at: u64, mut out: Vec<Effect>) {
     if at >= s.windows[w].tabs[t].stops.len() { return }
     let url = s.windows[w].tabs[t].stops[at].url.clone()
+    let document = s.windows[w].tabs[t].stops[at].document
+    if s.windows[w].tabs[t].content is .Site && document != 0 && document == s.windows[w].tabs[t].document && at != s.windows[w].tabs[t].at {
+        // The document is still there.
+        s.cancel(w, t, mut out)
+        s.windows[w].tabs[t].typed = .None
+        s.windows[w].tabs[t].at = at
+        s.windows[w].tabs[t].url = url.clone()
+        out.push(.Send { tab: s.windows[w].tabs[t].id, message: .Return { url, y: s.windows[w].tabs[t].stops[at].y } })
+        if !s.windows[w].private { out.push(.Save { what: .Session }) }
+        s.focus(w, .Page)
+        return
+    }
     s.go(w, t, url, .At { at }, mut out)
     s.focus(w, .Page)
 }
@@ -303,6 +334,8 @@ fn State.arrive(mut s: State, w: u64, t: u64, url: str, place: Place) {
     s.windows[w].tabs[t].prompt = .None
     s.windows[w].tabs[t].copying = false
     s.windows[w].tabs[t].busy = false
+    s.windows[w].tabs[t].document = 0
+    s.windows[w].tabs[t].returns_to = .None
     let n = s.windows[w].tabs[t].stops.len()
     match place {
         .At { at } if at < n => {
@@ -310,12 +343,18 @@ fn State.arrive(mut s: State, w: u64, t: u64, url: str, place: Place) {
             s.windows[w].tabs[t].stops[at].url = url.clone()
         }
         .Same if n > 0 => { let at = s.windows[w].tabs[t].at; s.windows[w].tabs[t].stops[at] = Stop { url: url.clone(), title: "" } }
-        _ => {
-            if n > 0 { s.windows[w].tabs[t].stops.truncate(s.windows[w].tabs[t].at + 1) }
-            s.windows[w].tabs[t].stops.push(Stop { url: url.clone(), title: "" })
-            s.windows[w].tabs[t].at = s.windows[w].tabs[t].stops.len() - 1
-        }
+        _ => s.add_stop(w, t, Stop { url: url.clone(), title: "" })
     }
+}
+
+/// Puts a stop after the one where the tab is. Those that lay ahead are forgotten, and the oldest when there are too many.
+fn State.add_stop(mut s: State, w: u64, t: u64, move stop: Stop) {
+    if !s.windows[w].tabs[t].stops.is_empty() { s.windows[w].tabs[t].stops.truncate(s.windows[w].tabs[t].at + 1) }
+    s.windows[w].tabs[t].stops.push(move stop)
+    if s.windows[w].tabs[t].stops.len() > MAX_STOPS { s.windows[w].tabs[t].stops.drop_front(1) }
+    s.windows[w].tabs[t].at = s.windows[w].tabs[t].stops.len() - 1
+    // A load that goes back or forward from here counts the stops as they were.
+    if s.windows[w].tabs[t].going is .Some(g) && g.place is .At { .. } { s.windows[w].tabs[t].going = .Some(Going { place: .Next, ..g.clone() }) }
 }
 
 priv fn State.reload(mut s: State, w: u64, t: u64, fresh: bool, mut out: Vec<Effect>) {

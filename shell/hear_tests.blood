@@ -15,13 +15,11 @@ priv fn hear(mut s: State, tab: TabId, move m: ipc.FromPage) -> Vec<Effect> {
     out
 }
 
-priv fn link(url: str, new_tab: bool, by_user: bool) -> ipc.FromPage {
-    .Navigate { url: url.clone(), method: "GET", body: [], content_type: "", new_tab, replace: false, by_user }
-}
+priv fn link(url: str, into: ipc.Into, by_user: bool) -> ipc.FromPage { .Navigate { url: url.clone(), method: "GET", body: [], content_type: "", into, replace: false, by_user } }
 
 test "a page's own wish to go elsewhere isn't in the address bar before it arrives" {
     let (s, id) = page_at("https://evil.test/")
-    let out = hear(mut s, id, link("https://bank.test/", false, false))
+    let out = hear(mut s, id, link("https://bank.test/", .This, false))
     assert out[0] is .Load { request, .. } && request.url == "https://bank.test/"
     assert s.windows[0].tab().address() == "https://evil.test/" && s.windows[0].tab().shown_connection() == .Secure
 }
@@ -45,21 +43,21 @@ test "a selection reaches the clipboard only after a copy, and once" {
 
 test "new tabs need a person" {
     let (s, id) = page_at("https://a.test/")
-    assert hear(mut s, id, link("https://ad.test/", true, false)).is_empty() && s.windows[0].tabs.len() == 1
-    let _ = hear(mut s, id, link("https://b.test/", true, true))
+    assert hear(mut s, id, link("https://ad.test/", .Front, false)).is_empty() && s.windows[0].tabs.len() == 1
+    let _ = hear(mut s, id, link("https://b.test/", .Front, true))
     assert s.windows[0].tabs.len() == 2 && s.windows[0].tab().address() == "https://b.test/"
 }
 
 test "other apps open only when a person says so" {
     let (s, id) = page_at("https://a.test/")
-    let _ = hear(mut s, id, link("mailto:x@y.test", false, false))
+    let _ = hear(mut s, id, link("mailto:x@y.test", .This, false))
     assert s.windows[0].tab().prompt is .None
-    let _ = hear(mut s, id, link("mailto:x@y.test", false, true))
+    let _ = hear(mut s, id, link("mailto:x@y.test", .This, true))
     assert s.windows[0].tab().prompt == .Some(.OpenElsewhere { site: "a.test", url: "mailto:x@y.test" })
     let out: Vec<Effect> = []
     s.run(s.windows[0].id, .Answer { yes: false }, mut out)
     assert out.is_empty() && s.windows[0].tab().prompt is .None
-    let _ = hear(mut s, id, link("mailto:x@y.test", false, true))
+    let _ = hear(mut s, id, link("mailto:x@y.test", .This, true))
     s.run(s.windows[0].id, .Answer { yes: true }, mut out)
     assert out == [.OpenElsewhere { url: "mailto:x@y.test" }]
 }
@@ -67,7 +65,7 @@ test "other apps open only when a person says so" {
 test "pages don't reach files, scripts or the window's own pages" {
     let (s, id) = page_at("https://a.test/")
     for url in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,x", "carmine:settings", "about:blank", "", "::", "https://"] {
-        assert hear(mut s, id, link(url, false, true)).is_empty()
+        assert hear(mut s, id, link(url, .This, true)).is_empty()
         assert s.windows[0].tab().prompt is .None && s.windows[0].tab().going is .None
     }
 }
@@ -91,4 +89,74 @@ test "titles are cleaned, kept with their stop, and saved once" {
     assert out == [Effect.Save { what: .History }, Effect.Save { what: .Session }]
     assert hear(mut s, id, .Title { text: "A title" }).is_empty()
     assert s.windows[0].tab().title == "A title" && s.windows[0].tab().stops[0].title == "A title" && s.visited[0].title == "A title"
+}
+
+priv fn scrolled(y: f32) -> ipc.FromPage { .Scrolled { x: 0.0, y, width: 100.0, height: 5000.0 } }
+
+/// Goes where the last effect wants to load something, and says where the page was there before.
+priv fn arrive_at(mut s: State, id: TabId) -> Option<f32> {
+    let .Some(g) = s.windows[0].tab().going else { assert false; return .None }
+    let out: Vec<Effect> = []
+    assert s.arrived(id, g.load, .Page { url: g.url.clone(), connection: .Secure }, mut out)
+    s.windows[0].tab().returns_to
+}
+
+test "back, forward and loading again lead to where the page was left" {
+    let (s, id) = page_at("https://a.test/")
+    let _ = hear(mut s, id, scrolled(700.0))
+    let _ = hear(mut s, id, link("https://a.test/2", .This, true))
+    assert arrive_at(mut s, id) is .None
+    let _ = hear(mut s, id, scrolled(90.0))
+    let out: Vec<Effect> = []
+    s.run(s.windows[0].id, .Back, mut out)
+    assert arrive_at(mut s, id) == .Some(700.0)
+    s.run(s.windows[0].id, .Forward, mut out)
+    assert arrive_at(mut s, id) == .Some(90.0)
+    s.run(s.windows[0].id, .Reload, mut out)
+    assert arrive_at(mut s, id) == .Some(90.0)
+}
+
+test "places in a page are stops without a load" {
+    let (s, id) = page_at("https://a.test/")
+    let _ = hear(mut s, id, scrolled(700.0))
+    let _ = hear(mut s, id, .Moved { url: "https://a.test/#end", replace: false })
+    let _ = hear(mut s, id, scrolled(4000.0))
+    assert s.windows[0].tab().url == "https://a.test/#end" && s.windows[0].tab().stops.len() == 2 && s.windows[0].tab().at == 1
+    let out: Vec<Effect> = []
+    s.run(s.windows[0].id, .Back, mut out)
+    assert out.contains(.Send { tab: id, message: .Return { url: "https://a.test/", y: 700.0 } }) && !out.any({ e => e is .Load { .. } })
+    assert s.windows[0].tab().at == 0 && s.windows[0].tab().url == "https://a.test/"
+    out.clear()
+    s.run(s.windows[0].id, .Forward, mut out)
+    assert out.contains(.Send { tab: id, message: .Return { url: "https://a.test/#end", y: 4000.0 } })
+    // From another page, the document has to come again.
+    let _ = hear(mut s, id, link("https://a.test/2", .This, true))
+    let _ = arrive_at(mut s, id)
+    out.clear()
+    s.run(s.windows[0].id, .Back, mut out)
+    assert out[0] is .Load { request, .. } && request.url == "https://a.test/#end"
+}
+
+test "a page can't call itself by another site's address, nor without end by its own" {
+    let (s, id) = page_at("https://a.test/")
+    for no in ["https://b.test/", "http://a.test/", "https://a.test:8443/", "https://bank.a.test/", "carmine:settings", "", "javascript:1"] {
+        assert hear(mut s, id, .Moved { url: no.clone(), replace: false }).is_empty() && s.windows[0].tab().url == "https://a.test/"
+    }
+    for i in 0..1000u64 { let _ = hear(mut s, id, .Moved { url: "https://a.test/$i", replace: i % 2 == 1 }) }
+    assert s.windows[0].tab().stops.len() == MAX_STOPS && s.windows[0].tab().at == MAX_STOPS - 1 && s.windows[0].tab().url == "https://a.test/999"
+}
+
+test "links open behind in their order, and closing one leads to the next and then back" {
+    let (s, id) = page_at("https://a.test/")
+    for n in ["1", "2", "3"] { let _ = hear(mut s, id, link("https://a.test/$n", .Behind, true)) }
+    assert s.windows[0].active == id
+    assert [t.address() for t in s.windows[0].tabs] == ["https://a.test/", "https://a.test/1", "https://a.test/2", "https://a.test/3"]
+    let out: Vec<Effect> = []
+    s.run(s.windows[0].id, .NewTab, mut out)
+    let second = s.windows[0].tabs[2].id
+    s.run(s.windows[0].id, .PickTab { tab: second }, mut out)
+    for next in ["https://a.test/3", "https://a.test/1", "https://a.test/"] {
+        s.run(s.windows[0].id, .CloseThisTab, mut out)
+        assert s.windows[0].tab().address() == next
+    }
 }

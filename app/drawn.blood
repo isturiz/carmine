@@ -42,9 +42,10 @@ priv fn Drawing.hear(mut p: Drawing, message: ipc.ToPage) {
     if p.hangs { return }
     match message {
         .Start { width, height, scale, dark, .. } => { p.w = width; p.h = height; p.scale = scale; p.dark = dark; p.said.push(.Said { message: .Ready }) }
-        .Load { url, .. } => {
+        .Return { y, .. } => { p.scroll = y; p.scrolled(); p.paint() }
+        .Load { url, y, .. } => {
             p.url = url.clone()
-            p.scroll = 0.0
+            p.scroll = y ?? 0.0
             let site = shell.short_site(url)
             p.said.push(.Said { message: .Title { text: "Página de prueba · $site" } })
             p.scrolled()

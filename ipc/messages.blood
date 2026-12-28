@@ -28,8 +28,10 @@ pub enum ToPage {
     Start { seed: [u8; 16], width: u32, height: u32, scale: f32, dark: bool }
     /// A system font file with all faces in it: before the first `Load`, or as the answer to `FontWanted`.
     Font { bytes: Vec<u8> }
-    /// A page to show. `url` is the address after redirects.
-    Load { url: str, status: u16, headers: Vec<(str, str)>, body: Vec<u8> }
+    /// A page to show. `url` is the address after redirects. `y` is how far down it was when it was left, in CSS pixels, if someone comes back to it.
+    Load { url: str, status: u16, headers: Vec<(str, str)>, body: Vec<u8>, y: Option<f32> }
+    /// Someone went back or forward to an address that this same document had before.
+    Return { url: str, y: f32 }
     /// The answer to a `Fetch`. `None` says that it failed or wasn't allowed, not why.
     Fetched { id: u64, reply: Option<Reply> }
     Resize { width: u32, height: u32, scale: f32 }
@@ -53,6 +55,9 @@ pub struct Reply { pub url: str, pub status: u16, pub headers: Vec<(str, str)>, 
 
 @derive(Copy, Eq, Show) pub enum Pointer { Default, Pointer, Text, ResizeEw, ResizeNs }
 
+/// Where a page opens another one: in its own place, or in a new tab in front of it or behind.
+@derive(Copy, Eq, Show) pub enum Into { This, Front, Behind }
+
 /// From a page to the browser process.
 @derive(Eq, Show)
 pub enum FromPage {
@@ -69,7 +74,9 @@ pub enum FromPage {
     /// The size of the page and how far it has scrolled, in CSS pixels.
     Scrolled { x: f32, y: f32, width: f32, height: f32 }
     /// The user followed a link or sent a form, or a script asked to go somewhere.
-    Navigate { url: str, method: str, body: Vec<u8>, content_type: str, new_tab: bool, replace: bool, by_user: bool }
+    Navigate { url: str, method: str, body: Vec<u8>, content_type: str, into: Into, replace: bool, by_user: bool }
+    /// The document has another address now and is still the same, as after a link to a place in it. With `replace` the one before is forgotten.
+    Moved { url: str, replace: bool }
     Pointer { shape: Pointer }
     /// The link under the mouse, or nothing.
     Hover { url: str }

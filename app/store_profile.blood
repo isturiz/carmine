@@ -97,10 +97,10 @@ priv fn Shelf.save_sites(mut s: Shelf, changes: SiteChanges) needs { std.sys.Fs 
 priv fn place_of(v: shell.Visited) -> profile.Place { profile.Place { url: v.url.clone(), title: v.title.clone(), visits: v.times.to_u64(), last: v.last.to_i64() } }
 
 priv fn saved_of(w: shell.SavedWindow) -> profile.SavedWindow {
-    profile.SavedWindow { front: w.front, tabs: [profile.SavedTab { at: t.at, stops: [profile.SavedStop { url: x.url.clone(), title: x.title.clone() } for x in t.stops] } for t in w.tabs] }
+    profile.SavedWindow { front: w.front, tabs: [profile.SavedTab { at: t.at, stops: [profile.SavedStop { url: x.url.clone(), title: x.title.clone(), scroll: x.y.to_f64() } for x in t.stops] } for t in w.tabs] }
 }
 
 /// The profile only gives windows whose numbers fit.
 priv fn window_of(w: profile.SavedWindow) -> shell.SavedWindow {
-    shell.SavedWindow { front: w.front, tabs: [shell.Closed { index: 0, at: t.at, stops: [shell.Stop { url: x.url.clone(), title: x.title.clone() } for x in t.stops] } for t in w.tabs] }
+    shell.SavedWindow { front: w.front, tabs: [shell.Closed { index: 0, at: t.at, stops: [shell.Stop { url: x.url.clone(), title: x.title.clone(), y: x.scroll.to_f32() } for x in t.stops] } for t in w.tabs] }
 }

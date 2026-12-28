@@ -14,8 +14,8 @@ priv fn some_headers(mut t: std.Tape) -> Vec<(str, str)> {
 }
 
 priv const INPUTS: u64 = 9u64
-priv const TO_PAGE: u64 = 13u64
-priv const FROM_PAGE: u64 = 16u64
+priv const TO_PAGE: u64 = 14u64
+priv const FROM_PAGE: u64 = 17u64
 
 priv fn some_input(which: u64, mut t: std.Tape) -> Input {
     match which {
@@ -40,7 +40,7 @@ priv fn some_to_page(which: u64, mut t: std.Tape) -> ToPage {
             .Start { seed, width: small(mut t), height: small(mut t), scale: number(mut t), dark: t.bool() }
         }
         1 => .Font { bytes: t.bytes(300) },
-        2 => .Load { url: words(mut t), status: t.pick(65536).to_u16(), headers: some_headers(mut t), body: t.bytes(300) },
+        2 => .Load { url: words(mut t), status: t.pick(65536).to_u16(), headers: some_headers(mut t), body: t.bytes(300), y: if t.bool() { .Some(number(mut t)) } else { .None } },
         3 => {
             let reply: Option<Reply> = if t.bool() { .None } else { .Some(Reply { url: words(mut t), status: t.pick(65536).to_u16(), headers: some_headers(mut t), body: t.bytes(300) }) }
             .Fetched { id: t.pick_any(), reply }
@@ -56,9 +56,12 @@ priv fn some_to_page(which: u64, mut t: std.Tape) -> ToPage {
         9 => .FrameShown { slot: small(mut t) },
         10 => .Visible { on: t.bool() },
         11 => .Evaluate { id: t.pick_any(), source: words(mut t) },
+        12 => .Return { url: words(mut t), y: number(mut t) },
         _ => .Picture { slot: small(mut t) },
     }
 }
+
+priv fn some_into(mut t: std.Tape) -> Into { let all: [Into; 3] = [.This, .Front, .Behind]; all[t.pick(3)] }
 
 /// The message with the number `which`, from 0 to `FROM_PAGE - 1`.
 priv fn some_from_page(which: u64, mut t: std.Tape) -> FromPage {
@@ -73,13 +76,14 @@ priv fn some_from_page(which: u64, mut t: std.Tape) -> FromPage {
         4 => .Title { text: words(mut t) },
         5 => .FontWanted { path: words(mut t) },
         6 => .Scrolled { x: number(mut t), y: number(mut t), width: number(mut t), height: number(mut t) },
-        7 => .Navigate { url: words(mut t), method: words(mut t), body: t.bytes(300), content_type: words(mut t), new_tab: t.bool(), replace: t.bool(), by_user: t.bool() },
+        7 => .Navigate { url: words(mut t), method: words(mut t), body: t.bytes(300), content_type: words(mut t), into: some_into(mut t), replace: t.bool(), by_user: t.bool() },
         8 => {
             let shapes: [Pointer; 5] = [.Default, .Pointer, .Text, .ResizeEw, .ResizeNs]
             .Pointer { shape: shapes[t.pick(5)] }
         }
         9 => .Hover { url: words(mut t) },
         10 => .Settled,
+        15 => .Moved { url: words(mut t), replace: t.bool() },
         11 => .Console { level: t.pick(5).to_u8(), text: words(mut t) },
         12 => .Found { at: small(mut t), of: small(mut t) },
         13 => .Selection { text: words(mut t) },
@@ -242,14 +246,14 @@ test "what can't be read isn't sent" {
     let long = std.text.repeat("x", MAX_NAME + 1)
     assert (try FromPage.Title { text: long }.into_frame()) is .Err(e) && e == Bad.TooLong
     let many: Vec<(str, str)> = [("a", "b") for _ in 0..MAX_HEADERS + 1]
-    assert (try ToPage.Load { url: "", status: 200, headers: many, body: [] }.into_frame()) is .Err(e) && e == Bad.TooLong
+    assert (try ToPage.Load { url: "", status: 200, headers: many, body: [], y: .None }.into_frame()) is .Err(e) && e == Bad.TooLong
 }
 
 test "a body of fifty megabytes is stored once" {
     let size = 50u64 * 1024 * 1024
     let body = Vec.filled<u8>(size, 7)
     let before = std.perf.heap_bytes()
-    let f = ToPage.Load { url: "https://a.test/", status: 200, headers: [], body: move body }.into_frame()?
+    let f = ToPage.Load { url: "https://a.test/", status: 200, headers: [], body: move body, y: .None }.into_frame()?
     assert std.perf.heap_bytes() - before < 4096
     let inbox = Inbox.new()
     let at = 0u64

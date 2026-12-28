@@ -86,7 +86,7 @@ fn Page.ask(mut p: Page, url: str, purpose: ipc.Purpose, move for_what: Use) -> 
 priv fn can_be_asked(url: str) -> bool { url.starts_with("https:") || url.starts_with("http:") || url.starts_with("file:") }
 
 /// Shows another document. Nothing of the one before stays but the window, the fonts and the key.
-fn Page.load(mut p: Page, url: str, headers: Vec<(str, str)>, move body: Vec<u8>) needs { Wire, Engine, Scripts } {
+fn Page.load(mut p: Page, url: str, headers: Vec<(str, str)>, move body: Vec<u8>, y: Option<f32>) needs { Wire, Engine, Scripts } {
     for id in p.loading.waiting.keys_view() { Wire.send(.Cancel { id }) }
     let key = p.key
     let old = std.mem.replace(mut p, Page.new(key))
@@ -100,7 +100,7 @@ fn Page.load(mut p: Page, url: str, headers: Vec<(str, str)>, move body: Vec<u8>
     p.loading.next = old.loading.next
     p.url = url.clone()
     p.base = url.clone()
-    p.goal = fragment(url)
+    p.goal = if y is .Some(v) { .Place { y: v } } else if fragment(url) is .Some(name) { .Name { name } } else { .None }
     p.loading.is_new = true
     p.loading.is_settled = false
     p.loading.show_by = Wire.now_ms() + PATIENCE_MS

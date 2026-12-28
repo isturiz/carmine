@@ -9,7 +9,7 @@ priv fn opened(source: str) -> Page needs { Wire, Engine, Scripts } { opened_at(
 
 priv fn opened_at(url: str, source: str) -> Page needs { Wire, Engine, Scripts } {
     let p = started(1.0)
-    p.take(.Load { url: url.clone(), status: 200, headers: [("Content-Type", "text/html; charset=utf-8")], body: std.bytes.of_str(source) })
+    p.take(.Load { url: url.clone(), status: 200, headers: [("Content-Type", "text/html; charset=utf-8")], body: std.bytes.of_str(source), y: .None })
     p.turn()
     p
 }
@@ -59,12 +59,12 @@ priv fn hit_key(mut p: Page, key: str, keys: ipc.Keys = ipc.Keys {}) needs { Wir
 
 priv fn write(mut p: Page, words: str) needs { Wire, Engine, Scripts } { for at in 0..words.len() { hit_key(mut p, words[at..at + 1].clone()) } }
 
-@derive(Eq, Show) struct Went { url: str, method: str = "GET", body: str = "", kind: str = "", new_tab: bool = false }
+@derive(Eq, Show) struct Went { url: str, method: str = "GET", body: str = "", kind: str = "", into: ipc.Into = .This }
 
 /// The one `Navigate` among the messages.
 priv fn target(sent: Vec<ipc.FromPage>) -> Option<Went> {
     let found: Option<Went> = .None
-    for m in sent { if m is .Navigate { url, method, body, content_type, new_tab, by_user, .. } { assert found.is_none() && by_user; found = .Some(Went { url: url.clone(), method: method.clone(), body: std.text.from_utf8_lossy(body), kind: content_type.clone(), new_tab }) } }
+    for m in sent { if m is .Navigate { url, method, body, content_type, into, by_user, .. } { assert found.is_none() && by_user; found = .Some(Went { url: url.clone(), method: method.clone(), body: std.text.from_utf8_lossy(body), kind: content_type.clone(), into }) } }
     found
 }
 
@@ -121,6 +121,46 @@ test "the test pattern is settled although it never stops" {
         assert Desk.sent().contains(.Settled)
         p.turn()
         assert !Desk.sent().contains(.Settled)
+    }
+}
+
+test "a page is at once where it was left, and goes on trying until it is long enough" {
+    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+        let p = started(1.0)
+        let lines = std.text.repeat("<p>line</p>", 50)
+        p.take(.Load { url: "https://a.test/#there", status: 200, headers: [("content-type", "text/html")], body: std.bytes.of_str("<img src=\"i.png\">$lines<p id=there>x</p>"), y: .Some(300.0) })
+        p.turn()
+        let sent = Desk.sent()
+        let first = sent.find_index({ m => m is .Frame { .. } }) ?? 0
+        assert sent[0..first].any({ m => m is .Scrolled { y, .. } && y == 300.0 })
+        // What comes later pushes the content down, and the page stays at its place in pixels, as it was left.
+        p.take(answer(fetches(sent)[0].0, "PIC 10 200"))
+        p.turn()
+        assert p.scroll.y == 300.0
+        // Whoever scrolls decides from then on.
+        p.take(.Input { event: .Wheel { x: 5.0, y: 5.0, dx: 0.0, dy: 50.0, keys: ipc.Keys {} } })
+        p.mark(.Layout)
+        p.turn()
+        assert p.scroll.y == 350.0
+    }
+}
+
+test "a link to a place in the page gives it another address, and going back undoes both" {
+    provide { Wire.Taped, Engine.Toy, Scripts.None } {
+        let lines = std.text.repeat("<p>line</p>", 30)
+        let p = opened("<a href=\"#there\">down</a>$lines<h1 id=\"there\">Here</h1>$lines")
+        let _ = Desk.sent()
+        press_at(mut p, 5.0, 5.0)
+        let sent = Desk.sent()
+        let moved = sent.find_index({ m => m == .Moved { url: "https://a.test/dir/page?q=1#there", replace: false } })
+        let scrolled = sent.find_index({ m => m is .Scrolled { .. } })
+        assert moved is .Some(m) && scrolled is .Some(s) && m < s && p.scroll.y > 500.0
+        p.take(.Return { url: "https://a.test/dir/page?q=1", y: 0.0 })
+        assert p.scroll.y == 0.0 && p.url == "https://a.test/dir/page?q=1"
+        // Not a place in this document.
+        p.take(.Return { url: "https://a.test/other", y: 90.0 })
+        assert p.scroll.y == 0.0
+        assert !Desk.sent().any({ m => m is .Navigate { .. } })
     }
 }
 
@@ -286,9 +326,11 @@ test "a link is followed, in a new tab when asked, and one in the page scrolls" 
         press_at(mut p, 5.0, 5.0)
         assert target(Desk.sent()) == .Some(Went { url: "https://a.test/dir/next?x" })
         click_with(mut p, 5.0, 5.0, 0, 1, ipc.Keys { command: true })
-        assert target(Desk.sent()) is .Some(t) && t.new_tab
+        assert target(Desk.sent()) is .Some(t) && t.into == .Behind
+        click_with(mut p, 5.0, 5.0, 0, 1, ipc.Keys { command: true, shift: true })
+        assert target(Desk.sent()) is .Some(t) && t.into == .Front
         click_with(mut p, 5.0, 5.0, 1, 1, ipc.Keys {})
-        assert target(Desk.sent()) is .Some(t) && t.new_tab
+        assert target(Desk.sent()) is .Some(t) && t.into == .Behind
         // Down on one and up on another is no click.
         p.take(.Input { event: .Down { x: 5.0, y: 5.0, button: 0, clicks: 1, keys: ipc.Keys {} } })
         p.take(.Input { event: .Up { x: 5.0, y: 65.0, button: 0, keys: ipc.Keys {} } })
@@ -570,7 +612,7 @@ test "after any scrolling the picture is the one that drawing it anew gives" (se
         let lines = std.text.repeat("<p>some line</p><img src=\"x\">", 40)
         let fixed = if seed % 4 == 3 { "<p style=\"position:fixed\">stays</p>" } else { "" }
         let p = started(if seed % 2 == 0 { 2.0 } else { 1.5 })
-        p.take(.Load { url: "https://a.test/", status: 200, headers: [], body: std.bytes.of_str("$fixed<input value=\"x\"><div scroll=\"50\">$lines</div>$lines") })
+        p.take(.Load { url: "https://a.test/", status: 200, headers: [], body: std.bytes.of_str("$fixed<input value=\"x\"><div scroll=\"50\">$lines</div>$lines"), y: .None })
         p.turn()
         let _ = show(mut p)
         for step in 0..60 {
@@ -639,10 +681,10 @@ test "zoom keeps the place, and a new window size lays the page out again" {
 test "text and pictures are pages too" {
     provide { Wire.Taped, Engine.Toy, Scripts.None } {
         let p = started(1.0)
-        p.take(.Load { url: "https://a.test/a.txt", status: 200, headers: [("content-type", "text/plain")], body: std.bytes.of_str("<b>1</b>") })
+        p.take(.Load { url: "https://a.test/a.txt", status: 200, headers: [("content-type", "text/plain")], body: std.bytes.of_str("<b>1</b>"), y: .None })
         p.turn()
         assert text_in(p.doc, dom.DOCUMENT) == "<b>1</b>"
-        p.take(.Load { url: "https://a.test/a.png", status: 200, headers: [("content-type", "image/png")], body: std.bytes.of_str("PIC 60 40") })
+        p.take(.Load { url: "https://a.test/a.png", status: 200, headers: [("content-type", "image/png")], body: std.bytes.of_str("PIC 60 40"), y: .None })
         p.turn()
         assert p.loading.images.sizes.values_view()[0] == base.Size { w: 60.0, h: 40.0 }
     }
@@ -663,7 +705,7 @@ test "the loop runs from a list of messages to its end" {
     provide { Wire.Taped, Engine.Toy, Scripts.None } {
         Desk.queue([
             .Start { seed: [1; 16], width: 100, height: 50, scale: 1.0, dark: true },
-            .Load { url: "https://a.test/", status: 200, headers: [], body: std.bytes.of_str("<p>x</p>") },
+            .Load { url: "https://a.test/", status: 200, headers: [], body: std.bytes.of_str("<p>x</p>"), y: .None },
             .Evaluate { id: 4, source: "1 + 1" },
         ])
         run()
@@ -709,7 +751,8 @@ priv fn some_input(mut rng: std.rand.Rng) -> ipc.Input {
 }
 
 priv fn some_message(mut rng: std.rand.Rng) -> ipc.ToPage {
-    match rng.below(14) {
+    match rng.below(15) {
+        14 => .Return { url: one_of(mut rng, ["https://a.test/#x", "https://b.test/", ""]), y: 30.0 }
         0 => .Start { seed: [0; 16], width: 50, height: 50, scale: 1.0, dark: false },
         1 | 2 => {
             let page = one_of(mut rng, [
@@ -720,7 +763,7 @@ priv fn some_message(mut rng: std.rand.Rng) -> ipc.ToPage {
             ])
             let url = one_of(mut rng, ["https://a.test/#x", "", "about:blank", "::", "https://a.test/a.txt"])
             let kind = one_of(mut rng, ["", "text/plain", "image/png", "text/html"])
-            .Load { url, status: 200, headers: [("content-type", kind)], body: std.bytes.of_str(page) }
+            .Load { url, status: 200, headers: [("content-type", kind)], body: std.bytes.of_str(page), y: if rng.below(2) == 0 { .Some(1.0e9) } else { .None } }
         }
         3 | 4 => {
             let id = rng.below(12)

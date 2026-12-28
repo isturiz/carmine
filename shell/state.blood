@@ -75,7 +75,16 @@ pub enum Content {
     Ended
 }
 
-@derive(Eq, Show) pub struct Stop { pub url: str, pub title: str }
+/// A page that back and forward go to.
+@derive(Eq, Show)
+pub struct Stop {
+    pub url: str
+    pub title: str
+    /// How far down it was when it was left, in CSS pixels.
+    pub y: f32 = 0.0
+    /// The document behind it, by the number of the load that brought it. Stops of one document lead from place to place in it, without another load. 0 when that is over.
+    pub document: u64 = 0
+}
 
 /// Where a load ends up in the tab's list of stops.
 @derive(Copy, Eq, Show) pub enum Place { Next, Same, At { at: u64 } }
@@ -112,6 +121,12 @@ pub struct Tab {
     pub busy: bool = false
     pub stops: Vec<Stop> = []
     pub at: u64 = 0
+    /// The document that the page process has, as in `Stop.document`.
+    pub document: u64 = 0
+    /// Where the page has to go when it has come, because it was there before.
+    pub returns_to: Option<f32> = .None
+    /// The tab whose link opened this one.
+    pub opener: Option<TabId> = .None
     /// Text in the address bar that hasn't been sent, kept while other tabs are open.
     pub typed: Option<str> = .None
     pub zoom: u32 = 100
@@ -186,6 +201,8 @@ pub const NEW_TAB: str = "carmine:newtab"
 pub const SETTINGS: str = "carmine:settings"
 pub const MAX_TABS: u64 = 500
 pub const MAX_CLOSED: u64 = 25
+/// A page can add to them, so there is an end.
+pub const MAX_STOPS: u64 = 100
 
 /// The tabs of a window as they are kept between runs.
 @derive(Eq, Show) pub struct SavedWindow { pub tabs: Vec<Closed>, pub front: u64 }

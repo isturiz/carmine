@@ -41,7 +41,7 @@ fn Page.update(mut p: Page) needs { Wire, Engine, Scripts } {
     p.scroll_inside()
     let where_it_was = p.scroll
     p.scroll_to(where_it_was)
-    if p.goal is .Some(name) && p.scroll_to_name(name) && !p.loading.is_waiting() { p.goal = .None }
+    p.reach_goal()
     p.want_near()
     p.find_again()
     p.tell_scroll()
@@ -145,6 +145,16 @@ priv fn Page.tell_scroll(mut p: Page) needs { Wire } {
     p.told = .Some((p.scroll, p.tree.size))
     let whole = p.tree.size
     if whole.w.is_finite() && whole.h.is_finite() { Wire.send(.Scrolled { x: p.scroll.x, y: p.scroll.y, width: whole.w, height: whole.h }) }
+}
+
+/// Goes where the page wants to be. Until everything has come, that place can still move.
+fn Page.reach_goal(mut p: Page) needs { Wire } {
+    let is_there = match p.goal {
+        .None => return
+        .Name { name } => p.scroll_to_name(name)
+        .Place { y } => { p.scroll_to(base.Point { x: p.scroll.x, y }); true }
+    }
+    if is_there && !p.loading.is_waiting() { p.goal = .None }
 }
 
 /// Scrolls to the element with this `id`, or to the `<a>` with this `name`. An empty name and `top` are the top (HTML, "scroll to the fragment").

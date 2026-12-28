@@ -31,6 +31,16 @@ struct Window {
 /// What is selected, from where the mouse went down to where it is now, so `to` may come first.
 @derive(Copy, Eq, Show) struct Selection { from: Place, to: Place }
 
+/// A place in the page that isn't there yet.
+@derive(Eq, Show)
+enum Goal {
+    None
+    /// The one that the address names.
+    Name { name: str }
+    /// Where the page was when it was left.
+    Place { y: f32 }
+}
+
 pub struct Page {
     key: std.crypto.SipKey
     window: Window
@@ -64,8 +74,8 @@ pub struct Page {
     scrolls: paint.Scrolls
     /// The last `Scrolled`.
     told: Option<(base.Point, base.Size)> = .None
-    /// The place in the address, until the page has it and a person hasn't scrolled.
-    goal: Option<str> = .None
+    /// Where the page wants to be, until it is long enough for that or a person has scrolled.
+    goal: Goal = .None
 
     at: css.Interaction = css.Interaction {}
     mouse: Mouse = Mouse {}
@@ -149,7 +159,12 @@ pub fn Page.take(mut p: Page, move message: ipc.ToPage) needs { Wire, Engine, Sc
             let added = try p.fonts.add_all(move bytes)
             if added.is_ok() { p.mark(.Layout) }
         }
-        .Load { url, status: _, headers, body } => p.load(url, headers, move body)
+        .Load { url, status: _, headers, body, y } => p.load(url, headers, move body, y)
+        .Return { url, y } => if p.has_started && without_fragment(url) == without_fragment(p.url) {
+            p.url = url.clone()
+            p.goal = .Place { y }
+            p.reach_goal()
+        }
         .Fetched { id, reply } => p.fetched(id, move reply)
         .Resize { width, height, scale } => p.resize(width, height, scale)
         .Appearance { dark } => if dark != p.window.dark {
@@ -195,7 +210,7 @@ pub fn Page.turn(mut p: Page) needs { Wire, Engine, Scripts } {
     if p.refresh is .Some(r) && now >= r.0 {
         let to = r.1.clone()
         p.refresh = .None
-        p.go(to, false, false)
+        p.go(to, .This, false)
     }
     p.run_scripts(now)
     p.update()

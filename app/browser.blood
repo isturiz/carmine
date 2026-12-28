@@ -39,6 +39,7 @@ priv struct Held {
     h: u32 = 0
     scale: f32 = 0.0
     dark: bool = false
+    visible: bool = true
     /// How many more icons its page may send. Each one costs the window an upload.
     icons_left: u64 = MAX_ICONS_OF_PAGE
     /// The system fonts that its page processes have asked for.
@@ -366,7 +367,7 @@ priv fn Browser.open_page(mut b: Browser, tab: shell.TabId, move reply: ipc.Repl
     if b.held_by(tab) is .None { b.held.push(Held { tab }) }
     let .Some(at) = b.held_by(tab) else { return }
     if b.held[at].coming is .Some(never) { Pages.close(never); b.drop_jobs_of(never); b.held[at].coming = .None }
-    let load: ipc.ToPage = .Load { url: url.clone(), status: reply.status, headers: reply.headers.clone(), body: reply.body }
+    let load: ipc.ToPage = .Load { url: url.clone(), status: reply.status, headers: reply.headers.clone(), body: reply.body, y: b.state.windows[w].tabs[t].returns_to }
     if b.held[at].page is .Some(page) && shell.same_site(b.held[at].site, url) && b.held[at].private == private {
         b.drop_jobs_of(page)
         b.held[at].icons_left = MAX_ICONS_OF_PAGE
@@ -382,8 +383,9 @@ priv fn Browser.open_page(mut b: Browser, tab: shell.TabId, move reply: ipc.Repl
     Desk.fonts(mut fonts)
     for bytes in move fonts { Pages.send(page, .Font { bytes }) }
     Pages.send(page, load)
-    if b.state.windows[w].front() != t { Pages.send(page, .Visible { on: false }) }
-    b.held[at] = Held { coming: .Some(page), site: url, private, w: pw, h: ph, scale, dark, tab, page: b.held[at].page, picture: b.held[at].picture }
+    let visible = b.state.windows[w].front() == t
+    if !visible { Pages.send(page, .Visible { on: false }) }
+    b.held[at] = Held { coming: .Some(page), site: url, private, w: pw, h: ph, scale, dark, visible, tab, page: b.held[at].page, picture: b.held[at].picture }
 }
 
 /// The size of a page in a window, in device pixels, and how many of them a point has.
@@ -403,6 +405,13 @@ priv fn Browser.screen_of(b: Browser, w: u64) -> Extent {
 
 /// Tells the page in front of each window when its size or the light has changed. The others hear it when they come to the front.
 priv fn Browser.tell_sizes(mut b: Browser) needs { Pages } {
+    for at in 0..b.held.len() {
+        let .Some((w, t)) = b.state.place(b.held[at].tab) else { continue }
+        let visible = b.state.windows[w].front() == t
+        if visible == b.held[at].visible { continue }
+        b.held[at].visible = visible
+        if b.newest(at) is .Some(page) { Pages.send(page, .Visible { on: visible }) }
+    }
     for w in 0..b.state.windows.len() {
         let .Some(at) = b.held_by(b.state.windows[w].active) else { continue }
         let .Some(page) = b.newest(at) else { continue }

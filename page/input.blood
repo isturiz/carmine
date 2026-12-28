@@ -156,7 +156,7 @@ priv fn Page.release(mut p: Page, x: f32, y: f32, button: u8, keys: ipc.Keys) ne
     p.mouse.pressed = dom.NONE
     // Only what the button went down on is clicked, and not when text was selected on the way.
     if target != pressed || was_selecting && p.selected().is_some() { return }
-    if button == 1 && !target.is_none() && p.doc.is(target, "a") { p.follow(target, true); return }
+    if button == 1 && !target.is_none() && p.doc.is(target, "a") { p.follow(target, if keys.shift { .Front } else { .Behind }); return }
     if button != 0 { return }
     if target.is_none() { let _ = Scripts.event(mut p.doc, if node.is_none() { dom.DOCUMENT } else { node }, "click"); return }
     p.click(target, keys)
@@ -165,7 +165,7 @@ priv fn Page.release(mut p: Page, x: f32, y: f32, button: u8, keys: ipc.Keys) ne
 /// Does what a click on an element does by itself, unless a script says no.
 fn Page.click(mut p: Page, node: dom.NodeId, keys: ipc.Keys) needs { Wire, Engine, Scripts } {
     if is_off(p.doc, node) || !Scripts.event(mut p.doc, node, "click") { return }
-    if p.doc.is(node, "a") || p.doc.is(node, "area") { p.follow(node, keys.command); return }
+    if p.doc.is(node, "a") || p.doc.is(node, "area") { p.follow(node, into_of(keys)); return }
     if p.doc.is(node, "label") {
         let to = p.labelled(node)
         if to.is_none() { return }
@@ -183,7 +183,7 @@ fn Page.click(mut p: Page, node: dom.NodeId, keys: ipc.Keys) needs { Wire, Engin
     if p.doc.is(node, "select") { p.choose(node, 1, true); return }
     if sends(p.doc, node) {
         let form = form_of(p.doc, node)
-        if !form.is_none() { p.submit(form, node, keys.command) }
+        if !form.is_none() { p.submit(form, node, into_of(keys)) }
         return
     }
     match input_type(p.doc, node) {
@@ -255,15 +255,25 @@ priv fn Page.choose(mut p: Page, select: dom.NodeId, step: i64, goes_round: bool
     let _ = Scripts.event(mut p.doc, select, "change")
 }
 
+/// Where a click with these keys opens something: Command opens it behind, and Shift as well brings it to the front.
+priv fn into_of(keys: ipc.Keys) -> ipc.Into { if keys.command && !keys.shift { .Behind } else if keys.command || keys.shift { .Front } else { .This } }
+
+/// The same for something that names a target of its own.
+priv fn into_target(into: ipc.Into, target: str) -> ipc.Into { if into is .This && std.text.eq_ignore_ascii_case(target, "_blank") { .Front } else { into } }
+
 /// Follows a link. One to a place in this page scrolls there.
-priv fn Page.follow(mut p: Page, link: dom.NodeId, new_tab: bool) needs { Wire } {
+priv fn Page.follow(mut p: Page, link: dom.NodeId, into: ipc.Into) needs { Wire } {
     let .Some(url) = join(p.base, attribute(p.doc, link, "href")) else { return }
-    let in_new = new_tab || std.text.eq_ignore_ascii_case(attribute(p.doc, link, "target"), "_blank")
-    if !in_new && fragment(url) is .Some(name) && without_fragment(url) == without_fragment(p.url) {
+    let to = into_target(into, attribute(p.doc, link, "target"))
+    if to is .This && fragment(url) is .Some(name) && without_fragment(url) == without_fragment(p.url) {
+        // First the address and then the place, so that the place before belongs to the address before.
+        Wire.send(.Moved { url: url.clone(), replace: url == p.url })
+        p.url = url
+        p.goal = .None
         let _ = p.scroll_to_name(name)
         return
     }
-    p.go(url, in_new, true)
+    p.go(url, to, true)
 }
 
 /// Scrolls the box under the mouse, or the nearest one around it that can still move that way, or the page.

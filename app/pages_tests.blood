@@ -367,7 +367,7 @@ test "the test pattern moves, and its pictures arrive whole" {
         provide { Pages.With(PagesConfig { program: .Some(program), spare: false }) } {
             let id = Pages.open(640, 400)?
             Pages.send(id, .Start { seed: [1; 16], width: 640, height: 400, scale: 2.0, dark: false })
-            Pages.send(id, .Load { url: page.PATTERN_URL, status: 200, headers: [], body: [] })
+            Pages.send(id, .Load { url: page.PATTERN_URL, status: 200, headers: [], body: [], y: .None })
             let expected = page.Pattern.new(640, 400)
             let moments: Set<u64> = Set.new<u64>()
             let picture: Vec<u8> = []
@@ -400,7 +400,7 @@ test "a page is loaded, laid out and shown from inside the cell" {
             Pages.send(id, .Start { seed: [1; 16], width: 300, height: 200, scale: 2.0, dark: false })
             // Large enough to go through the socket in many pieces, in both directions at once.
             let body = std.bytes.of_str("<title>Large</title><p>${std.text.repeat("words and more words ", 1_000_000)}</p>")
-            Pages.send(id, .Load { url: "https://a.test/", status: 200, headers: [("content-type", "text/plain")], body })
+            Pages.send(id, .Load { url: "https://a.test/", status: 200, headers: [("content-type", "text/plain")], body, y: .None })
             let said: Vec<ipc.FromPage> = []
             let began = std.perf.now_ns()
             while !said.any({ m => m is .Settled }) {

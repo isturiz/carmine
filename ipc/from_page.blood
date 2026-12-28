@@ -34,15 +34,21 @@ pub fn FromPage.into_frame(move m: FromPage) -> Frame fails { Bad } {
             for v in [x, y, width, height] { put_f32(mut out, v)? }
             finish(move out)?
         }
-        .Navigate { url, method, body, content_type, new_tab, replace, by_user } => {
+        .Navigate { url, method, body, content_type, into, replace, by_user } => {
             let out = head(8)
             put_text(mut out, url, MAX_URL)?
             put_text(mut out, method, MAX_NAME)?
             put_text(mut out, content_type, MAX_NAME)?
-            put_bool(mut out, new_tab)
+            out.push_byte(into_number(into))
             put_bool(mut out, replace)
             put_bool(mut out, by_user)
             finish(move out, move body)?
+        }
+        .Moved { url, replace } => {
+            let out = head(18)
+            put_text(mut out, url, MAX_URL)?
+            put_bool(mut out, replace)
+            finish(move out)?
         }
         .Pointer { shape } => {
             let out = head(9)
@@ -114,15 +120,16 @@ pub fn Frame.into_from_page(move f: Frame) -> FromPage fails { Bad } {
             let url = get_text(mut r, MAX_URL)?
             let method = get_text(mut r, MAX_NAME)?
             let content_type = get_text(mut r, MAX_NAME)?
-            let new_tab = get_bool(mut r)?
+            let into = into_of(get_u8(mut r)?)?
             let replace = get_bool(mut r)?
             let by_user = get_bool(mut r)?
             finished(r)?
-            return FromPage.Navigate { url, method, body: std.mem.take(mut f.body), content_type, new_tab, replace, by_user }
+            return FromPage.Navigate { url, method, body: std.mem.take(mut f.body), content_type, into, replace, by_user }
         }
         9 => FromPage.Pointer { shape: pointer_of(get_u8(mut r)?)? },
         10 => FromPage.Hover { url: get_text(mut r, MAX_URL)? },
         17 => FromPage.FontWanted { path: get_text(mut r, MAX_NAME)? },
+        18 => FromPage.Moved { url: get_text(mut r, MAX_URL)?, replace: get_bool(mut r)? },
         11 => FromPage.Settled,
         12 => FromPage.Console { level: get_u8(mut r)?, text: get_text(mut r, MAX_TEXT)? },
         13 => FromPage.Found { at: get_u32(mut r)?, of: get_u32(mut r)? },
@@ -146,6 +153,9 @@ priv fn purpose_number(p: Purpose) -> u8 {
 priv fn purpose_of(n: u8) -> Purpose fails { Bad } {
     match n { 0 => .Page, 1 => .Style, 2 => .Script, 3 => .Image, 4 => .Font, 5 => .Fetch, _ => fail Bad.Value }
 }
+
+priv fn into_number(i: Into) -> u8 { match i { .This => 0, .Front => 1, .Behind => 2 } }
+priv fn into_of(n: u8) -> Into fails { Bad } { match n { 0 => .This, 1 => .Front, 2 => .Behind, _ => fail Bad.Value } }
 
 priv fn pointer_number(p: Pointer) -> u8 {
     match p { .Default => 0, .Pointer => 1, .Text => 2, .ResizeEw => 3, .ResizeNs => 4 }

@@ -20,7 +20,13 @@ pub fn State.arrived(mut s: State, tab: TabId, load: u64, what: Arrival, mut out
     let .Some(going) = std.mem.take(mut s.windows[w].tabs[t].going) else { return false }
     match what {
         .Page { url, connection } => {
+            let returns_to = s.left_at(w, t, url, going.place)
             s.arrive(w, t, url, going.place)
+            let at = s.windows[w].tabs[t].at
+            s.windows[w].tabs[t].stops[at].y = returns_to ?? 0.0
+            s.windows[w].tabs[t].stops[at].document = load
+            s.windows[w].tabs[t].document = load
+            s.windows[w].tabs[t].returns_to = returns_to
             s.windows[w].tabs[t].content = .Site
             s.windows[w].tabs[t].connection = connection
             s.windows[w].tabs[t].busy = true
@@ -69,7 +75,15 @@ pub fn State.said(mut s: State, tab: TabId, move message: ipc.FromPage, mut out:
             // It comes after the visit, which may have been saved without it.
             if !s.windows[w].private { for what in [Kept.History, Kept.Session] { out.push(.Save { what }) } }
         }
-        .Scrolled { x, y, width, height } => s.windows[w].tabs[t].scroll = Scroll { x: tame(x), y: tame(y), width: tame(width), height: tame(height) }
+        .Scrolled { x, y, width, height } => {
+            s.windows[w].tabs[t].scroll = Scroll { x: tame(x), y: tame(y), width: tame(width), height: tame(height) }
+            let at = s.windows[w].tabs[t].at
+            if at < s.windows[w].tabs[t].stops.len() && s.windows[w].tabs[t].stops[at].y != tame(y) {
+                s.windows[w].tabs[t].stops[at].y = tame(y)
+                if !s.windows[w].private { out.push(.Save { what: .Session }) }
+            }
+        }
+        .Moved { url, replace } => s.move_inside(w, t, url, replace, mut out)
         .Pointer { shape } => s.windows[w].tabs[t].pointer = shape
         .Hover { url } => s.windows[w].tabs[t].hover = clean(url, MAX_TITLE)
         .Settled => s.windows[w].tabs[t].busy = false
@@ -81,13 +95,13 @@ pub fn State.said(mut s: State, tab: TabId, move message: ipc.FromPage, mut out:
         }
         .Fetch { id, url, method, headers, body, purpose } => out.push(.Fetch { tab, id, url, method, headers, body, purpose })
         .Cancel { id } => out.push(.CancelFetch { tab, id })
-        .Navigate { url, method, body, content_type, new_tab, replace, by_user } => s.follow(w, t, Request { url, method, body, content_type, private: s.windows[w].private, by_user }, new_tab, replace, by_user, mut out)
+        .Navigate { url, method, body, content_type, into, replace, by_user } => s.follow(w, t, Request { url, method, body, content_type, private: s.windows[w].private, by_user }, into, replace, by_user, mut out)
         .Ready | .Frame { .. } | .IconPixels { .. } | .FontWanted { .. } | .Console { .. } | .Evaluated { .. } => ()
     }
 }
 
 /// A page wants to go somewhere. It reaches other sites, a new tab when a person asked for it, and other apps when a person allows it; never files or the window's own pages.
-priv fn State.follow(mut s: State, w: u64, t: u64, move request: Request, new_tab: bool, replace: bool, by_user: bool, mut out: Vec<Effect>) {
+priv fn State.follow(mut s: State, w: u64, t: u64, move request: Request, into: ipc.Into, replace: bool, by_user: bool, mut out: Vec<Effect>) {
     if request.url.len() > MAX_ADDRESS { return }
     let .Some(a) = Address.parse(request.url) else { return }
     if a.host.is_empty() {
@@ -98,13 +112,41 @@ priv fn State.follow(mut s: State, w: u64, t: u64, move request: Request, new_ta
         }
         return
     }
-    if !new_tab { s.start(w, t, request, if replace { .Same } else { .Next }, false, mut out); return }
+    if into is .This { s.start(w, t, request, if replace { .Same } else { .Next }, false, mut out); return }
     if !by_user || s.windows[w].tabs.len() >= MAX_TABS { return }
-    let id = TabId { n: s.number() }
-    s.windows[w].tabs.insert(t + 1, Tab { id }) ?? ()
-    s.start(w, t + 1, request, .Next, true, mut out)
+    let front = s.windows[w].tabs[t].id
+    let at = s.add_child(w, t)
+    s.start(w, at, request, .Next, true, mut out)
     // Only a page in front may bring another one there.
-    if s.windows[w].active == s.windows[w].tabs[t].id { s.pick(id, mut out); s.focus(w, .Page) }
+    if into is .Front && s.windows[w].active == front { s.pick(s.windows[w].tabs[at].id, mut out); s.focus(w, .Page) }
+}
+
+/// How far down a page was that a load comes back to: by going back or forward, or by loading it again.
+priv fn State.left_at(s: State, w: u64, t: u64, url: str, place: Place) -> Option<f32> {
+    let tab = s.windows[w].tabs[t]
+    match place {
+        .At { at } if at < tab.stops.len() => .Some(tab.stops[at].y)
+        .Same if tab.at < tab.stops.len() && tab.stops[tab.at].url == url => .Some(tab.stops[tab.at].y)
+        _ => .None
+    }
+}
+
+/// The page is at another place in the same document, or says so. It may only name addresses of its own site.
+priv fn State.move_inside(mut s: State, w: u64, t: u64, url: str, replace: bool, mut out: Vec<Effect>) {
+    if url.len() > MAX_ADDRESS || !(s.windows[w].tabs[t].content is .Site) || !is_inside(s.windows[w].tabs[t].url, url) { return }
+    let document = s.windows[w].tabs[t].document
+    let title = s.windows[w].tabs[t].title.clone()
+    let at = s.windows[w].tabs[t].at
+    s.windows[w].tabs[t].url = url.clone()
+    if replace && at < s.windows[w].tabs[t].stops.len() { s.windows[w].tabs[t].stops[at].url = url.clone() } else { s.add_stop(w, t, Stop { url: url.clone(), title, y: s.windows[w].tabs[t].scroll.y, document }) }
+    if !s.windows[w].private { out.push(.Save { what: .Session }) }
+}
+
+/// Whether a document at `from` can call itself `to` without a load: the same scheme, host and port, or else only another place.
+priv fn is_inside(from: str, to: str) -> bool {
+    if from.split("#")[0] == to.split("#")[0] { return true }
+    let (.Some(a), .Some(b)) = (Address.parse(from), Address.parse(to)) else { return false }
+    (a.scheme == "https" || a.scheme == "http") && a.scheme == b.scheme && a.host == b.host && a.port == b.port
 }
 
 /// Numbers of a page that are safe to calculate with.
