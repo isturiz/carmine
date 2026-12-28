@@ -59,7 +59,7 @@ priv fn World.script_kind(w: World, n: dom.NodeId) -> u8 {
 /// "Prepare the script element". Runs it at once when it may, or lets it wait for its turn.
 fn prepare(mut vm: js.Vm, n: dom.NodeId, by_parser: bool) needs { js.Host, Page } {
     let page = page_of(vm.host_data)
-    let is_blocked = by_parser && Page.blocks_scripts(page)
+    let is_blocked = by_parser && is_blocked_now(vm)
     let (what, id, text) = world(vm) { w =>
         if w.started.contains(n.ix) { return (0u8, 0u64, "") }
         let has_src = w.doc.attr(n, "src").is_some()
@@ -108,6 +108,9 @@ fn prepare(mut vm: js.Vm, n: dom.NodeId, by_parser: bool) needs { js.Host, Page 
     }
 }
 
+/// "Has a style sheet that is blocking scripts"
+priv fn is_blocked_now(vm: js.Vm) -> bool needs { Page } { world(vm) { w => Page.blocks_scripts(w.page, mut w.doc) } }
+
 /// "Execute the script element"
 fn run_script_job(mut vm: js.Vm, id: u64) needs { js.Host, Page } {
     let Option.Some(j) = world(vm) { w => w.jobs.remove(id) } else { return }
@@ -135,7 +138,7 @@ priv fn report_fault(mut vm: js.Vm, n: dom.NodeId) needs { js.Host, Page } { if 
 fn run_ready(mut vm: js.Vm) needs { js.Host, Page } {
     while true {
         let page = page_of(vm.host_data)
-        let blocked = Page.blocks_scripts(page)
+        let blocked = is_blocked_now(vm)
         let next: u64 = world(vm) { w =>
             if !w.ordered.is_empty() && w.has_come(w.ordered[0]) { return w.ordered.try_remove(0) ?? 0 }
             for id in w.jobs.keys() { if w.jobs.get_view(id) is .Some(j) && j.way == .Soon && w.has_come(id) { return id } }
@@ -175,7 +178,7 @@ fn advance(mut vm: js.Vm, inside: bool) -> Halt needs { js.Host, Page } {
         let waits = world(vm) { w => w.blocking }
         if waits != 0 {
             let is_there = world(vm) { w => w.has_come(waits) }
-            if inside || !is_there || Page.blocks_scripts(page) { return .Script }
+            if inside || !is_there || is_blocked_now(vm) { return .Script }
             world(vm) { w => w.blocking = 0 }
             run_from_parser(mut vm, waits)
         }

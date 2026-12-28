@@ -37,6 +37,8 @@ fn trees_of(doc: dom.Document) -> Vec<dom.NodeId> {
 
 /// Finds the sheets of the document and the address that its links start from. A sheet that is there already keeps what it has, also when others come before it.
 fn Page.collect_sheets(mut p: Page) needs { Wire, Engine } {
+    if p.loading.sheets_of == p.doc.revision { return }
+    p.loading.sheets_of = p.doc.revision
     let found: Vec<dom.NodeId> = []
     // Of the sheets with a title only those with the first one count; the others are alternatives.
     let chosen = ""
@@ -139,6 +141,7 @@ fn Loading.sheet_at(l: Loading, serial: u64) -> Option<u64> { l.sheets.find_inde
 fn Page.sheet_came(mut p: Page, serial: u64, source: Option<str>) needs { Wire, Engine } {
     let .Some(at) = p.loading.sheet_at(serial) else { return }
     p.loading.sheets[at].is_waiting = false
+    p.can_read = true
     let .Some(text) = source else { p.sheet_is_done(serial); return }
     let url = p.loading.sheets[at].url.clone()
     let imports = p.put_rules(serial, absolute_css(text, url))

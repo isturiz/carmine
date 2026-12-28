@@ -62,7 +62,7 @@ fn write(mut p: Page, words: str) needs { Wire, Engine } { for at in 0..words.le
 @derive(Eq, Show) struct Went { url: str, method: str = "GET", body: str = "", kind: str = "", into: ipc.Into = .This }
 
 /// The one `Navigate` among the messages.
-priv fn target(sent: Vec<ipc.FromPage>) -> Option<Went> {
+fn target(sent: Vec<ipc.FromPage>) -> Option<Went> {
     let found: Option<Went> = .None
     for m in sent { if m is .Navigate { url, method, body, content_type, into, by_user, .. } { assert found.is_none() && by_user; found = .Some(Went { url: url.clone(), method: method.clone(), body: std.text.from_utf8_lossy(body), kind: content_type.clone(), into }) } }
     found

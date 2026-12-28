@@ -5,22 +5,58 @@ namespace page
 
 /// How long a script may run before it is stopped, in milliseconds. The browser process ends a page that says nothing for much longer.
 priv const MAX_SCRIPT_MS: u64 = 10_000
+/// How long those may take together that follow a script that was stopped, before the page goes on.
+priv const AFTER_LATE_MS: u64 = 2_000
 /// The longest line for the console, in bytes.
 priv const MAX_LINE: u64 = 16_384
 
 /// What `web` asks while a script runs.
-layer web.Page.Loop: web.Page needs { Wire } {
+layer web.Page.Loop: web.Page needs { Wire, Engine } {
     fn now(_page: u64) -> f64 { Wire.unix_ms() }
     fn utc_offset(page: u64, at: f64) -> f64 { std.hot.with_box<Page, f64>(page) { p => if at.is_finite() { ipc.minutes_ahead(p.zone, (at / 1000.0).floor().to_i64()).to_f64() } else { 0.0 } } }
-    fn is_overdue(page: u64) -> bool { Wire.now_ms() >= std.hot.with_box<Page, u64>(page) { p => p.overdue_at } }
+    fn is_overdue(page: u64) -> bool {
+        let now = Wire.now_ms()
+        let is_late = now >= std.hot.with_box<Page, u64>(page) { p => p.overdue_at }
+        // The script stops now. Others may follow at once, and get some time of their own.
+        if is_late { std.hot.with_box_mut<Page, ()>(page) { mut p => p.overdue_at = now + AFTER_LATE_MS } }
+        is_late
+    }
     fn console(_page: u64, level: str, text: str) { Wire.send(.Console { level: level_of(level), text: clipped(text, MAX_LINE) }) }
+    fn follow(page: u64, link: dom.NodeId) { std.hot.with_box_mut<Page, ()>(page) { mut p => p.later.push(.Follow { link }) } }
+    fn submit(page: u64, form: dom.NodeId, button: dom.NodeId) { std.hot.with_box_mut<Page, ()>(page) { mut p => p.later.push(.Send { form, button }) } }
+    fn fetch(page: u64, id: u64, r: web.Request) { std.hot.with_box_mut<Page, ()>(page) { mut p => p.fetch_for(id, r) } }
+    fn blocks_scripts(page: u64, mut doc: dom.Document) -> bool {
+        std.hot.with_box_mut<Page, bool>(page) { mut p =>
+            std.mem.swap(mut p.doc, mut doc)
+            p.collect_sheets()
+            std.mem.swap(mut p.doc, mut doc)
+            p.loading.sheets.any({ s => s.is_waiting && s.is_urgent })
+        }
+    }
+}
+
+/// What a script wants to be done when it's over.
+@derive(Copy, Eq, Show)
+enum Later {
+    Follow { link: dom.NodeId }
+    Send { form: dom.NodeId, button: dom.NodeId }
 }
 
 /// From 0, what only helps with looking for mistakes, to 3, an error.
 priv fn level_of(name: str) -> u8 { match name { "debug" | "trace" => 0, "warn" => 2, "error" | "assert" => 3, _ => 1 } }
 
-/// Gives the document its scripts, when it has none yet. Most of what that costs is spared for a page without any.
-priv fn Page.open_scripts(mut p: Page) needs { Wire } {
+/// Asks for something that a script needs.
+priv fn Page.fetch_for(mut p: Page, id: u64, r: web.Request) needs { Wire } {
+    if data_of(r.url) is .Some(data) {
+        p.loading.answers.push((id, .Some(web.Answer { status: 200, url: r.url.clone(), headers: [("content-type", data.0)], body: data.1 })))
+        return
+    }
+    let is_asked = if r.is_script { p.ask_with(r.url, .Script, .Script { id, url: without_fragment(r.url) }, r.method, r.headers, r.body.clone()) } else { p.ask_with(r.url, .Fetch, .Data { id }, r.method, r.headers, r.body.clone()) }
+    if !is_asked { p.loading.answers.push((id, .None)) }
+}
+
+/// Gives the document its scripts, when it has none yet.
+fn Page.open_scripts(mut p: Page) needs { Wire, Engine } {
     if p.scripts.is_some() { return }
     if p.box == 0 {
         p.box = std.hot.box_new<Page>(Page.new(p.key))
@@ -30,16 +66,37 @@ priv fn Page.open_scripts(mut p: Page) needs { Wire } {
     p.opened += 1
     // Guessing `Math.random` must not lead to the key.
     let random = p.key.hash24(std.bytes.of_str("scripts ${p.opened}"))
-    let (doc, key, url, box) = (std.mem.replace(mut p.doc, dom.Document.new(p.key)), p.key, p.url.clone(), p.box)
-    p.change_places()
-    let scripts = web.open(move doc, box, url, key, random)
-    p.change_places()
-    scripts.document() { mut d => std.mem.swap(mut d, mut p.doc) }
+    let (key, url, box) = (p.key, p.url.clone(), p.box)
+    // It gets the real document with each call.
+    let scripts = provide { web.Page.Loop } { web.open(dom.Document.new(key), box, url, key, random) }
     p.scripts = .Some(move scripts)
 }
 
 /// Ends the scripts of a page that is left. What they still wanted to do isn't done.
 fn Page.close_scripts(mut p: Page) { if move std.mem.take(mut p.scripts) is .Some(s) { let _ = web.close(move s) } }
+
+/// Hands document and page over, for one call. `take_back` has to follow.
+fn Page.hand_over(mut p: Page) -> Option<web.Scripts> needs { Wire } {
+    let .Some(s) = move std.mem.take(mut p.scripts) else { return .None }
+    s.swap(mut p.doc)
+    p.overdue_at = Wire.now_ms() + MAX_SCRIPT_MS
+    p.change_places()
+    .Some(move s)
+}
+
+/// The other way round, and does what the script has left to do.
+fn Page.take_back(mut p: Page, move s: web.Scripts) needs { Wire, Engine } {
+    p.change_places()
+    s.swap(mut p.doc)
+    p.scripts = .Some(move s)
+    let keys = p.click_keys
+    for what in std.mem.take(mut p.later) {
+        match what {
+            .Follow { link } => p.follow(link, into_of(keys)),
+            .Send { form, button } => p.send_form(form, button, into_of(keys)),
+        }
+    }
+}
 
 /// Puts the page into its box and takes out the one that kept the place, or the other way round.
 priv fn Page.change_places(mut p: Page) {
@@ -47,31 +104,8 @@ priv fn Page.change_places(mut p: Page) {
     std.hot.with_box_mut<Page, ()>(box) { mut other => std.mem.swap(mut other, mut p) }
 }
 
-/// Hands document and page over, for one call. `take_back` has to follow.
-priv fn Page.hand_over(mut p: Page) -> Option<web.Scripts> needs { Wire } {
-    let .Some(s) = move std.mem.take(mut p.scripts) else { return .None }
-    s.document() { mut d => std.mem.swap(mut d, mut p.doc) }
-    p.overdue_at = Wire.now_ms() + MAX_SCRIPT_MS
-    p.change_places()
-    .Some(move s)
-}
-
-priv fn Page.take_back(mut p: Page, move s: web.Scripts) {
-    p.change_places()
-    s.document() { mut d => std.mem.swap(mut d, mut p.doc) }
-    p.scripts = .Some(move s)
-}
-
-/// Runs the text of a `<script>`.
-fn Page.run_script(mut p: Page, source: str, url: str) needs { Wire } {
-    p.open_scripts()
-    let .Some(s) = move p.hand_over() else { return }
-    provide { web.Page.Loop } { s.run(source, url) }
-    p.take_back(move s)
-}
-
 /// Runs a script for the command line and the tests. The error is its message.
-fn Page.evaluate(mut p: Page, source: str) -> std.Result<str, str> needs { Wire } {
+fn Page.evaluate(mut p: Page, source: str) -> std.Result<str, str> needs { Wire, Engine } {
     if !p.is_scripted { return .Err("scripts are turned off for this page") }
     p.open_scripts()
     let .Some(s) = move p.hand_over() else { return .Err("scripts are turned off for this page") }

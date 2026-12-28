@@ -11,7 +11,7 @@ layer Page.Test: Page {
     fn is_overdue(page: u64) -> bool { std.hot.with_box<TestPage, bool>(page) { p => p.is_late } }
     fn console(page: u64, level: str, text: str) { note(page, "$level: $text") }
     fn fetch(page: u64, id: u64, r: Request) { std.hot.with_box_mut<TestPage, ()>(page) { p => p.asked.push((id, r.url.clone())) } }
-    fn blocks_scripts(page: u64) -> bool { std.hot.with_box<TestPage, bool>(page) { p => p.is_blocked } }
+    fn blocks_scripts(page: u64, mut _doc: dom.Document) -> bool { std.hot.with_box<TestPage, bool>(page) { p => p.is_blocked } }
     fn follow(page: u64, link: dom.NodeId) { note(page, "follow ${link.ix}") }
     fn submit(page: u64, form: dom.NodeId, button: dom.NodeId) { note(page, "submit ${form.ix}${if button.is_none() { "" } else { " with ${button.ix}" }}") }
 }

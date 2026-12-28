@@ -232,13 +232,13 @@ priv fn Page.choose(mut p: Page, select: dom.NodeId, step: i64, goes_round: bool
 }
 
 /// Where a click with these keys opens something: Command opens it behind, and Shift as well brings it to the front.
-priv fn into_of(keys: ipc.Keys) -> ipc.Into { if keys.command && !keys.shift { .Behind } else if keys.command || keys.shift { .Front } else { .This } }
+fn into_of(keys: ipc.Keys) -> ipc.Into { if keys.command && !keys.shift { .Behind } else if keys.command || keys.shift { .Front } else { .This } }
 
 /// The same for something that names a target of its own.
 priv fn into_target(into: ipc.Into, target: str) -> ipc.Into { if into is .This && std.text.eq_ignore_ascii_case(target, "_blank") { .Front } else { into } }
 
 /// Follows a link. One to a place in this page scrolls there.
-priv fn Page.follow(mut p: Page, link: dom.NodeId, into: ipc.Into) needs { Wire } {
+fn Page.follow(mut p: Page, link: dom.NodeId, into: ipc.Into) needs { Wire } {
     let .Some(url) = join(p.base, attribute(p.doc, link, "href")) else { return }
     let to = into_target(into, attribute(p.doc, link, "target"))
     if to is .This && fragment(url) is .Some(name) && without_fragment(url) == without_fragment(p.url) {

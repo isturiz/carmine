@@ -1,60 +1,107 @@
-/// Parsing a page that has scripts: up to each one, and on when it has run. HTML sections 4.12.1.1 and 13.2.7.
+/// Reading a page that has scripts. `web` parses it and runs each script in its turn (HTML section 13.2.7); the page brings what that takes, and goes on with everything else in between.
 namespace page
 
 /// How long scripts and parsing may go on before the page looks at its messages and shows itself again, in milliseconds.
 priv const AT_ONCE_MS: u64 = 100
+/// The shortest time between two calls of `requestAnimationFrame`, for scripts that don't draw anything: 120 in a second.
+priv const FRAME_MS: u64 = 8
 
-/// A page that isn't parsed to its end yet.
+/// A page that isn't read to its end yet.
 struct Parsing {
-    parser: markup.Parser
     /// All of it, in case it has to be read in another encoding, and for looking ahead.
     body: Vec<u8>
-    /// The script that the parser waits for, by its place in `Loading.scripts`.
-    waits_for: Option<u64> = .None
     has_looked_ahead: bool = false
 }
 
-/// When a script runs.
-@derive(Copy, Eq, Show)
-enum When {
-    /// Where it stands. Nothing after it is parsed before.
-    Here
-    /// After the page has been parsed, in the order of the page (`defer`).
-    AtTheEnd
-    /// As soon as it has come (`async`).
-    AnyTime
-}
-
-struct ScriptFile { node: dom.NodeId, url: str, when: When, source: Option<str> = .None, is_failed: bool = false, is_done: bool = false }
-
-/// Its text has come, or never will.
-priv fn ScriptFile.is_there(s: ScriptFile) -> bool { s.is_failed || s.source.is_some() }
-
 /// Starts with a page of HTML. `run_scripts` does the rest.
-fn Page.begin_parsing(mut p: Page, options: markup.Options, move body: Vec<u8>) {
-    let parser = markup.Parser.new(options)
-    parser.feed(body)
-    parser.finish()
-    p.parsing = .Some(Parsing { parser: move parser, body: move body })
+fn Page.begin_parsing(mut p: Page, move options: markup.Options, move body: Vec<u8>) needs { Wire, Engine } {
+    p.open_scripts()
+    let .Some(s) = move p.hand_over() else { return }
+    s.begin(move options)
+    s.feed(body)
+    s.finish()
+    p.take_back(move s)
+    p.parsing = .Some(Parsing { body: move body })
 }
 
-/// Parses, and runs the scripts that have come, each when it's time for it.
+/// Reads on, and runs the scripts and timers whose time has come.
 fn Page.run_scripts(mut p: Page) needs { Wire, Engine } {
     p.has_more = false
-    if !p.is_scripted { return }
     let until = Wire.now_ms() + AT_ONCE_MS
     loop {
         for (id, reply) in move std.mem.take(mut p.loading.arrived) { p.fetched(id, move reply) }
-        if p.next_script() is .Some(at) { p.run_file(at) }
-        else if p.parsing is .Some(now) && now.waits_for.is_none() { p.parse_on() }
-        else { break }
+        let answers = std.mem.take(mut p.loading.answers)
+        let is_due = p.scripts is .Some(s) && s.next_due() is .Some(at) && at <= Wire.unix_ms()
+        // Without anything new the parser only says again that it waits.
+        let reads = p.parsing.is_some() && (p.can_read || !answers.is_empty())
+        if !reads && !is_due && answers.is_empty() { break }
+        p.can_read = false
+        let .Some(s) = move p.hand_over() else { break }
+        let halt = web.Halt.Script
+        provide { web.Page.Loop } {
+            for (id, a) in answers { s.answer(id, a) }
+            if is_due { s.turn() }
+            if reads { halt = s.read() }
+        }
+        p.take_back(move s)
+        if reads { p.has_halted(halt) }
         if Wire.now_ms() >= until { p.has_more = true; return }
     }
-    if p.parsing is .Some(now) && !now.has_looked_ahead { p.look_ahead() }
 }
 
-/// Whether the page is parsed to its end and every script that belongs to it has run.
-fn Page.is_parsed(p: Page) -> bool { p.parsing.is_none() && p.loading.scripts.all({ s => s.is_done }) }
+/// The parser has come to its end, or to something that it can't do.
+priv fn Page.has_halted(mut p: Page, halt: web.Halt) needs { Wire, Engine } {
+    match halt {
+        .Script => {
+            p.collect_sheets()
+            if p.parsing is .Some(now) && !now.has_looked_ahead { p.look_ahead() }
+        }
+        .Restart { encoding } => {
+            // "Changing the encoding while parsing": as if the page had come again and had said so itself.
+            let .Some(now) = std.mem.take(mut p.parsing) else { return }
+            let url = p.url.clone()
+            p.load(url, [("content-type", "text/html; charset=${encoding.name()}")], move now.body, if p.goal is .Place { y } { .Some(y) } else { .None })
+        }
+        .Input | .Done => {
+            p.parsing = .None
+            p.collect()
+            p.introduce()
+        }
+    }
+}
+
+/// Whether the page is read to its end and no script that belongs to it is missing.
+fn Page.is_read(p: Page) -> bool { p.parsing.is_none() && !(p.scripts is .Some(s) && s.is_loading()) }
+
+/// Fires `load` once everything has come.
+fn Page.finish_loading(mut p: Page) needs { Wire, Engine } {
+    if p.has_loaded || !p.is_read() || p.loading.is_waiting() { return }
+    p.has_loaded = true
+    let .Some(s) = move p.hand_over() else { return }
+    provide { web.Page.Loop } { s.loaded() }
+    p.take_back(move s)
+}
+
+/// Calls what waits for the next picture (`requestAnimationFrame`), when there can be one.
+fn Page.run_frames(mut p: Page, now: u64) needs { Wire, Engine } {
+    if !p.wants_frame() || now < p.next_frame || p.screen.free_slot().is_none() { return }
+    p.next_frame = now + FRAME_MS
+    let .Some(s) = move p.hand_over() else { return }
+    provide { web.Page.Loop } { s.frame() }
+    p.take_back(move s)
+}
+
+fn Page.wants_frame(p: Page) -> bool { p.window.visible && p.scripts is .Some(s) && s.wants_frame() }
+
+/// When scripts want to go on, on the clock of `Wire.now_ms`.
+fn Page.next_script(p: Page, now: u64) -> Option<u64> needs { Wire } {
+    let next: Option<u64> = if p.wants_frame() && p.screen.free_slot().is_some() { .Some(p.next_frame) } else { .None }
+    let .Some(s) = p.scripts else { return next }
+    let .Some(due) = s.next_due() else { return next }
+    let left = due - Wire.unix_ms()
+    let at = now + (if left > 0.0 { std.f64.min(left, 1.0e12).ceil().to_u64() } else { 0 })
+    .Some(if next is .Some(n) { std.num.min(n, at) } else { at })
+}
 
 /// Whether there is nothing to look at yet because the parser hasn't come to the body.
 fn Page.has_no_body(p: Page) -> bool {
@@ -67,104 +114,11 @@ fn Page.has_no_body(p: Page) -> bool {
     body.is_none() || p.doc.node(body).first.is_none()
 }
 
-/// The script whose turn it is, if it has come. Only those that wait for nobody don't wait for style sheets either.
-priv fn Page.next_script(p: Page) -> Option<u64> {
-    if p.loading.scripts.find_index({ s => !s.is_done && s.when == .AnyTime && s.is_there() }) is .Some(at) { return .Some(at) }
-    let next: Option<u64> = if p.parsing is .Some(now) { now.waits_for } else { p.loading.scripts.find_index({ s => !s.is_done && s.when == .AtTheEnd }) }
-    if next is .Some(at) && p.loading.scripts[at].is_there() && !p.loading.sheets.any({ s => s.is_waiting && s.is_urgent }) { next } else { .None }
-}
-
-priv fn Page.run_file(mut p: Page, at: u64) needs { Wire } {
-    let source = std.mem.take(mut p.loading.scripts[at].source)
-    let url = p.loading.scripts[at].url.clone()
-    p.loading.scripts[at].is_done = true
-    let is_here = p.parsing is .Some(now) && now.waits_for == .Some(at)
-    if is_here && std.mem.take(mut p.parsing) is .Some(now) {
-        now.waits_for = .None
-        now.parser.begin_script()
-        p.parsing = .Some(move now)
-    }
-    if source is .Some(text) { p.run_script(text, url) }
-    if is_here && std.mem.take(mut p.parsing) is .Some(now) {
-        now.parser.end_script()
-        p.parsing = .Some(move now)
-    }
-}
-
-/// Parses up to the next script, or to the end.
-priv fn Page.parse_on(mut p: Page) needs { Wire, Engine } {
-    let .Some(now) = std.mem.take(mut p.parsing) else { return }
-    match now.parser.step(mut p.doc) {
-        .Script { node } => {
-            p.parsing = .Some(move now)
-            // Those before it have to be known, because it waits for them.
-            p.collect_sheets()
-            p.meet_script(node)
-        }
-        .Restart { encoding } => {
-            // "Changing the encoding while parsing": as if the page had come again and had said so itself.
-            let url = p.url.clone()
-            p.load(url, [("content-type", "text/html; charset=${encoding.name()}")], move now.body, if p.goal is .Place { y } { .Some(y) } else { .None })
-        }
-        .Input | .Done => p.introduce()
-    }
-}
-
-/// "Prepare the script element", for one that the parser has made.
-priv fn Page.meet_script(mut p: Page, node: dom.NodeId) needs { Wire } {
-    if !is_script(p.doc, node) { return }
-    let at = p.loading.scripts.len()
-    let .Some(src) = p.doc.attr(node, "src") else {
-        let text = text_in(p.doc, node)
-        if !text.is_empty() { p.add_script(ScriptFile { node, url: p.url.clone(), when: .Here, source: .Some(text) }) }
-        return
-    }
-    let url = join(p.base, src)
-    if src.is_empty() || url.is_none() { return }
-    let when = if p.doc.attr(node, "async").is_some() { When.AnyTime } else if p.doc.attr(node, "defer").is_some() { When.AtTheEnd } else { When.Here }
-    let address = url ?? ""
-    p.add_script(ScriptFile { node, url: address.clone(), when })
-    if data_of(address) is .Some(data) { p.loading.scripts[at].source = .Some(base.decode(data.1, p.encoding())) }
-    else if !p.ask(address, .Script, .Script { at }) { p.loading.scripts[at].is_failed = true }
-}
-
-priv fn Page.add_script(mut p: Page, move file: ScriptFile) {
-    if file.when == .Here && std.mem.take(mut p.parsing) is .Some(now) {
-        now.waits_for = .Some(p.loading.scripts.len())
-        p.parsing = .Some(move now)
-    }
-    p.loading.scripts.push(move file)
-}
-
-/// The encoding of the page. Files that don't say theirs have the same one.
-fn Page.encoding(p: Page) -> base.Encoding { if p.parsing is .Some(now) && now.parser.encoding() is .Some(e) { e } else { .Utf8 } }
-
-/// Whether an element holds a script of a kind that runs. Modules don't yet, so pages get what they have for browsers without them (`nomodule`).
-priv fn is_script(doc: dom.Document, node: dom.NodeId) -> bool {
-    let language = attribute(doc, node, "language")
-    let kind = if doc.attr(node, "type") is .Some(k) { k.to_owned() } else if language.is_empty() { "" } else { "text/$language" }
-    let name = std.text.ascii_lower_str(kind.trim())
-    if !kind.is_empty() && !JAVASCRIPT.any({ j => j == name }) { return false }
-    // Written for one old browser, and for another moment than now.
-    if doc.attr(node, "for").is_some() && doc.attr(node, "event").is_some() {
-        let event = std.text.ascii_lower_str(attribute(doc, node, "event").trim())
-        return std.text.eq_ignore_ascii_case(attribute(doc, node, "for").trim(), "window") && (event == "onload" || event == "onload()")
-    }
-    true
-}
-
-/// "JavaScript MIME type essence", MIME Sniffing section 4.6.
-priv const JAVASCRIPT: [str; 16] = [
-    "application/ecmascript", "application/javascript", "application/x-ecmascript", "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2"
-    "text/javascript1.3", "text/javascript1.4", "text/javascript1.5", "text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript"
-]
-
 /// Asks for the scripts and style sheets in the rest of the page while the parser waits, "speculative HTML parsing", section 13.2.7. Else each would wait for the one before.
 priv fn Page.look_ahead(mut p: Page) needs { Wire, Engine } {
     let .Some(now) = std.mem.take(mut p.parsing) else { return }
     now.has_looked_ahead = true
-    let encoding = now.parser.encoding() ?? base.Encoding.Utf8
-    let rest = Engine.parse(now.body, false, markup.Options { charset: .Some(encoding.name()), scripting: true }, p.key)
+    let rest = Engine.parse(now.body, false, markup.Options { charset: p.charset.clone(), scripting: true }, p.key)
     p.parsing = .Some(move now)
     let from = p.url.clone()
     let has_base = false
@@ -173,10 +127,16 @@ priv fn Page.look_ahead(mut p: Page) needs { Wire, Engine } {
         if !has_base && rest.is(at, "base") && rest.attr(at, "href") is .Some(href) {
             if join(p.url, href) is .Some(url) { from = url }
             has_base = true
-        } else if rest.is(at, "script") && rest.attr(at, "src") is .Some(src) && is_script(rest, at) { p.ask_early(from, src, .Script) }
+        } else if rest.is(at, "script") && rest.attr(at, "src") is .Some(src) && may_run(rest, at) { p.ask_early(from, src, .Script) }
         else if is_sheet(rest, at) && rest.is(at, "link") { p.ask_early(from, attribute(rest, at, "href"), .Style) }
         at = rest.following(at, dom.DOCUMENT)
     }
+}
+
+/// A guess. `web` decides which scripts run.
+priv fn may_run(doc: dom.Document, node: dom.NodeId) -> bool {
+    let kind = std.text.ascii_lower_str(attribute(doc, node, "type"))
+    (kind.is_empty() || kind == "module" || kind.contains("javascript")) && doc.attr(node, "nomodule").is_none()
 }
 
 priv fn Page.ask_early(mut p: Page, from: str, address: str, purpose: ipc.Purpose) needs { Wire } {

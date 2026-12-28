@@ -165,8 +165,9 @@ fn sends(doc: dom.Document, node: dom.NodeId) -> bool {
 }
 
 /// Sends a form. `submitter` is the button that was clicked, whose own attributes come first.
-fn Page.submit(mut p: Page, form: dom.NodeId, submitter: dom.NodeId, into: ipc.Into) needs { Wire } {
-    if !p.event(form, "submit") { return }
+fn Page.submit(mut p: Page, form: dom.NodeId, submitter: dom.NodeId, into: ipc.Into) needs { Wire } { if p.event(form, "submit") { p.send_form(form, submitter, into) } }
+
+fn Page.send_form(mut p: Page, form: dom.NodeId, submitter: dom.NodeId, into: ipc.Into) needs { Wire } {
     let method = std.text.ascii_lower_str(p.form_attribute(form, submitter, "formmethod", "method")).trim()
     if method == "dialog" { return }
     let kind = std.text.ascii_lower_str(p.form_attribute(form, submitter, "formenctype", "enctype")).trim()

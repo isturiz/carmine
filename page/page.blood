@@ -48,6 +48,17 @@ pub struct Page {
     /// Whether scripts run. It also decides how `<noscript>` is parsed.
     is_scripted: bool = false
     parsing: Option<Parsing> = .None
+    /// What the server says about the encoding.
+    charset: Option<str> = .None
+    /// The parser may get further than it has.
+    can_read: bool = true
+    /// `load` has been fired.
+    has_loaded: bool = false
+    /// The earliest time for the next `requestAnimationFrame`.
+    next_frame: u64 = 0
+    /// What scripts want to be done when they are over, and the keys of the click that they may be about.
+    later: Vec<Later> = []
+    click_keys: ipc.Keys = ipc.Keys {}
     /// There is more to parse or to run, and only messages come first.
     has_more: bool = false
     scripts: Option<web.Scripts> = .None
@@ -233,6 +244,8 @@ pub fn Page.turn(mut p: Page) needs { Wire, Engine } {
         p.go(to, .This, false)
     }
     p.run_scripts()
+    p.finish_loading()
+    p.run_frames(now)
     p.update()
     if p.follows_caret { p.show_caret() }
     p.blink(now)
@@ -241,11 +254,11 @@ pub fn Page.turn(mut p: Page) needs { Wire, Engine } {
 }
 
 /// How long the page can sleep when no message comes: `None` is without end.
-pub fn Page.patience(p: Page, now: u64) -> Option<u64> {
+pub fn Page.patience(p: Page, now: u64) -> Option<u64> needs { Wire } {
     if p.has_more || p.can_draw() && p.needs_drawing() { return .Some(0) }
     let next: Option<u64> = .None
     let first: Option<u64> = if p.is_hidden() { .Some(p.loading.show_by) } else { .None }
-    for due in [first, if p.refresh is .Some(r) { Option.Some(r.0) } else { .None }, p.next_blink()] {
+    for due in [first, p.next_script(now), if p.refresh is .Some(r) { Option.Some(r.0) } else { .None }, p.next_blink()] {
         if due is .Some(t) { next = .Some(if next is .Some(n) { std.num.min(n, t) } else { t }) }
     }
     if next is .Some(t) { .Some(t.saturating_sub(now)) } else { .None }

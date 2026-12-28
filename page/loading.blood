@@ -15,8 +15,9 @@ enum Use {
     Picture { url: str }
     /// All backgrounds with this address.
     Background { url: str }
-    /// The script with this place in `Loading.scripts`.
-    Script { at: u64 }
+    /// A script, or data that a script wants, under the number that `web` gave it.
+    Script { id: u64, url: str }
+    Data { id: u64 }
     /// The font with this place in `WebFonts.faces`, from this address.
     Font { at: u64, url: str }
     /// The site's own picture. When it can't be used and isn't the usual one, that comes next.
@@ -40,12 +41,15 @@ struct Loading {
     backgrounds: std.SecureMap<str, bool>
     /// Pictures that are only wanted when they come near the window (`loading=lazy`).
     lazy: Vec<(dom.NodeId, str, f32)>
-    scripts: Vec<ScriptFile>
     /// Files that were asked for before the parser had come to their elements, by address, and the answers that came before it did.
     early: std.SecureMap<str, u64>
     kept: Map<u64, Option<ipc.Reply>>
     /// Answers for elements that have just been found, for `Page.fetched`.
     arrived: Vec<(u64, Option<ipc.Reply>)>
+    /// Answers for `web`, by its numbers.
+    answers: Vec<(u64, Option<web.Answer>)>
+    /// The document as it was when its sheets were looked for last.
+    sheets_of: u64
     images: layout.Images
     pictures: paint.Pictures
     fonts: WebFonts
@@ -61,7 +65,7 @@ fn Loading.new(key: std.crypto.SipKey) -> Loading {
     Loading {
         next: 1, waiting: Map.new<u64, Use>(), asked: 0, sheets: [], tops: [], parsed: []
         files: std.SecureMap.with_key<str, PictureFile>(key), backgrounds: std.SecureMap.with_key<str, bool>(key), lazy: []
-        scripts: [], early: std.SecureMap.with_key<str, u64>(key), kept: Map.new<u64, Option<ipc.Reply>>(), arrived: []
+        answers: [], sheets_of: std.u64.MAX, early: std.SecureMap.with_key<str, u64>(key), kept: Map.new<u64, Option<ipc.Reply>>(), arrived: []
         images: layout.Images { sizes: Map.new<u32, base.Size>() }
         pictures: paint.Pictures { by_node: Map.new<u32, image.Image>(), by_url: Map.new<str, image.Image>() }
         fonts: WebFonts {}, show_by: 0, is_new: false, is_settled: true
@@ -71,16 +75,18 @@ fn Loading.new(key: std.crypto.SipKey) -> Loading {
 /// A page that hasn't been shown and still lacks a style sheet.
 fn Loading.is_hidden(l: Loading) -> bool { l.is_new && l.sheets.any({ s => s.is_waiting && s.is_urgent }) }
 
-/// Whether something is missing that belongs to the page. Its icon doesn't, nor does what no element has wanted yet.
-fn Loading.is_waiting(l: Loading) -> bool { !l.arrived.is_empty() || l.waiting.values_view().any({ u => !(u is .Icon { .. } | .Early) }) }
+/// Whether something is missing that belongs to the page. Its icon doesn't, nor does what a script asks for itself or what no element has wanted yet.
+fn Loading.is_waiting(l: Loading) -> bool { !l.arrived.is_empty() || l.waiting.values_view().any({ u => !(u is .Icon { .. } | .Data { .. } | .Early) }) }
 
 /// Whether a script or a style sheet from this address is on its way already.
-fn Loading.has_asked(l: Loading, url: str) -> bool { l.scripts.any({ s => s.url == url }) || l.sheets.any({ s => s.url == url && s.is_waiting }) }
+fn Loading.has_asked(l: Loading, url: str) -> bool { l.waiting.values_view().any({ u => u is .Script { url: asked, .. } && asked == url }) || l.sheets.any({ s => s.url == url && s.is_waiting }) }
 
 /// Asks for a file, or gives its number up when the page has asked for too many.
-fn Page.ask(mut p: Page, url: str, purpose: ipc.Purpose, move for_what: Use) -> bool needs { Wire } {
+fn Page.ask(mut p: Page, url: str, purpose: ipc.Purpose, move for_what: Use) -> bool needs { Wire } { p.ask_with(url, purpose, move for_what, "GET", [], []) }
+
+fn Page.ask_with(mut p: Page, url: str, purpose: ipc.Purpose, move for_what: Use, method: str, headers: Vec<(str, str)>, move body: Vec<u8>) -> bool needs { Wire } {
     if p.loading.asked >= MAX_FILES || !can_be_asked(url) { return false }
-    if !(for_what is .Icon { .. } | .Early) {
+    if !(for_what is .Icon { .. } | .Data { .. } | .Early) {
         p.loading.is_settled = false
         if p.loading.early.remove(without_fragment(url)) is .Some(id) {
             p.loading.waiting.insert(id, move for_what)
@@ -92,7 +98,7 @@ fn Page.ask(mut p: Page, url: str, purpose: ipc.Purpose, move for_what: Use) -> 
     p.loading.next += 1
     p.loading.asked += 1
     p.loading.waiting.insert(id, move for_what)
-    Wire.send(.Fetch { id, url: without_fragment(url), method: "GET", headers: [], body: [], purpose })
+    Wire.send(.Fetch { id, url: without_fragment(url), method: method.clone(), headers: headers.clone(), body: move body, purpose })
     true
 }
 
@@ -132,8 +138,9 @@ fn Page.load(mut p: Page, url: str, headers: Vec<(str, str)>, move body: Vec<u8>
     if kind.starts_with("image/") && kind != "image/svg+xml" { p.show_picture(body) }
     else if is_plain(kind) { p.show_text(body) }
     else {
-        let options = markup.Options { charset: charset(headers), scripting: p.is_scripted }
-        if p.is_scripted && !is_xml(kind) { p.begin_parsing(options, move body); return }
+        p.charset = charset(headers)
+        let options = markup.Options { charset: p.charset.clone(), scripting: p.is_scripted }
+        if p.is_scripted && !is_xml(kind) { p.begin_parsing(move options, move body); return }
         p.doc = Engine.parse(body, is_xml(kind), options, p.key)
     }
     p.seen = p.doc.revision
@@ -191,7 +198,7 @@ fn Page.introduce(mut p: Page) needs { Wire } {
         Wire.send(.Title { text: clipped(title, 4_096) })
         p.title = .Some(title)
     }
-    if p.icon is .Some(old) && old == icon || !p.is_parsed() { return }
+    if p.icon is .Some(old) && old == icon || !p.is_read() { return }
     p.icon = .Some(icon.clone())
     if icon is .Some(url) { p.want_icon(url, false) } else { p.want_usual_icon() }
 }
@@ -259,8 +266,8 @@ fn Page.fetched(mut p: Page, id: u64, move reply: Option<ipc.Reply>) needs { Wir
         .Background { url } => if good && move reply is .Some(r) { p.background_came(url, r.body) }
         .Font { at, url } => p.font_came(at, url, if good && move reply is .Some(r) { r.body.clone() } else { [] })
         .Icon { is_usual } => p.icon_came(if good && move reply is .Some(r) { r.body.clone() } else { [] }, is_usual)
-        .Script { at } => if at < p.loading.scripts.len() {
-            if good && move reply is .Some(r) { p.loading.scripts[at].source = .Some(base.decode(r.body, if charset(r.headers) is .Some(name) && base.Encoding.from_label(name) is .Some(e) { e } else { p.encoding() })) } else { p.loading.scripts[at].is_failed = true }
+        .Script { id, .. } | .Data { id } => {
+            p.loading.answers.push((id, if move reply is .Some(r) { .Some(web.Answer { status: r.status, url: r.url, headers: r.headers, body: r.body }) } else { .None }))
         }
         .Early => p.loading.kept.insert(id, move reply)
     }
@@ -268,10 +275,9 @@ fn Page.fetched(mut p: Page, id: u64, move reply: Option<ipc.Reply>) needs { Wir
 
 /// Says once that everything has come and is shown.
 fn Page.settle(mut p: Page) needs { Wire } {
-    if !p.has_started || p.loading.is_settled || p.loading.is_waiting() || !p.is_parsed() { return }
+    if !p.has_started || p.loading.is_settled || p.loading.is_waiting() || !p.is_read() { return }
     // The pattern is never laid out and always has something new to show. Every other page is settled when all that has come is on the screen.
     if p.pattern.is_none() && (p.url.is_empty() || p.is_stale() || p.can_draw() && p.needs_drawing()) { return }
     p.loading.is_settled = true
-    let _ = p.event(dom.DOCUMENT, "load")
     Wire.send(.Settled)
 }

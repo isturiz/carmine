@@ -12,7 +12,7 @@ priv fn scripted_from(move body: Vec<u8>, kind: str) -> Page needs { Wire, Engin
 }
 
 /// What an expression gives, or its error after "!".
-priv fn eval(mut p: Page, source: str) -> str needs { Wire } { match p.evaluate(source) { .Ok(v) => v, .Err(e) => "!$e" } }
+priv fn eval(mut p: Page, source: str) -> str needs { Wire, Engine } { match p.evaluate(source) { .Ok(v) => v, .Err(e) => "!$e" } }
 
 /// Answers a fetch of this file with a text, and lets the page go on.
 priv fn give(mut p: Page, asked: Vec<(u64, str, ipc.Purpose)>, name: str, body: str) needs { Wire, Engine } {
@@ -57,7 +57,7 @@ test "what the rest of the page needs is asked for while the parser waits, and o
     provide { Wire.Taped, Engine.Live } {
         let p = scripted("<base href=\"/b/\"><link rel=stylesheet href=1.css>$NOTE<script src=a.js></script><link rel=stylesheet href=2.css><script src=b.js></script><script src=b.js></script><script type=module src=m.js></script><script type=text/template src=t.js></script>")
         let asked = fetches(Desk.sent())
-        assert [f.1.clone() for f in asked] == ["https://a.test/b/1.css", "https://a.test/b/a.js", "https://a.test/b/2.css", "https://a.test/b/b.js"]
+        assert [f.1.clone() for f in asked] == ["https://a.test/b/1.css", "https://a.test/b/a.js", "https://a.test/b/2.css", "https://a.test/b/b.js", "https://a.test/b/m.js"]
         // An answer that comes before its element is kept for it.
         give(mut p, asked, "b.js", "note('b')")
         give(mut p, asked, "2.css", "p { color: red }")
@@ -70,6 +70,8 @@ test "what the rest of the page needs is asked for while the parser waits, and o
         assert eval(mut p, "log") == "a0b0"
         give(mut p, more, "b.js", "note('c')")
         assert eval(mut p, "log") == "a0b0c0"
+        give(mut p, asked, "m.js", "note('m'); export default 1")
+        assert eval(mut p, "log") == "a0b0c0m0"
         assert p.loading.parsed.len() == 2 && p.loading.parsed.all({ s => !s.rules.is_empty() })
     }
 }
@@ -133,13 +135,11 @@ test "a script without end is stopped, and the page lives on" {
     provide { Wire.Taped, Engine.Live } {
         Desk.tick(100)
         let p = scripted("$NOTE<script>while (true) {}</script><script>note('b')</script><p>x</p>")
-        // Each took its time, so the page looks at its messages between them.
-        let turns = 1u64
+        let turns = 0u64
         while p.has_more && turns < 20 { p.turn(); turns += 1 }
-        assert turns > 5 && turns < 20
         Desk.tick(0)
         assert eval(mut p, "log") == "b0"
-        assert p.is_parsed()
+        assert p.is_read()
     }
 }
 
@@ -181,5 +181,44 @@ test "scripts of the page before are gone, and local time is that of the browser
         }
         assert eval(mut p, "[new Date(999999).getTimezoneOffset(), new Date(1000000).getTimezoneOffset()].join()") == "-60,-120"
         assert eval(mut p, "Date.now()") == "1798329601000"
+    }
+}
+
+test "timers, frames and what a script puts in go through the loop of the page" {
+    provide { Wire.Taped, Engine.Live } {
+        let p = scripted("$NOTE<script>setTimeout(() => note('t'), 50); let n = 0; requestAnimationFrame(function f() { note('f'); if (++n < 3) requestAnimationFrame(f) }); let s = document.createElement('script'); s.src = 's.js'; document.body.append(s); document.write('<p>w</p><script>note(\"w\")</scr' + 'ipt>'); addEventListener('load', () => note('l'))</script><p>x</p>")
+        assert eval(mut p, "log") == "w1f2"
+        assert !p.has_loaded
+        give(mut p, fetches(Desk.sent()), "s.js", "note('s')")
+        assert eval(mut p, "log") == "w1f2s2l2"
+        // The next frame isn't due before some milliseconds have passed, and nothing has to be asked for in between.
+        assert p.patience(Wire.now_ms()) == .Some(FRAME_MS)
+        for _ in 0..4 { Desk.pass(FRAME_MS); p.turn() }
+        assert eval(mut p, "log") == "w1f2s2l2f2f2"
+        let _ = show(mut p)
+        assert p.patience(Wire.now_ms()) == .Some(50 - 4 * FRAME_MS)
+        Desk.pass(50 - 4 * FRAME_MS)
+        p.turn()
+        assert eval(mut p, "log") == "w1f2s2l2f2f2t2"
+        assert p.patience(Wire.now_ms()).is_none()
+        // Nobody sees a hidden page, so there are no frames for it.
+        p.take(.Visible { on: false })
+        let _ = eval(mut p, "requestAnimationFrame(() => note('h'))")
+        p.turn()
+        assert !eval(mut p, "log").contains("h") && p.patience(Wire.now_ms()).is_none()
+    }
+}
+
+test "a script can click a link and send a form, once it is over" {
+    provide { Wire.Taped, Engine.Live } {
+        let p = scripted("<body><a id=a href=next>a</a><form id=f action=send><input name=q value=1></form>")
+        let _ = Desk.sent()
+        assert eval(mut p, "document.getElementById('a').click(); document.title = 'after'") == "after"
+        assert target(Desk.sent()) is .Some(went) && went.url == "https://a.test/dir/next"
+        let _ = eval(mut p, "document.getElementById('f').submit()")
+        assert target(Desk.sent()) is .Some(went) && went.url == "https://a.test/dir/send?q=1"
+        // A form that a listener holds back isn't sent, and what is gone does no harm.
+        let _ = eval(mut p, "let f = document.getElementById('f'); f.onsubmit = () => false; f.requestSubmit(); let a = document.getElementById('a'); a.click(); a.remove()")
+        assert target(Desk.sent()) is .Some(went) && went.url == "https://a.test/dir/next"
     }
 }
