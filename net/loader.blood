@@ -18,7 +18,7 @@ namespace net
 priv const LOOKUPS: u64 = 4
 
 /// What both threads look at, never for long.
-priv struct Memory { priv jar: CookieJar, priv hosts: SecureHosts }
+priv struct Memory { priv jar: CookieJar, priv hosts: SecureHosts, priv broken: Vec<BrokenStart> = [] }
 
 pub linear struct Loader {
     priv commands: std.sync.Sink<Command>
@@ -149,6 +149,9 @@ pub fn Loader.take_cookie_changes(l: Loader) -> Vec<net.kept.CookieChange> { std
 
 /// Hosts that asked for encryption since the last call, for the profile.
 pub fn Loader.take_host_changes(l: Loader) -> Vec<net.kept.HostChange> { std.sync.Shared.with_mutex(l.memory, { mut m => m.hosts.take_changes() }) }
+
+/// Connections that broke before the first answer, since the last call. They name hosts, so they are for the screen and not for a file.
+pub fn Loader.take_broken_starts(l: Loader) -> Vec<BrokenStart> { std.sync.Shared.with_mutex(l.memory, { mut m => std.mem.take(mut m.broken) }) }
 
 /// Forgets cookies: all, or those of one host's site. The changes tell the profile.
 pub fn Loader.clear_cookies(l: Loader, host: Option<str>) { std.sync.Shared.with_mutex(l.memory, { mut m => m.jar.clear(host) }) }

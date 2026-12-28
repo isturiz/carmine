@@ -1,0 +1,67 @@
+/// Connections that came to nothing before the first answer, with everything there is to know about them. A person sees one sentence about a failed load, and this is for whoever has to find out why.
+namespace net
+
+/// How far a connection had come.
+@derive(Copy, Eq, Show)
+pub enum StartStep {
+    /// Looking up the name of the host.
+    Name
+    /// Connecting to one of its addresses.
+    Connect
+    Encrypt
+    /// The request was out, and nothing had come back.
+    Answer
+}
+
+@derive(Eq, Show)
+pub struct BrokenStart {
+    pub host: str
+    /// Empty when no address had answered yet.
+    pub address: str = ""
+    /// 1 for the first try, and one more for each that follows without a connection in between.
+    pub attempt: u32 = 1
+    pub step: StartStep
+    pub version: TlsVersion = .Newest
+    /// In milliseconds: since the connection was asked for, and since this step began.
+    pub after: u64 = 0
+    pub in_step: u64 = 0
+    /// Bytes on the wire.
+    pub sent: u64 = 0
+    pub received: u64 = 0
+    /// The alert's code, the end of the stream, a time-out, or what the library or the system said.
+    pub cause: str
+}
+
+/// Everything in one line.
+pub fn BrokenStart.text(b: BrokenStart) -> str {
+    let place = if b.address.is_empty() { b.host.clone() } else { "${b.host} (${b.address})" }
+    let step = match b.step { .Name => "looking up the name", .Connect => "connecting", .Encrypt => if b.version is .Newest { "encrypting with TLS 1.3" } else { "encrypting with TLS 1.2" }, .Answer => "waiting for the first answer" }
+    "$place, try ${b.attempt}: ${b.cause} while $step, after ${b.in_step} ms of it and ${b.after} ms in all, ${b.sent} bytes sent and ${b.received} received"
+}
+
+/// The most that are kept. The oldest go first.
+priv const MAX_BROKEN: u64 = 100
+
+/// Writes down a connection that is about to be given up. `attempt` counts from 1.
+priv fn note_broken(mut e: Engine, i: u64, error: Error, attempt: u32) {
+    let c = e.conns[i].stage
+    let step: StartStep = match c { .Free => return, .Naming => .Name, .Dialling => .Connect, .Securing => .Encrypt, .Ready => .Answer }
+    let (sent, received) = line_traffic(e.conns[i].line)
+    let cause = if !e.conns[i].cause.is_empty() { e.conns[i].cause.clone() } else {
+        match error {
+            .Timeout { .. } => "time out"
+            .Name { fault, .. } => "$fault"
+            .Connect { fault, .. } => "$fault"
+            .BadResponse { fault, .. } => "$fault"
+            other => "$other"
+        }
+    }
+    let note = BrokenStart {
+        host: e.conns[i].host.clone(), address: e.conns[i].address.clone(), attempt, step, version: e.conns[i].version
+        after: (e.now - e.conns[i].began) / MS, in_step: (e.now - e.conns[i].stepped) / MS, sent, received, cause
+    }
+    std.sync.Shared.with_mutex(e.memory, { mut m =>
+        if m.broken.len() >= MAX_BROKEN { let _ = m.broken.try_remove(0) }
+        m.broken.push(note.clone())
+    })
+}

@@ -26,22 +26,26 @@ pub enum TlsVersion {
 pub struct TlsLink { priv state: TlsState, priv host: str }
 
 priv enum TlsState {
-    Starting { hs: tls.io.Handshake }
-    Open { stream: tls.io.Stream }
-    OldStarting { wire: OldWire, hs: net.tls12.Handshake }
-    OldOpen { wire: OldWire, session: net.tls12.Session, alpn: Option<str> }
-    Gone
+    Starting { wire: Wire, hs: Handshaker }
+    Open { wire: Wire, session: Sealer, alpn: Option<str> }
+    /// With the bytes that went over the wire until then.
+    Gone { sent: u64, received: u64 }
 }
 
-/// A socket under TLS 1.2, with what has arrived and what waits to go out.
-priv struct OldWire { priv fd: std.os.Fd, priv rx: std.bytes.Bytes, priv tx: std.bytes.Bytes }
+/// Blood's `tls` for TLS 1.3 and `net.tls12` for older servers. Neither knows of sockets.
+priv enum Handshaker { New { hs: tls.TlsHandshake }, Old { hs: net.tls12.Handshake } }
+priv enum Sealer { New { session: tls.Session }, Old { session: net.tls12.Session } }
+
+/// A socket, with what has arrived and what waits to go out.
+priv struct Wire { priv fd: std.os.Fd, priv rx: std.bytes.Bytes, priv tx: std.bytes.Bytes, priv sent: u64 = 0, priv received: u64 = 0 }
 
 /// Where a handshake stands.
 pub enum TlsStep {
     Waiting
     /// The certificate is good. `alpn` is what the server chose of the protocols offered.
     Open { alpn: Option<str> }
-    Failed { error: Error }
+    /// `cause` is what the library says, for whoever looks for a mistake.
+    Failed { error: Error, cause: str }
 }
 
 /// What became of a read or a write.
@@ -57,27 +61,20 @@ pub enum Moved {
 
 /// For the poller. `None` once the connection has gone.
 pub fn TlsLink.raw_fd(l: TlsLink) -> Option<i32> {
-    match l.state {
-        .Starting { hs } => .Some(hs.borrow_fd().raw_fd())
-        .Open { stream } => .Some(stream.borrow_fd().raw_fd())
-        .OldStarting { wire, .. } => .Some(wire.fd.borrow().raw_fd())
-        .OldOpen { wire, .. } => .Some(wire.fd.borrow().raw_fd())
-        .Gone => .None
-    }
+    match l.state { .Starting { wire, .. } | .Open { wire, .. } => .Some(wire.fd.borrow().raw_fd()), .Gone { .. } => .None }
 }
 
-/// Whether the socket has to become writable before this connection can go on.
+/// Whether something still waits to go out.
 pub fn TlsLink.wants_write(l: TlsLink) -> bool {
-    match l.state {
-        .Starting { hs } => hs.wants_write()
-        .Open { stream } => stream.wants_write()
-        .OldStarting { wire, .. } => wire.tx.len() > 0
-        .OldOpen { wire, .. } => wire.tx.len() > 0
-        .Gone => false
-    }
+    match l.state { .Starting { wire, .. } | .Open { wire, .. } => wire.tx.len() > 0, .Gone { .. } => false }
 }
 
-/// Blood's `tls` for TLS 1.3, and `net.tls12` for older servers. Neither checks for revoked certificates. `roots` are the authorities to trust.
+/// Bytes sent and received, as they went over the wire.
+pub fn TlsLink.traffic(l: TlsLink) -> (u64, u64) {
+    match l.state { .Starting { wire, .. } | .Open { wire, .. } => (wire.sent, wire.received), .Gone { sent, received } => (sent, received) }
+}
+
+/// Encrypts with TLS 1.3, or 1.2 where that is asked for. Nothing checks for revoked certificates. `roots` are the authorities to trust.
 pub layer Tls.Blood(roots: view std.sync.Shared<tls.TrustStore>): Tls needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
     fn start(move fd: std.os.Fd, host: str, alpn: Vec<str>, version: TlsVersion) -> TlsLink { blood_start(move fd, host, alpn, version, roots) }
     fn advance(mut link: TlsLink) -> TlsStep { blood_advance(mut link, roots) }
@@ -86,38 +83,46 @@ pub layer Tls.Blood(roots: view std.sync.Shared<tls.TrustStore>): Tls needs { st
     fn close(move link: TlsLink) {
         let TlsLink { state, .. } = link
         match move state {
-            .Starting { hs } => hs.close()
-            .Open { stream } => { let _ = stream.shutdown_write().close() }
-            .OldStarting { wire, hs } => { hs.wipe(); end_wire(move wire) }
-            .OldOpen { wire, session, .. } => {
-                session.close(mut wire.tx)
+            .Starting { wire, hs } => { drop_handshaker(move hs); end_wire(move wire) }
+            .Open { wire, session, .. } => {
+                match move session {
+                    .New { session } => session.close_notify(mut wire.tx)
+                    .Old { session } => session.close(mut wire.tx)
+                }
                 let _ = send_wire(mut wire)
                 end_wire(move wire)
             }
-            .Gone => ()
+            .Gone { .. } => ()
         }
     }
+}
+
+priv fn drop_handshaker(move hs: Handshaker) {
+    match move hs { .New { hs } => { let _ = hs.abort() }, .Old { hs } => hs.wipe() }
 }
 
 priv fn blood_start(move fd: std.os.Fd, host: str, alpn: Vec<str>, version: TlsVersion, roots: std.sync.Shared<tls.TrustStore>) -> TlsLink needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
     let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1] } else { host }
     let name: Option<tls.ServerName> = try { .Some(tls.ServerName.parse(bare)?) } catch { tls.BadServerName { .. } => .None }
     let random: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(if version is .Newest { 32 } else { net.tls12.ENTROPY })?) } catch { std.os.Errno { .. } => .None }
+    let now = std.sys.Clock.wall()
     match (move name, move random) {
-        (.Some(name), .Some(random)) if version is .Older => {
-            let hs = net.tls12.Handshake.new(net.tls12.Config { server_name: name.clone(), alpn: alpn.clone(), now: std.sys.Clock.wall() }, random)
-            TlsLink { state: .OldStarting { wire: OldWire { fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }, hs }, host: host.clone() }
-        }
         (.Some(name), .Some(random)) => {
-            let client = tls.Client.from_shared(name, std.sync.Shared.share(roots), alpn.clone(), [])
-            let hs = tls.io.Handshake.from_client_manual(client, move fd, tls.array32(random), std.sys.Clock.wall())
-            client.close()
-            TlsLink { state: .Starting { hs }, host: host.clone() }
+            let hs: Handshaker = match version {
+                .Newest => {
+                    let client = tls.Client.from_shared(name, std.sync.Shared.share(roots), alpn.clone(), [])
+                    let hs = client.handshake(tls.array32(random), now)
+                    client.close()
+                    .New { hs }
+                }
+                .Older => .Old { hs: net.tls12.Handshake.new(net.tls12.Config { server_name: name.clone(), alpn: alpn.clone(), now }, random) }
+            }
+            TlsLink { state: .Starting { wire: Wire { fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }, hs }, host: host.clone() }
         }
         // No name to prove, or no secret keys: `advance` reports it.
         _ => {
             std.sys.Net.close(move fd) ?? ()
-            TlsLink { state: .Gone, host: host.clone() }
+            TlsLink { state: .Gone { sent: 0, received: 0 }, host: host.clone() }
         }
     }
 }
@@ -125,61 +130,74 @@ priv fn blood_start(move fd: std.os.Fd, host: str, alpn: Vec<str>, version: TlsV
 priv fn blood_advance(mut link: TlsLink, roots: std.sync.Shared<tls.TrustStore>) -> TlsStep needs { std.sys.Net } {
     let state = move link.state
     match move state {
-        .Starting { hs } => {
-            let next = try hs.advance()
-            match move next {
-                .Ok(.Waiting { hs: waiting }) => { link.state = .Starting { hs: waiting }; .Waiting }
-                .Ok(.Open { stream }) => {
-                    let alpn = stream.alpn()
-                    link.state = .Open { stream }
-                    .Open { alpn }
-                }
-                .Err(e) => { link.state = .Gone; .Failed { error: tls_error(link.host, e) } }
-            }
-        }
-        .Open { stream } => {
-            let alpn = stream.alpn()
-            link.state = .Open { stream }
-            .Open { alpn }
-        }
-        .OldStarting { wire, hs } => {
-            let (next, step) = old_advance(link.host, move wire, move hs, roots)
+        .Starting { wire, hs } => {
+            let (next, step) = shake(link.host, move wire, move hs, roots)
             link.state = next
             step
         }
-        .OldOpen { wire, session, alpn } => {
+        .Open { wire, session, alpn } => {
             let chosen = alpn.clone()
-            link.state = .OldOpen { wire, session, alpn }
+            link.state = .Open { wire, session, alpn }
             .Open { alpn: chosen }
         }
-        .Gone => { link.state = .Gone; .Failed { error: .Secure { host: link.host.clone(), fault: .Protocol } } }
+        .Gone { sent, received } => { link.state = .Gone { sent, received }; .Failed { error: .Secure { host: link.host.clone(), fault: .Protocol }, cause: "never began" } }
     }
 }
 
-/// Goes on with a TLS 1.2 handshake until the socket has nothing more to give.
-priv fn old_advance(host: str, move wire: OldWire, move hs: net.tls12.Handshake, roots: std.sync.Shared<tls.TrustStore>) -> (TlsState, TlsStep) needs { std.sys.Net } {
-    loop {
-        let step = std.sync.Shared.with(roots, { r => try hs.step(r, mut wire.rx, mut wire.tx) })
-        let sent = send_wire(mut wire)
-        let failure: Option<Error> = match step {
-            .Err(e) => .Some(old_error(host, hs, e))
-            .Ok(.Done { session, alpn }) => {
-                let chosen = alpn.clone()
-                return (.OldOpen { wire, session, alpn }, .Open { alpn: chosen })
+/// How far one step of a handshake came.
+priv enum Shaken { More { hs: Handshaker }, Done { session: Sealer, alpn: Option<str> }, Broken { error: Error, cause: str } }
+
+priv fn shake_once(host: str, move hs: Handshaker, roots: std.sync.Shared<tls.TrustStore>, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Shaken {
+    match move hs {
+        .New { hs } => match move (try hs.step(mut rx, mut tx)) {
+            .Ok(.NeedMore { hs }) => .More { hs: .New { hs } }
+            .Ok(.Established { session, peer }) => .Done { session: .New { session }, alpn: peer.alpn.clone() }
+            .Err(e) => .Broken { error: tls_error(host, e), cause: "$e" }
+        }
+        .Old { hs } => {
+            let step = std.sync.Shared.with(roots, { r => try hs.step(r, mut rx, mut tx) })
+            match move step {
+                .Ok(.Waiting) => .More { hs: .Old { hs } }
+                .Ok(.Done { session, alpn }) => .Done { session: .Old { session }, alpn }
+                .Err(e) => { let error = old_error(host, hs, e); hs.wipe(); .Broken { error, cause: "$e" } }
             }
-            .Ok(.Waiting) => if sent is .Failed { fault } { .Some(.Connect { host: host.clone(), port: 443, fault }) } else {
-                match receive_wire(mut wire) {
-                    .Some => continue
-                    .Blocked => return (.OldStarting { wire, hs }, .Waiting)
-                    .Ended | .Failed { fault: .Closed } => .Some(.Secure { host: host.clone(), fault: .Closed })
-                    .Failed { fault } => .Some(.Connect { host: host.clone(), port: 443, fault })
+        }
+    }
+}
+
+/// Goes on with a handshake until it's over or the socket has nothing more to give.
+priv fn shake(host: str, move wire: Wire, move hs: Handshaker, roots: std.sync.Shared<tls.TrustStore>) -> (TlsState, TlsStep) needs { std.sys.Net } {
+    loop (now: Handshaker = hs) {
+        let step = shake_once(host, move now, roots, mut wire.rx, mut wire.tx)
+        // An alert goes out too, if it can.
+        let sent = send_wire(mut wire)
+        match move step {
+            .Done { session, alpn } => {
+                let chosen = alpn.clone()
+                return (.Open { wire, session, alpn }, .Open { alpn: chosen })
+            }
+            .Broken { error, cause } => return give_up(move wire, error, cause)
+            .More { hs: next } => {
+                let got = if sent is .Failed { sent } else { receive_wire(mut wire) }
+                match got {
+                    .Some => continue(next)
+                    .Blocked => return (.Starting { wire, hs: next }, .Waiting)
+                    .Ended => { drop_handshaker(move next); return give_up(move wire, .Secure { host: host.clone(), fault: .Closed }, "end of stream") }
+                    .Failed { fault } => {
+                        drop_handshaker(move next)
+                        let error: Error = if fault is .Closed { .Secure { host: host.clone(), fault: .Closed } } else { .Connect { host: host.clone(), port: 443, fault } }
+                        return give_up(move wire, error, "socket: $fault")
+                    }
                 }
             }
         }
-        hs.wipe()
-        end_wire(move wire)
-        return (.Gone, .Failed { error: failure ?? .Secure { host: host.clone(), fault: .Protocol } })
     }
+}
+
+priv fn give_up(move wire: Wire, error: Error, cause: str) -> (TlsState, TlsStep) needs { std.sys.Net } {
+    let (sent, received) = (wire.sent, wire.received)
+    end_wire(move wire)
+    (.Gone { sent, received }, .Failed { error: error.clone(), cause: cause.clone() })
 }
 
 /// Why a TLS 1.2 handshake failed. A server that lacks what makes TLS 1.2 safe is as old as one that lacks TLS 1.2.
@@ -192,34 +210,51 @@ priv fn old_error(host: str, hs: net.tls12.Handshake, e: tls.Error) -> Error {
 }
 
 /// Sends as much of `tx` as the socket takes.
-priv fn send_wire(mut w: OldWire) -> Moved needs { std.sys.Net } {
+priv fn send_wire(mut w: Wire) -> Moved needs { std.sys.Net } {
     while w.tx.len() > 0 {
         match (try std.sys.Net.send_from(w.fd, w.tx, 0)) {
-            .Ok(n) => w.tx.consume(n)
+            .Ok(0) => return .Failed { fault: .Closed }
+            .Ok(n) => { w.tx.consume(n); w.sent += n }
             .Err(e) => return if e.kind is .WouldBlock { .Blocked } else { .Failed { fault: connect_fault(e.kind) } }
         }
     }
     .Some { n: 0 }
 }
 
-priv fn receive_wire(mut w: OldWire) -> Moved needs { std.sys.Net } {
-    match (try std.sys.Net.recv_upto(w.fd, mut w.rx, 32768)) {
+priv fn receive_wire(mut w: Wire) -> Moved needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(w.fd, mut w.rx, 65536)) {
         .Ok(0) => .Ended
-        .Ok(n) => .Some { n }
+        .Ok(n) => { w.received += n; .Some { n } }
         .Err(e) => if e.kind is .WouldBlock { .Blocked } else { .Failed { fault: connect_fault(e.kind) } }
     }
 }
 
-priv fn end_wire(move w: OldWire) needs { std.sys.Net } {
-    let OldWire { fd, .. } = w
+priv fn end_wire(move w: Wire) needs { std.sys.Net } {
+    let Wire { fd, .. } = w
     std.sys.Net.close(move fd) ?? ()
 }
 
-/// Gives the content of one record, like `tls.io` does. What has arrived behind it stays for the next call.
-priv fn old_read(mut wire: OldWire, mut session: net.tls12.Session, mut into: std.bytes.Bytes) -> Moved needs { std.sys.Net } {
+priv fn open_with(mut s: Sealer, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Result<tls.Opened, tls.Error> {
+    let taken = move s
+    match move taken {
+        .New { session } => { let got = try session.open(mut rx, mut plain, mut tx); s = .New { session }; got }
+        .Old { session } => { let got = try session.open(mut rx, mut plain, mut tx); s = .Old { session }; got }
+    }
+}
+
+priv fn seal_with(mut s: Sealer, bytes: [u8], mut tx: std.bytes.Bytes) -> Result<(), tls.Error> {
+    let taken = move s
+    match move taken {
+        .New { session } => { tx.reserve(tls.sealed_len(bytes.len())); let done = session.seal(bytes, mut tx); s = .New { session }; done }
+        .Old { session } => { let done = try session.seal(bytes, mut tx); s = .Old { session }; done }
+    }
+}
+
+/// Gives the content of one record. What has arrived behind it stays for the next call.
+priv fn read_wire(mut wire: Wire, mut session: Sealer, mut into: std.bytes.Bytes) -> Moved needs { std.sys.Net } {
     let before = into.len()
     loop {
-        let opened = try session.open(mut wire.rx, mut into, mut wire.tx)
+        let opened = open_with(mut session, mut wire.rx, mut into, mut wire.tx)
         // An answer that the protocol wants goes out when it can.
         let _ = send_wire(mut wire)
         match opened {
@@ -231,17 +266,17 @@ priv fn old_read(mut wire: OldWire, mut session: net.tls12.Session, mut into: st
             .Ok(.NeedMore) => match receive_wire(mut wire) {
                 .Some => ()
                 // Without a goodbye, nobody knows whether that was all.
-                .Ended => { session.kill(); return .Failed { fault: .Closed } }
+                .Ended => return .Failed { fault: .Closed }
                 other => return other
             }
         }
     }
 }
 
-priv fn old_write(mut wire: OldWire, mut session: net.tls12.Session, bytes: [u8]) -> Moved needs { std.sys.Net } {
+priv fn write_wire(mut wire: Wire, mut session: Sealer, bytes: [u8]) -> Moved needs { std.sys.Net } {
     let before = send_wire(mut wire)
     if !(before is .Some) { return before }
-    if (try session.seal(bytes, mut wire.tx)) is .Err { return .Failed { fault: .Closed } }
+    if seal_with(mut session, bytes, mut wire.tx) is .Err { return .Failed { fault: .Closed } }
     let sent = send_wire(mut wire)
     // What is left is encrypted already and goes out by itself.
     if sent is .Failed { sent } else { .Some { n: bytes.len() } }
@@ -250,14 +285,9 @@ priv fn old_write(mut wire: OldWire, mut session: net.tls12.Session, bytes: [u8]
 priv fn blood_read(mut link: TlsLink, mut into: std.bytes.Bytes) -> Moved needs { std.sys.Net } {
     let state = move link.state
     match move state {
-        .Open { stream } => {
-            let (next, flow) = stream.read(mut into)
-            link.state = .Open { stream: next }
-            moved(flow)
-        }
-        .OldOpen { wire, session, alpn } => {
-            let got = old_read(mut wire, mut session, mut into)
-            link.state = .OldOpen { wire, session, alpn }
+        .Open { wire, session, alpn } => {
+            let got = read_wire(mut wire, mut session, mut into)
+            link.state = .Open { wire, session, alpn }
             got
         }
         other => { link.state = move other; .Failed { fault: .Other } }
@@ -267,30 +297,12 @@ priv fn blood_read(mut link: TlsLink, mut into: std.bytes.Bytes) -> Moved needs 
 priv fn blood_write(mut link: TlsLink, bytes: [u8]) -> Moved needs { std.sys.Net } {
     let state = move link.state
     match move state {
-        .Open { stream } => {
-            let (next, flow) = stream.write(bytes)
-            link.state = .Open { stream: next }
-            moved(flow)
-        }
-        .OldOpen { wire, session, alpn } => {
-            let sent = old_write(mut wire, mut session, bytes)
-            link.state = .OldOpen { wire, session, alpn }
+        .Open { wire, session, alpn } => {
+            let sent = write_wire(mut wire, mut session, bytes)
+            link.state = .Open { wire, session, alpn }
             sent
         }
         other => { link.state = move other; .Failed { fault: .Other } }
-    }
-}
-
-priv fn moved(flow: tls.io.Flow) -> Moved {
-    match flow {
-        .Moved { n } => .Some { n }
-        .Blocked => .Blocked
-        .Ended => .Ended
-        .Failed { error } => .Failed { fault: match error {
-            .Io { fault } => connect_fault(fault.kind)
-            .Truncated { .. } => .Closed
-            _ => .Other
-        } }
     }
 }
 

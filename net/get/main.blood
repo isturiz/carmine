@@ -38,6 +38,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             let _ = loader.wait(1000)
             let events: Vec<(net.LoadId, net.Event)> = []
             loader.poll(mut events)
+            for b in loader.take_broken_starts() { lines.push("        ${b.text()}") }
             for (id, event) in events {
                 let ms = (std.sys.Clock.now() - begun) / 1000000
                 let at = open.find_index({ o => o.0 == id }) ?? continue

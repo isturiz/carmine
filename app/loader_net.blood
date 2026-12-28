@@ -42,6 +42,7 @@ pub layer Loader.Net(move config: net.Config, move folders: FileFolders): Loader
     fn take_changes() -> SiteChanges {
         nets.with { n => if n.usual.is_empty_linear() { SiteChanges {} } else { SiteChanges { cookies: n.usual[0].take_cookie_changes(), hosts: n.usual[0].take_host_changes() } } }
     }
+    fn take_broken_starts() -> Vec<net.BrokenStart> { nets.with { n => if n.usual.is_empty_linear() { [] } else { n.usual[0].take_broken_starts() } } }
     fn forget_private() { nets.with { mut n => n.forget_private() } }
     fn forget_all() {
         nets.with { mut n =>

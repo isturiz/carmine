@@ -129,7 +129,7 @@ priv fn read_line(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll,
     e.conns[i].unread = false
     while total < e.config.limits.turn && !e.paused {
         match line_read(mut e.conns[i].line, mut e.conns[i].rx) {
-            .Some { n } => { total += n; e.conns[i].last_used = e.now; e.conns[i].pinged = 0; digest(mut e, i) }
+            .Some { n } => { total += n; e.conns[i].last_used = e.now; e.conns[i].pinged = 0; e.conns[i].heard = true; digest(mut e, i) }
             .Blocked => return
             .Ended => return conn_ended(mut e, i)
             .Failed { fault } => return conn_broke(mut e, i, fault)
@@ -353,6 +353,10 @@ priv fn conn_broke(mut e: Engine, i: u64, fault: ConnectFault) needs { Tls, std.
     let port = e.conns[i].port
     let ids = loads_on(e.conns[i])
     let key = e.conns[i].group.clone()
+    if !e.conns[i].heard && !ids.is_empty() {
+        let l = load_index(e, ids[0])
+        note_broken(mut e, i, .Connect { host: host.clone(), port, fault }, if l < e.loads.len() { e.loads[l].retries + 1 } else { 1 })
+    }
     free_conn(mut e, i)
     for id in ids {
         let l = load_index(e, id)
@@ -375,6 +379,8 @@ priv fn conn_failed(mut e: Engine, i: u64, error: Error) needs { Tls, std.sys.Ne
     let version = e.conns[i].version
     let stumble = !was_open && is_stumble(error)
     if stumble { shun(mut e, e.conns[i].address.clone()) }
+    // A server that only knows TLS 1.2 is no fault, and is asked again in a moment.
+    if !was_open && !(error is .Secure { fault: .OldVersion, .. } && version is .Newest) { let g = group_index(mut e, key); note_broken(mut e, i, error, e.groups[g].stumbles + 1) }
     free_conn(mut e, i)
     for id in ids { fail_load(mut e, id, error) }
     let others = false

@@ -18,7 +18,7 @@ priv fn visit(chain: Vec<Vec<u8>>, root: Vec<u8>, host: str) -> Result<(), Error
         let end: Result<(), Error> = loop (left: u64 = 2000) {
             match Tls.advance(mut link) {
                 .Open { .. } => break .Ok(())
-                .Failed { error } => break .Err(error)
+                .Failed { error, .. } => break .Err(error)
                 .Waiting => {
                     if left == 0 { break .Err(.Timeout { host: host.clone(), phase: .Connect }) }
                     std.sys.Clock.sleep(std.time.millis(1))

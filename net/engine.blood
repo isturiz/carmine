@@ -233,6 +233,8 @@ priv fn open_conn(mut e: Engine, key: str, url: std.url.Url) -> bool needs { Tls
     e.conns[slot].port = port_of(url)
     e.conns[slot].deadline = e.now + e.config.limits.connect_ms * MS
     e.conns[slot].last_used = e.now
+    e.conns[slot].began = e.now
+    e.conns[slot].stepped = e.now
     find_address(mut e, slot)
     true
 }
@@ -309,6 +311,7 @@ priv fn dial(mut e: Engine, i: u64, addresses: Vec<str>) needs { Tls, std.sys.Ne
     e.conns[i].left = [a for a in order if is_shunned(e, a.text())]
     for a in order { if !is_shunned(e, a.text()) { e.conns[i].left.push(a) } }
     e.conns[i].stage = .Dialling
+    e.conns[i].stepped = e.now
     if known.is_empty() { return conn_failed(mut e, i, .Name { host: e.conns[i].host.clone(), fault: .NotFound }) }
     dial_next(mut e, i)
 }
@@ -373,6 +376,7 @@ priv fn on_dial(mut e: Engine, i: u64, attempt: u32) needs { Tls, std.sys.Net, s
     e.conns[i].left.clear()
     e.conns[i].address = address
     e.conns[i].answered = e.now
+    e.conns[i].stepped = e.now
     if e.conns[i].secure {
         let g = group_index(mut e, e.conns[i].group)
         let offer: Vec<str> = if e.groups[g].only_http1 { ["http/1.1"] } else { ["h2", "http/1.1"] }
@@ -404,7 +408,8 @@ priv fn secure_step(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Pol
     match step {
         .Waiting => watch(mut e, i)
         .Open { alpn } => conn_ready(mut e, i, alpn == .Some("h2"))
-        .Failed { error } => {
+        .Failed { error, cause } => {
+            e.conns[i].cause = cause
             // The socket went with the handshake, and the poller let go of it when it closed.
             conn_failed(mut e, i, error)
         }
@@ -414,6 +419,7 @@ priv fn secure_step(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Pol
 /// A connection is open and can work.
 priv fn conn_ready(mut e: Engine, i: u64, http2: bool) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     e.conns[i].stage = .Ready
+    e.conns[i].stepped = e.now
     // Slow or not, it got there.
     e.conns[i].slow = false
     let _ = e.shunned.remove(e.conns[i].address)

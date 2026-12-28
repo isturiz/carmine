@@ -42,6 +42,13 @@ priv struct Conn {
     /// The address that answered, and when.
     priv address: str = ""
     priv answered: u64 = 0
+    /// When it was asked for, and when it came to the stage it's in.
+    priv began: u64 = 0
+    priv stepped: u64 = 0
+    /// Something has come back over it.
+    priv heard: bool = false
+    /// What the encryption said when it failed.
+    priv cause: str = ""
     /// Its encryption takes so long that another address was given a chance.
     priv slow: bool = false
     priv line: Line
@@ -79,6 +86,9 @@ priv fn empty_conn(gen: u32) -> Conn {
     let h2 = http.H2Conn.open_with_key(.Client, http.H2Config {}, std.crypto.SipKey.from_bytes([0; 16]), mut unsent)
     Conn { gen, dials: Vec.new_linear<Dial>(), line: .Gone, h2 }
 }
+
+/// Bytes sent and received, as far as the line counts them.
+priv fn line_traffic(line: Line) -> (u64, u64) { if line is .Secure { link } { link.traffic() } else { (0, 0) } }
 
 /// Appends what has arrived to `into`.
 priv fn line_read(mut line: Line, mut into: std.bytes.Bytes) -> Moved needs { Tls, std.sys.Net } {

@@ -193,6 +193,9 @@ test "nothing is sent to a server with a bad certificate" {
         defer Loader.close(move l)
         let all = load_all(l, [Request.page("https://example.test:${s.port}/$i", .None) for i in 0..3])
         assert all.all { o => o.result == .Err(.Certificate { host: "example.test", fault: .Expired }) }
+        let why = l.take_broken_starts()
+        assert why.len() == 1 && why[0].cause == "Error.Cert { fault: CertError.Expired, depth: 0 }" && why[0].received > 500
+        assert why[0].text().starts_with("example.test (127.0.0.1:${s.port}), try 1: Error.Cert { fault: CertError.Expired, depth: 0 } while encrypting with TLS 1.3, after ")
         let strangers = Loader.start(Config { roots: [], ..secure_config(now) })?
         defer Loader.close(move strangers)
         let good = serve_secure(true, [forge(Forged {}, now), forge(test_middle(), now)])?
@@ -327,6 +330,14 @@ test "a connection that breaks off at the start is tried again" {
             assert said(load_one(l, Request.page("https://example.test:${r.port}/a", .None))) == answer
             assert std.sys.Clock.now() - begun >= pauses * MS
             assert std.sync.Shared.with_mutex(r.log, { g => g.connections }) == connections
+            // Every one that broke is written down, with what had gone over the wire.
+            let broken = l.take_broken_starts()
+            assert broken.len() == drops && l.take_broken_starts().is_empty()
+            for k in 0..broken.len() {
+                let b = broken[k].clone()
+                assert (b.attempt.to_u64(), b.step, b.received) == (k + 1, .Encrypt, 0) && b.sent > 200
+                assert b.address == "127.0.0.1:${r.port}" && (b.cause == "end of stream" || b.cause.starts_with("socket"))
+            }
             // It starts afresh for the next one.
             assert said(load_one(l, Request.page("https://example.test:${r.port}/a", .None))) == "answer to /a"
         }

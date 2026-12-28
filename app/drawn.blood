@@ -152,6 +152,7 @@ pub layer Loader.Drawn: Loader, Loader.Log {
     fn keep(id: u64, name: str) { all.with { mut l => l.ready.push((id, .FileKept { path: "/Downloads/$name" })) } }
     fn poll(mut into: Vec<(u64, Loaded)>) { all.with { mut l => for r in std.mem.take(mut l.ready) { into.push((r.0, r.1.clone())) } } }
     fn take_changes() -> SiteChanges { all.with { mut l => std.mem.replace(mut l.changes, SiteChanges {}) } }
+    fn take_broken_starts() -> Vec<net.BrokenStart> { [] }
     fn forget_private() { all.with { mut l => l.forgotten += 1 } }
     fn forget_all() {}
 

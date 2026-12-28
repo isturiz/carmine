@@ -1,4 +1,4 @@
-/// The whole browser without a screen: opens addresses one after the other as a person would, and takes a picture of the window.
+/// The whole browser without a screen: opens addresses one after the other as a person would, and takes a picture of the window. Connections that broke at their start are listed below the address.
 /// `blood run app.shot.main -- PICTURE.png URL...`
 namespace app.shot
 
@@ -31,6 +31,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 }
                 let t = b.state.windows[0].tab()
                 std.sys.Stdio.write_out("${(std.sys.Clock.now() - begun) / 1_000_000 - AFTER} ms  ${t.url}  ${t.content}  ${t.shown_connection()}  \"${t.title}\"\n")?
+                for broken in app.Loader.take_broken_starts() { std.sys.Stdio.write_out("    ${broken.text()}\n")? }
             }
             let id = b.state.windows[0].id
             let done = false
