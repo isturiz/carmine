@@ -16,6 +16,21 @@ test "states of links and fields" {
     assert matched(mut d, ":indeterminate") == "p" && matched(mut d, ":open") == "e" && matched(mut d, "input:invalid") == "i1" && matched(mut d, ":root") == "h" && matched(mut d, ":fullscreen") == ""
 }
 
+test "what the user typed and chose" {
+    let d = page_of("<html><body><textarea id=t placeholder=p></textarea><input id=i placeholder=p><select id=s><option id=a disabled></option><option id=b></option><option id=c></option></select><select id=m multiple><option id=x></option></select><select size=3><option id=y></option></select></body></html>")
+    assert matched(mut d, ":placeholder-shown") == "t i" && matched(mut d, ":checked") == "b"
+    // The page process writes what the user does into the document.
+    let text = d.create_text("typed")
+    d.insert(by_id(d, "t"), text)
+    d.set_attr(by_id(d, "i"), "value", "typed")
+    d.set_attr(by_id(d, "a"), "selected", "")
+    d.set_attr(by_id(d, "c"), "selected", "")
+    assert matched(mut d, ":placeholder-shown") == "" && matched(mut d, ":checked") == "c"
+    d.nodes[text.at()].text = ""
+    d.set_attr(by_id(d, "i"), "value", "")
+    assert matched(mut d, ":placeholder-shown") == "t i"
+}
+
 test "where the user is" {
     let d = page_of("<html id=h><body id=b><div id=x><p id=y></p></div><div id=z></div></body></html>")
     let y = by_id(d, "y")
