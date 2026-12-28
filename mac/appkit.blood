@@ -1,0 +1,47 @@
+/// The few things about windows that `ui` leaves out, asked of AppKit directly. Only for the browser process, and only on its main thread.
+namespace mac
+
+/// An object of AppKit that somebody else keeps alive for as long as it's used here: the app, its windows, the event it handles.
+@derive(Copy) @repr(transparent)
+pub struct Object { priv raw: u64 }
+
+@target(os: "macos")
+pub extern service AppKit {
+    @objc_class("NSApplication") priv fn application() -> Object
+    @objc("sharedApplication") priv fn shared(class: Object) -> Object
+    @objc("windows") priv fn windows(app: Object) -> Object
+    @objc("count") priv fn count(list: Object) -> u64
+    @objc("objectAtIndex:") priv fn at(list: Object, index: u64) -> Object
+    @objc("setMovable:") priv fn set_movable(window: Object, on: bool)
+    @objc("isMovable") priv fn is_movable(window: Object) -> bool
+    @objc("keyWindow") priv fn key_window(app: Object) -> Option<Object>
+    @objc("currentEvent") priv fn current_event(app: Object) -> Option<Object>
+    @objc("performWindowDragWithEvent:") priv fn drag(window: Object, event: Object)
+}
+
+pub service Windows default Windows.Live {
+    /// Keeps the title bar of every window from moving it. macOS begins a move at each press there, whatever lies under the mouse, so a tab in the title bar can't be dragged otherwise. Programs that arrange windows can still move them. Says how many windows there are.
+    fn hold() -> u64
+    /// Lets the window in front follow the mouse, whose button is down now. Says `false` when no window is in front.
+    fn move_with_mouse() -> bool
+}
+
+pub layer Windows.Live: Windows needs { AppKit } {
+    fn hold() -> u64 {
+        let list = AppKit.windows(AppKit.shared(AppKit.application()))
+        let n = AppKit.count(list)
+        for i in 0..n {
+            let window = AppKit.at(list, i)
+            if AppKit.is_movable(window) { AppKit.set_movable(window, false) }
+        }
+        n
+    }
+
+    fn move_with_mouse() -> bool {
+        let app = AppKit.shared(AppKit.application())
+        let .Some(window) = AppKit.key_window(app) else { return false }
+        let .Some(event) = AppKit.current_event(app) else { return false }
+        AppKit.drag(window, event)
+        true
+    }
+}
