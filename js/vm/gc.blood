@@ -28,7 +28,7 @@ pub fn Vm.collect(mut vm: Vm) needs { Host } {
     }
     vm.sweep()
     vm.heap.debt = 0
-    vm.collect_at = std.num.max(vm.heap.live_bytes() / 2, 16_000_000)
+    vm.collect_at = if vm.stress { 0 } else { std.num.max(vm.heap.live_bytes() / 2, 16_000_000) }
 }
 
 priv fn Vm.mark_roots(mut vm: Vm, mut t: Tracer) {

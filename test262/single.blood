@@ -33,8 +33,12 @@ pub fn modes_of(m: Meta) -> Vec<Mode> {
 }
 
 /// Runs a test. `None` if it passes, else why not.
-pub fn run_test(mut h: Harness, path: str, source: str, m: Meta, mode: Mode) -> Option<str> needs { std.sys.Fs } {
+pub fn run_test(mut h: Harness, path: str, source: str, m: Meta, mode: Mode, stress: bool) -> Option<str> needs { std.sys.Fs } {
     let vm = new_vm()
+    if stress {
+        vm.stress = true
+        vm.collect_at = 0
+    }
     vm.max_steps = 40_000_000
     let r = provide { js.Host.Test } { run_in(mut vm, mut h, path, source, m, mode) }
     std.hot.box_drop<TestHost>(vm.host_data)

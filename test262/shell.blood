@@ -1,4 +1,4 @@
-/// Runs scripts from files or from `-e`, for trying things out. `-d` prints their code first.
+/// Runs scripts from files or from `-e`, for trying things out. `-d` prints their code first, `-s` collects garbage at every chance.
 namespace test262.shell
 
 pub fn main() -> u8 fails { std.sys.IoError } {
@@ -10,6 +10,12 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let code: u8 = 0
         let i: u64 = 0
         while i < args.len() {
+            if args[i] == "-s" {
+                vm.stress = true
+                vm.collect_at = 0
+                i += 1
+                continue
+            }
             if args[i] == "-d" {
                 dump = true
                 i += 1

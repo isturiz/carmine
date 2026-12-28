@@ -100,7 +100,7 @@ pub fn Heap.new(key: std.crypto.SipKey) -> Heap {
         mem: [EMPTY], free_segs: [], objs: [NO_OBJ], free_objs: [],
         envs: [Env { parent: 0, base: 0, len: 0, cap: 0, mark: 0 }], free_envs: [],
         accessors: [Accessor { get: UNDEFINED, set: UNDEFINED, mark: 0 }], free_accessors: [],
-        shapes: [Shape { table: 0, count: 0, proto: 0, flags: 0, mark: 0 }], free_shapes: [],
+        shapes: Vec.filled<Shape>(FIRST_SHAPE, Shape { table: 0, count: 0, proto: 0, flags: 0, mark: 0 }), free_shapes: [],
         tables: [PropTable.default()], free_tables: [], transitions: IdMap.new(key.hash13_le(1, 8)),
         strs: [], free_strs: [], b8: std.bytes.Bytes.new(), b16: [], atoms: [], atom_count: 0, unit_strs: [], empty_str: 0,
         syms: [Sym { desc: UNDEFINED, kind: 0, mark: 0 }], free_syms: [], bigs: [BigCell { n: std.bigint.BigInt.zero(), mark: 0 }], free_bigs: [],
@@ -131,7 +131,10 @@ pub fn Heap.new(key: std.crypto.SipKey) -> Heap {
     h
 }
 
-/// How many strings and symbols are never freed.
+/// Shape 0 is none, and 1 and 2 say in a property site that it is about a global name (`Site.shape`).
+pub const FIRST_SHAPE: u64 = 3
+
+/// How many strings are never freed.
 pub const FIXED_STRS: u64 = 258 + NAMES.len()
 
 /// The number of values in a segment of class `k`.
