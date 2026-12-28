@@ -171,10 +171,16 @@ pub struct State {
     pub bookmarks: Vec<Bookmark> = []
     pub visited: Vec<Visited> = []
     pub closed: Vec<Closed> = []
-    /// Seconds since 1970, set by whoever has a clock.
+    /// Seconds since 1970, set by whoever has a clock. So are all times in here.
     pub now: u64 = 0
+    /// How many seconds the clocks in this place are ahead of that.
+    pub zone: i64 = 0
+    pub keeping: Keeping = .Kept
     priv next: u64 = 1
 }
+
+/// What a clock on the wall says at `time`, counted like it. Only for showing.
+pub fn State.local(s: State, time: u64) -> u64 { std.num.max(time.to_i64() + s.zone, 0).to_u64() }
 
 pub const NEW_TAB: str = "carmine:newtab"
 pub const SETTINGS: str = "carmine:settings"

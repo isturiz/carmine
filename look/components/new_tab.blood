@@ -8,8 +8,8 @@ fn new_tab_page(mut v: ui.View<Msg>, l: Look, s: shell.State, w: shell.Window, s
         for i in 0..l.plan.new_tab.len() {
             match l.plan.new_tab[i] {
                 .Nothing | .Scenery => ()
-                .Clock => centred(mut v, "clock", clock_text(s.now), l.letters.clock, ui.FACE_LIGHT, l.ink.scene_text)
-                .Date => centred(mut v, "date", if w.private { l.say(.PrivateText) } else { l.lang.date_text(s.now) }, l.letters.title, ui.FACE_REGULAR, l.ink.scene_text)
+                .Clock => centred(mut v, "clock", clock_text(s.local(s.now)), l.letters.clock, ui.FACE_LIGHT, l.ink.scene_text)
+                .Date => centred(mut v, "date", if w.private { l.say(.PrivateText) } else { l.lang.date_text(s.local(s.now)) }, l.letters.title, ui.FACE_REGULAR, l.ink.scene_text)
                 .Favourites => favourites(mut v, l, s, w, shown)
             }
         }

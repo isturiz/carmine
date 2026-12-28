@@ -27,6 +27,13 @@ pub enum Loaded {
     Failed { why: shell.Failure }
 }
 
+/// What sites have left with the loader and has to outlive the run: cookies, and hosts that want encryption.
+pub struct Sites { pub cookies: Vec<net.kept.Cookie> = [], pub hosts: Vec<net.kept.SecureHost> = [] }
+
+/// What has changed of it.
+@derive(Eq, Show)
+pub struct SiteChanges { pub cookies: Vec<net.kept.CookieChange> = [], pub hosts: Vec<net.kept.HostChange> = [] }
+
 pub service Loader {
     /// Begins to load. The answer comes through `poll` with the same number, which the window never uses twice.
     fn start(id: u64, move wanted: Wanted)
@@ -34,6 +41,8 @@ pub service Loader {
     fn cancel(id: u64)
     /// Moves what has arrived to `into`, without waiting.
     fn poll(mut into: Vec<(u64, Loaded)>)
+    /// What sites have changed since the last call, for the store. Nothing of private windows is ever in it.
+    fn take_changes() -> SiteChanges
     /// Deletes what private windows have left behind. Called when the last of them has closed.
     fn forget_private()
     /// Deletes cookies, cache and what sites have stored.
@@ -46,6 +55,7 @@ pub struct Kept {
     pub bookmarks: Vec<shell.Bookmark> = []
     pub visited: Vec<shell.Visited> = []
     pub session: Vec<shell.SavedWindow> = []
+    pub keeping: shell.Keeping = .Kept
 }
 
 pub service Store {
@@ -55,12 +65,19 @@ pub service Store {
     fn save_bookmarks(list: Vec<shell.Bookmark>)
     fn save_history(list: Vec<shell.Visited>)
     fn save_session(windows: Vec<shell.SavedWindow>)
+    /// What sites had left, for a new loader.
+    fn sites() -> Sites
+    fn save_sites(changes: SiteChanges)
+    /// Puts everything in its final place, which may take as long as a frame. Called when nothing moves, and at the end.
+    fn settle()
 }
 
 /// What the window asks the Mac for.
 pub service Desk {
-    /// Seconds since 1970, in local time.
+    /// Seconds since 1970.
     fn now() -> u64
+    /// How many seconds local time is ahead of that.
+    fn zone() -> i64
     /// Milliseconds that only go up.
     fn ticks() -> u64
     /// Whether the system looks dark, as far as it's known. It may be asked again behind the scenes, never here.

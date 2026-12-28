@@ -1,0 +1,105 @@
+namespace app
+
+priv fn some_history(n: u64) -> Vec<shell.Visited> { [shell.Visited { url: "https://site$i.test/", title: "Site $i", times: 1 + (i % 7).to_u32(), last: 1_798_000_000 + i } for i in 0..n] }
+
+priv fn sorted(list: Vec<shell.Visited>) -> Vec<shell.Visited> {
+    let out = list.clone()
+    out.sort_by { a, b => a.url.cmp(b.url) }
+    out
+}
+
+test "everything that the window keeps comes back after a restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-store")?
+        defer dir.close_quiet()
+        let folder = dir.join("profile")?
+        let settings = shell.Settings { style: "side", appearance: .Dark, engine: .Startpage, start: .LastTabs, bookmarks_bar: true }
+        let marks: Vec<shell.Bookmark> = [shell.Bookmark { url: "https://b.test/", title: "Ñandú" }, shell.Bookmark { url: "https://a.test/", title: "" }]
+        let visited: Vec<shell.Visited> = [shell.Visited { url: "https://a.test/", title: "A", times: 3, last: 1_798_000_000 }, shell.Visited { url: "https://b.test/", title: "", times: 1, last: 1_798_000_100 }]
+        let tabs: Vec<shell.Closed> = [shell.Closed { index: 0, at: 1, stops: [shell.Stop { url: "https://a.test/", title: "A" }, shell.Stop { url: "https://b.test/", title: "B" }] }, shell.Closed { index: 0, at: 0, stops: [shell.Stop { url: "https://c.test/", title: "C" }] }]
+        let session: Vec<shell.SavedWindow> = [shell.SavedWindow { tabs, front: 1 }]
+        provide { Store.InFolder(folder) } {
+            let empty = Store.load()
+            assert empty.settings == shell.Settings {} && empty.bookmarks.is_empty() && empty.visited.is_empty() && empty.session.is_empty() && empty.keeping is .Kept
+            Store.save_settings(settings)
+            Store.save_bookmarks(marks)
+            Store.save_history(visited)
+            Store.save_session(session)
+        }
+        provide { Store.InFolder(folder) } {
+            let kept = Store.load()
+            assert kept.settings == settings && kept.bookmarks == marks && kept.session == session && kept.keeping is .Kept
+            assert sorted(kept.visited) == visited
+            // What isn't in the list any more is forgotten, on the disk too.
+            Store.save_history([])
+            Store.save_settings(shell.Settings {})
+            Store.settle()
+        }
+        provide { Store.InFolder(folder) } {
+            let kept = Store.load()
+            assert kept.visited.is_empty() && kept.settings == shell.Settings {} && kept.bookmarks == marks
+        }
+    }
+}
+
+test "every choice in the settings has a name of its own" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-store")?
+        defer dir.close_quiet()
+        provide { Store.InFolder(dir.join("profile")?) } {
+            for engine in shell.ENGINES {
+                for appearance in shell.APPEARANCES {
+                    for start in shell.STARTS {
+                        let s = shell.Settings { engine, appearance, start }
+                        Store.save_settings(s)
+                        assert Store.load().settings == s
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a window without a place to keep things says so and works" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-store")?
+        defer dir.close_quiet()
+        let folder = dir.join("profile")?
+        provide { Store.InFolder(folder) } {
+            Store.save_history(some_history(3))
+            // The same folder a second time, as another Carmine would open it.
+            provide { Store.InFolder(folder) } {
+                let kept = Store.load()
+                assert kept.keeping is .InUse && kept.visited.is_empty()
+                Store.save_history(some_history(5))
+                assert Store.load().visited.len() == 5
+            }
+            assert Store.load().visited.len() == 3
+        }
+        std.sys.Fs.write(dir.join("a file")?, [1, 2, 3])?
+        provide { Store.InFolder(dir.join("a file/profile")?) } { assert Store.load().keeping is .NoAccess }
+        std.sys.Fs.write("$folder/profile.sqlite", std.bytes.of_str("rubbish".repeat(1300)))?
+        provide { Store.InFolder(folder) } { assert Store.load().keeping is .Anew }
+    }
+}
+
+test "saving a full history doesn't hold up the window" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-store")?
+        defer dir.close_quiet()
+        provide { Store.InFolder(dir.join("profile")?) } {
+            let all = some_history(shell.MAX_VISITED)
+            Store.save_history(all)
+            assert Store.load().visited.len() == shell.MAX_VISITED
+            // One visit more, as after every page. The least of several, because other programs run too.
+            let least: u64 = 1_000_000_000
+            for i in 0..20 {
+                shell.record_visit(mut all, "https://site$i.test/", "", 1_799_000_000 + i)
+                let from = std.sys.Clock.now()
+                Store.save_history(all)
+                least = std.num.min(least, std.sys.Clock.now() - from)
+            }
+            assert least < 50_000_000
+        }
+    }
+}

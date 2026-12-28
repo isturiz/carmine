@@ -269,3 +269,28 @@ test "any order of things leaves no page and no load without a tab" {
         }
     }
 }
+
+test "what sites leave is saved after a while, and settled at the end" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        let left = SiteChanges { hosts: [net.kept.HostChange.Set { host: net.kept.SecureHost { host: "a.test", expires: 9 } }] }
+        Loader.Log.leave(left.clone())
+        let _ = settle(mut b)
+        assert Store.Log.site_changes().is_empty()
+        // `Desk.Fixed` counts one millisecond for each round.
+        for _ in 0..2000 { let _ = b.work() }
+        assert Store.Log.site_changes() == [left.clone()] && Store.Log.settled() == 0
+        b.finish()
+        assert Store.Log.site_changes() == [left.clone()] && Store.Log.settled() == 1
+    }
+}
+
+test "what the program is started with opens in tabs, the first in the empty one" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        b.open_first("a.test", true)
+        b.open_first("https://b.test/x", false)
+        let _ = settle(mut b)
+        assert [t.url.clone() for t in b.state.windows[0].tabs] == ["https://a.test", "https://b.test/x"]
+    }
+}

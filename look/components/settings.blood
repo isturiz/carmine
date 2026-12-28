@@ -29,6 +29,7 @@ fn settings_page(mut v: ui.View<Msg>, l: Look, s: shell.State) {
                     }
                 }
                 section(mut v, l, "data", .Data) { mut v =>
+                    if keeping_word(s.keeping) is .Some(word) { paragraph(mut v, l, "keeping", l.say(word), l.letters.body, l.ink.danger) }
                     v.row("forget", ui.Box { gap: z.gap_large, align: .Center }) { mut v =>
                         v.col("text", ui.Box { gap: z.gap_small }) { mut v =>
                             body_text(mut v, l, "title", l.say(.ForgetAll))
@@ -41,6 +42,11 @@ fn settings_page(mut v: ui.View<Msg>, l: Look, s: shell.State) {
             }
         }
     }
+}
+
+/// What to say about the profile, when there is something to say.
+priv fn keeping_word(k: shell.Keeping) -> Option<Word> {
+    match k { .Kept => .None, .Anew => .Some(.BegunAnew), .InUse => .Some(.NotKeptInUse), .NoAccess => .Some(.NotKeptNoAccess), .TooNew => .Some(.NotKeptTooNew) }
 }
 
 /// A titled card with settings that belong together.

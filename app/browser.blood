@@ -8,6 +8,8 @@ pub const MAX_SIDE: u32 = 16384
 priv const ROOM: Extent = Extent { w: 3840, h: 2400 }
 /// History and session change with every page, and are kept this often at most, in milliseconds.
 priv const SAVE_MS: u64 = 2000
+/// How long what was saved may wait until the store settles, in milliseconds.
+priv const SETTLE_MS: u64 = 300_000
 /// How long after the last sign of life the window keeps asking its pages often, in milliseconds.
 priv const LIVELY_MS: u64 = 600
 
@@ -100,6 +102,9 @@ pub struct Browser {
     unsaved_history: bool = false
     unsaved_session: bool = false
     saved_at: u64 = 0
+    /// Something was saved since the store last settled, which was then.
+    unsettled: bool = false
+    settled_at: u64 = 0
     /// The tabs before the first window closed in this turn. Cmd+Q closes all windows one by one, and all of them are the session to keep.
     closing: Option<Vec<shell.SavedWindow>> = .None
     had_private: bool = false
@@ -116,6 +121,8 @@ pub fn Browser.start() -> Browser needs { Store, Desk } {
     let kept = Store.load()
     let state = shell.State.fresh()
     state.now = Desk.now()
+    state.zone = Desk.zone()
+    state.keeping = kept.keeping
     state.settings = kept.settings.clone()
     state.bookmarks = kept.bookmarks.clone()
     state.visited = kept.visited.clone()
@@ -208,7 +215,7 @@ pub fn Browser.work(mut b: Browser) -> Vec<Need> needs { Pages, Loader, Store, D
     let needs_list: Vec<Need> = []
     b.ticks = Desk.ticks()
     let now = Desk.now()
-    if now / 60 != b.state.now / 60 { b.changed = true }
+    if now / 60 != b.state.now / 60 { b.changed = true; b.state.zone = Desk.zone() }
     b.state.now = now
     let dark = Desk.is_dark()
     if dark != b.dark { b.dark = dark; b.changed = true }
@@ -507,6 +514,13 @@ fn open_tab(mut b: Browser, url: str) {
     b.state.run(id, .OpenInTab { url: url.clone(), behind: false }, mut b.effects)
 }
 
+/// Opens what the program was started with: the first in the empty tab that is there anyway, if it is, and the others in tabs of their own.
+fn Browser.open_first(mut b: Browser, text: str, is_first: bool) {
+    let id = b.state.windows[0].id
+    if !is_first || !(b.state.windows[0].tab().content is .NewTab) { b.state.run(id, .NewTab, mut b.effects) }
+    enter(mut b, text)
+}
+
 /// Types `text` into the address bar of the first window and presses Enter.
 fn enter(mut b: Browser, text: str) {
     let id = b.state.windows[0].id
@@ -518,13 +532,21 @@ fn enter(mut b: Browser, text: str) {
 pub fn Browser.paste(mut b: Browser, tab: shell.TabId, text: str) { b.effects.push(.Send { tab, message: .Input { event: .Insert { text: text.clone() } } }) }
 
 /// Keeps history and session, not more often than is worth it.
-priv fn Browser.save(mut b: Browser) needs { Store } {
-    if !b.unsaved_history && !b.unsaved_session || b.ticks < b.saved_at + SAVE_MS { return }
+priv fn Browser.save(mut b: Browser) needs { Loader, Store } {
+    if b.ticks < b.saved_at + SAVE_MS { return }
     b.save_now()
+    if b.unsettled && b.ticks >= b.settled_at + SETTLE_MS && b.ticks >= b.lively_until && b.jobs.is_empty() {
+        b.unsettled = false
+        b.settled_at = b.ticks
+        Store.settle()
+    }
 }
 
-priv fn Browser.save_now(mut b: Browser) needs { Store } {
+priv fn Browser.save_now(mut b: Browser) needs { Loader, Store } {
     b.saved_at = b.ticks
+    let left = Loader.take_changes()
+    if !left.cookies.is_empty() || !left.hosts.is_empty() { b.unsettled = true; Store.save_sites(left) }
+    if b.unsaved_history || b.unsaved_session { b.unsettled = true }
     if std.mem.replace(mut b.unsaved_history, false) { Store.save_history(b.state.visited) }
     if std.mem.replace(mut b.unsaved_session, false) {
         if !b.state.windows.is_empty() { Store.save_session(b.state.session()) }
@@ -536,6 +558,7 @@ priv fn Browser.save_now(mut b: Browser) needs { Store } {
 pub fn Browser.finish(mut b: Browser) needs { Pages, Loader, Store } {
     b.unsaved_session = true
     b.save_now()
+    Store.settle()
     if b.had_private { Loader.forget_private() }
     for h in b.held { for p in [h.page, h.coming] { if p is .Some(page) { Pages.close(page) } } }
     b.held.clear()

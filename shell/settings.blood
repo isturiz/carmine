@@ -22,6 +22,19 @@ pub struct Settings {
     pub bookmarks_bar: bool = false
 }
 
+/// Whether history, bookmarks and settings outlive this run, and if not, why.
+@derive(Copy, Eq, Show)
+pub enum Keeping {
+    Kept
+    /// What there was is damaged. It was put aside, and everything begins anew.
+    Anew
+    /// Another Carmine has it.
+    InUse
+    NoAccess
+    /// A later Carmine wrote it.
+    TooNew
+}
+
 @derive(Eq, Show) pub struct Bookmark { pub url: str, pub title: str }
 
 /// An address in the history. One entry for each address, however often it was opened.

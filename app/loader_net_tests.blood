@@ -1,7 +1,7 @@
 /// The window's loader over the real one. What `net` does with servers is tested there; this is about who asks for what, what is kept apart, and what a person gets to read.
 namespace app
 
-/// A server that answers every request with a page that says which cookie came along, and sets one.
+/// A server that answers every request with a page that says which cookie came along, and sets one. From `/keep` it lasts for a day.
 priv struct Echo { port: u16, stop: std.sync.Shared<std.sync.Atomic<u64>>, thread: std.sys.Thread<()> }
 priv struct EchoArgs { listener: std.os.Fd, stop: std.sync.Shared<std.sync.Atomic<u64>> }
 
@@ -53,8 +53,9 @@ priv fn run_echo(move a: EchoArgs) needs { std.sys.Net, std.sys.Clock } {
                     if low.starts_with("origin:") { origin = line[7..line.len()].trim() }
                 }
                 let kind = if path == "/file" { "application/zip" } else { "text/html" }
+                let lasting = if path == "/keep" { "; Max-Age=86400" } else { "" }
                 let body = "cookie=$cookie origin=$origin"
-                let reply = std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: $kind\r\nSet-Cookie: seen=yes\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"))
+                let reply = std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: $kind\r\nSet-Cookie: seen=yes$lasting\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"))
                 while reply.len() > 0 { match (try std.sys.Net.send_from(fd, reply, 0)) { .Ok(n) => reply.consume(n), .Err(_) => std.sys.Clock.sleep(std.time.millis(1)) } }
                 std.sys.Net.shutdown_write(fd) ?? ()
                 std.sys.Net.close(move fd) ?? ()
@@ -117,6 +118,41 @@ test "private windows start without cookies, and leave none behind" {
             Loader.forget_all()
             Loader.start(7, page_from(url, false))
             assert body(answer(7)) == "cookie= origin="
+        }
+    }
+}
+
+test "cookies outlive a run, and those of private windows never leave it" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let server = echo()?
+        defer end_echo(move server)
+        let dir = std.r#test.TempDir.with_prefix("carmine-store")?
+        defer dir.close_quiet()
+        let folder = dir.join("profile")?
+        let url = "http://site.test:${server.port}/keep"
+        provide { Store.InFolder(folder) } {
+            provide { Loader.Net(here()) } {
+                Loader.start(1, page_from(url, true))
+                assert body(answer(1)) == "cookie= origin="
+                assert Loader.take_changes() == SiteChanges {}
+                Loader.start(2, page_from(url, false))
+                assert body(answer(2)) == "cookie= origin="
+                let left = Loader.take_changes()
+                assert left.cookies.len() == 1 && Loader.take_changes() == SiteChanges {}
+                Store.save_sites(left)
+            }
+        }
+        provide { Store.InFolder(folder) } {
+            let left = Store.sites()
+            provide { Loader.Net(net.Config { cookies: left.cookies, secure_hosts: left.hosts, ..here() }) } {
+                Loader.start(1, page_from(url, true))
+                assert body(answer(1)) == "cookie= origin="
+                Loader.start(2, page_from(url, false))
+                assert body(answer(2)) == "cookie=seen=yes origin="
+                Loader.forget_all()
+                Store.save_sites(Loader.take_changes())
+            }
+            assert Store.sites().cookies.is_empty()
         }
     }
 }

@@ -1,0 +1,106 @@
+/// `Store` over `profile`: one file in a folder. The profile answers fast enough to be called from the window's thread.
+namespace app
+
+/// Settings under the names that they have in the file. What isn't in it gives the default, and so does a word that nobody knows.
+priv const STYLE: profile.Setting<str> = profile.Setting { name: "style", default: "classic" }
+priv const APPEARANCE: profile.Setting<str> = profile.Setting { name: "appearance", default: "system" }
+priv const ENGINE: profile.Setting<str> = profile.Setting { name: "search-engine", default: "duckduckgo" }
+priv const START: profile.Setting<str> = profile.Setting { name: "on-start", default: "new-tab" }
+priv const BOOKMARKS_BAR: profile.Setting<bool> = profile.Setting { name: "bookmarks-bar", default: false }
+
+/// The open profile, and what couldn't be written yet.
+priv linear struct Shelf { profile: profile.Profile, unwritten: SiteChanges }
+
+pub layer Store.InFolder(folder: str): Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let shelf: std.sync.Mutex<Shelf> = open_shelf(folder)
+    defer close_shelf(move shelf)
+
+    fn load() -> Kept { shelf.with { mut s => s.load() } }
+    // The browser goes on when the disk doesn't. Each of these says all there is, so the next one makes up for one that was refused.
+    fn save_settings(settings: shell.Settings) { shelf.with { mut s => s.save_settings(settings) ?? () } }
+    fn save_bookmarks(list: Vec<shell.Bookmark>) { shelf.with { mut s => s.profile.set_bookmarks(profile.BAR, [(m.url.clone(), m.title.clone()) for m in list]) ?? () } }
+    fn save_history(list: Vec<shell.Visited>) { shelf.with { mut s => s.profile.set_places([place_of(v) for v in list]) ?? () } }
+    fn save_session(windows: Vec<shell.SavedWindow>) { shelf.with { mut s => s.profile.save_session([saved_of(w) for w in windows]) ?? () } }
+    fn sites() -> Sites { shelf.with { mut s => Sites { cookies: s.profile.cookies() ?? [], hosts: s.profile.secure_hosts() ?? [] } } }
+    fn save_sites(changes: SiteChanges) { shelf.with { mut s => s.save_sites(changes) } }
+    fn settle() { shelf.with { mut s => s.profile.drop_expired() ?? (); s.profile.settle() ?? () } }
+}
+
+priv fn open_shelf(folder: str) -> std.sync.Mutex<Shelf> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let p = profile.Profile.open(folder, new_key())
+    std.sync.Mutex.new<Shelf>(Shelf { profile: move p, unwritten: SiteChanges {} })
+}
+
+priv fn close_shelf(move shelf: std.sync.Mutex<Shelf>) needs { std.sys.Fs } {
+    let Shelf { profile: p, .. } = std.sync.Mutex.into_inner<Shelf>(move shelf)
+    profile.Profile.close(move p)
+}
+
+/// For hash tables that a site could otherwise fill with addresses of its choice.
+priv fn new_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    let key: [u8; 16] = [0; 16]
+    let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return std.crypto.SipKey.from_bytes(key) }
+    for i in 0..16 { key[i] = bytes[i] }
+    std.crypto.SipKey.from_bytes(key)
+}
+
+priv fn Shelf.load(mut s: Shelf) -> Kept needs { std.sys.Fs } {
+    let places = s.profile.top_places(shell.MAX_VISITED) ?? []
+    let marks = s.profile.bookmarks(profile.BAR) ?? []
+    Kept {
+        settings: s.read_settings()
+        bookmarks: [shell.Bookmark { url: m.url.clone(), title: m.title.clone() } for m in marks if !m.is_folder]
+        visited: [shell.Visited { url: p.url.clone(), title: p.title.clone(), times: std.num.min(p.visits, 1_000_000).to_u32(), last: std.num.max(p.last, 0).to_u64() } for p in places]
+        session: [window_of(w) for w in s.profile.last_session()]
+        keeping: keeping_of(s.profile.health())
+    }
+}
+
+fn keeping_of(h: profile.Health) -> shell.Keeping {
+    match h {
+        // The last few changes are lost, and nobody can say which.
+        .Good | .Repaired => .Kept
+        .Replaced { .. } => .Anew
+        .InMemory { why } => match why { .InUse => .InUse, .TooNew => .TooNew, .NoAccess | .Private => .NoAccess }
+    }
+}
+
+priv fn Shelf.read_settings(mut s: Shelf) -> shell.Settings needs { std.sys.Fs } {
+    let (appearance, engine, start) = (s.profile.get(APPEARANCE), s.profile.get(ENGINE), s.profile.get(START))
+    let out = shell.Settings { style: s.profile.get(STYLE), bookmarks_bar: s.profile.get(BOOKMARKS_BAR) }
+    for a in shell.APPEARANCES { if appearance_name(a) == appearance { out.appearance = a } }
+    for e in shell.ENGINES { if engine_name(e) == engine { out.engine = e } }
+    for a in shell.STARTS { if start_name(a) == start { out.start = a } }
+    out
+}
+
+priv fn Shelf.save_settings(mut s: Shelf, to: shell.Settings) needs { std.sys.Fs } fails { profile.NotKept } {
+    s.profile.set(STYLE, to.style.clone())?
+    s.profile.set(APPEARANCE, appearance_name(to.appearance))?
+    s.profile.set(ENGINE, engine_name(to.engine))?
+    s.profile.set(START, start_name(to.start))?
+    s.profile.set(BOOKMARKS_BAR, to.bookmarks_bar)?
+}
+
+priv fn appearance_name(a: shell.Appearance) -> str { match a { .System => "system", .Light => "light", .Dark => "dark" } }
+priv fn start_name(a: shell.Start) -> str { match a { .NewTab => "new-tab", .LastTabs => "last-tabs" } }
+priv fn engine_name(e: shell.Engine) -> str { std.text.lower(e.name()) }
+
+/// Unlike the rest, these are only differences: what the disk refuses has to wait for the next time.
+priv fn Shelf.save_sites(mut s: Shelf, changes: SiteChanges) needs { std.sys.Fs } {
+    s.unwritten.cookies.append_move(changes.cookies.clone())
+    s.unwritten.hosts.append_move(changes.hosts.clone())
+    if (try s.profile.keep_cookies(s.unwritten.cookies)) is .Ok(_) { s.unwritten.cookies.clear() }
+    if (try s.profile.keep_secure_hosts(s.unwritten.hosts)) is .Ok(_) { s.unwritten.hosts.clear() }
+}
+
+priv fn place_of(v: shell.Visited) -> profile.Place { profile.Place { url: v.url.clone(), title: v.title.clone(), visits: v.times.to_u64(), last: v.last.to_i64() } }
+
+priv fn saved_of(w: shell.SavedWindow) -> profile.SavedWindow {
+    profile.SavedWindow { front: w.front, tabs: [profile.SavedTab { at: t.at, stops: [profile.SavedStop { url: x.url.clone(), title: x.title.clone() } for x in t.stops] } for t in w.tabs] }
+}
+
+/// The profile only gives windows whose numbers fit.
+priv fn window_of(w: profile.SavedWindow) -> shell.SavedWindow {
+    shell.SavedWindow { front: w.front, tabs: [shell.Closed { index: 0, at: t.at, stops: [shell.Stop { url: x.url.clone(), title: x.title.clone() } for x in t.stops] } for t in w.tabs] }
+}

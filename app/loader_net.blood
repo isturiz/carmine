@@ -37,6 +37,9 @@ pub layer Loader.Net(move config: net.Config): Loader needs { std.sys.Net, std.s
     fn start(id: u64, move wanted: Wanted) { nets.with { mut n => n.begin(id, wanted, config) } }
     fn cancel(id: u64) { nets.with { mut n => n.cancel(id) } }
     fn poll(mut into: Vec<(u64, Loaded)>) { nets.with { mut n => n.poll(mut into) } }
+    fn take_changes() -> SiteChanges {
+        nets.with { n => if n.usual.is_empty_linear() { SiteChanges {} } else { SiteChanges { cookies: n.usual[0].take_cookie_changes(), hosts: n.usual[0].take_host_changes() } } }
+    }
     fn forget_private() { nets.with { mut n => n.forget_private() } }
     fn forget_all() {
         nets.with { mut n =>

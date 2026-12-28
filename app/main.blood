@@ -1,12 +1,15 @@
 /// The program: the browser process, or one of its page processes when it was started as one.
+/// `carmine [--profile FOLDER] [ADDRESS...]`
 namespace app
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live } {
         if (std.sys.Env.arg(0) ?? "") == PAGE_ARGUMENT { return page_main() }
-        provide { ui.WindowHost, mac.AppKit, mac.Windows.Live, Desk.Mac } {
-            provide { Pages.Live, Loader.Net(network()), Store.Memory(Kept {}) } {
-                let code = run()
+        let .Some(asked) = Asked.read(std.os.args()) else { std.sys.Stdio.eprintln("usage: carmine [--profile FOLDER] [ADDRESS...]"); return 2 }
+        let place = Folders.of(asked, std.os.env("HOME") ?? "")
+        provide { ui.WindowHost, mac.AppKit, mac.Windows.Live, Desk.Mac, Store.InFolder(place.profile) } {
+            provide { Pages.Live, Loader.Net(network(place.cache.clone())) } {
+                let code = run(asked.addresses)
                 // Everything is saved by now. Taking the services down in order would wait for name lookups that the system may
                 // not finish for half a minute. Page processes end by themselves when this one is gone.
                 std.sys.Process.exit(code)
@@ -16,8 +19,40 @@ pub fn main() -> u8 {
     }
 }
 
-/// How the network is asked for things.
-fn network() -> net.Config needs { Desk } {
+/// What the command line says.
+@derive(Eq, Show)
+struct Asked { profile: str = "", addresses: Vec<str> = [] }
+
+fn Asked.read(args: Vec<str>) -> Option<Asked> {
+    let out = Asked {}
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--profile" {
+            if i + 1 >= args.len() || args[i + 1].is_empty() { return .None }
+            out.profile = args[i + 1].clone()
+            i += 1
+        } else if args[i].starts_with("-") { return .None } else { out.addresses.push(args[i].clone()) }
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Where things are kept.
+@derive(Eq, Show)
+struct Folders { profile: str, cache: str }
+
+/// The usual places on a Mac, or everything in the folder that was asked for.
+fn Folders.of(asked: Asked, home: str) -> Folders {
+    if !asked.profile.is_empty() { return Folders { profile: asked.profile.clone(), cache: "${asked.profile}/cache" } }
+    // Without a home there is no place, and the profile then says that nothing is kept.
+    if home.is_empty() { return Folders { profile: "", cache: "" } }
+    Folders { profile: "$home/Library/Application Support/Carmine", cache: "$home/Library/Caches/Carmine" }
+}
+
+/// How the network is asked for things, and what it starts with.
+fn network(move cache: str) -> net.Config needs { Desk, Store } {
+    let left = Store.sites()
     // Only two answers, so that the language says no more about a person than it has to.
-    net.Config { languages: if look.Lang.of(Desk.language()) is .Es { "es,en;q=0.8" } else { "en,es;q=0.5" } }
+    let languages = if look.Lang.of(Desk.language()) is .Es { "es,en;q=0.8" } else { "en,es;q=0.5" }
+    net.Config { languages, cache_folder: cache, cookies: left.cookies, secure_hosts: left.hosts }
 }

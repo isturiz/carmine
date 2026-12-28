@@ -1,0 +1,13 @@
+namespace app
+
+test "the command line" {
+    assert Asked.read([]) == .Some(Asked {})
+    assert Asked.read(["a.test", "--profile", "/x", "https://b.test/"]) == .Some(Asked { profile: "/x", addresses: ["a.test", "https://b.test/"] })
+    assert Asked.read(["--profile"]) is .None && Asked.read(["--profile", ""]) is .None && Asked.read(["--other"]) is .None
+}
+
+test "where things are kept" {
+    assert Folders.of(Asked {}, "/h") == Folders { profile: "/h/Library/Application Support/Carmine", cache: "/h/Library/Caches/Carmine" }
+    assert Folders.of(Asked { profile: "/x" }, "/h") == Folders { profile: "/x", cache: "/x/cache" }
+    assert Folders.of(Asked {}, "") == Folders { profile: "", cache: "" }
+}

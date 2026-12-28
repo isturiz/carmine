@@ -48,7 +48,7 @@ priv fn history_lines(mut v: ui.View<Msg>, l: Look, s: shell.State, shown: Shown
     let before: Option<Word> = .None
     for at in 0..std.num.min(order.len(), HISTORY_LINES) {
         let e = s.visited[order[at]]
-        let when = day_word(s.now, e.last)
+        let when = day_word(s.local(s.now), s.local(e.last))
         if before != .Some(when) {
             v.row_at("day", at, ui.Box { h: .Fixed(l.size.row), align: .End, pad: ui.Insets { left: l.size.gap, top: 0.0, right: 0.0, bottom: l.size.gap_small } }) { mut v =>
                 line_of(mut v, "text", l.say(when), l.letters.small, ui.FACE_SEMIBOLD, l.ink.dim, .Fill)

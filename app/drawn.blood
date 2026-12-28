@@ -123,7 +123,7 @@ pub layer Pages.Drawn: Pages, Pages.Log {
 
 priv fn drop_drawings(move all: std.sync.Mutex<Drawings>) { let _ = std.sync.Mutex.into_inner<Drawings>(move all) }
 
-priv struct Loads { ready: Vec<(u64, Loaded)>, started: Vec<(u64, Wanted)>, forgotten: u64 }
+priv struct Loads { ready: Vec<(u64, Loaded)>, started: Vec<(u64, Wanted)>, forgotten: u64, changes: SiteChanges }
 
 /// What was loaded, for tests.
 pub service Loader.Log {
@@ -132,10 +132,12 @@ pub service Loader.Log {
     fn forgotten() -> u64
     /// Answers the oldest load of `url` with something else than usual.
     fn answer(url: str, move what: Loaded)
+    /// Lets a site leave something.
+    fn leave(move what: SiteChanges)
 }
 
 pub layer Loader.Drawn: Loader, Loader.Log {
-    let all: std.sync.Mutex<Loads> = std.sync.Mutex.new<Loads>(Loads { ready: [], started: [], forgotten: 0 })
+    let all: std.sync.Mutex<Loads> = std.sync.Mutex.new<Loads>(Loads { ready: [], started: [], forgotten: 0, changes: SiteChanges {} })
     defer drop_loads(move all)
 
     fn start(id: u64, move wanted: Wanted) {
@@ -146,12 +148,14 @@ pub layer Loader.Drawn: Loader, Loader.Log {
     }
     fn cancel(id: u64) { all.with { mut l => l.ready.retain { r => r.0 != id } } }
     fn poll(mut into: Vec<(u64, Loaded)>) { all.with { mut l => for r in std.mem.take(mut l.ready) { into.push((r.0, r.1.clone())) } } }
+    fn take_changes() -> SiteChanges { all.with { mut l => std.mem.replace(mut l.changes, SiteChanges {}) } }
     fn forget_private() { all.with { mut l => l.forgotten += 1 } }
     fn forget_all() {}
 
     fn started() -> Vec<Wanted> { all.with { mut l => [s.1.clone() for s in l.started] } }
     fn forgotten() -> u64 { all.with { mut l => l.forgotten } }
     fn answer(url: str, move what: Loaded) { all.with { mut l => if l.started.find_index({ s => s.1.url == url }) is .Some(at) { l.ready.push((l.started[at].0, what.clone())) } } }
+    fn leave(move what: SiteChanges) { all.with { mut l => l.changes = what.clone() } }
 }
 
 priv fn drop_loads(move all: std.sync.Mutex<Loads>) { let _ = std.sync.Mutex.into_inner<Loads>(move all) }
@@ -169,26 +173,41 @@ priv fn usual_answer(w: Wanted) -> Option<Loaded> {
     })
 }
 
-/// Keeps things for as long as the program runs.
-pub layer Store.Memory(move first: Kept): Store {
-    let kept: std.sync.Mutex<Kept> = keep(move first)
-    defer drop_kept(move kept)
-
-    fn load() -> Kept { kept.with { mut k => k.clone() } }
-    fn save_settings(settings: shell.Settings) { kept.with { mut k => k.settings = settings.clone() } }
-    fn save_bookmarks(list: Vec<shell.Bookmark>) { kept.with { mut k => k.bookmarks = list.clone() } }
-    fn save_history(list: Vec<shell.Visited>) { kept.with { mut k => k.visited = list.clone() } }
-    fn save_session(windows: Vec<shell.SavedWindow>) { kept.with { mut k => k.session = windows.clone() } }
+/// What the store was told, for tests.
+pub service Store.Log {
+    fn site_changes() -> Vec<SiteChanges>
+    fn settled() -> u64
 }
 
-priv fn keep(move first: Kept) -> std.sync.Mutex<Kept> { std.sync.Mutex.new<Kept>(first) }
-priv fn drop_kept(move kept: std.sync.Mutex<Kept>) { let _ = std.sync.Mutex.into_inner<Kept>(move kept) }
+priv struct Memory { kept: Kept, changes: Vec<SiteChanges>, settled: u64 }
+
+/// Keeps things for as long as the program runs.
+pub layer Store.Memory(move first: Kept): Store, Store.Log {
+    let all: std.sync.Mutex<Memory> = keep(move first)
+    defer drop_kept(move all)
+
+    fn load() -> Kept { all.with { mut m => m.kept.clone() } }
+    fn save_settings(settings: shell.Settings) { all.with { mut m => m.kept.settings = settings.clone() } }
+    fn save_bookmarks(list: Vec<shell.Bookmark>) { all.with { mut m => m.kept.bookmarks = list.clone() } }
+    fn save_history(list: Vec<shell.Visited>) { all.with { mut m => m.kept.visited = list.clone() } }
+    fn save_session(windows: Vec<shell.SavedWindow>) { all.with { mut m => m.kept.session = windows.clone() } }
+    fn sites() -> Sites { Sites {} }
+    fn save_sites(changes: SiteChanges) { all.with { mut m => m.changes.push(changes.clone()) } }
+    fn settle() { all.with { mut m => m.settled += 1 } }
+
+    fn site_changes() -> Vec<SiteChanges> { all.with { mut m => m.changes.clone() } }
+    fn settled() -> u64 { all.with { mut m => m.settled } }
+}
+
+priv fn keep(move first: Kept) -> std.sync.Mutex<Memory> { std.sync.Mutex.new<Memory>(Memory { kept: first, changes: [], settled: 0 }) }
+priv fn drop_kept(move all: std.sync.Mutex<Memory>) { let _ = std.sync.Mutex.into_inner<Memory>(move all) }
 
 /// A Mac that is always the same: Sunday, 27 December 2026, 19:41, light, in Spanish. Its ticks go up by one each time.
 pub layer Desk.Fixed: Desk {
     let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
 
-    fn now() -> u64 { 1_798_400_460 }
+    fn now() -> u64 { 1_798_418_460 }
+    fn zone() -> i64 { -18_000 }
     fn ticks() -> u64 { count.fetch_add(1, .Relaxed) }
     fn is_dark() -> bool { false }
     fn language() -> str { "es-CO" }
