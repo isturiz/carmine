@@ -1,0 +1,177 @@
+/// What can go wrong with a load, and how to tell a person.
+namespace net
+
+/// Why a load ended without a response the caller may have.
+@derive(Eq, Show)
+pub enum Error {
+    /// Not an address, or one that this loader can't load from.
+    BadAddress { url: str }
+    /// The rules for pages forbid it. Nothing was sent.
+    Blocked { why: Block }
+    /// The name of the server couldn't be turned into an address.
+    Name { host: str, fault: NameFault }
+    /// No connection to the server.
+    Connect { host: str, port: u16, fault: ConnectFault }
+    /// The server's certificate doesn't prove that it is `host`.
+    Certificate { host: str, fault: CertificateFault }
+    /// No encrypted connection, for a reason other than the certificate.
+    Secure { host: str, fault: SecureFault }
+    Timeout { host: str, phase: Phase }
+    /// The server's answer isn't HTTP, or was cut off.
+    BadResponse { host: str, fault: ResponseFault }
+    TooManyRedirects { url: str }
+    /// The body, or what it decompresses to, is over the request's limit.
+    TooLarge { limit: u64 }
+    /// A file of this computer, for the command line only.
+    File { path: str, missing: bool }
+    Cancelled
+}
+
+@derive(Copy, Eq, Show)
+pub enum Block {
+    /// A scheme that pages may not load from, such as `file:`.
+    Scheme
+    /// A port that belongs to another protocol, such as mail.
+    Port
+    /// Something unencrypted for an encrypted page.
+    MixedContent
+    /// The other site didn't allow it (CORS).
+    CrossOrigin
+    /// The request is for the page's own origin only, and the address isn't there.
+    NotSameOrigin
+    /// A header or method that a page may not set.
+    Forbidden
+}
+
+@derive(Copy, Eq, Show)
+pub enum NameFault { NotFound, Temporary, Broken }
+
+@derive(Copy, Eq, Show)
+pub enum ConnectFault { Refused, Unreachable, Offline, Closed, Other }
+
+/// What is wrong with a certificate. `Untrusted` includes one that a site signed itself: `tls` doesn't tell the two apart.
+@derive(Copy, Eq, Show)
+pub enum CertificateFault {
+    Expired
+    NotYetValid
+    WrongHost
+    Untrusted
+    /// An authority's own certificate in the place of a site's. Home-made ones often are.
+    AuthorityAsSite
+    /// Someone signed it who may only speak for a site, or for fewer steps than these.
+    IssuerNotAllowed
+    BadSignature
+    /// Issued for something other than a web server.
+    WrongUse
+    /// Its issuer may not speak for this name.
+    NameNotAllowed
+    /// A key, a signature or an extension that Carmine doesn't know.
+    Unsupported
+    Malformed
+}
+
+@derive(Copy, Eq, Show)
+pub enum SecureFault {
+    /// The server offers TLS 1.2 or older only.
+    OldVersion
+    /// The server ended the handshake with this alert (RFC 8446, section 6).
+    Alert { code: u8 }
+    /// The server closed the connection during the handshake.
+    Closed
+    /// The server broke a rule of the protocol.
+    Protocol
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Connect, Response, Body }
+
+@derive(Copy, Eq, Show)
+pub enum ResponseFault { NotHttp, CutOff, Empty, BadEncoding, Protocol }
+
+/// How to say an error to a person: a heading, what happened, and what they can do.
+@derive(Eq, Show)
+pub struct Message { pub title: str, pub text: str, pub advice: str }
+
+pub fn Error.message(e: Error) -> Message {
+    match e {
+        .BadAddress { url } => say("This address can't be opened", "\"${shorten(url)}\" isn't a web address that Carmine understands.", "Check it for typing mistakes.")
+        .Blocked { why } => why.message()
+        .Name { host, fault } => match fault {
+            .NotFound => say("Site not found", "There is no server called $host.", "Check the address for typing mistakes.")
+            .Temporary => say("Site not found", "The address of $host couldn't be looked up.", "Check your internet connection and try again.")
+            .Broken => say("Site not found", "Looking up the address of $host failed.", "Try again in a while.")
+        }
+        .Connect { host, port, fault } => match fault {
+            .Refused => say("$host refused the connection", "The server is there, but nothing answers at port $port.", "The site may be down. Try again in a while.")
+            .Unreachable => say("$host can't be reached", "There is no way from this network to the server.", "Check your connection, or a VPN or firewall if you use one.")
+            .Offline => say("No internet connection", "This computer isn't connected to a network.", "Check the cable or the Wi-Fi, and try again.")
+            .Closed => say("$host closed the connection", "The server ended the connection before it answered.", "Try again in a while.")
+            .Other => say("$host can't be reached", "The connection to the server failed.", "Try again in a while.")
+        }
+        .Certificate { host, fault } => say("The connection to $host isn't safe", fault.text(host), "Someone may be posing as this site, or it is set up wrong. Carmine sent it nothing.")
+        .Secure { host, fault } => match fault {
+            .OldVersion => say("$host uses encryption that is too old", "The server doesn't offer TLS 1.3, the only version that Carmine speaks.", "The site may work in another browser.")
+            .Alert { code } => say("No safe connection to $host", "The server refused the encrypted connection (TLS alert $code).", "Try again in a while.")
+            .Closed => say("No safe connection to $host", "The server closed the connection while it was being encrypted.", "Try again in a while.")
+            .Protocol => say("No safe connection to $host", "The server's side of the encryption doesn't follow the rules of TLS.", "Try again in a while.")
+        }
+        .Timeout { host, phase } => match phase {
+            .Connect => say("$host takes too long to answer", "No connection to the server came about in time.", "Check your internet connection, or try again in a while.")
+            .Response => say("$host takes too long to answer", "The server took the request but hasn't answered it.", "Try again in a while.")
+            .Body => say("$host stopped sending", "The page arrived only in part, and then nothing more came.", "Try again in a while.")
+        }
+        .BadResponse { host, fault } => match fault {
+            .NotHttp => say("$host sent something that isn't a page", "What the server answered isn't HTTP.", "Check the port in the address, if there is one.")
+            .CutOff => say("$host stopped sending", "The connection ended before everything had arrived.", "Try again.")
+            .Empty => say("$host sent nothing", "The server closed the connection without an answer.", "Try again in a while.")
+            .BadEncoding => say("$host sent damaged data", "The compressed data from the server can't be read.", "Try again.")
+            .Protocol => say("$host sent something that isn't a page", "The server's answer breaks the rules of HTTP.", "Try again in a while.")
+        }
+        .TooManyRedirects { url } => say("This page goes round in circles", "${shorten(url)} keeps sending the browser on to other addresses.", "Deleting the site's cookies may help.")
+        .TooLarge { limit } => say("Too large", "The answer is over the limit of ${limit / 1048576} MB.", "")
+        .File { path, missing } => if missing {
+            say("File not found", "There is no file at ${shorten(path)}.", "It may have been moved or renamed.")
+        } else {
+            say("The file can't be read", "${shorten(path)} can't be opened.", "Check that you may read it.")
+        }
+        .Cancelled => say("Stopped", "Loading was stopped.", "")
+    }
+}
+
+priv fn Block.message(b: Block) -> Message {
+    match b {
+        .Scheme => say("Not allowed", "Pages may not load from this kind of address.", "")
+        .Port => say("Not allowed", "The port in this address belongs to something other than the web.", "Check the address.")
+        .MixedContent => say("Not safe", "An encrypted page may not load this over an unencrypted connection.", "")
+        .CrossOrigin => say("Not allowed", "The other site doesn't let this page read its answer.", "")
+        .NotSameOrigin => say("Not allowed", "This page may only load it from its own site.", "")
+        .Forbidden => say("Not allowed", "Pages may not send a request like this.", "")
+    }
+}
+
+/// One sentence about `host` for the page that refuses the certificate.
+pub fn CertificateFault.text(f: CertificateFault, host: str) -> str {
+    match f {
+        .Expired => "The certificate of $host has expired, or this computer's clock is wrong."
+        .NotYetValid => "The certificate of $host isn't valid yet, or this computer's clock is wrong."
+        .WrongHost => "The certificate isn't for $host but for another site."
+        .Untrusted => "The certificate of $host comes from nobody this computer trusts. The site may have made it itself."
+        .AuthorityAsSite => "$host shows the certificate of an authority instead of one of its own. The site may have made it itself."
+        .IssuerNotAllowed => "The certificate of $host was signed by someone who isn't allowed to sign certificates."
+        .BadSignature => "The signature on the certificate of $host is wrong: it was changed or forged."
+        .WrongUse => "The certificate of $host wasn't issued for websites."
+        .NameNotAllowed => "Whoever signed the certificate isn't allowed to vouch for $host."
+        .Unsupported => "The certificate of $host uses a key or a rule that Carmine doesn't know, so it can't be checked."
+        .Malformed => "The certificate of $host is damaged."
+    }
+}
+
+priv fn say(title: str, text: str, advice: str) -> Message { Message { title: title.clone(), text: text.clone(), advice: advice.clone() } }
+
+/// Long addresses would push the message off the page.
+priv fn shorten(s: str) -> str {
+    if s.len() <= 200 { return s.clone() }
+    let cut = s[0..s.floor_char_boundary(200)].clone()
+    cut.push("…")
+    cut
+}

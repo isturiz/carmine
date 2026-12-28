@@ -1,0 +1,142 @@
+/// Bad certificates are refused, each with its reason. Every case differs from the good chain in one point.
+namespace net
+
+/// Connects to a server that shows `chain`, trusting only `root`, and says how the handshake ends.
+priv fn visit(chain: Vec<Vec<u8>>, root: Vec<u8>, host: str) -> Result<(), Error> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, tls.CertWriteError, tls.CertRejected } {
+    let dir = std.r#test.TempDir.with_prefix("carmine-tls")?
+    defer dir.close_quiet()
+    let server = show_chain(dir, chain, SITE_KEY, [])?
+    defer stop_server(move server)
+    let store = tls.TrustStore.new()
+    store.insert_der(root)?
+    let roots = std.sync.Shared.new(store)
+    defer std.sync.Shared.release(move roots)
+    provide { Tls.Blood(roots) } {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port), .None)?
+        std.sys.Net.set_nonblocking(fd, true) ?? ()
+        let link = Tls.start(move fd, host, ["http/1.1"])
+        let end: Result<(), Error> = loop (left: u64 = 2000) {
+            match Tls.advance(mut link) {
+                .Open { .. } => break .Ok(())
+                .Failed { error } => break .Err(error)
+                .Waiting => {
+                    if left == 0 { break .Err(.Timeout { host: host.clone(), phase: .Connect }) }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    continue(left - 1)
+                }
+            }
+        }
+        Tls.close(move link)
+        end
+    }
+}
+
+priv fn refused(fault: CertificateFault) -> Result<(), Error> { .Err(.Certificate { host: "example.test", fault }) }
+
+/// The chain that a server of `site` shows, and how the visit ends.
+priv fn visit_site(site: Forged, middle: Forged) -> Result<(), Error> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, tls.CertWriteError, tls.CertRejected } {
+    let now = std.sys.Clock.wall()
+    visit([forge(site, now), forge(middle, now)], forge(test_root(), now), "example.test")?
+}
+
+test "a good certificate is accepted" {
+    provide { std.sys.Host } { assert visit_site(Forged {}, test_middle())? == .Ok(()) }
+}
+
+test "an expired certificate is refused" {
+    provide { std.sys.Host } { assert visit_site(Forged { from: -20000, until: -10000 }, test_middle())? == refused(.Expired) }
+}
+
+test "a certificate that is not valid yet is refused" {
+    provide { std.sys.Host } { assert visit_site(Forged { from: 10000, until: 20000 }, test_middle())? == refused(.NotYetValid) }
+}
+
+test "a certificate for another host is refused" {
+    provide { std.sys.Host } {
+        assert visit_site(Forged { names: ["example.org"] }, test_middle())? == refused(.WrongHost)
+        assert visit_site(Forged { names: ["*.example.test", "test"] }, test_middle())? == refused(.WrongHost)
+    }
+}
+
+test "a certificate without names is refused, whatever its subject says" {
+    provide { std.sys.Host } { assert visit_site(Forged { subject: "example.test", names: [] }, test_middle())? == refused(.WrongHost) }
+}
+
+test "a certificate that a site signed itself is refused" {
+    provide { std.sys.Host } {
+        let now = std.sys.Clock.wall()
+        let own = Forged { issuer: "Test site", signed_by: SITE_KEY }
+        assert visit([forge(own, now)], forge(test_root(), now), "example.test")? == refused(.Untrusted)
+    }
+}
+
+test "a certificate of an unknown issuer is refused" {
+    provide { std.sys.Host } {
+        let now = std.sys.Clock.wall()
+        assert visit([forge(Forged {}, now)], forge(test_root(), now), "example.test")? == refused(.Untrusted)
+    }
+}
+
+test "a chain to a root that is not trusted is refused, also when the server sends that root" {
+    provide { std.sys.Host } {
+        let now = std.sys.Clock.wall()
+        // The same name as the trusted root, another key.
+        let fake_root = Forged { key: OTHER_KEY, signed_by: OTHER_KEY, ..test_root() }
+        let middle = Forged { signed_by: OTHER_KEY, ..test_middle() }
+        assert visit([forge(Forged {}, now), forge(middle, now), forge(fake_root, now)], forge(test_root(), now), "example.test")? == refused(.BadSignature)
+        let stranger = Forged { subject: "Stranger", issuer: "Stranger", ..fake_root }
+        let theirs = Forged { issuer: "Stranger", signed_by: OTHER_KEY, ..test_middle() }
+        assert visit([forge(Forged {}, now), forge(theirs, now), forge(stranger, now)], forge(test_root(), now), "example.test")? == refused(.Untrusted)
+    }
+}
+
+test "a certificate for another use is refused" {
+    provide { std.sys.Host } { assert visit_site(Forged { purpose: 4 }, test_middle())? == refused(.WrongUse) }
+}
+
+/// What `openssl` won't show, judged by the function that every handshake calls.
+test "chains that no honest server would run with are refused" {
+    let good = [Forged {}, test_middle()]
+    assert judge(good)? == .None
+    // A key that signs certificates only.
+    assert judge([Forged { usage: 0x04 }, test_middle()])? == .Some(.WrongUse)
+    assert judge([Forged {}, Forged { usage: 0x80, ..test_middle() }])? == .Some(.IssuerNotAllowed)
+    // What `openssl req -x509` makes: signed by itself, and an authority.
+    assert judge([Forged { issuer: "Test site", signed_by: SITE_KEY, authority: true, usage: 0x04 }])? == .Some(.AuthorityAsSite)
+    // Someone with a good certificate for their own site signs one for example.test with its key.
+    let theirs = Forged { subject: "Their site", names: ["theirs.test"], key: OTHER_KEY }
+    let stolen = Forged { issuer: "Their site", signed_by: OTHER_KEY }
+    assert judge([stolen, theirs, test_middle()])? == .Some(.IssuerNotAllowed)
+}
+
+priv fn judge(chain: [Forged]) -> Option<CertificateFault> fails { tls.CertRejected } {
+    let now = std.time.Timestamp { ns: 1800000000 * 1000000000 }
+    let store = tls.TrustStore.new()
+    store.insert_der(forge(test_root(), now))?
+    let all: Vec<u8> = []
+    let spans: Vec<std.bytes.Span> = []
+    for f in chain {
+        let c = forge(f, now)
+        spans.push(std.bytes.Span { off: all.len().to_u32(), len: c.len().to_u32() })
+        all.push_bytes(c)
+    }
+    try {
+        let _ = tls.verify_server_chain(store, all, spans, .Dns { name: "example.test" }, now)?
+        .None
+    } catch { tls.CertRejected { fault, depth } => .Some(certificate_fault(fault, depth)) }
+}
+
+test "a broken signature is refused anywhere in the chain" {
+    provide { std.sys.Host } {
+        assert visit_site(Forged { broken: true }, test_middle())? == refused(.BadSignature)
+        assert visit_site(Forged {}, Forged { broken: true, ..test_middle() })? == refused(.BadSignature)
+    }
+}
+
+test "an expired issuer is refused" {
+    provide { std.sys.Host } { assert visit_site(Forged {}, Forged { from: -20000, until: -10000, ..test_middle() })? == refused(.Expired) }
+}
+
+test "a rule that the certificate calls critical and nobody knows is refused" {
+    provide { std.sys.Host } { assert visit_site(Forged { critical_unknown: true }, test_middle())? == refused(.Unsupported) }
+}

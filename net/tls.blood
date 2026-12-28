@@ -1,0 +1,209 @@
+/// Encrypted connections, behind a service so that another TLS library can take the place of Blood's.
+namespace net
+
+/// Encrypts connected sockets and proves who is at the other end. No call waits for the network.
+pub service Tls {
+    /// Takes over a connected, non-blocking socket. `host` is the name that the certificate has to prove. `alpn` are the protocols to offer, the preferred one first.
+    fn start(move fd: std.os.Fd, host: str, alpn: Vec<str>) -> TlsLink
+    /// Goes on with the handshake as far as the socket allows.
+    fn advance(mut link: TlsLink) -> TlsStep
+    /// Appends what has arrived, decrypted, to `into`.
+    fn read(mut link: TlsLink, mut into: std.bytes.Bytes) -> Moved
+    /// Sends `bytes`, all of them or none. With none, sends what still waits from before.
+    fn write(mut link: TlsLink, bytes: [u8]) -> Moved
+    fn close(move link: TlsLink)
+}
+
+/// One encrypted connection, or one on its way there.
+pub struct TlsLink { priv state: TlsState, priv host: str }
+
+priv enum TlsState {
+    Starting { hs: tls.io.Handshake }
+    Open { stream: tls.io.Stream }
+    Gone
+}
+
+/// Where a handshake stands.
+pub enum TlsStep {
+    Waiting
+    /// The certificate is good. `alpn` is what the server chose of the protocols offered.
+    Open { alpn: Option<str> }
+    Failed { error: Error }
+}
+
+/// What became of a read or a write.
+@derive(Copy, Eq, Show)
+pub enum Moved {
+    Some { n: u64 }
+    /// Nothing to be had now. Ask again when the socket is ready.
+    Blocked
+    /// The other side has sent all it wanted to, and said so.
+    Ended
+    Failed { fault: ConnectFault }
+}
+
+/// For the poller. `None` once the connection has gone.
+pub fn TlsLink.raw_fd(l: TlsLink) -> Option<i32> {
+    match l.state {
+        .Starting { hs } => .Some(hs.borrow_fd().raw_fd())
+        .Open { stream } => .Some(stream.borrow_fd().raw_fd())
+        .Gone => .None
+    }
+}
+
+/// Whether the socket has to become writable before this connection can go on.
+pub fn TlsLink.wants_write(l: TlsLink) -> bool {
+    match l.state {
+        .Starting { hs } => hs.wants_write()
+        .Open { stream } => stream.wants_write()
+        .Gone => false
+    }
+}
+
+/// Blood's `tls`: TLS 1.3 only, no check for revoked certificates. `roots` are the authorities to trust.
+pub layer Tls.Blood(roots: view std.sync.Shared<tls.TrustStore>): Tls needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    fn start(move fd: std.os.Fd, host: str, alpn: Vec<str>) -> TlsLink { blood_start(move fd, host, alpn, roots) }
+    fn advance(mut link: TlsLink) -> TlsStep { blood_advance(mut link) }
+    fn read(mut link: TlsLink, mut into: std.bytes.Bytes) -> Moved { blood_read(mut link, mut into) }
+    fn write(mut link: TlsLink, bytes: [u8]) -> Moved { blood_write(mut link, bytes) }
+    fn close(move link: TlsLink) {
+        let TlsLink { state, .. } = link
+        match move state {
+            .Starting { hs } => hs.close()
+            .Open { stream } => { let _ = stream.shutdown_write().close() }
+            .Gone => ()
+        }
+    }
+}
+
+priv fn blood_start(move fd: std.os.Fd, host: str, alpn: Vec<str>, roots: std.sync.Shared<tls.TrustStore>) -> TlsLink needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1] } else { host }
+    let name: Option<tls.ServerName> = try { .Some(tls.ServerName.parse(bare)?) } catch { tls.BadServerName { .. } => .None }
+    let random: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(32)?) } catch { std.os.Errno { .. } => .None }
+    match (move name, move random) {
+        (.Some(name), .Some(random)) => {
+            let client = tls.Client.from_shared(name, std.sync.Shared.share(roots), alpn.clone(), [])
+            let hs = tls.io.Handshake.from_client_manual(client, move fd, tls.array32(random), std.sys.Clock.wall())
+            client.close()
+            TlsLink { state: .Starting { hs }, host: host.clone() }
+        }
+        // No name to prove, or no secret keys: `advance` reports it.
+        _ => {
+            std.sys.Net.close(move fd) ?? ()
+            TlsLink { state: .Gone, host: host.clone() }
+        }
+    }
+}
+
+priv fn blood_advance(mut link: TlsLink) -> TlsStep needs { std.sys.Net } {
+    let state = move link.state
+    match move state {
+        .Starting { hs } => {
+            let next = try hs.advance()
+            match move next {
+                .Ok(.Waiting { hs: waiting }) => { link.state = .Starting { hs: waiting }; .Waiting }
+                .Ok(.Open { stream }) => {
+                    let alpn = stream.alpn()
+                    link.state = .Open { stream }
+                    .Open { alpn }
+                }
+                .Err(e) => { link.state = .Gone; .Failed { error: tls_error(link.host, e) } }
+            }
+        }
+        .Open { stream } => {
+            let alpn = stream.alpn()
+            link.state = .Open { stream }
+            .Open { alpn }
+        }
+        .Gone => { link.state = .Gone; .Failed { error: .Secure { host: link.host.clone(), fault: .Protocol } } }
+    }
+}
+
+priv fn blood_read(mut link: TlsLink, mut into: std.bytes.Bytes) -> Moved needs { std.sys.Net } {
+    let state = move link.state
+    match move state {
+        .Open { stream } => {
+            let (next, flow) = stream.read(mut into)
+            link.state = .Open { stream: next }
+            moved(flow)
+        }
+        other => { link.state = move other; .Failed { fault: .Other } }
+    }
+}
+
+priv fn blood_write(mut link: TlsLink, bytes: [u8]) -> Moved needs { std.sys.Net } {
+    let state = move link.state
+    match move state {
+        .Open { stream } => {
+            let (next, flow) = stream.write(bytes)
+            link.state = .Open { stream: next }
+            moved(flow)
+        }
+        other => { link.state = move other; .Failed { fault: .Other } }
+    }
+}
+
+priv fn moved(flow: tls.io.Flow) -> Moved {
+    match flow {
+        .Moved { n } => .Some { n }
+        .Blocked => .Blocked
+        .Ended => .Ended
+        .Failed { error } => .Failed { fault: match error {
+            .Io { fault } => connect_fault(fault.kind)
+            .Truncated { .. } => .Closed
+            _ => .Other
+        } }
+    }
+}
+
+/// macOS's number for an interface that is down; `std.os` has no name for it.
+priv const ENETDOWN: i32 = 50
+
+/// What a failed system call says about the network.
+priv fn connect_fault(kind: std.sys.IoKind) -> ConnectFault {
+    match kind {
+        .BrokenPipe => .Closed
+        .Other { code } => {
+            if code == std.os.ECONNREFUSED { .Refused }
+            else if code == std.os.ECONNRESET || code == std.os.ECONNABORTED || code == std.os.ENOTCONN { .Closed }
+            else if code == std.os.EHOSTUNREACH || code == std.os.EADDRNOTAVAIL { .Unreachable }
+            else if code == std.os.ENETUNREACH || code == ENETDOWN { .Offline }
+            else { .Other }
+        }
+        _ => .Other
+    }
+}
+
+/// Why a handshake with `host` failed, in this package's words.
+pub fn tls_error(host: str, e: tls.Error) -> Error {
+    match e {
+        .Cert { fault, depth } => .Certificate { host: host.clone(), fault: certificate_fault(fault, depth) }
+        // Servers without TLS 1.3 say so with an alert (RFC 8446, section 4.2.1) or answer in an older version.
+        .Alert { code: 70, .. } => .Secure { host: host.clone(), fault: .OldVersion }
+        .Alert { code, .. } => .Secure { host: host.clone(), fault: .Alert { code } }
+        .Protocol { rule: .VersionDowngrade, .. } => .Secure { host: host.clone(), fault: .OldVersion }
+        .Protocol { .. } => .Secure { host: host.clone(), fault: .Protocol }
+        .Truncated { .. } => .Secure { host: host.clone(), fault: .Closed }
+        .Io { fault } => match connect_fault(fault.kind) {
+            .Closed => .Secure { host: host.clone(), fault: .Closed }
+            other => .Connect { host: host.clone(), port: 443, fault: other }
+        }
+    }
+}
+
+/// `depth` counts certificates above the site's own.
+pub fn certificate_fault(fault: tls.CertError, depth: u8) -> CertificateFault {
+    match fault {
+        .Expired => .Expired
+        .NotYetValid => .NotYetValid
+        .NameMismatch => .WrongHost
+        .UnknownIssuer => .Untrusted
+        .CaAsLeaf => .AuthorityAsSite
+        .NotCa | .PathLenExceeded => .IssuerNotAllowed
+        .BadSignature => .BadSignature
+        .KeyUsage | .ExtendedKeyUsage => if depth == 0 { .WrongUse } else { .IssuerNotAllowed }
+        .NameConstraints => .NameNotAllowed
+        .NotVersion3 | .UnsupportedKey | .UnsupportedSignature | .UnknownCriticalExtension => .Unsupported
+        .BadEncoding | .ChainTooDeep | .ConstraintBudget | .SignatureBudget => .Malformed
+    }
+}
