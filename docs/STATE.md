@@ -27,6 +27,8 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 
 ## Done
 
+- `markup` and `base`: HTML parsing, URLs and encodings, fed in pieces and stopping at scripts. Measured with `blood run --release html5lib.main -- THIRD_PARTY tests/expected`.
+
 - `spikes/frame`: page-sized frames reach the window fast enough (`docs/DECISIONS.md`, 2).
 - `spikes/fetch`: HTTPS to large sites works with Blood's TLS (`docs/DECISIONS.md`, 3).
 
@@ -34,6 +36,10 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 
 | Suite | Revision | Passed / run | Date |
 |---|---|---|---|
+| html5lib tokenizer | c5495c5 | 7,043 / 7,050 | 2026-12-27 |
+| WPT tree construction, scripts on and off | 66e15b9a | 3,890 / 3,904 | 2026-12-27 |
+| WPT URL data | 66e15b9a | 3,851 / 4,051 | 2026-12-27 |
+| WPT and html5lib encodings | 66e15b9a, c5495c5 | 493 / 499 | 2026-12-27 |
 
 The suites are in `third_party/`, which isn't in Git: `html5lib-tests` c5495c5 (tokenizer; its tree construction tests moved to WPT, `html/syntax/parsing/resources`), `test262` 3bdf15a6, `wpt` 66e15b9a (a sparse checkout: `css`, `dom`, `html/syntax`, `html/dom`, `url`, `encoding`). A Blood program that fetches them at these revisions is still to be written.
 
@@ -42,6 +48,10 @@ The suites are in `third_party/`, which isn't in Git: `html5lib-tests` c5495c5 (
 Nothing yet.
 
 ## Notes for the next session
+
+- `markup.Parser`: `feed`, then `step` until `Input`. At `Script { node }`: `begin_script`, run it (`write` is `document.write`), `end_script`. At `Restart { encoding }`, begin again with a new document and that charset. Without a charset in the header it waits for 1024 bytes or `finish`.
+- Trees can be 1024 levels deep. `dom` never uses a node's slot again, so pages that set `innerHTML` often keep growing.
+- Missing in `markup`: declarative shadow DOM, `<selectedcontent>`, quirks for `srcdoc`, and hosts that IDNA's joiner and direction rules forbid.
 
 - `std.buf.slice(b, start, end)` takes the end, not a length.
 - `ui.Window.open` with `ui.SurfaceMode.Headless {}` draws without showing a window, and `screenshot` writes a PNG. It needs the GPU, so run it outside the sandbox.
