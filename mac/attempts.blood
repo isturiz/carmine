@@ -1,0 +1,26 @@
+/// What only an attacker would do, for the tests that prove that a page can't.
+namespace mac
+
+priv const TASK_BOOTSTRAP_PORT: i32 = 4
+
+/// Asks `launchd` for a service, and returns 0 or the error of `bootstrap_look_up`.
+pub fn attempt_look_up(service_name: str) -> i32 needs { Darwin } {
+    let bootstrap = 0u32
+    let got = Darwin.task_get_special_port(Darwin.task_self_trap(), TASK_BOOTSTRAP_PORT, mut bootstrap)
+    if got != 0 { return got }
+    let port = 0u32
+    provide { std.mem.Arena } {
+        let text = try { std.ffi.CStr.from_str(service_name)? } catch { std.Malformed { .. } => return std.os.EINVAL }
+        Darwin.bootstrap_look_up(bootstrap, text, mut port)
+    }
+}
+
+/// Asks for shared memory with a name, and returns 0 or the error.
+pub fn attempt_named_memory() -> i32 needs { Darwin, std.os.Libc } {
+    try {
+        let fd = std.os.from_raw(Darwin.shm_open(c"/carmine-attempt", std.os.O_RDWR | std.os.O_CREAT, 0o600)?)
+        std.os.close_quiet(move fd)
+        let _ = Darwin.shm_unlink(c"/carmine-attempt")?
+        0
+    } catch { std.os.Errno { code } => code }
+}

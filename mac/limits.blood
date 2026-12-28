@@ -1,0 +1,43 @@
+/// What a process may use, and how much it does.
+namespace mac
+
+priv const RLIMIT_FSIZE: i32 = 1
+priv const RLIMIT_CORE: i32 = 4
+priv const RLIMIT_AS: i32 = 5
+priv const RLIMIT_NPROC: i32 = 7
+priv const RLIMIT_NOFILE: i32 = 8
+priv const PROC_PIDTASKINFO: i32 = 4
+/// `sizeof(struct proc_taskinfo)`. It starts with the size of the address space.
+priv const TASKINFO: u64 = 96u64
+/// `sizeof(struct rusage_info_v0)`, with the footprint at 72.
+priv const RUSAGE: u64 = 96u64
+
+/// Limits this process for good: it can't raise them again. `memory` counts what it maps beyond what it has now. `files` counts the descriptors that are open already. It can't start a process, write a file or leave a core dump.
+pub fn limit(memory: u64, files: u64) needs { Darwin } fails { std.os.Errno } {
+    // The runtime and the system reserve hundreds of gigabytes of addresses before `main`, so only the difference means anything.
+    let now = address_space()?
+    set(RLIMIT_AS, now + memory)?
+    set(RLIMIT_NOFILE, files)?
+    set(RLIMIT_NPROC, 0)?
+    set(RLIMIT_FSIZE, 0)?
+    set(RLIMIT_CORE, 0)?
+}
+
+priv fn set(resource: i32, to: u64) needs { Darwin } fails { std.os.Errno } {
+    let _ = Darwin.setrlimit(resource, Limit { soft: to, hard: to })?
+}
+
+/// How many bytes of addresses this process has.
+priv fn address_space() -> u64 needs { Darwin } fails { std.os.Errno } {
+    let info: [u8; 96] = [0; 96]
+    let got = Darwin.proc_pidinfo(std.os.current_pid().to_i32(), PROC_PIDTASKINFO, 0, mut info, TASKINFO.to_i32())
+    if got.to_i64() != TASKINFO.to_i64() { fail std.os.Errno { code: std.os.EPERM } }
+    std.bytes.load_u64_le(info, 0)
+}
+
+/// How much memory the process `pid` costs, as the system counts it: what Activity Monitor shows. `None` when it's gone.
+pub fn footprint(pid: i32) -> Option<u64> needs { Darwin } {
+    let info: [u8; 96] = [0; 96]
+    if pid <= 0 || Darwin.proc_pid_rusage(pid, 0, mut info) != 0 { return .None }
+    .Some(std.bytes.load_u64_le(info, 72))
+}

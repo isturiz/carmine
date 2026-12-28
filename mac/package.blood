@@ -1,2 +1,14 @@
 /// System calls of macOS. The only package of ours with ffi.
-Package { name: "mac", caps: [] }
+Package {
+    name: "mac"
+    caps: []
+    test_caps: [.Process, .Random]
+    ffi: Ffi {
+        symbols: [
+            "sandbox_init", "sandbox_free_error", "sandbox_check"
+            "shm_open", "shm_unlink", "mmap", "munmap", "memcpy", "strlcpy"
+            "proc_pidinfo", "proc_pid_rusage", "setrlimit"
+            "task_self_trap", "task_get_special_port", "bootstrap_look_up"
+        ]
+    }
+}

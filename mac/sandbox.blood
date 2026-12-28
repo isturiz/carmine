@@ -1,0 +1,25 @@
+/// Locking a process in.
+namespace mac
+
+/// The system didn't take the profile.
+@derive(Eq, Show)
+pub struct NotLockedIn { pub why: str }
+
+/// Puts this process in a sandbox that it can't leave. `profile` is in the language of `sandbox-exec`. It holds for what the process does from now on; descriptors and memory that it already has stay usable.
+pub fn lock_in(profile: str) needs { Darwin } fails { NotLockedIn } {
+    let error = 0u64
+    let result = provide { std.mem.Arena } {
+        let text = try { std.ffi.CStr.from_str(profile)? } catch { std.Malformed { .. } => fail NotLockedIn { why: "the profile has a zero byte in it" } }
+        Darwin.sandbox_init(text, 0, mut error)
+    }
+    if result == 0 { return }
+    if error == 0 { fail NotLockedIn { why: "the system gave no reason" } }
+    let text: [u8; 1024] = [0; 1024]
+    let _ = Darwin.text_from(mut text, error, 1024)
+    Darwin.sandbox_free_error(error)
+    let len = std.bytes.find_byte(text, 0, 1024, 0)
+    fail NotLockedIn { why: std.text.from_utf8_lossy(text[0..len]) }
+}
+
+/// Whether the process `pid` is in a sandbox, as the kernel sees it.
+pub fn is_locked_in(pid: i32) -> bool needs { Darwin } { pid > 0 && Darwin.sandbox_check(pid, 0, 0) == 1 }

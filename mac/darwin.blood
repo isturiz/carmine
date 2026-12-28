@@ -1,0 +1,31 @@
+/// System calls of macOS that `std` doesn't have. The only package of ours with ffi.
+///
+/// `std.os` and `std.sys` already have descriptors, socket pairs, polling, waiting for children and the calls behind `posix_spawn`. What is missing there is here: the sandbox, shared memory without a file, limits, and a spawn that passes on nothing by accident.
+namespace mac
+
+/// A limit of `setrlimit`, soft and hard.
+@derive(Copy) @repr(C)
+priv struct Limit { soft: u64, hard: u64 }
+
+/// The C functions. Only this package can call them; the functions around them check what C doesn't.
+@target(os: "macos")
+pub shareable extern service Darwin {
+    priv fn sandbox_init(profile: std.ffi.CStr, flags: u64, mut error: u64) -> i32 = "sandbox_init"
+    priv fn sandbox_free_error(error: u64) = "sandbox_free_error"
+    /// Not in a header, but exported since macOS 10.7 and used by every large browser. An `operation` of 0 asks whether there is a sandbox at all.
+    priv fn sandbox_check(pid: i32, operation: u64, kind: i32) -> i32 = "sandbox_check"
+    priv fn shm_open(name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "shm_open"
+    priv fn shm_unlink(name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "shm_unlink"
+    priv fn mmap(at: u64, len: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> i64 fails { std.os.Errno } = "mmap"
+    /// Only fails for a range that isn't mapped, which `Shared` rules out.
+    priv fn munmap(at: u64, len: u64) -> i32 = "munmap"
+    priv fn copy_from(@ptr mut into: [u8], from: u64, len: u64) -> u64 = "memcpy"
+    priv fn copy_to(into: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
+    priv fn text_from(@ptr mut into: [u8], from: u64, room: u64) -> u64 = "strlcpy"
+    priv fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, @ptr mut into: [u8], len: i32) -> i32 = "proc_pidinfo"
+    priv fn proc_pid_rusage(pid: i32, flavor: i32, @ptr mut into: [u8]) -> i32 = "proc_pid_rusage"
+    priv fn setrlimit(resource: i32, limit: Limit) -> i32 fails { std.os.Errno } = "setrlimit"
+    priv fn task_self_trap() -> u32 = "task_self_trap"
+    priv fn task_get_special_port(task: u32, which: i32, mut port: u32) -> i32 = "task_get_special_port"
+    priv fn bootstrap_look_up(bootstrap: u32, name: std.ffi.CStr, mut port: u32) -> i32 = "bootstrap_look_up"
+}

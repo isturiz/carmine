@@ -1,0 +1,91 @@
+/// The wrappers against the real system. What the sandbox forbids is tested in `app`, with a real page process.
+namespace mac
+
+/// One to write and one to read, as the two processes have them.
+priv fn two_mappings(bytes: u64) -> (Shared, Shared) needs { Darwin, std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+    let fd = new_shared(bytes)?
+    defer std.os.close_quiet(move fd)
+    let one = Shared.open(fd, bytes, true)?
+    errdefer Shared.close(move one)
+    let two = Shared.open(fd, bytes, false)?
+    (move one, move two)
+}
+
+test "what one mapping writes the other reads, and nothing past the end" {
+    provide { Darwin, std.os.Libc, std.sys.Random.Live } {
+        let (one, two) = two_mappings(100_000)?
+        assert one.write(99_997, [1, 2, 3])
+        let got: [u8; 4] = [9; 4]
+        assert two.read(99_996, mut got)
+        assert got == [0, 1, 2, 3]
+        assert !one.write(99_998, [1, 2, 3])
+        assert !one.write(std.u64.MAX, [1, 2, 3])
+        assert !two.read(99_997, mut got)
+        assert !two.read(std.u64.MAX, mut got)
+        // The reading side can't write by mistake.
+        assert !two.write(0, [1])
+        Shared.close(move one)
+        Shared.close(move two)
+    }
+}
+
+test "the size of shared memory can't change after it was made" {
+    provide { Darwin, std.os.Libc, std.sys.Random.Live } {
+        let fd = new_shared(PAGE)?
+        assert (try std.os.ftruncate(mut fd, 0)) is .Err(_)
+        assert (try std.os.ftruncate(mut fd, 10 * PAGE)) is .Err(_)
+        std.os.close_quiet(move fd)
+        assert (try new_shared_size(0)) is .Err(_)
+        assert (try new_shared_size(MAX_SHARED + 1)) is .Err(_)
+    }
+}
+
+priv fn new_shared_size(bytes: u64) needs { Darwin, std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+    let fd = new_shared(bytes)?
+    std.os.close_quiet(move fd)
+}
+
+test "memory costs nothing until it is written" {
+    provide { Darwin, std.os.Libc, std.sys.Random.Live } {
+        let me = std.os.current_pid().to_i32()
+        let .Some(before) = footprint(me) else { assert false; return }
+        let size = 1024u64 * 1024 * 1024
+        let (all, other) = two_mappings(size)?
+        let .Some(mapped) = footprint(me) else { assert false; return }
+        assert mapped < before + 8 * 1024 * 1024
+        let block = Vec.filled<u8>(64 * 1024 * 1024, 1)
+        assert all.write(0, block)
+        let .Some(written) = footprint(me) else { assert false; return }
+        assert written > mapped + 60 * 1024 * 1024
+        Shared.close(move all)
+        Shared.close(move other)
+    }
+}
+
+test "a child is ended and nothing is left of it" {
+    provide { Darwin, std.os.Libc, std.sys.ProcSys } {
+        let child = spawn("/bin/sleep", ["100"], [])?
+        let pid = child.pid()
+        assert child.ended().is_none()
+        assert footprint(pid).is_some()
+        assert !is_locked_in(pid)
+        assert Child.end(move child) is .Signal { number } && number == 9
+        assert footprint(pid).is_none()
+        // One that ended by itself keeps its reason until somebody asks.
+        let quick = spawn("/usr/bin/false", [], [])?
+        let exit = quick.ended()
+        while exit.is_none() { exit = quick.ended() }
+        assert exit is .Some(e) && e == std.sys.Exit.Code { code: 1 }
+        assert Child.end(move quick) == std.sys.Exit.Code { code: 1 }
+    }
+}
+
+test "a program that isn't there fails" {
+    provide { Darwin, std.os.Libc, std.sys.ProcSys } {
+        assert (try spawn_and_end("/no/such/program")) is .Err(e) && e == std.os.Errno { code: std.os.ENOENT }
+    }
+}
+
+priv fn spawn_and_end(path: str) needs { std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let _ = Child.end(spawn(path, [], [])?)
+}

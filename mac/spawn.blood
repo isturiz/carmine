@@ -1,0 +1,69 @@
+/// Starting and ending processes that get only what they are given.
+///
+/// `std.sys.spawn_io` hands on every descriptor that isn't marked close-on-exec, also those that a framework opened without the mark, and it has no way to pass on more than the three standard ones.
+namespace mac
+
+/// Every descriptor that the actions don't name is closed in the child (`spawn.h`).
+priv const SPAWN_CLOEXEC_DEFAULT: i16 = 0x4000
+/// `fcntl`'s way to copy a descriptor to a number no lower than the one given (`fcntl.h`).
+priv const F_DUPFD_CLOEXEC: i32 = 67
+/// Signals 1 to 31.
+priv const ALL_SIGNALS: u64 = 0x7fffffffu64
+/// Above every number that a child's descriptors get, so that putting one in place can't close another one that is still to come.
+priv const PARKED: i32 = 32
+
+/// A process that this one started. As long as it isn't ended and waited for, its number belongs to nobody else.
+pub linear struct Child { priv pid: i32 }
+
+/// Starts the program at `path`. It gets the arguments, an empty environment, the default signal handling, `/dev/null` as descriptors 0 and 1, and `pass` as 2 and up. It gets no other descriptor, whatever is open here.
+pub fn spawn(path: str, args: Vec<str>, pass: Vec<std.os.BorrowedFd>) -> Child needs { std.sys.ProcSys, std.os.Libc } fails { std.os.Errno } {
+    if pass.len() > 16 { fail std.os.Errno { code: std.os.EINVAL } }
+    let parked: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    defer Vec.drain_with<std.os.Fd>(move parked) { move fd => std.os.close_quiet(move fd) }
+    for fd in pass {
+        let copy = std.os.Libc.fcntl(fd.raw_fd(), F_DUPFD_CLOEXEC, PARKED)?
+        parked.push_linear(std.os.from_raw(copy))
+    }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    done(std.sys.ProcSys.actions_init(mut actions))?
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    done(std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0))?
+    done(std.sys.ProcSys.actions_open(mut actions, 1, "/dev/null", std.os.O_RDWR, 0))?
+    let raw = [fd.borrow().raw_fd() for fd in parked.view_linear()]
+    for at in 0..raw.len() { done(std.sys.ProcSys.actions_dup(mut actions, raw[at], 2 + at.to_i32()))? }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    done(std.sys.ProcSys.attrs_init(mut attrs))?
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    done(std.sys.ProcSys.attrs_flags(mut attrs, SPAWN_CLOEXEC_DEFAULT | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK))?
+    let mask = std.sys.SigSet { words: [0; 16] }
+    done(std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask))?
+    let default = std.sys.SigSet { words: [0; 16] }
+    default.words[0] = ALL_SIGNALS
+    done(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut default))?
+    let argv: Vec<str> = [path.clone()]
+    for a in args { argv.push(a.clone()) }
+    let pid = std.sys.SpawnPid { value: 0 }
+    done(std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .Some(attrs), argv, [])?)?
+    Child { pid: pid.value }
+}
+
+/// The calls around `posix_spawn` return the error itself.
+priv fn done(code: i32) fails { std.os.Errno } { if code != 0 { fail std.os.Errno { code } } }
+
+pub fn Child.pid(c: Child) -> i32 { c.pid }
+
+/// How it ended, or `None` while it runs.
+pub fn Child.ended(c: Child) -> Option<std.sys.Exit> needs { std.sys.ProcSys } {
+    try { std.sys.peek_child_exit(c.pid)? } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Ends it if it still runs, without giving it a say, and waits until nothing is left of it. Returns how it ended.
+pub fn Child.end(move c: Child) -> std.sys.Exit needs { std.sys.ProcSys } {
+    let Child { pid } = move c
+    let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let waited = try { std.sys.ProcSys.wait(pid, mut status, 0)? } catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { -1 } }
+        break if waited == pid { std.sys.wait_exit(status.value) } else { std.sys.Exit.Unknown }
+    }
+}

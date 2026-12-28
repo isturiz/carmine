@@ -1,0 +1,71 @@
+/// Memory that two processes see.
+namespace mac
+
+priv const PROT_READ: i32 = 1
+priv const PROT_WRITE: i32 = 2
+priv const MAP_SHARED: i32 = 1
+/// Page size of Apple silicon, and a multiple of that of Intel.
+priv const PAGE: u64 = 16384u64
+/// The most one object may have. Memory is only taken for pages that were written.
+pub const MAX_SHARED: u64 = 4u64 * 1024u64 * 1024u64 * 1024u64
+
+/// A mapping of shared memory. The other process may write to it at any time, so it only copies whole ranges and never lends the bytes out.
+pub linear struct Shared { priv at: u64, priv bytes: u64, priv writable: bool }
+
+/// Makes an object of `bytes` zero bytes that has no name any more when this returns: only a process that gets the descriptor can open it.
+pub fn new_shared(bytes: u64) -> std.os.Fd needs { Darwin, std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+    if bytes == 0 || bytes > MAX_SHARED { fail std.os.Errno { code: std.os.EINVAL } }
+    // A name nobody else guesses in the moment that it has one. The system takes at most 31 bytes.
+    let name = "/carmine-"
+    let letters = "abcdefghijklmnopqrstuvwxyz234567"
+    for b in std.sys.Random.bytes(20)? {
+        let at = b.to_u64() % 32
+        name.push(letters[at..at + 1])
+    }
+    let fd = open_nameless(name)?
+    errdefer std.os.close_quiet(move fd)
+    // Once only: macOS refuses to change the size of an object that has one, so nobody can cut the memory off under the other side.
+    std.os.ftruncate(mut fd, (bytes + PAGE - 1) / PAGE * PAGE)?
+    fd
+}
+
+priv fn open_nameless(name: str) -> std.os.Fd needs { Darwin, std.os.Libc } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let text = try { std.ffi.CStr.from_str(name)? } catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+        let fd = std.os.from_raw(Darwin.shm_open(text, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 0o600)?)
+        errdefer std.os.close_quiet(move fd)
+        let _ = Darwin.shm_unlink(text)?
+        fd
+    }
+}
+
+/// Maps the first `bytes` of an object. The descriptor isn't needed afterwards.
+pub fn Shared.open(fd: std.os.Fd, bytes: u64, writable: bool) -> Shared needs { Darwin } fails { std.os.Errno } {
+    if bytes == 0 || bytes > MAX_SHARED { fail std.os.Errno { code: std.os.EINVAL } }
+    let protection = if writable { PROT_READ | PROT_WRITE } else { PROT_READ }
+    let at = Darwin.mmap(0, bytes, protection, MAP_SHARED, fd.borrow().raw_fd(), 0)?
+    Shared { at: at.to_u64(), bytes, writable }
+}
+
+pub fn Shared.len(s: Shared) -> u64 { s.bytes }
+
+/// Copies from `from` on until `into` is full, or says `false` when that reaches past the end.
+pub fn Shared.read(s: Shared, from: u64, mut into: [u8]) -> bool needs { Darwin } {
+    let len = into.len
+    if from > s.bytes || len > s.bytes - from { return false }
+    if len > 0 { let _ = Darwin.copy_from(mut into, s.at + from, len) }
+    true
+}
+
+/// Copies all of `bytes` to the place `to`, or says `false` when it doesn't fit there.
+pub fn Shared.write(s: Shared, to: u64, bytes: [u8]) -> bool needs { Darwin } {
+    let len = bytes.len
+    if !s.writable || to > s.bytes || len > s.bytes - to { return false }
+    if len > 0 { let _ = Darwin.copy_to(s.at + to, bytes, len) }
+    true
+}
+
+pub fn Shared.close(move s: Shared) needs { Darwin } {
+    let Shared { at, bytes, .. } = move s
+    let _ = Darwin.munmap(at, bytes)
+}
