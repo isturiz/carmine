@@ -1,0 +1,107 @@
+/// One test from its file to its result.
+namespace wpt
+
+@derive(Eq, Show)
+pub enum Outcome {
+    /// `blank`: with nothing but one colour on both pages. That can be right, but proves little.
+    Pass { blank: bool }
+    Fail { why: str }
+    /// It isn't a test that runs here.
+    Skip { kind: Kind }
+}
+
+/// What a worker keeps between tests: fonts, and the pictures of the last pages. Many tests share a reference.
+pub struct Bench {
+    pub root: str
+    priv fonts: text.Fonts
+    priv drawn: Vec<Drawn> = []
+    /// Where pictures of failed comparisons go, if anywhere.
+    pub pictures: Option<str> = Option.None
+}
+
+priv struct Drawn { href: str, claims: Claims, surface: paint.Surface }
+
+priv const KEPT: u64 = 24
+/// References of references.
+priv const MAX_CHAIN: u64 = 8
+
+/// `None` when the fonts can't be read.
+pub fn Bench.new(root: str) -> Option<Bench> needs { std.sys.Fs } {
+    let Option.Some(fonts) = first_fonts(root) else { return .None }
+    .Some(Bench { root: root.clone(), fonts: move fonts })
+}
+
+pub fn Bench.run(mut b: Bench, path: str) -> Outcome needs { std.sys.Fs } {
+    if kind_by_name(path) is .Some(kind) { return .Skip { kind } }
+    let Option.Some(url) = address_of(path) else { return .Fail { why: "no address" } }
+    let Option.Some(page) = open_page(b.root, url) else { return .Fail { why: "no such file" } }
+    let claims = claims_of(page.doc)
+    match claims.kind {
+        .Layout => check_layout(b, move page, claims),
+        .Reference => b.check_reference(url, path),
+        _ => .Skip { kind: claims.kind },
+    }
+}
+
+/// The place in `drawn` of a page's picture, which is made if it isn't there. `None` when there is no such page.
+priv fn Bench.picture(mut b: Bench, url: base.Url) -> Option<u64> needs { std.sys.Fs } {
+    let href = url.href().to_owned()
+    if b.drawn.find_index({ d => d.href == href }) is .Some(i) { return .Some(i) }
+    let Option.Some(page) = open_page(b.root, url) else { return .None }
+    let claims = claims_of(page.doc)
+    // A fresh set each time, so that no test sees the fonts of another.
+    let fonts = b.fonts.clone()
+    let shot = page.draw(b.root, mut fonts, true)
+    if b.drawn.len() >= KEPT { let _ = b.drawn.try_remove(0) }
+    b.drawn.push(Drawn { href, claims, surface: shot.surface.clone() })
+    .Some(b.drawn.len() - 1)
+}
+
+/// "If there are any match references, at least one must match, and if there are any mismatch references, all must mismatch." A reference with references of its own has to keep to them as well.
+priv fn Bench.check_reference(mut b: Bench, url: base.Url, path: str) -> Outcome needs { std.sys.Fs } { b.holds(url, path, []) }
+
+priv fn Bench.holds(mut b: Bench, url: base.Url, path: str, above: Vec<str>) -> Outcome needs { std.sys.Fs } {
+    let Option.Some(mine) = b.picture(url) else { return .Fail { why: "no such file: ${url.href()}" } }
+    let claims = b.drawn[mine].claims.clone()
+    let picture = b.drawn[mine].surface.clone()
+    let chain = above.clone()
+    chain.push(url.href().to_owned())
+    let matched = false
+    let has_match = false
+    let why = ""
+    for other in claims.others {
+        if !other.mismatch { has_match = true; if matched { continue } }
+        let result = b.compare_with(url, picture, claims, other, path, chain)
+        match result {
+            .Pass { .. } => { if !other.mismatch { matched = true } }
+            .Fail { why: reason } => { if other.mismatch { return result.clone() }; if why.is_empty() { why = reason.clone() } }
+            .Skip { .. } => return result.clone(),
+        }
+    }
+    if has_match && !matched { .Fail { why } } else { .Pass { blank: is_blank(picture) } }
+}
+
+priv fn Bench.compare_with(mut b: Bench, url: base.Url, picture: paint.Surface, claims: Claims, other: Other, path: str, chain: Vec<str>) -> Outcome needs { std.sys.Fs } {
+    let Option.Some(to) = url.join(other.href) else { return .Fail { why: "no address: ${other.href}" } }
+    let Option.Some(at) = b.picture(to) else { return .Fail { why: "no such file: ${other.href}" } }
+    let theirs = b.drawn[at].claims.clone()
+    if theirs.has_scripts { return .Skip { kind: .Script } }
+    let d = compare(picture, b.drawn[at].surface)
+    let fuzzy = Fuzzy {}
+    for (href, f) in claims.fuzzy { if href.is_empty() { fuzzy = f } }
+    for (href, f) in claims.fuzzy { if !href.is_empty() && url.join(href) is .Some(u) && u == to { fuzzy = f } }
+    if d.is_within(fuzzy) == other.mismatch {
+        let why = if other.mismatch { "looks like ${other.href}" } else { "${d.pixels} pixels differ by up to ${d.most} from ${other.href}" }
+        if b.pictures is .Some(folder) && !save(side_by_side(picture, b.drawn[at].surface), "$folder/${path.replace("/", "_")}.png") { why = "$why (its picture couldn't be written)" }
+        return .Fail { why }
+    }
+    if theirs.others.is_empty() || chain.len() >= MAX_CHAIN || chain.contains(to.href().to_owned()) { return .Pass { blank: false } }
+    b.holds(to, path, chain)
+}
+
+priv fn save(picture: paint.Surface, path: str) -> bool needs { std.sys.Fs } {
+    let png = try picture.to_png()
+    let .Ok(bytes) = move png else { return false }
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => return false }
+    true
+}

@@ -1,0 +1,35 @@
+/// The child process: reads the paths of tests, one a line, and answers each with a line. Whatever a test does to it, only that test is lost.
+namespace wpt
+
+/// `PASS`, `PASS<tab>blank`, `FAIL<tab>why` or `SKIP<tab>kind`.
+fn Outcome.line(o: Outcome) -> str {
+    match o {
+        .Pass { blank } => if blank { "PASS\tblank\n" } else { "PASS\n" },
+        .Fail { why } => "FAIL\t${why.replace("\n", " ").replace("\t", " ")}\n",
+        .Skip { kind } => "SKIP\t${kind_name(kind)}\n",
+    }
+}
+
+pub fn kind_name(k: Kind) -> str {
+    match k { .Reference => "reference", .Layout => "layout", .Script => "script", .Crash => "crash", .Print => "print", .Manual => "manual", .Support => "support" }
+}
+
+fn work(root: str, pictures: Option<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    let Option.Some(b) = Bench.new(root) else { std.sys.Stdio.eprintln("can't read the system's fonts and $root/fonts/Ahem.ttf"); return }
+    b.pictures = pictures.clone()
+    // Tells the parent that the fonts are read, which doesn't count as the first test's time.
+    std.sys.Stdio.write_out("READY\n") catch { std.sys.IoError { .. } => return }
+    let input = std.bytes.Bytes.new()
+    while true {
+        let end = std.bytes.find_byte(input, 0, input.len(), '\n')
+        if end == input.len() {
+            let n = std.sys.Stdio.read_in(mut input) catch { std.sys.IoError { .. } => return }
+            if n == 0 { return }
+            continue
+        }
+        let path = std.text.from_utf8_lossy(input.view_of()[0..end])
+        input.consume(end + 1)
+        let line = b.run(path).line()
+        std.sys.Stdio.write_out(line) catch { std.sys.IoError { .. } => return }
+    }
+}

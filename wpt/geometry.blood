@@ -1,0 +1,122 @@
+/// `resources/check-layout-th.js` without JavaScript: the sizes that a page wants in its `data-*` attributes, against those of layout.
+namespace wpt
+
+/// The attributes that the script knows. Another `data-*` attribute fails the test, unless its name begins with `data-test`.
+priv fn is_known(name: str) -> bool {
+    match name {
+        "data-anchor-polyfill" | "data-expected-width" | "data-expected-height" | "data-offset-x" | "data-offset-y" | "data-expected-client-width" | "data-expected-client-height"
+        | "data-expected-scroll-width" | "data-expected-scroll-height" | "data-expected-bounding-client-rect-width" | "data-expected-bounding-client-rect-height"
+        | "data-total-x" | "data-total-y" | "data-expected-display" | "data-expected-padding-top" | "data-expected-padding-bottom" | "data-expected-padding-left"
+        | "data-expected-padding-right" | "data-expected-margin-top" | "data-expected-margin-bottom" | "data-expected-margin-left" | "data-expected-margin-right" => true,
+        _ => name.starts_with("data-test"),
+    }
+}
+
+/// What the checks of a page look at.
+priv struct Scene { page: view Page, shot: view Shot, index: layout.Index }
+
+fn check_layout(b: Bench, move page: Page, claims: Claims) -> Outcome needs { std.sys.Fs } {
+    let p = move page
+    let queries: Vec<css.Query> = []
+    for selector in claims.selectors {
+        let Option.Some(q) = css.parse_query(selector, mut p.doc.names) else { return .Fail { why: "no selector: $selector" } }
+        queries.push(move q)
+    }
+    let fonts = b.fonts.clone()
+    let shot = p.draw(b.root, mut fonts, false)
+    let s = Scene { page: p, shot, index: shot.tree.index(p.doc.nodes.len()) }
+    let subtests: u64 = 0
+    let wrong: Vec<str> = []
+    let checked = false
+    for i in 0..queries.len() {
+        let selector = claims.selectors[i]
+        for node in queries[i].all(p.doc, dom.DOCUMENT) {
+            subtests += 1
+            let bad: Vec<str> = []
+            let parent = p.doc.node(node).parent
+            if s.check(parent, mut bad) { checked = true }
+            let at = node
+            while !at.is_none() {
+                if s.check(at, mut bad) { checked = true }
+                at = p.doc.following(at, node)
+            }
+            if !bad.is_empty() { wrong.push("$selector $subtests: ${std.text.join(bad, ", ")}") }
+        }
+    }
+    if subtests == 0 { return .Fail { why: "nothing is selected by ${std.text.join(claims.selectors, " ")}" } }
+    if !checked { return .Fail { why: "no sizes to check" } }
+    if wrong.is_empty() { return .Pass { blank: false } }
+    let more = if wrong.len() > 3 { " ..." } else { "" }
+    .Fail { why: "${wrong.len()} of $subtests wrong: ${std.text.join([w.clone() for w in wrong[..std.num.min(wrong.len(), 3)]], "; ")}$more" }
+}
+
+/// Checks one element. `false` when it says nothing about its size.
+priv fn Scene.check(s: Scene, id: dom.NodeId, mut bad: Vec<str>) -> bool {
+    if id.is_none() || s.page.doc.node(id).kind != .Element { return false }
+    let doc = s.page.doc
+    let zero = layout.Measures { offset: base.Rect {}, client: base.Rect {}, scroll: base.Size {}, bounds: base.Rect {} }
+    let m = s.shot.tree.measures(doc, s.shot.styles, s.index, id) ?? zero
+    let any = false
+    for a in doc.node(id).attrs {
+        let name = doc.names.text(a.name)
+        if !name.starts_with("data-") { continue }
+        if !is_known(name) { bad.push("$name is no valid data attribute"); continue }
+        if a.value.is_empty() || name.starts_with("data-test") || name == "data-anchor-polyfill" { continue }
+        any = true
+        if name == "data-expected-display" {
+            let have = display_name(s.shot.styles.get(id).display)
+            if have != a.value { bad.push("display is $have, not ${a.value}") }
+            continue
+        }
+        let got: f32 = match name {
+            "data-expected-width" => m.offset.w,
+            "data-expected-height" => m.offset.h,
+            "data-offset-x" => m.offset.x,
+            "data-offset-y" => m.offset.y,
+            "data-expected-client-width" => m.client.w,
+            "data-expected-client-height" => m.client.h,
+            "data-expected-scroll-width" => m.scroll.w,
+            "data-expected-scroll-height" => m.scroll.h,
+            "data-expected-bounding-client-rect-width" => m.bounds.w,
+            "data-expected-bounding-client-rect-height" => m.bounds.h,
+            "data-total-x" => m.client.x + m.offset.x,
+            "data-total-y" => m.client.y + m.offset.y,
+            _ => s.edge(id, name),
+        }
+        // Distances are rounded in browsers, so the script lets them be off by less than a pixel, but not the values of properties.
+        let slack: f32 = if name.starts_with("data-expected-padding") || name.starts_with("data-expected-margin") { 0.01 } else { 1.0 }
+        let want = std.num.parse_f64(a.value.trim()) catch { std.Malformed { .. } => { bad.push("${a.value} is no number"); continue } }
+        if !((got - want.to_f32()).abs() < slack) { bad.push("${name[5..]} is $got, not ${a.value}") }
+    }
+    any
+}
+
+/// The used value of a padding or a margin.
+priv fn Scene.edge(s: Scene, id: dom.NodeId, name: str) -> f32 {
+    let side: u64 = if name.ends_with("top") { 0 } else if name.ends_with("right") { 1 } else if name.ends_with("bottom") { 2 } else { 3 }
+    let first = s.index.first[id.at()]
+    if name.starts_with("data-expected-padding") && first != layout.NO_FRAGMENT {
+        let p = s.shot.tree.fragments[first.to_u64()].padding
+        return match side { 0 => p.top, 1 => p.right, 2 => p.bottom, _ => p.left }
+    }
+    // A percentage is one of the width of the box around it.
+    let parent = s.page.doc.node(id).parent
+    let around: f32 = 0.0
+    if !parent.is_none() && s.index.first[parent.at()] != layout.NO_FRAGMENT {
+        let f = s.shot.tree.fragments[s.index.first[parent.at()].to_u64()]
+        around = f.rect.w - f.border.left - f.border.right - f.padding.left - f.padding.right
+    }
+    let c = s.shot.styles.get(id)
+    if name.starts_with("data-expected-padding") { return c.padding[side].resolve(around) }
+    if c.margin[side] is .Some(l) { l.resolve(around) } else { 0.0 }
+}
+
+/// `getComputedStyle(node).display`
+priv fn display_name(d: css.Display) -> str {
+    match d {
+        .None => "none", .Contents => "contents", .Block => "block", .Inline => "inline", .InlineBlock => "inline-block", .FlowRoot => "flow-root", .ListItem => "list-item",
+        .Flex => "flex", .InlineFlex => "inline-flex", .Grid => "grid", .InlineGrid => "inline-grid", .Table => "table", .InlineTable => "inline-table",
+        .TableRowGroup => "table-row-group", .TableHeaderGroup => "table-header-group", .TableFooterGroup => "table-footer-group", .TableRow => "table-row",
+        .TableCell => "table-cell", .TableColumn => "table-column", .TableColumnGroup => "table-column-group", .TableCaption => "table-caption",
+    }
+}

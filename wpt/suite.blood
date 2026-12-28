@@ -1,0 +1,176 @@
+/// Which files are tests, and of what kind: the rules of WPT's own `tools/manifest/sourcefile.py`.
+namespace wpt
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Compared with other pages by its pixels.
+    Reference
+    /// Says in `data-*` attributes how large its boxes have to be, and `check-layout-th.js` reads them.
+    Layout
+    /// Needs its scripts to run: every other test with `testharness.js`, and the two above when they contain scripts of their own. Drawing such a page without them would test something else.
+    Script
+    /// Only that nothing crashes; also with scripts, mostly.
+    Crash
+    /// Compared on paper.
+    Print
+    /// For a person.
+    Manual
+    /// No test: references, helpers, pictures.
+    Support
+}
+
+/// The parts of a name: `a-manual.tentative.html` has the flag `manual`.
+priv fn flag_of(path: str) -> str {
+    let name = stem_of(path)
+    let parts = name.split("-")
+    if parts.len() < 2 { return "" }
+    parts[parts.len() - 1].split(".")[0].clone()
+}
+
+/// The file's name without its folder and its last extension.
+priv fn stem_of(path: str) -> str {
+    let parts = path.split("/")
+    let file = parts[parts.len() - 1].clone()
+    let at = file.len()
+    while at > 0 && file.byte(at - 1) != '.' { at -= 1 }
+    if at > 1 { file[0..at - 1].clone() } else { file }
+}
+
+pub fn extension_of(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '.' && path.byte(at - 1) != '/' { at -= 1 }
+    if at == 0 || path.byte(at - 1) != '.' { return "" }
+    std.text.ascii_lower_str(path[at..].clone())
+}
+
+pub fn is_xml(path: str) -> bool { match extension_of(path) { "xht" | "xhtml" | "xml" | "svg" => true, _ => false } }
+
+/// What the name alone says; `None` when the content decides. `path` is below the suite's root.
+pub fn kind_by_name(path: str) -> Option<Kind> {
+    match extension_of(path) { "html" | "htm" | "xht" | "xhtml" | "xml" | "svg" => {}, _ => return .Some(.Support) }
+    let folders = path.split("/")
+    if folders.len() < 2 { return .Some(.Support) }
+    let _ = folders.pop() ?? ""
+    for f in folders { match f { "resources" | "support" | "tools" => return .Some(.Support), _ => {} } }
+    if folders[0] == "common" || (folders.len() > 1 && folders[0] == "css" && folders[1] == "common") { return .Some(.Support) }
+    match flag_of(path) {
+        "manual" | "visual" => return .Some(.Manual),
+        "crash" => return .Some(.Crash),
+        _ => {}
+    }
+    if folders.contains("crashtests") { return .Some(.Crash) }
+    if flag_of(path) == "print" || folders.contains("print") { return .Some(.Print) }
+    .None
+}
+
+/// A page to compare with, and whether it has to look different.
+pub struct Other { pub href: str, pub mismatch: bool }
+
+@derive(Copy, Eq, Show)
+pub struct Range { pub low: u32 = 0, pub high: u32 = 0 }
+
+/// How far two pictures may be apart: in one colour of a pixel, and in how many pixels.
+@derive(Copy, Eq, Show)
+pub struct Fuzzy { pub difference: Range = Range {}, pub pixels: Range = Range {} }
+
+/// What a page says about how it's tested.
+pub struct Claims {
+    pub kind: Kind
+    pub others: Vec<Other> = []
+    /// For one of the others by its address, or for all.
+    pub fuzzy: Vec<(str, Fuzzy)> = []
+    /// The selectors that the page gives to `checkLayout`.
+    pub selectors: Vec<str> = []
+    /// Scripts other than those calls.
+    pub has_scripts: bool = false
+}
+
+priv fn attr(doc: dom.Document, id: dom.NodeId, name: str) -> str { if doc.attr(id, name) is .Some(v) { v.to_owned() } else { "" } }
+
+priv fn is_script_type(t: str) -> bool {
+    let kind = std.text.ascii_lower_str(t.trim())
+    kind.is_empty() || kind == "module" || kind.ends_with("javascript") || kind.ends_with("ecmascript")
+}
+
+pub fn claims_of(doc: dom.Document) -> Claims {
+    let c = Claims { kind: .Support }
+    let has_harness = false
+    let checks_layout = false
+    let has_scripts = false
+    let at = doc.following(dom.DOCUMENT, dom.DOCUMENT)
+    while !at.is_none() {
+        let n = doc.node(at)
+        if n.kind == .Element {
+            for a in n.attrs {
+                if !doc.names.text(a.name).starts_with("on") { continue }
+                if !take_checks(a.value, mut c.selectors) { has_scripts = true }
+            }
+            if doc.is(at, "link") {
+                let rel = attr(doc, at, "rel")
+                if (rel == "match" || rel == "mismatch") && doc.attr(at, "href").is_some() { c.others.push(Other { href: attr(doc, at, "href").trim(), mismatch: rel == "mismatch" }) }
+            } else if doc.is(at, "meta") && attr(doc, at, "name") == "fuzzy" {
+                if read_fuzzy(attr(doc, at, "content")) is .Some(f) { c.fuzzy.push(f.clone()) }
+            } else if doc.names.text(n.name) == "script" && (n.space == .Html || n.space == .Svg) && is_script_type(attr(doc, at, "type")) {
+                match attr(doc, at, "src") {
+                    "/resources/testharness.js" => { has_harness = true }
+                    "/resources/testharnessreport.js" => {}
+                    "/resources/check-layout-th.js" => { checks_layout = true }
+                    "" => if !n.first.is_none() && !take_checks(doc.node(n.first).text, mut c.selectors) { has_scripts = true },
+                    _ => { has_scripts = true }
+                }
+            }
+        }
+        at = doc.following(at, dom.DOCUMENT)
+    }
+    c.has_scripts = has_scripts
+    c.kind = if has_harness { if checks_layout && !has_scripts && !c.selectors.is_empty() { .Layout } else { .Script } } else if c.others.is_empty() { .Support } else if has_scripts { .Script } else { .Reference }
+    c
+}
+
+/// Whether a script does nothing but call `checkLayout("selector")`, perhaps from `onload`. Those selectors are added to `out`.
+pub fn take_checks(script: str, mut out: Vec<str>) -> bool {
+    let d: [u8] = script
+    let at: u64 = 0
+    let found: Vec<str> = []
+    while true {
+        while at < d.len() && (d[at] <= ' ' || d[at] == ';') { at += 1 }
+        if at == d.len() { break }
+        if d[at..].starts_with(b"//") { at = std.bytes.find_byte(d, at, d.len(), '\n'); continue }
+        if d[at..].starts_with(b"/*") { at = std.num.min(std.bytes.find(d, at, d.len(), b"*/") + 2, d.len()); continue }
+        if d[at..].starts_with(b"window.onload") { at = std.num.min(std.bytes.find_byte(d, at, d.len(), '{') + 1, d.len()); continue }
+        if d[at] == '}' { at += 1; continue }
+        if !d[at..].starts_with(b"checkLayout(") { return false }
+        at += 12
+        while at < d.len() && d[at] <= ' ' { at += 1 }
+        if at == d.len() || (d[at] != '"' && d[at] != '\'') { return false }
+        let end = std.bytes.find_byte(d, at + 1, d.len(), d[at])
+        if end == d.len() { return false }
+        found.push(std.text.from_utf8_lossy(d[at + 1..end]))
+        at = std.bytes.find_byte(d, end, d.len(), ')')
+        if at == d.len() { return false }
+        // A second argument says whether more calls follow.
+        at += 1
+    }
+    for f in found { out.push(f.clone()) }
+    true
+}
+
+/// `ref.html:maxDifference=0-15;totalPixels=200-300`, where the names, the lower ends and the address can be left out.
+pub fn read_fuzzy(content: str) -> Option<(str, Fuzzy)> {
+    let parts = content.split(":")
+    let value = parts.pop() ?? ""
+    let href = std.text.join(parts, ":")
+    let ranges = value.split(";")
+    if ranges.len() != 2 { return .None }
+    let f = Fuzzy {}
+    for i in 0..2u64 {
+        let halves = ranges[i].split("=")
+        let ends = halves[halves.len() - 1].split("-")
+        let low = std.num.parse_u64(ends[0].trim()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let high = std.num.parse_u64(ends[ends.len() - 1].trim()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let range = Range { low: low.to_u32(), high: high.to_u32() }
+        let is_pixels = if halves.len() > 1 { halves[0].trim() == "totalPixels" } else { i == 1 }
+        if is_pixels { f.pixels = range } else { f.difference = range }
+    }
+    .Some((href.trim(), f))
+}

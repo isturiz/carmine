@@ -1,0 +1,76 @@
+/// The files of the suite, at the addresses that WPT's own server gives them.
+namespace wpt
+
+pub const HOST: str = "http://web-platform.test:8000/"
+
+/// A file as it came, with what the server says about it.
+pub struct File { pub bytes: Vec<u8>, pub charset: Option<str> = Option.None, pub url: base.Url }
+
+/// The address of a file below the suite's root.
+pub fn address_of(path: str) -> Option<base.Url> {
+    let Option.Some(root) = base.Url.parse(HOST) else { return .None }
+    // `%`, `?` and `#` are ordinary characters in a file's name.
+    root.join("/${path.replace("%", "%25").replace("?", "%3F").replace("#", "%23")}")
+}
+
+priv fn percent_decoded(s: str) -> Vec<u8> {
+    let d: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.len())
+    let at: u64 = 0
+    while at < d.len() {
+        if d[at] == '%' && at + 2 < d.len() && std.enc.HEX_VALUES[d[at + 1].to_u64()] < 16 && std.enc.HEX_VALUES[d[at + 2].to_u64()] < 16 {
+            out.push(std.enc.HEX_VALUES[d[at + 1].to_u64()] * 16 + std.enc.HEX_VALUES[d[at + 2].to_u64()])
+            at += 3
+        } else {
+            out.push(d[at])
+            at += 1
+        }
+    }
+    out
+}
+
+/// The path below the root of what an address names, when it's on the server at all. `..` can't lead out: the URL parser has resolved it.
+pub fn path_of(u: base.Url) -> Option<str> {
+    let Option.Some(host) = u.host() else { return .None }
+    if host != "web-platform.test" && !host.ends_with(".web-platform.test") { return .None }
+    let path = std.text.from_utf8_lossy(percent_decoded(u.path()))
+    if path.contains("/../") || path.contains("\u{0}") { return .None }
+    .Some(path[1..].clone())
+}
+
+/// Reads the file at an address, or takes a `data:` address apart. `about:blank` is an empty page, which some tests have as their reference.
+pub fn fetch(root: str, u: base.Url) -> Option<File> needs { std.sys.Fs } {
+    if u.href() == "about:blank" { return .Some(File { bytes: [], url: u.clone() }) }
+    if u.scheme() == "data" { return data_file(u) }
+    let Option.Some(path) = path_of(u) else { return .None }
+    let bytes = std.sys.Fs.read("$root/$path") catch { std.sys.IoError { .. } => return .None }
+    // Pages with `.sub.` in their name are templates. Only the names of hosts matter to a page without scripts.
+    if path.contains(".sub.") { bytes = std.bytes.of_str(std.text.from_utf8_lossy(bytes).replace("{{host}}", "web-platform.test").replace("{{ports[http][0]}}", "8000")) }
+    .Some(File { bytes: move bytes, charset: charset_from_headers(root, path), url: u.clone() })
+}
+
+/// The charset in `NAME.headers`, which the server sends along.
+priv fn charset_from_headers(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$root/$path.headers") catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    for line in text.lines() {
+        if !std.text.ascii_lower_str(line).starts_with("content-type:") { continue }
+        let at = line.find("charset=") catch { std.NotFound { .. } => return .None }
+        return .Some(line[at + 8..].clone().replace("\"", "").trim())
+    }
+    .None
+}
+
+/// "`data:` URL processor" of the Fetch standard, without the type.
+priv fn data_file(u: base.Url) -> Option<File> {
+    let whole = u.without_fragment()
+    let body = whole[5..].clone()
+    let comma = body.find(",") catch { std.NotFound { .. } => return .None }
+    let kind = std.text.ascii_lower_str(body[0..comma].trim())
+    let bytes = percent_decoded(body[comma + 1..].clone())
+    if kind.ends_with("base64") {
+        let clean = [b for b in bytes if b > ' ' && b != '=']
+        bytes = std.enc.base64_decode_vec_with(clean, .Standard, .Lenient) catch { std.Malformed { .. } => return .None }
+    }
+    let charset: Option<str> = if kind.contains("charset=") { let parts = kind.split("charset="); .Some(parts[1].split(";")[0].clone()) } else { .None }
+    .Some(File { bytes: move bytes, charset, url: u.clone() })
+}

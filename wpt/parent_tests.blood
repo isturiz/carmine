@@ -1,0 +1,64 @@
+/// The parent with programs from the shell in the place of workers: whatever a worker does, each test gets one result, and the ones after it run.
+namespace wpt
+
+priv fn shell(script: str) -> std.sys.Command {
+    let c = std.sys.command("/bin/sh")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, script)
+    c
+}
+
+priv fn statuses(script: str, n: u64, jobs: u64) -> Vec<str> needs { std.tasks.Tasks, std.sys.Process } {
+    let files = ["css/a/$i.html" for i in 0..n]
+    let results = run_with(shell(script), files, jobs, SECOND / 2)
+    assert [r.path.clone() for r in results] == files
+    [if r.why.is_empty() { r.status.clone() } else { "${r.status} ${r.why}" } for r in results]
+}
+
+test "a crash costs one test" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Dies at the second test it gets, each time.
+        let dies = "echo READY; read a; echo PASS; read b; echo 'blood trap: bounds_check in x' >&2; exit 101"
+        assert statuses(dies, 5, 1) == ["PASS", "CRASH bounds_check in x", "PASS", "CRASH bounds_check in x", "PASS"].to_vec()
+        // Killed by a signal, without a word.
+        assert statuses("echo READY; read a; kill -9 $$$$", 2, 1) == ["CRASH died without a word", "CRASH died without a word"].to_vec()
+        assert statuses("exit 0", 2, 2)[0].starts_with("CRASH the worker doesn't start")
+    }
+}
+
+test "a test that hangs is stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let hangs = "echo READY; while read a; do case $$a in *1.html) sleep 60;; *) printf 'FAIL\\tbad\\n';; esac; done"
+        assert statuses(hangs, 3, 1) == ["FAIL bad", "TIMEOUT not done in time", "FAIL bad"].to_vec()
+    }
+}
+
+test "many workers share the tests" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let all = statuses("echo READY; while read a; do echo PASS; done", 200, 8)
+        assert all.len() == 200
+        for s in all { assert s == "PASS" }
+    }
+}
+
+test "lists keep what didn't run, and comments" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/lists/css")?
+        std.sys.write_text("/lists/css/a.txt", "# why\nFAIL css/a/1.html\nFAIL css/a/2.html\nCRASH css/a/9.html\n")?
+        let o = Options { expected: "/lists" }
+        // As listed; then a listed one passes and another fails.
+        assert judge([Result { path: "css/a/1.html", status: "FAIL" }, Result { path: "css/a/3.html", status: "PASS" }].to_vec(), o) == .Some(true)
+        let now = [Result { path: "css/a/1.html", status: "PASS" }, Result { path: "css/a/2.html", status: "CRASH" }, Result { path: "css/a/4.html", status: "FAIL" }, Result { path: "css/a/5.html", status: "SKIP", why: "script" }].to_vec()
+        assert judge(now, o) == .Some(false)
+        o.update = true
+        assert judge(now, o) == .Some(true)
+        assert std.sys.Fs.read_text("/lists/css/a.txt")? == "# why\nCRASH css/a/2.html\nFAIL css/a/4.html\nCRASH css/a/9.html\n"
+    }
+}
+
+test "the report counts everything that ran" {
+    let r = [Result { path: "css/a/1.html", status: "PASS", why: "blank" }, Result { path: "css/a/2.html", status: "CRASH" }, Result { path: "css/a/3.html", status: "TIMEOUT" }, Result { path: "css/b/1.html", status: "SKIP", why: "script" }, Result { path: "css/b/2.html", status: "SKIP", why: "support" }, Result { path: "css/b/3.html", status: "PASS" }]
+    let lines = [std.text.join([w.clone() for w in l.split(" ") if !w.is_empty()], " ") for l in table(r.to_vec()).lines()]
+    assert lines[1] == "css/a 3 1 33.3% 0 1 1 0 0" && lines[2] == "css/b 1 1 100.0% 0 0 0 1 0" && lines[3] == "all 4 2 50.0% 0 1 1 1 0"
+    assert lines[4].starts_with("1 of the passes")
+}
