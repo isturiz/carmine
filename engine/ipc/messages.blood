@@ -23,6 +23,9 @@ pub enum Input {
 /// What a resource is for, which decides the rules it has to pass.
 @derive(Copy, Eq, Show) pub enum Purpose { Page, Style, Script, Image, Font, Fetch }
 
+/// What a script asks with `alert`, `confirm` or `prompt`.
+@derive(Copy, Eq, Show) pub enum Question { Alert, Confirm, Prompt }
+
 /// From the browser process to a page.
 @derive(Eq, Show)
 pub enum ToPage {
@@ -34,6 +37,10 @@ pub enum ToPage {
     Load { url: str, status: u16, headers: Vec<(str, str)>, body: Vec<u8>, y: Option<f32> }
     /// Someone went back or forward to an address that this same document had before.
     Return { url: str, y: f32 }
+    /// The answer to `Ask`: exactly one for each, unless a `Load` comes first. `text` is what someone typed into a prompt.
+    Answer { id: u64, yes: bool, text: str }
+    /// Someone wants to leave the page. It answers with `Leaves` within a second, or is left anyway.
+    MayLeave { id: u64 }
     /// The answer to a `Fetch`. `None` says that it failed or wasn't allowed, not why.
     Fetched { id: u64, reply: Option<Reply> }
     Resize { width: u32, height: u32, scale: f32 }
@@ -79,6 +86,12 @@ pub enum FromPage {
     Navigate { url: str, method: str, body: Vec<u8>, content_type: str, into: Into, replace: bool, by_user: bool }
     /// The document has another address now and is still the same, as after a link to a place in it. With `replace` the one before is forgotten.
     Moved { url: str, replace: bool }
+    /// A script asks something and waits for the `Answer`. One at a time. `value` is what a prompt begins with.
+    Ask { id: u64, kind: Question, text: str, value: str }
+    /// Whether the page wants to be asked before it's left: it listens for `beforeunload`, and someone has used it.
+    Guards { on: bool }
+    /// The answer to `MayLeave`. The window asks in its own words when the page minds.
+    Leaves { id: u64, minds: bool }
     Pointer { shape: Pointer }
     /// The link under the mouse, or nothing.
     Hover { url: str }

@@ -14,8 +14,8 @@ priv fn some_headers(mut t: std.Tape) -> Vec<(str, str)> {
 }
 
 priv const INPUTS: u64 = 10u64
-priv const TO_PAGE: u64 = 14u64
-priv const FROM_PAGE: u64 = 17u64
+priv const TO_PAGE: u64 = 16u64
+priv const FROM_PAGE: u64 = 20u64
 
 priv fn some_input(which: u64, mut t: std.Tape) -> Input {
     match which {
@@ -58,6 +58,8 @@ priv fn some_to_page(which: u64, mut t: std.Tape) -> ToPage {
         10 => .Visible { on: t.bool() },
         11 => .Evaluate { id: t.pick_any(), source: words(mut t) },
         12 => .Return { url: words(mut t), y: number(mut t) },
+        13 => .Answer { id: t.pick_any(), yes: t.bool(), text: words(mut t) },
+        14 => .MayLeave { id: t.pick_any() },
         _ => .Picture { slot: small(mut t) },
     }
 }
@@ -89,6 +91,12 @@ priv fn some_from_page(which: u64, mut t: std.Tape) -> FromPage {
         12 => .Found { at: small(mut t), of: small(mut t) },
         13 => .Selection { text: words(mut t) },
         14 => .Evaluated { id: t.pick_any(), value: words(mut t), failed: t.bool() },
+        16 => {
+            let kinds: [Question; 3] = [.Alert, .Confirm, .Prompt]
+            .Ask { id: t.pick_any(), kind: kinds[t.pick(3)], text: words(mut t), value: words(mut t) }
+        }
+        17 => .Guards { on: t.bool() },
+        18 => .Leaves { id: t.pick_any(), minds: t.bool() },
         _ => .IconPixels { pixels: Vec.filled<u8>(ICON_BYTES, t.pick(256).to_u8()) },
     }
 }

@@ -44,6 +44,25 @@ pub fn FromPage.into_frame(move m: FromPage) -> Frame fails { Bad } {
             put_bool(mut out, by_user)
             finish(move out, move body)?
         }
+        .Ask { id, kind, text, value } => {
+            let out = head(19)
+            out.push_u64_le(id)
+            out.push_byte(match kind { .Alert => 0, .Confirm => 1, .Prompt => 2 })
+            put_text(mut out, text, MAX_TEXT)?
+            put_text(mut out, value, MAX_TEXT)?
+            finish(move out)?
+        }
+        .Guards { on } => {
+            let out = head(20)
+            put_bool(mut out, on)
+            finish(move out)?
+        }
+        .Leaves { id, minds } => {
+            let out = head(21)
+            out.push_u64_le(id)
+            put_bool(mut out, minds)
+            finish(move out)?
+        }
         .Moved { url, replace } => {
             let out = head(18)
             put_text(mut out, url, MAX_URL)?
@@ -130,6 +149,9 @@ pub fn Frame.into_from_page(move f: Frame) -> FromPage fails { Bad } {
         10 => FromPage.Hover { url: get_text(mut r, MAX_URL)? },
         17 => FromPage.FontWanted { path: get_text(mut r, MAX_NAME)? },
         18 => FromPage.Moved { url: get_text(mut r, MAX_URL)?, replace: get_bool(mut r)? },
+        19 => FromPage.Ask { id: get_u64(mut r)?, kind: question_of(get_u8(mut r)?)?, text: get_text(mut r, MAX_TEXT)?, value: get_text(mut r, MAX_TEXT)? },
+        20 => FromPage.Guards { on: get_bool(mut r)? },
+        21 => FromPage.Leaves { id: get_u64(mut r)?, minds: get_bool(mut r)? },
         11 => FromPage.Settled,
         12 => FromPage.Console { level: get_u8(mut r)?, text: get_text(mut r, MAX_TEXT)? },
         13 => FromPage.Found { at: get_u32(mut r)?, of: get_u32(mut r)? },
@@ -153,6 +175,8 @@ priv fn purpose_number(p: Purpose) -> u8 {
 priv fn purpose_of(n: u8) -> Purpose fails { Bad } {
     match n { 0 => .Page, 1 => .Style, 2 => .Script, 3 => .Image, 4 => .Font, 5 => .Fetch, _ => fail Bad.Value }
 }
+
+priv fn question_of(n: u8) -> Question fails { Bad } { match n { 0 => .Alert, 1 => .Confirm, 2 => .Prompt, _ => fail Bad.Value } }
 
 priv fn into_number(i: Into) -> u8 { match i { .This => 0, .Front => 1, .Behind => 2 } }
 priv fn into_of(n: u8) -> Into fails { Bad } { match n { 0 => .This, 1 => .Front, 2 => .Behind, _ => fail Bad.Value } }

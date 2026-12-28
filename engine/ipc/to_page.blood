@@ -79,6 +79,18 @@ pub fn ToPage.into_frame(move m: ToPage) -> Frame fails { Bad } {
             out.push_u32_le(slot)
             finish(move out)?
         }
+        .Answer { id, yes, text } => {
+            let out = head(15)
+            out.push_u64_le(id)
+            put_bool(mut out, yes)
+            put_text(mut out, text, MAX_TEXT)?
+            finish(move out)?
+        }
+        .MayLeave { id } => {
+            let out = head(16)
+            out.push_u64_le(id)
+            finish(move out)?
+        }
         .Return { url, y } => {
             let out = head(14)
             put_text(mut out, url, MAX_URL)?
@@ -131,6 +143,8 @@ pub fn Frame.into_to_page(move f: Frame) -> ToPage fails { Bad } {
         12 => ToPage.Evaluate { id: get_u64(mut r)?, source: get_text(mut r, MAX_TEXT)? },
         13 => ToPage.Picture { slot: get_u32(mut r)? },
         14 => ToPage.Return { url: get_text(mut r, MAX_URL)?, y: get_f32(mut r)? },
+        15 => ToPage.Answer { id: get_u64(mut r)?, yes: get_bool(mut r)?, text: get_text(mut r, MAX_TEXT)? },
+        16 => ToPage.MayLeave { id: get_u64(mut r)? },
         _ => fail Bad.Unknown,
     }
     finished(r)?
