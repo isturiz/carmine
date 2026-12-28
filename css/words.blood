@@ -1,0 +1,99 @@
+/// The keywords that values are made of, each under its CSS name with `_` for `-`.
+namespace css
+
+@derive(Copy, Eq, Show, std.Enum)
+enum Word {
+    Auto, None, Normal, Initial, Inherit, Unset, Revert, RevertLayer, Block, Inline, InlineBlock, Flow, FlowRoot, ListItem, Flex, InlineFlex, Grid, InlineGrid,
+    Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell, TableColumn, TableColumnGroup, TableCaption, Contents, Ruby,
+    RubyText, Math, Static, Relative, Absolute, Fixed, Sticky, Left, Right, Both, InlineStart, InlineEnd, BlockStart, BlockEnd, Start, End, Center, ContentBox,
+    BorderBox, PaddingBox, FillBox, StrokeBox, ViewBox, MarginBox, Text, BorderArea, Visible, Hidden, Clip, Scroll, Overlay, Collapse, Solid, Dashed, Dotted,
+    Double, Groove, Ridge, Inset, Outset, Wavy, Justify, MatchParent, Stretch, Nowrap, Pre, PreWrap, PreLine, BreakSpaces, Preserve, PreserveBreaks, PreserveSpaces,
+    Wrap, Balance, Pretty, Stable, Baseline, Sub, Super, Top, TextTop, Middle, Bottom, TextBottom, Ltr, Rtl, Default, Pointer, Move, NotAllowed, Wait, Progress,
+    Grab, Grabbing, Help, Crosshair, Cell, ContextMenu, Alias, Copy, NoDrop, AllScroll, ZoomIn, ZoomOut, VerticalText, ColResize, RowResize, NResize, EResize,
+    SResize, WResize, NeResize, NwResize, SeResize, SwResize, EwResize, NsResize, NeswResize, NwseResize, Disc, Circle, Square, Decimal, DecimalLeadingZero,
+    LowerAlpha, LowerLatin, UpperAlpha, UpperLatin, LowerRoman, UpperRoman, LowerGreek, DisclosureOpen, DisclosureClosed, Inside, Outside, Row, RowReverse,
+    Column, ColumnReverse, WrapReverse, Dense, FlexStart, FlexEnd, SelfStart, SelfEnd, SpaceBetween, SpaceAround, SpaceEvenly, First, Last, Safe, Unsafe,
+    AnchorCenter, Legacy, MinContent, MaxContent, FitContent, AutoFill, AutoFit, Subgrid, Masonry, Span, Cover, Contain, Repeat, RepeatX, RepeatY, NoRepeat,
+    Space, Round, Local, Fill, ScaleDown, ClosestSide, FarthestSide, ClosestCorner, FarthestCorner, At, To, From, In, Ellipse, Thin, Medium, Thick, Bold,
+    Bolder, Lighter, Italic, Oblique, XxSmall, XSmall, Small, Large, XLarge, XxLarge, XxxLarge, Smaller, Larger, MathDepth, Serif, SansSerif, Monospace,
+    Cursive, Fantasy, SystemUi, UiSerif, UiSansSerif, UiMonospace, UiRounded, Emoji, Fangsong, UltraCondensed, ExtraCondensed, Condensed, SemiCondensed,
+    SemiExpanded, Expanded, ExtraExpanded, UltraExpanded, SmallCaps, AllSmallCaps, PetiteCaps, AllPetiteCaps, Unicase, TitlingCaps, CommonLigatures, NoCommonLigatures,
+    DiscretionaryLigatures, NoDiscretionaryLigatures, HistoricalLigatures, NoHistoricalLigatures, Contextual, NoContextual, LiningNums, OldstyleNums, ProportionalNums,
+    TabularNums, DiagonalFractions, StackedFractions, Ordinal, SlashedZero, HistoricalForms, Caption, Icon, Menu, MessageBox, SmallCaption, StatusBar, Uppercase,
+    Lowercase, Capitalize, FullWidth, FullSizeKana, MathAuto, Underline, Overline, LineThrough, Blink, SpellingError, GrammarError, FromFont, Under, BreakWord,
+    Anywhere, BreakAll, KeepAll, Loose, Strict, Manual, Ellipsis, Currentcolor, Transparent, Light, Dark, Only, Canvas, Canvastext, Linktext, Visitedtext,
+    Activetext, Buttonface, Buttontext, Buttonborder, Field, Fieldtext, Highlight, Highlighttext, Selecteditem, Selecteditemtext, Mark, Marktext, Graytext,
+    Accentcolor, Accentcolortext, Srgb, SrgbLinear, DisplayP3, A98Rgb, ProphotoRgb, Rec2020, Xyz, XyzD50, XyzD65, Lab, Oklab, Lch, Oklch, Hsl, Hwb, Shorter,
+    Longer, Increasing, Decreasing, Hue, R, G, B, H, S, L, W, C, A, X, Y, Z, Alpha, HorizontalTb, VerticalRl, VerticalLr, SidewaysRl, SidewaysLr, Separate,
+    Show, Hide, Embed, Isolate, IsolateOverride, BidiOverride, Plaintext, Painted, Visiblepainted, Visiblefill, Visiblestroke, Stroke, All, BoundingBox,
+    Multiply, Screen, OverlayBlend, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Saturation, Color, Luminosity,
+    PlusLighter, CrispEdges, Pixelated, Smooth, HighQuality, Optimizequality, Optimizespeed, Horizontal, Vertical, InlineSize, Size, Layout, Paint, Style,
+    Content, StrictContain, OpenQuote, CloseQuote, NoOpenQuote, NoCloseQuote, Avoid, Linear, Ease, EaseIn, EaseOut, EaseInOut, StepStart, StepEnd, JumpStart,
+    JumpEnd, JumpNone, JumpBoth, Infinite, Reverse, Alternate, AlternateReverse, Forwards, Backwards, Running, Paused, AllowDiscrete, Button, Checkbox,
+    Radio, Textfield, Textarea, Searchfield, Listbox, Menulist, MenulistButton, Meter, ProgressBar, PushButton, SquareButton, SliderHorizontal, Box, InlineBox,
+    InlineBlockLegacy, InlineFlexbox, Flexbox, Infinity, Pi, E, Nan, Nearest, Up, Down, ToZero, Evenodd, Nonzero, Swap, Fallback, Optional, XStart, XEnd,
+    YStart, YEnd, SelfXStart, Opacity, Transform, Filter, Perspective, WillChange, Isolation, BackdropFilter, Translate, Rotate, Scale, ClipPath, Mask,
+    ZIndex, Position, MixBlendMode, ContentsHint, ScrollPosition, Page, Always, ForceEnd, Slice, Clone, EachLine, Hanging, Element, AutoPhrase, NoClip,
+    Add, Subtract, Intersect, AlphaMask, Luminance,
+    WebkitBox, WebkitInlineBox, WebkitCenter, WebkitLeft, WebkitRight
+}
+
+/// FNV-1a over the lower-case name with `_` for `-`, as the enums spell their names.
+priv fn name_hash(s: str) -> u64 {
+    let b: [u8] = s
+    let h: u32 = 0x811c9dc5
+    for c in b { h = (h ^ fold(c).to_u32()).wrapping_mul(0x01000193) }
+    (h ^ (h >> 15)).to_u64()
+}
+
+@inline
+priv fn fold(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else if c == '-' { '_' } else if c == '_' { '-' } else { c } }
+
+/// Whether `text` is the name that an enum spells `name`.
+priv fn same_name(text: str, name: str) -> bool {
+    let a: [u8] = text
+    let b: [u8] = name
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if fold(a[i]) != b[i] { return false } }
+    true
+}
+
+priv const WORD_SLOTS: u64 = 2048
+priv const WORDS: [u16; 2048] = place_words()
+
+priv fn place_words() -> [u16; 2048] {
+    let out: [u16; 2048] = [0u16; 2048]
+    for i in 0..std.Variants.count<Word>() {
+        let .Some(w) = std.Variants.at<Word>(i) else { break }
+        let h = name_hash(w.name().replace("_", "-")) % WORD_SLOTS
+        while out[h] != 0 { h = (h + 1) % WORD_SLOTS }
+        out[h] = i.to_u16() + 1
+    }
+    out
+}
+
+/// Finds a keyword in any case.
+priv fn find_word(name: str) -> Option<Word> {
+    if name.starts_with("-") { return prefixed_word(name) }
+    let h = name_hash(name) % WORD_SLOTS
+    while WORDS[h] != 0 {
+        let w = std.Variants.at<Word>((WORDS[h] - 1).to_u64()) ?? return .None
+        if same_name(name, w.name()) { return .Some(w) }
+        h = (h + 1) % WORD_SLOTS
+    }
+    .None
+}
+
+priv fn prefixed_word(name: str) -> Option<Word> {
+    match std.text.ascii_lower_str(name) {
+        "-webkit-box" | "-moz-box" => .Some(.WebkitBox), "-webkit-inline-box" => .Some(.WebkitInlineBox)
+        "-webkit-flex" => .Some(.Flex), "-webkit-inline-flex" => .Some(.InlineFlex), "-webkit-sticky" => .Some(.Sticky)
+        "-webkit-center" | "-moz-center" => .Some(.WebkitCenter), "-webkit-left" | "-moz-left" => .Some(.WebkitLeft), "-webkit-right" | "-moz-right" => .Some(.WebkitRight)
+        "-webkit-match-parent" => .Some(.MatchParent), "-webkit-link" => .Some(.Linktext), "-webkit-isolate" | "-moz-isolate" => .Some(.Isolate)
+        "-webkit-fill-available" | "-moz-available" => .Some(.Stretch), "-webkit-grab" => .Some(.Grab), "-webkit-grabbing" => .Some(.Grabbing)
+        "-webkit-min-content" | "-moz-min-content" => .Some(.MinContent), "-webkit-max-content" | "-moz-max-content" => .Some(.MaxContent)
+        "-webkit-fit-content" | "-moz-fit-content" => .Some(.FitContent), "-webkit-optimize-contrast" => .Some(.CrispEdges), "-moz-crisp-edges" => .Some(.CrispEdges)
+        "-webkit-baseline-middle" => .Some(.Middle), "-webkit-zoom-in" => .Some(.ZoomIn), "-webkit-zoom-out" => .Some(.ZoomOut)
+        _ => .None
+    }
+}

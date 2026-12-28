@@ -1,0 +1,32 @@
+/// Declared values: what a declaration says, before an element gives its units a size.
+namespace css
+
+/// The keywords that every property takes (css-cascade-5, 7.3).
+@derive(Copy, Eq, Show) enum Wide { Initial, Inherit, Unset, Revert, RevertLayer }
+
+/// The declared value of one longhand. Lists and trees are in the `Store` that the declaration is in.
+@derive(Copy, Eq, Show)
+enum Val {
+    Wide { to: Wide }
+    Word { w: Word }
+    Num { v: f32 }
+    Int { v: i32 }
+    Dim { d: Dim }
+    Color { c: base.Color }
+    Tint { at: u32 }
+    Rich { at: u32 }
+    /// Has `var()` in it: a place in `Store.pending`.
+    Pending { at: u32 }
+    /// A custom property: a place in `Store.custom`.
+    Custom { at: u32 }
+}
+
+/// Where the lists and trees of declared values are kept. A sheet has one, and so has the cascade for style attributes and for what `var()` made.
+struct Store {
+    pub calcs: Vec<Calc> = []
+    pub tints: Vec<Tint> = []
+    /// While a colour is made from another: the letters of its components.
+    pub letters: Vec<Letter> = []
+    /// Quirks mode allows lengths without a unit and colours without `#` in the property that is being read.
+    pub unitless: bool = false
+}

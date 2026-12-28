@@ -1,0 +1,283 @@
+/// Math functions (css-values-4, 10). A tree of them lies flat in a `Store`; what needs no element is worked out while parsing.
+namespace css
+
+/// A numeric value as written: a number with its unit, or a place among `Store.calcs`.
+@derive(Copy, Eq, Show)
+enum Dim { Of { v: f32, unit: Unit }, Calc { at: u32 } }
+
+@derive(Copy, Eq, Show)
+enum Op { Add, Times, Over, Neg, Min, Max, Round, RoundUp, RoundDown, RoundToZero, Mod, Rem, Abs, Sign, Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Pow, Sqrt, Hypot, Log, Exp }
+
+@derive(Copy, Eq, Show)
+enum Calc { Leaf { v: f32, unit: Unit }, One { op: Op, a: u32 }, Two { op: Op, a: u32, b: u32 } }
+
+/// How deep functions and brackets may be nested in one value.
+priv const MAX_DEPTH: u32 = 32
+/// How high a tree may get. A long sum makes one as high as it has terms, and `Store.work` goes down it.
+priv const MAX_HEIGHT: u32 = 256
+
+@derive(Copy)
+struct Term { pub at: u32, pub measure: Measure, pub fixed: bool, pub height: u32 = 1 }
+
+/// A numeric value with its type.
+@derive(Copy)
+struct Numeric { pub dim: Dim, pub measure: Measure }
+
+pub fn Store.leaf(mut s: Store, v: f32, unit: Unit) -> Term {
+    s.calcs.push(Calc.Leaf { v, unit })
+    Term { at: s.calcs.len().to_u32() - 1, measure: unit.measure(), fixed: unit.is_fixed() }
+}
+
+priv fn Store.one(mut s: Store, op: Op, a: Term, measure: Measure) -> Term {
+    s.calcs.push(Calc.One { op, a: a.at })
+    Term { at: s.calcs.len().to_u32() - 1, measure, fixed: a.fixed, height: a.height + 1 }
+}
+
+priv fn Store.two(mut s: Store, op: Op, a: Term, b: Term, measure: Measure) -> Term {
+    s.calcs.push(Calc.Two { op, a: a.at, b: b.at })
+    Term { at: s.calcs.len().to_u32() - 1, measure, fixed: a.fixed && b.fixed, height: std.num.max(a.height, b.height) + 1 }
+}
+
+/// The type of a sum, or `None` when the two don't add up.
+priv fn together(a: Measure, b: Measure) -> Option<Measure> {
+    if a == b { return .Some(a) }
+    if a is .Length | .Percent | .Mixed && b is .Length | .Percent | .Mixed { .Some(.Mixed) } else { .None }
+}
+
+priv fn Store.sum(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
+    let left = s.product(mut i, depth)?
+    while true {
+        // The signs need white space on both sides, or they'd belong to a number.
+        let minus = i.at_delim('-')
+        if !(minus || i.at_delim('+')) || !i.spaced() { break }
+        if i.at + 1 >= i.end || i.list[i.at + 1].kind != .Space { return .None }
+        i.bump()
+        let right = s.product(mut i, depth)?
+        if minus { right = s.one(.Neg, right, right.measure) }
+        left = s.two(.Add, left, right, together(left.measure, right.measure)?)
+    }
+    .Some(left)
+}
+
+priv fn Store.product(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
+    let left = s.factor(mut i, depth)?
+    while true {
+        if i.eat_delim('*') {
+            let right = s.factor(mut i, depth)?
+            if left.measure == .Number { left = s.two(.Times, right, left, right.measure) }
+            else if right.measure == .Number { left = s.two(.Times, left, right, left.measure) }
+            else { return .None }
+        } else if i.eat_delim('/') {
+            let right = s.factor(mut i, depth)?
+            if right.measure == .Number { left = s.two(.Over, left, right, left.measure) }
+            else if right.measure == left.measure && left.measure != .Mixed { left = s.two(.Over, left, right, .Number) }
+            else { return .None }
+        } else { break }
+    }
+    .Some(left)
+}
+
+priv fn Store.factor(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
+    let t = i.token()
+    match t.kind {
+        .Number => { i.bump(); .Some(s.leaf(t.value.to_f32(), .Number)) }
+        .Percent => { i.bump(); .Some(s.leaf(t.value.to_f32(), .Percent)) }
+        .Dimension => { let q = quantity(t.value, i.text(t))?; i.bump(); .Some(s.leaf(q.v, q.unit)) }
+        .Ident => {
+            if s.letter(i) is .Some(v) { i.bump(); return .Some(s.leaf(v, .Number)) }
+            let v = match i.word()? { .E => std.f32.E, .Pi => std.f32.PI, .Infinity => std.f32.INFINITY, .Nan => std.f32.NAN, _ => { if i.name().eq_ignore_ascii_case("-infinity") { std.f32.NEG_INFINITY } else { return .None } } }
+            i.bump()
+            .Some(s.leaf(v, .Number))
+        }
+        .OpenRound | .Function => {
+            if depth >= MAX_DEPTH { return .None }
+            let sub = i.inside()
+            let r = if t.kind == .OpenRound { s.sum(mut sub, depth + 1)? } else { s.math(i.name(), mut sub, depth + 1)? }
+            if !sub.done() { return .None }
+            i.skip()
+            .Some(r)
+        }
+        _ => .None
+    }
+}
+
+/// Reads the arguments of a function that is folded from the left, such as `min()`.
+priv fn Store.fold(mut s: Store, op: Op, mut i: In, depth: u32) -> Option<Term> {
+    let left = s.sum(mut i, depth)?
+    if op == .Hypot { left = s.one(.Abs, left, left.measure) }
+    while i.eat_kind(.Comma) {
+        let right = s.sum(mut i, depth)?
+        left = s.two(op, left, right, together(left.measure, right.measure)?)
+    }
+    .Some(left)
+}
+
+/// An angle or a number of radians, in degrees.
+priv fn Store.angle(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
+    let a = s.sum(mut i, depth)?
+    if a.measure == .Angle { return .Some(a) }
+    if a.measure != .Number { return .None }
+    let by = s.leaf(180.0 / std.f32.PI, .Number)
+    .Some(s.two(.Times, a, by, .Angle))
+}
+
+priv fn Store.number(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
+    let a = s.sum(mut i, depth)?
+    if a.measure == .Number { .Some(a) } else { .None }
+}
+
+/// The function `name`; `i` is inside of it.
+priv fn Store.math(mut s: Store, name: str, mut i: In, depth: u32) -> Option<Term> {
+    match std.text.ascii_lower_str(name) {
+        "calc" | "-webkit-calc" | "-moz-calc" => s.sum(mut i, depth)
+        "min" => s.fold(.Min, mut i, depth)
+        "max" => s.fold(.Max, mut i, depth)
+        "hypot" => s.fold(.Hypot, mut i, depth)
+        "clamp" => {
+            let low = if i.eat(.None) { Option<Term>.None } else { Option.Some(s.sum(mut i, depth)?) }
+            if !i.eat_kind(.Comma) { return .None }
+            let v = s.sum(mut i, depth)?
+            if !i.eat_kind(.Comma) { return .None }
+            if !i.eat(.None) {
+                let high = s.sum(mut i, depth)?
+                v = s.two(.Min, v, high, together(v.measure, high.measure)?)
+            }
+            if low is .Some(l) { v = s.two(.Max, v, l, together(v.measure, l.measure)?) }
+            .Some(v)
+        }
+        "round" => {
+            let op: Op = match i.word() { .Some(.Nearest) => .Round, .Some(.Up) => .RoundUp, .Some(.Down) => .RoundDown, .Some(.ToZero) => .RoundToZero, _ => .Round }
+            if i.word() is .Some(.Nearest | .Up | .Down | .ToZero) { i.bump(); if !i.eat_kind(.Comma) { return .None } }
+            let a = s.sum(mut i, depth)?
+            let b = if i.eat_kind(.Comma) { s.sum(mut i, depth)? } else if a.measure == .Number { s.leaf(1.0, .Number) } else { return .None }
+            .Some(s.two(op, a, b, together(a.measure, b.measure)?))
+        }
+        "mod" | "rem" => {
+            let a = s.sum(mut i, depth)?
+            if !i.eat_kind(.Comma) { return .None }
+            let b = s.sum(mut i, depth)?
+            .Some(s.two(if name.eq_ignore_ascii_case("mod") { .Mod } else { .Rem }, a, b, together(a.measure, b.measure)?))
+        }
+        "abs" => { let a = s.sum(mut i, depth)?; .Some(s.one(.Abs, a, a.measure)) }
+        "sign" => { let a = s.sum(mut i, depth)?; .Some(s.one(.Sign, a, .Number)) }
+        "sin" => { let a = s.angle(mut i, depth)?; .Some(s.one(.Sin, a, .Number)) }
+        "cos" => { let a = s.angle(mut i, depth)?; .Some(s.one(.Cos, a, .Number)) }
+        "tan" => { let a = s.angle(mut i, depth)?; .Some(s.one(.Tan, a, .Number)) }
+        "asin" => { let a = s.number(mut i, depth)?; .Some(s.one(.Asin, a, .Angle)) }
+        "acos" => { let a = s.number(mut i, depth)?; .Some(s.one(.Acos, a, .Angle)) }
+        "atan" => { let a = s.number(mut i, depth)?; .Some(s.one(.Atan, a, .Angle)) }
+        "atan2" => {
+            let a = s.sum(mut i, depth)?
+            if !i.eat_kind(.Comma) { return .None }
+            let b = s.sum(mut i, depth)?
+            let _ = together(a.measure, b.measure)?
+            .Some(s.two(.Atan2, a, b, .Angle))
+        }
+        "pow" => {
+            let a = s.number(mut i, depth)?
+            if !i.eat_kind(.Comma) { return .None }
+            let b = s.number(mut i, depth)?
+            .Some(s.two(.Pow, a, b, .Number))
+        }
+        "sqrt" => { let a = s.number(mut i, depth)?; .Some(s.one(.Sqrt, a, .Number)) }
+        "exp" => { let a = s.number(mut i, depth)?; .Some(s.one(.Exp, a, .Number)) }
+        "log" => {
+            let a = s.number(mut i, depth)?
+            let top = s.one(.Log, a, .Number)
+            if !i.eat_kind(.Comma) { return .Some(top) }
+            let b = s.number(mut i, depth)?
+            let under = s.one(.Log, b, .Number)
+            .Some(s.two(.Over, top, under, .Number))
+        }
+        _ => .None
+    }
+}
+
+/// Reads a number, percentage, dimension or math function.
+pub fn Store.numeric(mut s: Store, mut i: In) -> Option<Numeric> {
+    let t = i.token()
+    match t.kind {
+        .Number => { i.bump(); .Some(Numeric { dim: .Of { v: t.value.to_f32(), unit: .Number }, measure: .Number }) }
+        .Percent => { i.bump(); .Some(Numeric { dim: .Of { v: t.value.to_f32(), unit: .Percent }, measure: .Percent }) }
+        .Dimension => { let q = quantity(t.value, i.text(t))?; i.bump(); .Some(Numeric { dim: .Of { v: q.v, unit: q.unit }, measure: q.unit.measure() }) }
+        .Function => {
+            let mark = s.calcs.len()
+            let j = i.until(i.end)
+            let .Some(r) = s.factor(mut j, 0) else { s.calcs.truncate(mark); return .None }
+            if r.height > MAX_HEIGHT { s.calcs.truncate(mark); return .None }
+            i.at = j.at
+            if !r.fixed || r.measure == .Mixed { return .Some(Numeric { dim: .Calc { at: r.at }, measure: r.measure }) }
+            let l = s.work(r.at, Metrics {})
+            s.calcs.truncate(mark)
+            let dim = match r.measure {
+                .Percent => Dim.Of { v: tidy(l.percent), unit: .Percent }, .Number => Dim.Of { v: l.px, unit: .Number }, .Length => Dim.Of { v: tidy(l.px), unit: .Px }
+                .Angle => Dim.Of { v: tidy(l.px), unit: .Deg }, .Time => Dim.Of { v: tidy(l.px), unit: .Seconds }, .Resolution => Dim.Of { v: tidy(l.px), unit: .Dppx }, _ => Dim.Of { v: tidy(l.px), unit: .Fr }
+            }
+            .Some(Numeric { dim, measure: r.measure })
+        }
+        _ => .None
+    }
+}
+
+/// Works out a tree. Every type but a percentage is in `px`: numbers, degrees, seconds.
+pub fn Store.work(s: Store, at: u32, m: Metrics) -> Length {
+    let guess = m.width
+    match s.calcs[at.to_u64()] {
+        .Leaf { v, unit } => if unit == .Percent { Length { percent: v } } else if unit.is_fixed() { Length { px: v } } else { Length { px: m.px(Quantity { v, unit }) } }
+        .One { op, a } => {
+            let l = s.work(a, m)
+            let v = l.px
+            match op {
+                .Neg => l.neg()
+                .Abs => if l.has_percent() { l.max(l.neg(), guess) } else { Length { px: v.abs() } }
+                .Sign => { let at = if l.has_percent() { l.resolve(guess) } else { v }; Length { px: if at > 0.0 { 1.0 } else if at < 0.0 { -1.0 } else { 0.0 } } }
+                .Sin => Length { px: std.f32.sin(v * std.f32.PI / 180.0) }, .Cos => Length { px: std.f32.cos(v * std.f32.PI / 180.0) }
+                .Tan => { let (sin, cos) = std.f32.sin_cos(v * std.f32.PI / 180.0); Length { px: sin / cos } }
+                .Asin => Length { px: std.f32.asin(v) * 180.0 / std.f32.PI }, .Acos => Length { px: std.f32.acos(v) * 180.0 / std.f32.PI }, .Atan => Length { px: std.f32.atan(v) * 180.0 / std.f32.PI }
+                .Sqrt => Length { px: v.sqrt() }, .Exp => Length { px: std.f32.exp(v) }, .Log => Length { px: std.f32.ln(v) }
+                _ => l
+            }
+        }
+        .Two { op, a, b } => {
+            let x = s.work(a, m)
+            let y = s.work(b, m)
+            match op {
+                .Add => x.plus(y, guess)
+                .Times => x.times(y.px)
+                .Over => if y.percent != 0.0 { Length { px: x.percent / y.percent } } else if is_line(x) && x.percent == 0.0 { Length { px: x.px / y.px } } else { x.times(1.0 / y.px) }
+                .Min => x.min(y, guess), .Max => x.max(y, guess)
+                _ => {
+                    // The rest needs one number for each side. A percentage alone is one; mixed with a length it takes the guess.
+                    let share = x.px == 0.0 && y.px == 0.0 && is_line(x) && is_line(y) && x.percent != 0.0
+                    let (p, q) = if share { (x.percent, y.percent) } else { (if x.has_percent() { x.resolve(guess) } else { x.px }, if y.has_percent() { y.resolve(guess) } else { y.px }) }
+                    let v = combine(op, p, q)
+                    if share && op != .Atan2 { Length { percent: v } } else { Length { px: v } }
+                }
+            }
+        }
+    }
+}
+
+priv fn combine(op: Op, p: f32, q: f32) -> f32 {
+    match op {
+        .Round => { let down = std.f32.floor(p / q) * q; let up = down + q.abs(); if q == 0.0 { std.f32.NAN } else if p - down < up - p { down } else { up } }
+        .RoundUp => std.f32.ceil(p / q) * q, .RoundDown => std.f32.floor(p / q) * q, .RoundToZero => std.f32.trunc(p / q) * q
+        .Mod => p - q * std.f32.floor(p / q), .Rem => p - q * std.f32.trunc(p / q)
+        .Atan2 => std.f32.atan2(p, q) * 180.0 / std.f32.PI, .Pow => std.f32.pow(p, q), .Hypot => std.f32.hypot(p, q)
+        _ => p
+    }
+}
+
+/// A length for an element.
+pub fn Store.length(s: Store, d: Dim, m: Metrics) -> Length {
+    match d {
+        .Of { v, unit } => if unit == .Percent { Length { percent: v } } else { Length { px: if unit == .Px { v } else { m.px(Quantity { v, unit }) } } }
+        .Calc { at } => {
+            let l = s.work(at, m)
+            if !l.has_percent() { Length { px: tidy(l.resolve(0.0)) } } else { Length { px: tidy(l.px), percent: tidy(l.percent), low: l.low, high: l.high } }
+        }
+    }
+}
+
+/// A value that has no percentage in it, in pixels, degrees, seconds or as it is.
+pub fn Store.single(s: Store, d: Dim, m: Metrics) -> f32 { s.length(d, m).resolve(0.0) }

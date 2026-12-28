@@ -1,0 +1,79 @@
+namespace css
+
+/// The tokens of a text, one word for each.
+priv fn spell(text: str) -> str {
+    let t = tokenize(text)
+    let i = In { list: t.list, src: text, extra: t.extra, at: 0, end: t.list.len() }
+    let out: Vec<str> = []
+    for k in t.list {
+        out.push(match k.kind {
+            .Ident => "i:${i.text(k)}", .Function => "f:${i.text(k)}", .At => "@${i.text(k)}", .Str => "s:${i.text(k)}", .Url => "u:${i.text(k)}"
+            .Hash => if k.mark == 1 { "#${i.text(k)}" } else { "#!${i.text(k)}" }
+            .Number => "n:${k.value}", .Percent => "%:${k.value}", .Dimension => "d:${k.value}:${i.text(k)}"
+            .Space => "_", .Delim => std.text.from_scalar(k.mark.to_u32()), .Colon => ":", .Semicolon => ";", .Comma => ","
+            .OpenCurly => "{", .CloseCurly => "}", .OpenRound => "(", .CloseRound => ")", .OpenSquare => "[", .CloseSquare => "]"
+            .BadStr => "badstr", .BadUrl => "badurl", .Cdo => "<!--", .Cdc => "-->", .End => "end"
+        })
+    }
+    std.text.join(out, " ")
+}
+
+test "tokens of ordinary rules" {
+    assert spell("a.b>c{color:#fff;--x: 1px}") == "i:a . i:b > i:c { i:color : #fff ; i:--x : _ d:1.0:px }"
+    assert spell("@media (width>=40.5em)") == "@media _ ( i:width > = d:40.5:em )"
+    assert spell("url(a/b.png) url( 'x' ) url(  y  )") == "u:a/b.png _ f:url _ s:x _ ) _ u:y"
+    assert spell("/* a */b/**/c<!-- -->") == "i:b i:c <!-- _ -->"
+    assert spell("#1a #-a") == "#!1a _ #-a"
+}
+
+test "numbers" {
+    assert spell("1 +2 -3.5 .5 1e3 1E-2 1e 5.") == "n:1.0 _ n:2.0 _ n:-3.5 _ n:0.5 _ n:1000.0 _ n:0.01 _ d:1.0:e _ n:5.0 ."
+    assert spell("10% 3x-y 2n+1 -n-3") == "%:10.0 _ d:3.0:x-y _ d:2.0:n n:1.0 _ i:-n-3"
+    assert tokenize("0.1").list[0].value == 0.1
+    assert tokenize("123456789012345678901234567890").list[0].value > 1.2e29
+    assert tokenize("1e999999999999").list[0].value == std.f64.MAX
+    assert tokenize("1e-999999999999").list[0].value == 0.0
+    assert tokenize("7").list[0].mark == INTEGER && tokenize("+7").list[0].mark == INTEGER | SIGNED && tokenize("7.0").list[0].mark == 0
+}
+
+test "escapes" {
+    assert spell(r#".md\:flex"#) == ". i:md:flex"
+    assert spell(r#"\31 0a"#) == "i:10a"
+    assert spell(r#"\26 B \000026B"#) == "i:&B _ i:&B"
+    assert spell(r#"\110000 \d800 \0"#) == "i:\u{fffd}\u{fffd}\u{fffd}"
+    assert spell(r#"'a\'b\
+c'"#) == "s:a'bc"
+    assert spell(r#"url(a\)b)"#) == "u:a)b"
+    assert spell("\\\n") == "\\ _"
+    assert spell("a\\") == "i:a \\"
+}
+
+test "broken strings and addresses" {
+    assert spell("'ab\nc") == "badstr _ i:c"
+    assert spell("'ab") == "s:ab"
+    assert spell("url(a b) c") == "badurl _ i:c"
+    assert spell("url(a'b) c") == "badurl _ i:c"
+    assert spell("url(ab") == "u:ab"
+    assert spell("é\0") == "i:é\u{fffd}"
+}
+
+test "brackets know their partner, and stray ones are skipped" {
+    let t = tokenize("{ ( ] } ) }")
+    assert t.list[0].pair == 10
+    assert t.list[2].pair == 8
+    assert tokenize("((").list[0].pair == 2
+}
+
+test "any bytes give tokens inside the text" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let parts = ["\\", "a", "é", "'", "\"", "\n", "(", ")", "url(", "/*", "*/", "\0", "1", ".", "e", "-", "+", "#", "@", "<!--", "{", "}", " ", "\\26 ", "%", "\u{10ffff}"]
+    let s = ""
+    for _ in 0..t.pick(60) { s.push(parts[t.pick(parts.len())]) }
+    let all = tokenize(s)
+    let i = In { list: all.list, src: s, extra: all.extra, at: 0, end: all.list.len() }
+    for k in all.list {
+        assert k.start <= k.end
+        assert i.text(k).len() <= s.len() * 3
+        assert closer(k.kind) == .End || k.pair.to_u64() <= all.list.len()
+    }
+}

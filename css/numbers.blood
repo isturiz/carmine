@@ -1,0 +1,135 @@
+/// Numbers with units, and the arithmetic of lengths that hold a percentage.
+namespace css
+
+/// What a number counts. Units that are a fixed part of another are turned into it when they're read: `in` into `Px`, `turn` into `Deg`.
+@derive(Copy, Eq, Show)
+enum Unit { Number, Percent, Px, Em, Rem, Ex, Rex, Ch, Rch, Cap, Rcap, Ic, Ric, Lh, Rlh, Vw, Vh, Vmin, Vmax, Vi, Vb, Deg, Seconds, Dppx, Fr }
+
+/// The type of a numeric value (css-values-4, 10.9). `Mixed` is a length with a percentage in it.
+@derive(Copy, Eq, Show)
+enum Measure { Number, Length, Percent, Mixed, Angle, Time, Resolution, Flex }
+
+pub fn Unit.measure(u: Unit) -> Measure {
+    match u {
+        .Number => .Number, .Percent => .Percent, .Deg => .Angle, .Seconds => .Time, .Dppx => .Resolution, .Fr => .Flex
+        _ => .Length
+    }
+}
+
+/// Whether the value is known without an element or a window.
+pub fn Unit.is_fixed(u: Unit) -> bool { u is .Number | .Percent | .Px | .Deg | .Seconds | .Dppx | .Fr }
+
+@derive(Copy, Eq, Show)
+struct Quantity { pub v: f32, pub unit: Unit }
+
+/// The unit of a dimension. Units of containers count the window, as css-contain-3 says for elements without a container.
+priv fn quantity(v: f64, unit: str) -> Option<Quantity> {
+    let (u, by): (Unit, f64) = match std.text.ascii_lower_str(unit) {
+        "px" => (.Px, 1.0), "em" => (.Em, 1.0), "rem" => (.Rem, 1.0), "vw" => (.Vw, 1.0), "vh" => (.Vh, 1.0), "deg" => (.Deg, 1.0), "s" => (.Seconds, 1.0), "ms" => (.Seconds, 0.001), "fr" => (.Fr, 1.0)
+        "pt" => (.Px, 96.0 / 72.0), "pc" => (.Px, 16.0), "in" => (.Px, 96.0), "cm" => (.Px, 96.0 / 2.54), "mm" => (.Px, 96.0 / 25.4), "q" => (.Px, 96.0 / 101.6)
+        "ex" => (.Ex, 1.0), "ch" => (.Ch, 1.0), "rex" => (.Rex, 1.0), "rch" => (.Rch, 1.0), "cap" => (.Cap, 1.0), "rcap" => (.Rcap, 1.0), "ic" => (.Ic, 1.0), "ric" => (.Ric, 1.0), "lh" => (.Lh, 1.0), "rlh" => (.Rlh, 1.0)
+        "svw" | "lvw" | "dvw" | "cqw" => (.Vw, 1.0), "svh" | "lvh" | "dvh" | "cqh" => (.Vh, 1.0)
+        "vmin" | "svmin" | "lvmin" | "dvmin" | "cqmin" => (.Vmin, 1.0), "vmax" | "svmax" | "lvmax" | "dvmax" | "cqmax" => (.Vmax, 1.0)
+        "vi" | "svi" | "lvi" | "dvi" | "cqi" => (.Vi, 1.0), "vb" | "svb" | "lvb" | "dvb" | "cqb" => (.Vb, 1.0)
+        "grad" => (.Deg, 0.9), "rad" => (.Deg, 180.0 / std.f64.PI), "turn" => (.Deg, 360.0)
+        "dpi" => (.Dppx, 1.0 / 96.0), "dpcm" => (.Dppx, 2.54 / 96.0), "dppx" | "x" => (.Dppx, 1.0)
+        _ => return .None
+    }
+    .Some(Quantity { v: (v * by).to_f32(), unit: u })
+}
+
+/// What the units of an element are worth in pixels.
+@derive(Copy, Eq, Show)
+struct Metrics {
+    pub em: f32 = 16.0
+    pub rem: f32 = 16.0
+    /// The line height of the element and of the root.
+    pub lh: f32 = 19.2
+    pub rlh: f32 = 19.2
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub vertical: bool = false
+}
+
+/// Without a font to measure, `ex`, `ch` and `cap` are what css-values-4 falls back to.
+pub fn Metrics.px(m: Metrics, q: Quantity) -> f32 {
+    let one = match q.unit {
+        .Em | .Ic => m.em, .Rem | .Ric => m.rem, .Ex | .Ch => m.em * 0.5, .Rex | .Rch => m.rem * 0.5, .Cap => m.em * 0.7, .Rcap => m.rem * 0.7, .Lh => m.lh, .Rlh => m.rlh
+        .Vw => m.width / 100.0, .Vh => m.height / 100.0, .Vmin => std.f32.min(m.width, m.height) / 100.0, .Vmax => std.f32.max(m.width, m.height) / 100.0
+        .Vi => (if m.vertical { m.height } else { m.width }) / 100.0, .Vb => (if m.vertical { m.width } else { m.height }) / 100.0
+        _ => 1.0
+    }
+    tidy(q.v * one)
+}
+
+/// The largest length that is kept. Browsers stop near here too, so that sums stay finite.
+priv const MOST: f32 = 33554400.0
+
+priv fn tidy(v: f32) -> f32 { if std.f32.is_nan(v) { 0.0 } else if v > MOST { MOST } else if v < -MOST { -MOST } else { v } }
+
+/// Whether `a` is at most `b` for every base from 0 up. `None` when that depends on the base.
+priv fn at_most(a: Bound, b: Bound) -> Option<bool> {
+    if a.px <= b.px && a.percent <= b.percent { return .Some(true) }
+    if a.px >= b.px && a.percent >= b.percent { return .Some(false) }
+    if !std.f32.is_finite(a.px) || !std.f32.is_finite(b.px) { return .Some(a.px < b.px) }
+    .None
+}
+
+priv fn lesser(a: Bound, b: Bound, guess: f32) -> Bound { if at_most(a, b) ?? (a.resolve(guess) <= b.resolve(guess)) { a } else { b } }
+
+pub fn Bound.neg(b: Bound) -> Bound { Bound { px: -b.px, percent: -b.percent } }
+priv fn shift(b: Bound, by: Bound) -> Bound { if std.f32.is_finite(b.px) { Bound { px: b.px + by.px, percent: b.percent + by.percent } } else { b } }
+
+priv fn scaled(b: Bound, by: f32) -> Bound { Bound { px: b.px * by, percent: b.percent * by } }
+
+priv fn line(l: Length) -> Bound { Bound { px: l.px, percent: l.percent } }
+priv fn is_line(l: Length) -> bool { l.low == NO_LOW && l.high == NO_HIGH }
+
+/// The limits in order, so that turning the sign around keeps the value.
+priv fn limited(at: Bound, low: Bound, high: Bound) -> Length {
+    Length { px: at.px, percent: at.percent, low, high: if at_most(high, low) ?? false { low } else { high } }
+}
+
+pub fn Length.neg(l: Length) -> Length { Length { px: -l.px, percent: -l.percent, low: l.high.neg(), high: l.low.neg() } }
+
+/// `a + b`. When both have limits, `b` is worked out for the base `guess`: a `Length` can't hold more.
+pub fn Length.plus(a: Length, b: Length, guess: f32) -> Length {
+    if !is_line(b) {
+        if is_line(a) { return b.plus(a, guess) }
+        return a.plus(Length { px: b.resolve(guess) }, guess)
+    }
+    let by = line(b)
+    Length { px: a.px + b.px, percent: a.percent + b.percent, low: shift(a.low, by), high: shift(a.high, by) }
+}
+
+pub fn Length.times(l: Length, k: f32) -> Length {
+    if k < 0.0 { return l.neg().times(-k) }
+    if k == 0.0 { return Length {} }
+    Length { px: l.px * k, percent: l.percent * k, low: scaled(l.low, k), high: scaled(l.high, k) }
+}
+
+/// The smaller one. `guess` decides between two that only the real base could tell apart, when there's no room for both.
+pub fn Length.min(a: Length, b: Length, guess: f32) -> Length {
+    if is_line(a) && is_line(b) {
+        if at_most(line(a), line(b)) is .Some(first) { return if first { a } else { b } }
+        // The one with the larger percentage stays the value, and the other becomes its limit.
+        return if a.percent > b.percent { limited(line(a), NO_LOW, line(b)) } else { limited(line(b), NO_LOW, line(a)) }
+    }
+    if is_line(a) { return b.min(a, guess) }
+    let other = if is_line(b) { line(b) } else { Bound { px: b.resolve(guess) } }
+    limited(line(a), if a.low == NO_LOW { NO_LOW } else { lesser(a.low, other, guess) }, lesser(a.high, other, guess))
+}
+
+pub fn Length.max(a: Length, b: Length, guess: f32) -> Length {
+    if is_line(a) && is_line(b) {
+        if at_most(line(a), line(b)) is .Some(first) { return if first { b } else { a } }
+        return if a.percent > b.percent { limited(line(a), line(b), NO_HIGH) } else { limited(line(b), line(a), NO_HIGH) }
+    }
+    a.neg().min(b.neg(), guess).neg()
+}
+
+/// No less than zero, also where layout still has to work it out.
+priv fn not_negative(l: Length) -> Length {
+    if !l.has_percent() { let v = l.resolve(0.0); return Length { px: if v < 0.0 { 0.0 } else { v } } }
+    if is_line(l) && l.px >= 0.0 && l.percent >= 0.0 { l } else { l.max(Length {}, 1000.0) }
+}

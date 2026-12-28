@@ -1,0 +1,48 @@
+namespace css
+
+/// The colour of a text as `rrggbbaa`, or `-`.
+fn color_of(text: str, dark: bool = false) -> str {
+    let t = tokenize(text)
+    let i = read_all(t, text)
+    let s = Store {}
+    let .Some(v) = s.color(mut i) else { return "-" }
+    if !i.done() { return "-" }
+    let c = match v { .Color { c } => c, .Tint { at } => s.shade(at, Palette { current: base.Color { r: 0, g: 0, b: 255, a: 255 }, dark }).color(), _ => return "-" }
+    let out = ""
+    for b in [c.r, c.g, c.b, c.a] { std.text.push_hex_u64(mut out, b.to_u64(), 2) }
+    out
+}
+
+/// Every pair whose colour is another one.
+priv fn wrong_colors(pairs: Vec<(str, str)>) -> Vec<str> {
+    let wrong: Vec<str> = []
+    for p in pairs { let got = color_of(p.0); if got != p.1 { wrong.push("${p.0}: $got, not ${p.1}") } }
+    if wrong.len() > 0 { let _ = dbg(std.text.join(wrong, "; ")) }
+    wrong
+}
+
+test "names, digits and the old functions" {
+    assert wrong_colors([
+        ("red", "ff0000ff"), ("RebeccaPurple", "663399ff"), ("transparent", "00000000"), ("#f08", "ff0088ff"), ("#F08C", "ff0088cc"), ("#12345678", "12345678"), ("#12345", "-"), ("#ggg", "-"), ("foo", "-")
+        ("rgb(1, 2, 3)", "010203ff"), ("rgba(255,0,0,.5)", "ff000080"), ("rgb(100% 0% 50% / 25%)", "ff008040"), ("rgb(300 -5 0)", "ff0000ff"), ("rgb(1,2,3 / 1)", "-"), ("rgb(1 2,3)", "-"), ("rgb(1 2)", "-"), ("rgb(1,2,3,4,5)", "-")
+        ("hsl(120, 100%, 50%)", "00ff00ff"), ("hsl(240deg 100% 50% / .5)", "0000ff80"), ("hsla(0.5turn 100% 25%)", "008080ff"), ("hwb(0 0% 0%)", "ff0000ff"), ("hwb(90 50% 50%)", "808080ff"), ("rgb(none 10 20)", "000a14ff"), ("rgb(none, 1, 2)", "-")
+    ]) == []
+}
+
+test "wide and even colour spaces" {
+    assert wrong_colors([
+        ("lab(100 0 0)", "ffffffff"), ("lab(29.2345% 39.3825 20.0664)", "7d2329ff"), ("lch(52.2345% 72.2 56.2)", "c65d06ff"), ("oklab(40.1% 0.1143 0.045)", "7d2429ff"), ("oklch(59.69% 0.156 49.77)", "c65d07ff")
+        ("oklch(0.7 0.4 150)", "00d600ff"), ("color(srgb 1 0.5 0)", "ff8000ff"), ("color(display-p3 0 1 0)", "00ff00ff"), ("color(srgb-linear 0.5 0.5 0.5)", "bcbcbcff"), ("color(xyz 0.9505 1 1.0891)", "ffffffff")
+        ("color(a98-rgb 0 0 0 / 50%)", "00000080"), ("color(rec2020 1 1 1)", "ffffffff"), ("color(prophoto-rgb 1 1 1)", "ffffffff"), ("color(foo 1 1 1)", "-")
+    ]) == []
+}
+
+test "mixes and colours made from others" {
+    assert wrong_colors([
+        ("color-mix(in srgb, red, blue)", "800080ff"), ("color-mix(in srgb, red 25%, blue)", "4000bfff"), ("color-mix(in srgb, red 20%, blue 20%)", "80008066"), ("color-mix(in srgb, red 0%, blue 0%)", "-")
+        ("color-mix(in srgb, currentcolor 50%, transparent)", "0000ff80"), ("color-mix(in hsl, red, lime)", "ffff00ff"), ("color-mix(in hsl longer hue, red, lime)", "0000ffff"), ("color-mix(in oklab, white, black)", "636363ff")
+        ("rgb(from red r g 255)", "ff00ffff"), ("rgb(from #11223380 r g b)", "11223380"), ("hsl(from red calc(h + 120) s l)", "00ff00ff"), ("rgb(from red r g b / calc(alpha / 2))", "ff000080"), ("oklch(from white 0 c h)", "000000ff"), ("rgb(from red x g b)", "-")
+        ("currentcolor", "0000ffff"), ("light-dark(red, lime)", "ff0000ff"), ("CanvasText", "000000ff")
+    ]) == []
+    assert color_of("light-dark(red, lime)", true) == "00ff00ff"
+}

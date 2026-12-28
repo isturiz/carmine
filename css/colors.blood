@@ -1,0 +1,295 @@
+/// Colours as written (css-color-4, css-color-5, css-color-adjust-1).
+namespace css
+
+/// A colour that needs an element: its own colour, its colour scheme, or a mix of such. Kept in `Store.tints`.
+@derive(Copy, Eq, Show)
+enum Tint {
+    Of { shade: Shade }
+    Current
+    System { w: Word }
+    LightDark { light: u32, dark: u32 }
+    /// `t` goes from `a` to `b`; `alpha` is less than 1 when the shares add up to less than 100%.
+    Mix { a: u32, b: u32, t: f32, alpha: f32, space: Space, way: HueWay }
+}
+
+/// What such a colour is worked out with.
+@derive(Copy, Eq, Show)
+struct Palette { pub current: base.Color = base.BLACK, pub dark: bool = false }
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) } else { .None }
+}
+
+/// `fff`, `ffff`, `ffffff` or `ffffffff`.
+priv fn hex_color(text: str) -> Option<base.Color> {
+    let b: [u8] = text
+    let n = b.len()
+    if n != 3 && n != 4 && n != 6 && n != 8 { return .None }
+    let v: [u8; 4] = [0u8, 0, 0, 255]
+    if n < 6 { for i in 0..n { v[i] = hex_digit(b[i])? * 17 } } else { for i in 0..n / 2 { v[i] = hex_digit(b[2 * i])? * 16 + hex_digit(b[2 * i + 1])? } }
+    .Some(base.Color { r: v[0], g: v[1], b: v[2], a: v[3] })
+}
+
+/// A colour without `#`, as pages in quirks mode may write it (quirks.spec, 3.1).
+priv fn bare_hex(i: In) -> Option<base.Color> {
+    let t = i.token()
+    let digits: str = match t.kind {
+        .Ident => i.text(t).to_owned()
+        .Number | .Dimension if t.mark == INTEGER && t.value < 1.0e8 => {
+            let s = "${t.value.to_u64()}"
+            if t.kind == .Dimension { s.push(i.text(t)) }
+            while s.len() < 6 { s = "0$s" }
+            s
+        }
+        _ => return .None
+    }
+    if digits.len() != 3 && digits.len() != 6 { return .None }
+    hex_color(digits)
+}
+
+/// Reads a colour. What is known already comes as `Val.Color`.
+pub fn Store.color(mut s: Store, mut i: In) -> Option<Val> {
+    let j = i.until(i.end)
+    match s.tint(mut j, 0)? {
+        .Of { shade } => { i.at = j.at; .Some(Val.Color { c: shade.color() }) }
+        t => { i.at = j.at; s.tints.push(t); .Some(Val.Tint { at: s.tints.len().to_u32() - 1 }) }
+    }
+}
+
+priv fn Store.tint(mut s: Store, mut i: In, depth: u32) -> Option<Tint> {
+    let t = i.token()
+    match t.kind {
+        .Hash => { let c = hex_color(i.text(t))?; i.bump(); .Some(.Of { shade: Shade.of(c) }) }
+        .Ident => {
+            let name = i.text(t)
+            let found = if named_color(name) is .Some(c) { Tint.Of { shade: Shade.of(c) } } else {
+                match i.word() {
+                    .Some(.Transparent) => Tint.Of { shade: Shade.of(base.TRANSPARENT) }
+                    .Some(.Currentcolor) => Tint.Current
+                    .Some(w) if system_color(w, false).is_some() => Tint.System { w }
+                    _ => { if s.unitless && bare_hex(i) is .Some(c) { Tint.Of { shade: Shade.of(c) } } else { return .None } }
+                }
+            }
+            i.bump()
+            .Some(found)
+        }
+        .Number | .Dimension if s.unitless => { let c = bare_hex(i)?; i.bump(); .Some(.Of { shade: Shade.of(c) }) }
+        .Function => {
+            if depth >= 16 { return .None }
+            let sub = i.inside()
+            let saved = std.mem.take(mut s.letters)
+            let r = s.color_function(i.name(), mut sub, depth + 1)
+            s.letters = move saved
+            if !sub.done() { return .None }
+            i.skip()
+            r
+        }
+        _ => .None
+    }
+}
+
+/// One component: a number, a percentage of `whole`, `none`, or a letter of the colour it is made from.
+priv fn Store.component(mut s: Store, mut i: In, whole: f32, mut none: u8, bit: u8) -> Option<f32> {
+    if i.eat(.None) { none |= bit; return .Some(0.0) }
+    let n = if s.letter(i) is .Some(v) { i.bump(); return .Some(v) } else { s.numeric(mut i)? }
+    match (n.dim, n.measure) { (.Of { v, .. }, .Number) => .Some(v), (.Of { v, .. }, .Percent) => .Some(v * whole / 100.0), _ => .None }
+}
+
+/// The value of a letter such as `h` in a colour made `from` another.
+pub fn Store.letter(s: Store, i: In) -> Option<f32> {
+    if s.letters.is_empty() { return .None }
+    let w = i.word()?
+    for l in s.letters { if l.w == w { return .Some(l.v) } }
+    .None
+}
+
+@derive(Copy) struct Letter { pub w: Word, pub v: f32 }
+
+priv fn Store.hue(mut s: Store, mut i: In, mut none: u8, bit: u8) -> Option<f32> {
+    if i.eat(.None) { none |= bit; return .Some(0.0) }
+    if s.letter(i) is .Some(v) { i.bump(); return .Some(v) }
+    let n = s.numeric(mut i)?
+    match (n.dim, n.measure) { (.Of { v, .. }, .Number | .Angle) => .Some(std.f32.rem_euclid(v, 360.0)), _ => .None }
+}
+
+priv fn space_named(w: Word) -> Option<Space> {
+    match w {
+        .Srgb => .Some(.Srgb), .SrgbLinear => .Some(.SrgbLinear), .DisplayP3 => .Some(.DisplayP3), .A98Rgb => .Some(.A98), .ProphotoRgb => .Some(.ProPhoto), .Rec2020 => .Some(.Rec2020)
+        .Xyz | .XyzD65 => .Some(.XyzD65), .XyzD50 => .Some(.XyzD50)
+        _ => .None
+    }
+}
+
+/// The letters that name the components of a colour in this space, and the factor from ours to what CSS counts there.
+priv fn letters_of(space: Space) -> [(Word, f32); 3] {
+    match space {
+        .Srgb => [(Word.R, 1.0), (Word.G, 1.0), (Word.B, 1.0)]
+        .SrgbLinear | .DisplayP3 | .A98 | .ProPhoto | .Rec2020 => [(Word.R, 1.0), (Word.G, 1.0), (Word.B, 1.0)]
+        .XyzD50 | .XyzD65 => [(Word.X, 1.0), (Word.Y, 1.0), (Word.Z, 1.0)]
+        .Lab | .Oklab => [(Word.L, 1.0), (Word.A, 1.0), (Word.B, 1.0)]
+        .Lch | .Oklch => [(Word.L, 1.0), (Word.C, 1.0), (Word.H, 1.0)]
+        .Hsl => [(Word.H, 1.0), (Word.S, 100.0), (Word.L, 100.0)]
+        .Hwb => [(Word.H, 1.0), (Word.W, 100.0), (Word.B, 100.0)]
+    }
+}
+
+/// `from <colour>`: gives its components their letters. Only a colour that is known now can be taken apart.
+priv fn Store.take_apart(mut s: Store, mut i: In, space: Space, bytes: bool, depth: u32) -> Option<()> {
+    let Tint.Of { shade } = s.tint(mut i, depth)? else { return .None }
+    let c = shade.to(space)
+    let names = letters_of(space)
+    s.letters = [Letter { w: names[n].0, v: c.c[n] * (if bytes { 255.0 } else { names[n].1 }) } for n in 0..3]
+    s.letters.push(Letter { w: .Alpha, v: shade.alpha })
+    .Some(())
+}
+
+/// `/ alpha`, or `, alpha` in the old syntax.
+priv fn Store.alpha(mut s: Store, mut i: In, commas: bool, fallback: f32, mut none: u8) -> Option<f32> {
+    if i.done() { return .Some(fallback) }
+    if !(if commas { i.eat_kind(.Comma) } else { i.eat_delim('/') }) { return .None }
+    let v = s.component(mut i, 1.0, mut none, 8)?
+    .Some(std.f32.clamp(tidy(v), 0.0, 1.0))
+}
+
+priv fn Store.color_function(mut s: Store, name: str, mut i: In, depth: u32) -> Option<Tint> {
+    let low = std.text.ascii_lower_str(name)
+    match low {
+        "color-mix" => return s.color_mix(mut i, depth)
+        "light-dark" => {
+            let a = s.tint(mut i, depth)?
+            if !i.eat_kind(.Comma) { return .None }
+            let b = s.tint(mut i, depth)?
+            s.tints.push(a)
+            s.tints.push(b)
+            let n = s.tints.len().to_u32()
+            return .Some(.LightDark { light: n - 2, dark: n - 1 })
+        }
+        _ => ()
+    }
+    let space: Space = match low {
+        "rgb" | "rgba" => .Srgb, "hsl" | "hsla" => .Hsl, "hwb" => .Hwb, "lab" => .Lab, "lch" => .Lch, "oklab" => .Oklab, "oklch" => .Oklch, "color" => .Srgb
+        _ => return .None
+    }
+    let bytes = low is "rgb" | "rgba"
+    let from = i.eat(.From)
+    if low == "color" {
+        // The origin stands before the space, so it's read once the space is known.
+        let start = i.at
+        if from { i.skip() }
+        space = space_named(i.word()?)?
+        i.bump()
+        if from { let origin = i.from(start); s.take_apart(mut origin, space, false, depth)? }
+    } else if from { s.take_apart(mut i, space, bytes, depth)? }
+    let none: u8 = 0
+    let commas = false
+    let c: [f32; 3] = [0.0, 0.0, 0.0]
+    for n in 0..3 {
+        let bit = 1u8 << n.to_u8()
+        if n == 1 && !from && space is .Srgb | .Hsl && low != "color" && i.kind() == .Comma { if none != 0 { return .None }; commas = true }
+        if commas && n > 0 && !i.eat_kind(.Comma) { return .None }
+        c[n] = match (space, n) {
+            (.Hsl | .Hwb, 0) | (.Lch | .Oklch, 2) => s.hue(mut i, mut none, bit)?
+            (.Srgb, _) if bytes => s.component(mut i, 255.0, mut none, bit)? / 255.0
+            (.Hsl | .Hwb, _) => s.component(mut i, 100.0, mut none, bit)? / 100.0
+            (.Lab, 0) | (.Lch, 0) => s.component(mut i, 100.0, mut none, bit)?
+            (.Lab, _) => s.component(mut i, 125.0, mut none, bit)?
+            (.Lch, _) => s.component(mut i, 150.0, mut none, bit)?
+            (.Oklab, 1 | 2) | (.Oklch, 1) => s.component(mut i, 0.4, mut none, bit)?
+            _ => s.component(mut i, 1.0, mut none, bit)?
+        }
+        c[n] = tidy(c[n])
+    }
+    if commas && none != 0 { return .None }
+    // Limits that css-color-4 sets while parsing: a colour of light and chroma has them on both.
+    match space {
+        .Lab | .Lch => { c[0] = std.f32.clamp(c[0], 0.0, 100.0) }, .Oklab | .Oklch => { c[0] = std.f32.clamp(c[0], 0.0, 1.0) }
+        .Hsl => { c[1] = std.f32.max(c[1], 0.0) }
+        .Srgb if bytes => { for n in 0..3 { c[n] = std.f32.clamp(c[n], 0.0, 1.0) } }
+        _ => ()
+    }
+    if space is .Lch | .Oklch { c[1] = std.f32.max(c[1], 0.0) }
+    let fallback = if s.letters.len() == 4 { s.letters[3].v } else { 1.0 }
+    let alpha = s.alpha(mut i, commas, fallback, mut none)?
+    .Some(.Of { shade: Shade { space, c, alpha, none } })
+}
+
+/// `in oklch longer hue`: the space to mix in.
+pub fn mix_space(mut i: In) -> Option<(Space, HueWay)> {
+    let w = i.word()?
+    let space: Space = match w { .Lab => .Lab, .Oklab => .Oklab, .Lch => .Lch, .Oklch => .Oklch, .Hsl => .Hsl, .Hwb => .Hwb, _ => space_named(w)? }
+    i.bump()
+    let way: HueWay = .Shorter
+    if hue_at(space) < 3 && i.word() is .Some(.Shorter | .Longer | .Increasing | .Decreasing) {
+        way = match i.word() { .Some(.Longer) => .Longer, .Some(.Increasing) => .Increasing, .Some(.Decreasing) => .Decreasing, _ => .Shorter }
+        i.bump()
+        if !i.eat(.Hue) { return .None }
+    }
+    .Some((space, way))
+}
+
+priv fn Store.share(mut s: Store, mut i: In) -> Option<Option<f32>> {
+    if i.kind() != .Percent && i.kind() != .Function { return .Some(.None) }
+    let j = i.until(i.end)
+    let .Some(n) = s.numeric(mut j) else { return .Some(.None) }
+    let (.Of { v, .. }, .Percent) = (n.dim, n.measure) else { return .None }
+    if !(v >= 0.0 && v <= 100.0) { return .None }
+    i.at = j.at
+    .Some(.Some(v / 100.0))
+}
+
+priv fn Store.color_mix(mut s: Store, mut i: In, depth: u32) -> Option<Tint> {
+    let (space, way): (Space, HueWay) = (.Oklab, .Shorter)
+    if i.eat(.In) {
+        let m = mix_space(mut i)?
+        space = m.0
+        way = m.1
+        if !i.eat_kind(.Comma) { return .None }
+    }
+    let p = s.share(mut i)?
+    let a = s.tint(mut i, depth)?
+    if p.is_none() { p = s.share(mut i)? }
+    if !i.eat_kind(.Comma) { return .None }
+    let q = s.share(mut i)?
+    let b = s.tint(mut i, depth)?
+    if q.is_none() { q = s.share(mut i)? }
+    let (x, y): (f32, f32) = match (p, q) { (.None, .None) => (0.5, 0.5), (.Some(x), .None) => (x, 1.0 - x), (.None, .Some(y)) => (1.0 - y, y), (.Some(x), .Some(y)) => (x, y) }
+    let sum = x + y
+    if !(sum > 0.0) { return .None }
+    let (t, alpha) = (y / sum, std.f32.min(sum, 1.0))
+    if a is .Of { shade: k } && b is .Of { shade: l } {
+        let m = mix(k, l, t, space, way)
+        return .Some(.Of { shade: Shade { alpha: m.alpha * alpha, ..m } })
+    }
+    s.tints.push(a)
+    s.tints.push(b)
+    let n = s.tints.len().to_u32()
+    .Some(.Mix { a: n - 2, b: n - 1, t, alpha, space, way })
+}
+
+/// Works out a colour for an element.
+pub fn Store.shade(s: Store, at: u32, p: Palette) -> Shade {
+    match s.tints[at.to_u64()] {
+        .Of { shade } => shade
+        .Current => Shade.of(p.current)
+        .System { w } => Shade.of(system_color(w, p.dark) ?? p.current)
+        .LightDark { light, dark } => s.shade(if p.dark { dark } else { light }, p)
+        .Mix { a, b, t, alpha, space, way } => { let m = mix(s.shade(a, p), s.shade(b, p), t, space, way); Shade { alpha: m.alpha * alpha, ..m } }
+    }
+}
+
+/// Whether the colour is `currentcolor` itself, which a child inherits as that and not as a colour.
+pub fn Store.is_current(s: Store, v: Val) -> bool { v is .Tint { at } && s.tints[at.to_u64()] is .Current }
+
+priv fn rgb(v: u32) -> base.Color { base.Color { r: (v >> 16).to_u8(), g: ((v >> 8) & 255).to_u8(), b: (v & 255).to_u8(), a: 255 } }
+
+/// The system's colours in its light and dark scheme (css-color-4, 6.2).
+priv fn system_color(w: Word, dark: bool) -> Option<base.Color> {
+    let (l, d): (u32, u32) = match w {
+        .Canvas => (0xffffff, 0x121212), .Canvastext | .Fieldtext | .Buttontext => (0x000000, 0xffffff), .Linktext => (0x0000ee, 0x9e9eff), .Visitedtext => (0x551a8b, 0xd0adf0), .Activetext => (0xff0000, 0xff9e9e)
+        .Buttonface => (0xefefef, 0x6b6b6b), .Buttonborder => (0x767676, 0x858585), .Field => (0xffffff, 0x3b3b3b)
+        .Highlight | .Selecteditem => (0xb5d5ff, 0x3f638b), .Highlighttext | .Selecteditemtext => (0x000000, 0xffffff), .Mark => (0xffff00, 0xffff00), .Marktext => (0x000000, 0x000000)
+        .Graytext => (0x808080, 0x8c8c8c), .Accentcolor => (0x0075ff, 0x99c8ff), .Accentcolortext => (0xffffff, 0x000000)
+        _ => return .None
+    }
+    .Some(rgb(if dark { d } else { l }))
+}
