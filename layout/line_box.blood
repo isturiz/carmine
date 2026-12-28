@@ -170,7 +170,7 @@ priv fn collect_bits(e: Env, mut o: Out, p: Paragraph, l: Lines, cut: Cut, mut b
     }
 }
 
-/// Takes the white space off the end of a line, or lets it hang (CSS Text 3, 4.1.2). Returns the width that no longer counts, and how much of it hangs. In a paragraph from right to left what hangs goes to the far left, whatever is in front of it (UAX #9, L1).
+/// Takes the white space off the end of a line, or lets it hang (CSS Text 3, 4.1.3). Spaces other than U+0020 always hang. Returns the width that no longer counts, and how much of it hangs. In a paragraph from right to left what hangs goes to the far left, whatever is in front of it (UAX #9, L1).
 priv fn trim_end(p: Paragraph, rtl: bool, mut bits: Vec<Bit>) -> (f32, f32) {
     let (gone, hangs) = (0.0f32, 0.0f32)
     let i = bits.len()
@@ -185,8 +185,10 @@ priv fn trim_end(p: Paragraph, rtl: bool, mut bits: Vec<Bit>) -> (f32, f32) {
         let blank = p.advance(end, b.end)
         gone += blank
         if it.spaces == .Collapse {
-            bits[i].end = end
-            bits[i].w -= blank
+            let kept = p.dropped(b.start, b.end)
+            bits[i].end = kept
+            bits[i].w -= p.advance(kept, b.end)
+            hangs += p.advance(end, kept)
         } else {
             hangs += blank
             if rtl && end == b.start { bits[i].level = 1 } else if rtl {
@@ -280,7 +282,8 @@ priv fn enter(e: Env, b: u32, strict: bool, mut levels: Vec<Nested>, mut groups:
 priv fn atomic_extent(e: Env, b: u32, g: Frag, m: base.Edges) -> Reach {
     let x = e.box(b)
     let from_text = if x.kind is .Flex | .Grid | .Table { g.baseline } else if x.kind == .Replaced || x.control == .Area || (x.scrolls && x.control == .None) { Option<f32>.None } else { g.last_baseline }
-    let up = m.top + (from_text ?? (g.h + m.bottom))
+    // A checkbox stands on the baseline with its border box, not with its margin: that's what browsers do, though no standard says it.
+    let up = m.top + (from_text ?? (if x.control == .Check { g.h } else { g.h + m.bottom }))
     Reach { up, down: g.h + along(m) - up }
 }
 

@@ -56,6 +56,8 @@ struct Paragraph {
     x: Vec<f64>
     /// Bytes before which a line may end, in order.
     stops: Vec<u32> = []
+    /// Where one could end if nobody said `keep-all`, when somebody does.
+    usual: Vec<u32> = []
     origins: Vec<Origin> = []
     shaped: Vec<Vec<text.Run>> = []
 }
@@ -285,17 +287,26 @@ fn Collector.flush(mut c: Collector, t: css.Inherited, b: u32, start: u64) {
     if end > start { c.items.push(item_for(t, .Text, b, start, end)) }
 }
 
-/// Keeps the stops that the styles allow, and adds one between all characters where `word-break` says so.
-fn Paragraph.allow(mut p: Paragraph, g: Gen, styles: css.Styles, found: Vec<text.Break>) {
+/// What `word-break` says about each part of the text, or nothing where it's `normal` everywhere.
+fn Paragraph.break_rules(p: Paragraph, g: Gen, styles: css.Styles) -> Vec<text.BreakRules> {
+    let out: Vec<text.BreakRules> = []
+    let any = false
+    for it in p.items {
+        if it.end == it.start { continue }
+        let t = g.style(styles, it.box).text
+        let words = if it.kind != .Text { text.WordBreak.Normal } else if t.break_all { text.WordBreak.BreakAll } else if t.keep_all { text.WordBreak.KeepAll } else { text.WordBreak.Normal }
+        if words != .Normal { any = true }
+        out.push(text.BreakRules { to: it.end, words })
+    }
+    if any { out } else { [] }
+}
+
+/// Keeps the stops that `white-space` allows.
+fn Paragraph.allow(mut p: Paragraph, found: Vec<text.Break>) {
     let next: u64 = 0
     for it in p.items {
         if it.end == it.start { continue }
         while next < found.len() && found[next].at <= it.start { next += 1 }
-        let everywhere = it.kind == .Text && it.wraps && g.style(styles, it.box).text.break_all
-        if everywhere {
-            for at in it.start + 1..=it.end { if p.text.is_char_boundary(at.to_u64()) { p.stops.push(at) } }
-            continue
-        }
         while next < found.len() && found[next].at <= it.end {
             if it.wraps && found[next].at.to_u64() < p.text.len() { p.stops.push(found[next].at) }
             next += 1

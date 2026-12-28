@@ -41,7 +41,7 @@ priv fn is_solid(e: Env, p: Paragraph, it: Item) -> bool {
     match it.kind {
         .Atomic | .Newline | .Tab => true
         // White space that is preserved counts like text.
-        .Text => it.spaces != .Collapse || p.trimmed(it, it.start, it.end) > it.start
+        .Text => it.spaces != .Collapse || p.dropped(it.start, it.end) > it.start
         .Open | .Close => {
             let st = e.style(it.box)
             let f = frame_of(st, 0.0)
@@ -269,11 +269,25 @@ priv fn too_wide(e: Env, o: Out, p: Paragraph, l: Lines, limit: Spot, left: f32,
     let i = l.spot.item
     let at = l.spot.at
     let any = false
+    // Without a place to break, `keep-all` gives way (CSS Text 3, 5.5): the last usual one that fits.
+    let usual: Option<Spot> = .None
+    let k: u64 = 0
     while i < p.items.len().to_u32() && (i < limit.item || (i == limit.item && at < limit.at)) {
         let it = p.items[i.to_u64()]
         let from = std.num.max(at, it.start)
         match it.kind {
             .Text => {
+                if !it.anywhere {
+                    while k < p.usual.len() && p.usual[k] <= from { k += 1 }
+                    while k < p.usual.len() && p.usual[k] <= it.end && it.wraps && !(i == limit.item && p.usual[k] >= limit.at) {
+                        let s = p.usual[k]
+                        if x + p.advance(from, p.trimmed(it, from, s)) > room {
+                            return Cut { end: usual ?? Spot { item: i, at: s }, forced: false, left, right }
+                        }
+                        usual = .Some(Spot { item: i, at: s })
+                        k += 1
+                    }
+                }
                 if it.anywhere {
                     let last = from
                     for to in from + 1..=it.end {
@@ -303,6 +317,7 @@ priv fn too_wide(e: Env, o: Out, p: Paragraph, l: Lines, limit: Spot, left: f32,
         at = it.end
         i += 1
     }
+    if usual is .Some(end) { return Cut { end, forced: false, left, right } }
     whole
 }
 
