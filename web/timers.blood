@@ -13,6 +13,10 @@ enum Task {
     Message { at: Spot, data: js.Value, origin: str, ports: Vec<js.Value> }
     /// Calls a function.
     Call { f: js.Value, arg: js.Value }
+    HashChange { from: str, to: str }
+    PopState { state: js.Value }
+    /// `history.go()`
+    Travel { by: i64 }
 }
 
 /// How deep timers may set timers before they are slowed down.
@@ -85,6 +89,20 @@ priv fn run_timer(mut vm: js.Vm, t: Timer) needs { js.Host, Page } {
 priv fn run_task(mut vm: js.Vm, t: Task) needs { js.Host, Page } {
     match t {
         .Fire { at, kind, bubbles } => { if !(try fire(mut vm, at, I_EVENT, kind, bubbles, false, false)).is_ok() { report(mut vm) } }
+        .Travel { by } => travel(mut vm, by),
+        .HashChange { from, to } => {
+            let e = own_event(mut vm, I_HASH_CHANGE_EVENT, "hashchange", false, false, false)
+            let (old, new) = (vm.string(from), vm.string(to))
+            let slot = event_slot(vm, e)
+            world(vm) { w => w.events.items[slot].fields[HASH_CHANGE_EVENT_INIT_OLD_URL.to_u64()] = old; w.events.items[slot].fields[HASH_CHANGE_EVENT_INIT_NEW_URL.to_u64()] = new }
+            if !(try dispatch(mut vm, e, Spot { node: dom.NONE, object: window_value(vm) })).is_ok() { report(mut vm) }
+        }
+        .PopState { state } => {
+            let e = own_event(mut vm, I_POP_STATE_EVENT, "popstate", false, false, false)
+            let slot = event_slot(vm, e)
+            world(vm) { w => w.events.items[slot].fields[POP_STATE_EVENT_INIT_STATE.to_u64()] = state }
+            if !(try dispatch(mut vm, e, Spot { node: dom.NONE, object: window_value(vm) })).is_ok() { report(mut vm) }
+        }
         .Call { f, arg } => { if !(try vm.call(f, js.UNDEFINED, [arg])).is_ok() { report(mut vm) } }
         .Message { at, data, origin, ports } => {
             let e = own_event(mut vm, I_MESSAGE_EVENT, "message", false, false, false)

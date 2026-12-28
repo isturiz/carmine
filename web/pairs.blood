@@ -1,0 +1,83 @@
+/// Interfaces with `iterable<K, V>`, Web IDL section 3.7.10: `entries`, `keys`, `values`, `forEach` and their iterators. An arm `PAIRS_...` gives pair number `a[0]`.
+namespace web
+
+/// An iterator that is under way: what it goes through, the row that says how, what it gives (0 pairs, 1 keys, 2 values), and how far it is.
+@derive(Copy, std.Default)
+struct PairIter { target: js.Value, row: u32, gives: u32, at: u32 }
+
+/// The class of these iterators. It is no interface.
+const PAIR_ITER: u32 = 0xfff0
+
+/// Puts the methods on a prototype. Each function knows its row and what it gives.
+fn add_pairs(mut vm: js.Vm, object: u32, row: u32) {
+    for (name, gives, length) in [("entries", 0i32, 0u32), ("keys", 1, 0), ("values", 2, 0), ("forEach", 3, 1)] {
+        let f = vm.host_function(CALL_INNER + INNER_PAIRS, name, length, js.Value.from_u32(row), js.Value.int(gives), js.UNDEFINED)
+        vm.put_named(object, name, f, js.PLAIN)
+        // The iterator of the object is `entries` itself.
+        if gives == 0 { vm.put_named(object, "@@iterator", f, js.HIDDEN) }
+    }
+    let proto = vm.new_object_of(vm.proto(js.I_ITERATOR_PROTO))
+    vm.heap.keep(js.Value.obj(proto))
+    let next = vm.host_function(CALL_INNER + INNER_PAIR_NEXT, "next", 0, js.UNDEFINED, js.UNDEFINED, js.UNDEFINED)
+    vm.put_named(proto, "next", next, js.PLAIN)
+    vm.put_tag(proto, "${face_name(ROW_FACES[row.to_u64()].to_u32())} Iterator")
+    world(vm) { w => w.pair_protos.insert(row, proto) }
+}
+
+/// Pair number `i` as an array of two, or empty past the end.
+priv fn pair_at(mut vm: js.Vm, target: js.Value, row: u32, i: u32) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let .Some(h) = vm.host_of(target) else { return js.EMPTY }
+    let at = vm.floor
+    vm.need_stack(at + 3)?
+    vm.stack[at.to_u64()] = target
+    vm.stack[(at + 1).to_u64()] = js.Value.from_u32(i)
+    vm.floor = at + 2
+    let v = run_arm(mut vm, row_get(ROWS[row.to_u64()]), me_of(h.class, h.slot), js.Args { base: at, n: 1, callee: 0, target: js.UNDEFINED })?
+    vm.floor = at
+    vm.heap.keep(v)
+    v
+}
+
+fn pair_method(mut vm: js.Vm, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let n = vm.native_of(a)
+    let row = n.a.as_int().to_u32()
+    let gives = n.b.as_int().to_u32()
+    let f = ROW_FACES[row.to_u64()].to_u32()
+    let v = vm.this(a)
+    if !(vm.host_of(v) is .Some(h) && is_a(h.class, f)) { fail vm.type_error("Illegal invocation: this is not a ${face_name(f)}") }
+    if gives < 3 {
+        let slot = world(vm) { w => w.pair_iters.put(PairIter { target: v, row, gives, at: 0 }) }
+        let proto = world(vm) { w => w.pair_protos.get_cloned(row) ?? 0 }
+        return vm.new_host_object(proto, PAIR_ITER, slot.to_u64(), false)
+    }
+    let call = vm.arg(a, 0)
+    if !vm.is_callable(call) { fail vm.type_error("Failed to execute 'forEach' on '${face_name(f)}': parameter 1 is not a function") }
+    let i: u32 = 0
+    while true {
+        let p = pair_at(mut vm, v, row, i)?
+        if p.is_empty() { break }
+        let (key, value) = (vm.get(p, js.Key.index(0))?, vm.get(p, js.Key.index(1))?)
+        let _ = vm.call(call, vm.arg(a, 1), [value, key, v])?
+        i += 1
+    }
+    js.UNDEFINED
+}
+
+fn pair_next(mut vm: js.Vm, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let .Some(h) = vm.host_of(vm.this(a)) else { fail vm.type_error("next called on an object that is not an iterator") }
+    if h.class != PAIR_ITER { fail vm.type_error("next called on an object that is not an iterator") }
+    let it = world(vm) { w => w.pair_iters.items[h.slot] }
+    let p = pair_at(mut vm, it.target, it.row, it.at)?
+    if p.is_empty() { return vm.iter_result(js.UNDEFINED, true) }
+    world(vm) { w => w.pair_iters.items[h.slot].at += 1 }
+    if it.gives == 0 { return vm.iter_result(p, false) }
+    let v = vm.get(p, js.Key.index(it.gives - 1))?
+    vm.iter_result(v, false)
+}
+
+/// Two strings as a pair.
+fn string_pair(mut vm: js.Vm, k: str, v: str) -> js.Value {
+    let x = vm.string(k)
+    let y = vm.string(v)
+    js.Value.obj(vm.new_array([x, y]))
+}

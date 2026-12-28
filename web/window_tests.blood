@@ -1,0 +1,87 @@
+namespace web
+
+test "addresses and their parameters" {
+    let s = page_of_html(SMALL)
+    assert eval(mut s, "let u = new URL('../b?x=1&y=a+b#h', 'https://u:p@example.com:8080/d/e/f'); [u.href, u.origin, u.host, u.port, u.pathname, u.search, u.hash, u.username].join(' ')") == "https://u:p@example.com:8080/d/b?x=1&y=a+b#h https://example.com:8080 example.com:8080 8080 /d/b ?x=1&y=a+b #h u"
+    assert eval(mut s, "let p = u.searchParams; p.append('z', '&='); p.set('x', 2); p.delete('y'); [u.search, p === u.searchParams, p.get('z'), p.get('no'), p.has('x'), p.size].join(' ')") == "?x=2&z=%26%3D true &=  true 2"
+    assert eval(mut s, "u.search = '?q=1&q=2'; [...p].join('|') + ' ' + p.getAll('q') + ' ' + [...p.keys()] + ' ' + p") == "q,1|q,2 1,2 q,q q=1&q=2"
+    assert eval(mut s, "let l = []; new URLSearchParams({ b: 1, a: 2 }).forEach((v, k, o) => l.push(k + v + (o instanceof URLSearchParams))); l + '' + new URLSearchParams([['x', 'y']]) + new URLSearchParams('?a=%41')") == "b1true,a2truex=ya=A"
+    assert eval(mut s, "try { new URL('nothing') } catch (e) { e.name + URL.canParse('nothing') + URL.parse('nothing') }") == "TypeErrorfalsenull"
+    assert eval(mut s, "Object.prototype.toString.call(p.entries()) + JSON.stringify({ u })") == "[object URLSearchParams Iterator]{\"u\":\"https://u:p@example.com:8080/d/b?q=1&q=2#h\"}"
+}
+
+test "where the document is, and going elsewhere" {
+    let s = page_of_html("<body><a id=a href='sub/x?q#f'>1</a>")
+    assert eval(mut s, "[location.href, location.pathname, location + '' === document.URL, document.location === location, location.origin].join(' ')") == "https://example.com/dir/page.html /dir/page.html true true https://example.com"
+    assert eval(mut s, "let a = document.getElementById('a'); a.pathname + a.hash + a.host + a.href; a.hash = 'n'; a.getAttribute('href')") == "https://example.com/dir/sub/x?q#n"
+    let _ = eval(mut s, "var log = []; addEventListener('hashchange', e => log.push('hash', e.oldURL.length, new URL(e.newURL).hash)); addEventListener('popstate', e => log.push('pop', JSON.stringify(e.state))); location.hash = 'one'; history.pushState({ n: 1 }, '', '/other?x'); 0")
+    assert eval(mut s, "[location.href, history.length, history.state.n].join(' ')") == "https://example.com/other?x 3 1"
+    assert eval(mut s, "try { history.pushState(1, '', 'https://elsewhere.example/') } catch (e) { e.name }") == "SecurityError"
+    let _ = eval(mut s, "history.back(); 0")
+    provide { Page.Test } { s.turn(); s.turn() }
+    assert eval(mut s, "log.join(' ') + ' ' + location.hash") == "hash 33 #one pop null hash 27 #one #one"
+    let _ = eval(mut s, "location = '/next'; location.replace('https://b.example/'); location.reload(); 0")
+    assert console_of(s) == "address https://example.com/dir/page.html#one false|address https://example.com/other?x false|address https://example.com/dir/page.html#one true|navigate https://example.com/next false|navigate https://b.example/ true|reload"
+}
+
+test "what is stored is read once and written at once" {
+    let s = page_of_html(SMALL)
+    assert eval(mut s, "localStorage.old + localStorage.getItem('none') + localStorage.length + sessionStorage.length") == "keptnull10"
+    assert eval(mut s, "localStorage.a = 5; localStorage.setItem('b c', { toString: () => 'x' }); delete localStorage.old; [Object.keys(localStorage), 'a' in localStorage, localStorage.key(0) !== null, typeof localStorage.a, localStorage.getItem('length')].join(' ')").contains("true true string")
+    assert eval(mut s, "try { localStorage.big = 'x'.repeat(11000000) } catch (e) { e.name + localStorage.big }") == "QuotaExceededErrorundefined"
+    assert eval(mut s, "localStorage.clear(); localStorage.length + '' + (localStorage === window.localStorage)") == "0true"
+    assert console_of(s) == "store true a 5|store true b c x|store true old gone|store true all gone"
+}
+
+test "the window and the browser" {
+    let s = page_of_html("<body><img name=pic><p id=para><p id=twice><b id=twice>")
+    assert eval(mut s, "[innerWidth, innerHeight, devicePixelRatio, matchMedia('(min-width: 900px)').matches, matchMedia('(max-width: 900px)').matches, isSecureContext, navigator.language, navigator.languages.length, navigator.userAgent].join(' ')") == "1000 700 2 true false true es-CO 2 Mozilla/5.0 (Test)"
+    assert eval(mut s, "[para === document.getElementById('para'), pic.nodeName, window.twice.length, typeof nothing, 'para' in window].join()") == "true,IMG,2,undefined,true"
+    assert eval(mut s, "var para2 = 1; window.para = 7; para") == "7"
+    assert eval(mut s, "btoa('h\\xe9') + atob(' aGk= ') + (() => { try { btoa('\\u0100') } catch (e) { return e.name } })()") == "aOk=hiInvalidCharacterError"
+    assert eval(mut s, "new TextDecoder().decode(new TextEncoder().encode('a\\u20ac')) + new TextDecoder('latin1').encoding + (() => { try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([255])) } catch (e) { return e.name } })()") == "a€windows-1252TypeError"
+    assert eval(mut s, "let d = new TextDecoder; d.decode(new Uint8Array([0xe2, 0x82]), { stream: true }) + d.decode(new Uint8Array([0xac]))") == "€"
+    let _ = eval(mut s, "console.log('a %s b %d', 'x', '7', { z: 1, l: [1, 'q', null], f() {}, d: document.body }); console.group('g'); console.warn('in'); console.groupEnd(); console.assert(1 == 2, 'no'); console.count(); console.count(); 0")
+    assert console_of(s) == "log: a x b 7 {z: 1, l: [1, 'q', null], f: function f, d: <body>}|log: g|warn:   in|error: Assertion failed: no|log: default: 1|log: default: 2"
+}
+
+test "parsing and writing other documents" {
+    let s = page_of_html(SMALL)
+    assert eval(mut s, "let d = new DOMParser().parseFromString('<title>T</title><p>1<script>window.ran = 1<\\/script>', 'text/html'); document.body.append(d.querySelector('p')); [d.title, d !== document, d.nodeType, typeof ran, document.body.lastChild.ownerDocument === document].join()") == "T,true,9,undefined,true"
+    assert eval(mut s, "let x = new DOMParser().parseFromString('<a xmlns=\"urn:q\"><B c=\"1\"/></a>', 'text/xml'); [x.documentElement.namespaceURI, x.querySelector('B').tagName, x.contentType, new XMLSerializer().serializeToString(x)].join(' ')") == "urn:q B text/xml <a xmlns=\"urn:q\"><B c=\"1\"/></a>"
+    assert eval(mut s, "new DOMParser().parseFromString('<a>', 'text/xml').documentElement.nodeName") == "parsererror"
+    assert eval(mut s, "let e = document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'html'); e.createElement('DIV').tagName + e.contentType + (e instanceof XMLDocument)") == "DIVapplication/xhtml+xmltrue"
+}
+
+test "controls and forms" {
+    let s = page_of_html("<body><form id=f action='/go?x'><input name=t value=v required><textarea name=a>\nx</textarea><select name=s><option>1<option value=two selected>2<option disabled>3</select><input type=checkbox name=c checked><input type=radio name=r value=1><input type=radio name=r value=2 checked><input type=number name=n min=2 max=9><button name=b value=send>go</button></form>")
+    let _ = eval(mut s, "var f = document.forms[0], e = f.elements; 0")
+    assert eval(mut s, "[e.length, f.length, f.t === e[0], e.t.value, f.a.value, f.s.value, f.s.selectedIndex, f.r.length, f.r.value, f.action, f[1].name, f.method].join('|')") == "8|8|true|v|x|two|1|2|2|https://example.com/go?x|a|get"
+    assert eval(mut s, "f.t.value = 'new\\n'; [f.t.value, f.t.getAttribute('value'), f.t.defaultValue, f.t.selectionStart].join('|')") == "new|v|v|3"
+    assert eval(mut s, "f.s.value = '1'; f.s.add(new Option('4', 'four')); f.s.options.length + f.s.value + f.s.options[3].text + f.s.selectedOptions[0].index").starts_with("!")
+    assert eval(mut s, "let o = document.createElement('option'); o.text = '4'; f.s.add(o); f.s.remove(0); [f.s.length, f.s.value, f.s.options[2].label].join('|')") == "3|two|4"
+    assert eval(mut s, "f.t.value = ''; var bad = []; f.addEventListener('invalid', x => bad.push(x.target.name), true); [f.checkValidity(), bad, f.t.validity.valueMissing, f.t.validity.valid].join('|')") == "false|t|true|false"
+    assert eval(mut s, "f.t.value = 'ok'; f.n.value = '1'; [f.n.validity.rangeUnderflow, (f.n.stepUp(), f.n.value), f.n.valueAsNumber, f.checkValidity(), (f.n.value = 'abc', f.n.value === '')].join('|')") == "true|2|2|true|true"
+    assert eval(mut s, "f.t.pattern = '[a-z]+'; f.t.value = 'a1'; [f.t.validity.patternMismatch, (f.t.setCustomValidity('mine'), f.t.validationMessage)].join('|')") == "true|mine"
+    assert eval(mut s, "f.reset(); [f.t.value, f.s.selectedIndex, f.n.value, f.c.checked].join('|')") == "v|0||true"
+}
+
+test "tables" {
+    let s = page_of_html("<body><table id=t><tr><td>1<td>2<tfoot><tr><td>f</table>")
+    assert eval(mut s, "var t = document.getElementById('t'); let r = t.insertRow(1); r.insertCell().textContent = 'n'; t.createTHead().insertRow().insertCell(); t.createCaption(); [t.rows.length, r.rowIndex, r.sectionRowIndex, r.cells[0].cellIndex, t.tBodies.length, t.children[0].nodeName, t.children[1].nodeName, t.tFoot.rows[0] === r, t.tFoot.rows[1].rowIndex].join()") == "4,2,0,0,1,CAPTION,THEAD,true,3"
+    assert eval(mut s, "t.deleteRow(0); t.deleteCaption(); try { t.insertRow(9) } catch (e) { e.name + t.rows.length }") == "IndexSizeError3"
+}
+
+test "the focus moves with its events" {
+    let s = page_of_html("<body><input id=x><a id=y href=#>1</a><p id=z>2")
+    let _ = eval(mut s, "var log = []; for (const k of ['focus', 'blur', 'focusin', 'focusout']) document.addEventListener(k, e => log.push(k + ':' + e.target.id + '/' + (e.relatedTarget ? e.relatedTarget.id : '')), true); 0")
+    assert eval(mut s, "x.focus(); y.focus(); z.focus(); log.join(' ') + ' ' + document.activeElement.id") == "focus:x/ focusin:x/ blur:x/y focusout:x/y focus:y/x focusin:y/x y"
+    assert eval(mut s, "y.blur(); [document.activeElement === document.body, x.tabIndex, z.tabIndex].join()") == "true,0,-1"
+}
+
+test "sizes come from the page" {
+    let s = page_of_html("<body><p id=p>1</p>")
+    assert eval(mut s, "let r = p.getBoundingClientRect(); [r.width, r.bottom, r instanceof DOMRect, p.offsetWidth, p.clientHeight, p.getClientRects().length, document.createElement('i').getBoundingClientRect().width].join()") == "30.5,60,true,31,38,1,0"
+    let _ = eval(mut s, "scrollTo(0, 50); scrollTo({ top: 7 }); p.scrollTop = 3; 0")
+    assert console_of(s) == "scroll 0.0 50.0|scroll -1.0 7.0|scroll -1.0 3.0"
+}

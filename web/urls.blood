@@ -1,0 +1,269 @@
+/// `URL` and `URLSearchParams` (https://url.spec.whatwg.org/, section 6), and the parts of an address on links and `location`.
+namespace web
+
+struct UrlData { url: Option<base.Url>, params: js.Value }
+struct ParamData { list: Vec<(str, str)>, owner: u32 }
+
+impl std.Default for UrlData { fn default() -> UrlData { UrlData { url: .None, params: js.UNDEFINED } } }
+impl std.Default for ParamData { fn default() -> ParamData { ParamData { list: [], owner: 0 } } }
+
+/// "application/x-www-form-urlencoded parsing"
+fn parse_form(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in text.split("&") {
+        if part.is_empty() { continue }
+        let at = std.bytes.find_byte(part, 0, part.len(), '=')
+        out.push((form_decoded(part[0..at].clone()), form_decoded(part[std.num.min(at + 1, part.len())..part.len()].clone())))
+    }
+    out
+}
+
+priv fn form_decoded(text: str) -> str {
+    let out: str = ""
+    std.enc.push_percent_decode_lossy(mut out, text.replace("+", " "))
+    out
+}
+
+/// "application/x-www-form-urlencoded serializing"
+fn write_form(list: Vec<(str, str)>) -> str {
+    let out: str = ""
+    for (k, v) in list {
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_form(mut out, k)
+        out.push("=")
+        std.url.encode_form(mut out, v)
+    }
+    out
+}
+
+fn new_params(mut vm: js.Vm, proto: u32, list: Vec<(str, str)>, owner: u32) -> js.Value {
+    let slot = world(vm) { w => w.params.put(ParamData { list: list.clone(), owner }) }
+    let v = vm.new_host_object(proto, I_URL_SEARCH_PARAMS, slot.to_u64(), false)
+    vm.heap.keep(v)
+    v
+}
+
+/// Names and values from what a constructor was given: pairs, an object, or nothing if it is something else.
+fn pairs_from(mut vm: js.Vm, v: js.Value) -> Vec<(str, str)> needs { js.Host } fails { js.Throw } {
+    let out: Vec<(str, str)> = []
+    if !v.is_object() { return out }
+    let method = vm.get(v, js.Key.symbol(js.SYM_ITERATOR))?
+    if !method.is_nullish() {
+        for p in read_sequence(mut vm, v)? {
+            let two = read_sequence(mut vm, p)?
+            if two.len() != 2 { fail vm.type_error("Each pair must be an iterable of two values") }
+            out.push((vm.to_text(two[0])?, vm.to_text(two[1])?))
+        }
+        return out
+    }
+    for k in vm.own_keys(v.handle())? {
+        let .Some(d) = vm.own_property(v.handle(), k)? else { continue }
+        if (d.attrs & js.ENUMERABLE) == 0 { continue }
+        if k.is_symbol() { fail vm.type_error("Cannot convert a Symbol value to a string") }
+        let name = vm.show_key(k)
+        let x = vm.get(v, k)?
+        out.push((name, vm.to_text(x)?))
+    }
+    out
+}
+
+/// "Update steps": the address follows its parameters.
+priv fn World.params_changed(mut w: World, slot: u64) {
+    let owner = w.params.items[slot].owner.to_u64()
+    if owner == 0 { return }
+    let text = write_form(w.params.items[slot].list)
+    if std.mem.take(mut w.urls.items[owner].url) is .Some(u) {
+        u.set_search(text)
+        w.urls.items[owner].url = .Some(u)
+    }
+}
+
+fn parse_url(text: str, from: Option<str>) -> Option<base.Url> {
+    let .Some(f) = from else { return base.Url.parse(text) }
+    let .Some(b) = base.Url.parse(f) else { return .None }
+    b.join(text)
+}
+
+/// One part of an address: `href`, `protocol` and so on.
+fn url_part(u: base.Url, part: str) -> str {
+    match part {
+        "href" => u.href().to_owned(),
+        "origin" => u.origin().serialize(),
+        "protocol" => u.protocol(),
+        "username" => u.username().to_owned(),
+        "password" => u.password().to_owned(),
+        "host" => u.host_and_port(),
+        "hostname" => if u.host() is .Some(h) { h.to_owned() } else { "" },
+        "port" => if u.port() is .Some(p) { "$p" } else { "" },
+        "pathname" => u.path().to_owned(),
+        "search" => u.search(),
+        _ => u.hash(),
+    }
+}
+
+fn set_url_part(mut u: base.Url, part: str, value: str) {
+    match part {
+        "protocol" => u.set_protocol(value),
+        "username" => u.set_username(value),
+        "password" => u.set_password(value),
+        "host" => u.set_host(value),
+        "hostname" => u.set_hostname(value),
+        "port" => u.set_port(value),
+        "pathname" => u.set_pathname(value),
+        "search" => u.set_search(value),
+        "hash" => u.set_hash(value),
+        _ => {}
+    }
+}
+
+/// Which part an arm is about.
+priv fn url_part_of(op: u32) -> str {
+    match op {
+        URL_HREF | URL_TO_JSON => "href",
+        URL_ORIGIN => "origin",
+        URL_PROTOCOL | SET_URL_PROTOCOL => "protocol",
+        URL_USERNAME | SET_URL_USERNAME => "username",
+        URL_PASSWORD | SET_URL_PASSWORD => "password",
+        URL_HOST | SET_URL_HOST => "host",
+        URL_HOSTNAME | SET_URL_HOSTNAME => "hostname",
+        URL_PORT | SET_URL_PORT => "port",
+        URL_PATHNAME | SET_URL_PATHNAME => "pathname",
+        URL_SEARCH | SET_URL_SEARCH => "search",
+        _ => "hash",
+    }
+}
+
+fn impl_urls(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let slot = me & 0xffff_ffff
+    match op {
+        NEW_URL | URL_PARSE | URL_CAN_PARSE => {
+            let text = text_of(mut vm, vm.arg(a, 0))
+            let from: Option<str> = if vm.arg(a, 1).is_undefined() { .None } else { .Some(text_of(mut vm, vm.arg(a, 1))) }
+            let u = parse_url(text, from)
+            if op == URL_CAN_PARSE { return js.Value.bool(u.is_some()) }
+            if u.is_none() { if op == URL_PARSE { return js.NULL }; fail vm.type_error("Failed to construct 'URL': Invalid URL") }
+            let proto = if op == NEW_URL { proto_for(mut vm, a.target, I_URL)? } else { world(vm) { w => w.protos[I_URL.to_u64()] } }
+            let s = world(vm) { w => w.urls.put(UrlData { url: u.clone(), params: js.UNDEFINED }) }
+            vm.new_host_object(proto, I_URL, s.to_u64(), false)
+        }
+        URL_HREF | URL_TO_JSON | URL_ORIGIN | URL_PROTOCOL | URL_USERNAME | URL_PASSWORD | URL_HOST | URL_HOSTNAME | URL_PORT | URL_PATHNAME | URL_SEARCH | URL_HASH => {
+            let s = world(vm) { w => if w.urls.items[slot].url is .Some(u) { url_part(u, url_part_of(op)) } else { "" } }
+            vm.string(s)
+        }
+        SET_URL_HREF => {
+            let text = text_of(mut vm, vm.arg(a, 0))
+            let .Some(u) = base.Url.parse(text) else { fail vm.type_error("Failed to set the 'href' property on 'URL': Invalid URL") }
+            world(vm) { w => w.urls.items[slot].url = .Some(u.clone()); w.read_search(slot) }
+            js.UNDEFINED
+        }
+        SET_URL_PROTOCOL | SET_URL_USERNAME | SET_URL_PASSWORD | SET_URL_HOST | SET_URL_HOSTNAME | SET_URL_PORT | SET_URL_PATHNAME | SET_URL_SEARCH | SET_URL_HASH => {
+            let text = text_of(mut vm, vm.arg(a, 0))
+            world(vm) { w =>
+                if std.mem.take(mut w.urls.items[slot].url) is .Some(u) {
+                    set_url_part(mut u, url_part_of(op), text)
+                    w.urls.items[slot].url = .Some(u)
+                }
+                if op == SET_URL_SEARCH { w.read_search(slot) }
+            }
+            js.UNDEFINED
+        }
+        URL_SEARCH_PARAMS => {
+            let old = world(vm) { w => w.urls.items[slot].params }
+            if !old.is_undefined() { return old }
+            let list = world(vm) { w => if w.urls.items[slot].url is .Some(u) && u.query() is .Some(q) { parse_form(q.to_owned()) } else { [] } }
+            let proto = world(vm) { w => w.protos[I_URL_SEARCH_PARAMS.to_u64()] }
+            let v = new_params(mut vm, proto, list, slot.to_u32())
+            world(vm) { w => w.urls.items[slot].params = v }
+            v
+        }
+        NEW_URL_SEARCH_PARAMS => {
+            let proto = proto_for(mut vm, a.target, I_URL_SEARCH_PARAMS)?
+            let v = vm.arg(a, 0)
+            let list = if v.is_object() { pairs_from(mut vm, v)? } else {
+                let s = vm.to_text(v)?
+                parse_form(if s.starts_with("?") { s[1..s.len()].clone() } else { s })
+            }
+            new_params(mut vm, proto, list, 0)
+        }
+        URL_SEARCH_PARAMS_SIZE => js.Value.from_u64(world(vm) { w => w.params.items[slot].list.len() }),
+        URL_SEARCH_PARAMS_APPEND => {
+            let (k, v) = (text_of(mut vm, vm.arg(a, 0)), text_of(mut vm, vm.arg(a, 1)))
+            world(vm) { w => w.params.items[slot].list.push((k.clone(), v.clone())); w.params_changed(slot) }
+            js.UNDEFINED
+        }
+        URL_SEARCH_PARAMS_DELETE => {
+            let k = text_of(mut vm, vm.arg(a, 0))
+            let v: Option<str> = if vm.arg(a, 1).is_undefined() { .None } else { .Some(text_of(mut vm, vm.arg(a, 1))) }
+            world(vm) { w => w.params.items[slot].list.retain({ x => x.0 != k || (if v is .Some(t) { x.1 != t } else { false }) }); w.params_changed(slot) }
+            js.UNDEFINED
+        }
+        URL_SEARCH_PARAMS_GET => {
+            let k = text_of(mut vm, vm.arg(a, 0))
+            let s: Option<str> = world(vm) { w => if w.params.items[slot].list.find_index({ x => x.0 == k }) is .Some(i) { .Some(w.params.items[slot].list[i].1.clone()) } else { .None } }
+            maybe(mut vm, s)
+        }
+        URL_SEARCH_PARAMS_GET_ALL => {
+            let k = text_of(mut vm, vm.arg(a, 0))
+            let all: Vec<str> = world(vm) { w => let out: Vec<str> = []; for x in w.params.items[slot].list { if x.0 == k { out.push(x.1.clone()) } }; out }
+            string_array(mut vm, all)
+        }
+        URL_SEARCH_PARAMS_HAS => {
+            let k = text_of(mut vm, vm.arg(a, 0))
+            let v: Option<str> = if vm.arg(a, 1).is_undefined() { .None } else { .Some(text_of(mut vm, vm.arg(a, 1))) }
+            js.Value.bool(world(vm) { w => w.params.items[slot].list.any({ x => x.0 == k && (if v is .Some(t) { x.1 == t } else { true }) }) })
+        }
+        URL_SEARCH_PARAMS_SET => {
+            let (k, v) = (text_of(mut vm, vm.arg(a, 0)), text_of(mut vm, vm.arg(a, 1)))
+            world(vm) { w =>
+                let list = std.mem.take(mut w.params.items[slot].list)
+                let first = list.find_index({ x => x.0 == k })
+                if first is .Some(i) {
+                    list[i].1 = v.clone()
+                    let out: Vec<(str, str)> = []
+                    for j in 0..list.len() { if j <= i || list[j].0 != k { out.push(list[j].clone()) } }
+                    list = out
+                } else { list.push((k.clone(), v.clone())) }
+                w.params.items[slot].list = list
+                w.params_changed(slot)
+            }
+            js.UNDEFINED
+        }
+        URL_SEARCH_PARAMS_SORT => {
+            // By UTF-16 units, which differs from UTF-8 only beyond the first plane.
+            world(vm) { w =>
+                let list = std.mem.take(mut w.params.items[slot].list)
+                list.sort_by({ p, q => unit_order(p.0, q.0) })
+                w.params.items[slot].list = list
+                w.params_changed(slot)
+            }
+            js.UNDEFINED
+        }
+        URL_SEARCH_PARAMS_TO_STRING => { let s = world(vm) { w => write_form(w.params.items[slot].list) }; vm.string(s) }
+        PAIRS_URL_SEARCH_PARAMS => {
+            let i = vm.arg(a, 0).as_int().to_u64()
+            let p: Option<(str, str)> = world(vm) { w => if i < w.params.items[slot].list.len() { .Some(w.params.items[slot].list[i].clone()) } else { .None } }
+            if p is .Some(x) { string_pair(mut vm, x.0, x.1) } else { js.EMPTY }
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+/// The parameters follow their address.
+priv fn World.read_search(mut w: World, slot: u64) {
+    if w.urls.items[slot].params.is_undefined() { return }
+    let list: Vec<(str, str)> = if w.urls.items[slot].url is .Some(u) && u.query() is .Some(q) { parse_form(q.to_owned()) } else { [] }
+    for p in mut w.params.items { if p.owner.to_u64() == slot { p.list = list.clone() } }
+}
+
+/// The order of two texts by their UTF-16 units: characters beyond U+FFFF come before U+E000.
+priv fn unit_order(p: str, q: str) -> std.Ordering {
+    let x: [u8] = p
+    let y: [u8] = q
+    for i in 0..std.num.min(x.len(), y.len()) {
+        if x[i] == y[i] { continue }
+        let (s, t) = (if x[i] >= 0xF0 { 0xEDu8 } else if x[i] >= 0xEE { 0xFE } else { x[i] }, if y[i] >= 0xF0 { 0xEDu8 } else if y[i] >= 0xEE { 0xFE } else { y[i] })
+        if s != t { return s.cmp(t) }
+        return x[i].cmp(y[i])
+    }
+    x.len().cmp(y.len())
+}

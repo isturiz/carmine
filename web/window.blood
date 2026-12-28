@@ -1,11 +1,170 @@
-/// `Window`, HTML section 7.2. Its members lie on the global object itself.
+/// `Window`, HTML section 7.2, with `Navigator` and `Screen`. The members of the window lie on the global object itself.
 namespace web
 
-fn impl_window(mut vm: js.Vm, op: u32, _me: u64, _a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+/// The class of the object in the window's chain of prototypes that knows elements by their names. It is no interface.
+const NAMED_ELEMENTS: u32 = 0xfff1
+
+fn impl_window(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let page = page_of(vm.host_data)
     match op {
         WINDOW_WINDOW | WINDOW_SELF | WINDOW_FRAMES | WINDOW_TOP | WINDOW_PARENT => window_value(vm),
         WINDOW_DOCUMENT => wrap(mut vm, dom.DOCUMENT),
         WINDOW_LENGTH => js.ZERO,
+        WINDOW_OPENER | WINDOW_FRAME_ELEMENT => js.NULL,
+        WINDOW_CLOSED => js.FALSE,
+        WINDOW_NAME => { let s = world(vm) { w => w.window_name.clone() }; vm.string(s) }
+        SET_WINDOW_NAME => { let s = text_of(mut vm, vm.arg(a, 0)); world(vm) { w => w.window_name = s.clone() }; js.UNDEFINED }
+        WINDOW_STATUS => js.Value.str(js.A_EMPTY),
+        SET_WINDOW_STATUS | WINDOW_STOP | WINDOW_FOCUS | WINDOW_BLUR | WINDOW_CLOSE | WINDOW_PRINT => js.UNDEFINED,
+        WINDOW_ALERT => { let s = if a.n > 0 { vm.to_text(vm.arg(a, 0))? } else { "" }; let _ = Page.ask(page, .Alert, s, ""); js.UNDEFINED }
+        WINDOW_CONFIRM => { let s = text_of(mut vm, vm.arg(a, 0)); js.Value.bool(Page.ask(page, .Confirm, s, "").is_some()) }
+        WINDOW_PROMPT => { let (s, d) = (text_of(mut vm, vm.arg(a, 0)), text_of(mut vm, vm.arg(a, 1))); let r = Page.ask(page, .Prompt, s, d); maybe(mut vm, r) }
+        WINDOW_OPEN => {
+            let text = text_of(mut vm, vm.arg(a, 0))
+            let target = std.text.ascii_lower_str(text_of(mut vm, vm.arg(a, 1)))
+            let whole = world(vm) { w => w.resolve(text) }
+            let .Some(url) = whole else { fail dom_error(mut vm, "SyntaxError", "Unable to open a window with invalid URL '$text'") }
+            if target == "_self" || target == "_top" || target == "_parent" {
+                if base.Url.parse(url) is .Some(u) { go_to(mut vm, u, false) }
+                return window_value(vm)
+            }
+            // A script gets no hold of another window, as with `noopener`.
+            Page.open_window(page, url)
+            js.NULL
+        }
+        WINDOW_OR_WORKER_GLOBAL_SCOPE_ORIGIN => { let s = world(vm) { w => origin_of(w.url) }; vm.string(s) }
+        WINDOW_OR_WORKER_GLOBAL_SCOPE_IS_SECURE_CONTEXT => js.Value.bool(world(vm) { w => is_secure(w.url) }),
+        WINDOW_OR_WORKER_GLOBAL_SCOPE_CROSS_ORIGIN_ISOLATED | WINDOW_ORIGIN_AGENT_CLUSTER => js.FALSE,
+        WINDOW_INNER_WIDTH => js.Value.num(std.f64.trunc(Page.view(page).width)),
+        WINDOW_INNER_HEIGHT => js.Value.num(std.f64.trunc(Page.view(page).height)),
+        WINDOW_OUTER_WIDTH | SCREEN_WIDTH | SCREEN_AVAIL_WIDTH => js.Value.num(std.f64.trunc(Page.view(page).screen_width)),
+        WINDOW_OUTER_HEIGHT | SCREEN_HEIGHT | SCREEN_AVAIL_HEIGHT => js.Value.num(std.f64.trunc(Page.view(page).screen_height)),
+        SCREEN_COLOR_DEPTH | SCREEN_PIXEL_DEPTH => js.Value.int(24),
+        WINDOW_DEVICE_PIXEL_RATIO => js.Value.num(Page.view(page).density),
+        WINDOW_SCREEN_X | WINDOW_SCREEN_LEFT | WINDOW_SCREEN_Y | WINDOW_SCREEN_TOP => js.ZERO,
+        WINDOW_SCROLL_X | WINDOW_PAGE_X_OFFSET => js.Value.num(Page.view(page).scroll_x),
+        WINDOW_SCROLL_Y | WINDOW_PAGE_Y_OFFSET => js.Value.num(Page.view(page).scroll_y),
+        WINDOW_SCREEN => {
+            let old = kept(mut vm, dom.DOCUMENT, KEPT_SCREEN)
+            if !old.is_undefined() { return old }
+            let v = new_thing(mut vm, I_SCREEN, 0)
+            keep(vm, dom.DOCUMENT, KEPT_SCREEN, v)
+            v
+        }
+        WINDOW_MATCH_MEDIA => {
+            let text = text_of(mut vm, vm.arg(a, 0))
+            let slot = world(vm) { w => w.queries_of_media.put(MediaList { text: text.clone(), object: js.UNDEFINED, matched: false }) }
+            let v = new_thing(mut vm, I_MEDIA_QUERY_LIST, slot.to_u64())
+            let now = media_matches(page, text)
+            world(vm) { w => w.queries_of_media.items[slot.to_u64()].object = v; w.queries_of_media.items[slot.to_u64()].matched = now }
+            v
+        }
+        MEDIA_QUERY_LIST_MEDIA => { let s = world(vm) { w => w.queries_of_media.items[me & 0xffff_ffff].text.trim() }; vm.string(s) }
+        MEDIA_QUERY_LIST_MATCHES => { let s = world(vm) { w => w.queries_of_media.items[me & 0xffff_ffff].text.clone() }; js.Value.bool(media_matches(page, s)) }
+        MEDIA_QUERY_LIST_ADD_LISTENER | MEDIA_QUERY_LIST_REMOVE_LISTENER => {
+            let f = vm.arg(a, 0)
+            if f.is_null() { return js.UNDEFINED }
+            world(vm) { w =>
+                if op == MEDIA_QUERY_LIST_REMOVE_LISTENER { w.drop_same(me, "change", f, false) } else { w.add_listener(me, Listener { id: 0, kind: "change", callback: f, capture: false, once: false, passive: false, is_handler: false, source: .None }) }
+            }
+            js.UNDEFINED
+        }
+        WINDOW_NAVIGATOR | WINDOW_CLIENT_INFORMATION => {
+            let old = kept(mut vm, dom.DOCUMENT, KEPT_NAVIGATOR)
+            if !old.is_undefined() { return old }
+            let v = new_thing(mut vm, I_NAVIGATOR, 0)
+            keep(vm, dom.DOCUMENT, KEPT_NAVIGATOR, v)
+            v
+        }
+        NAVIGATOR_ID_USER_AGENT => { let s = Page.identity(page).user_agent; vm.string(s) }
+        NAVIGATOR_ID_APP_VERSION => { let s = Page.identity(page).user_agent; vm.string(if s.starts_with("Mozilla/") { s[8..s.len()].clone() } else { s }) }
+        NAVIGATOR_ID_APP_CODE_NAME => vm.string("Mozilla"),
+        NAVIGATOR_ID_APP_NAME => vm.string("Netscape"),
+        NAVIGATOR_ID_PRODUCT => vm.string("Gecko"),
+        NAVIGATOR_ID_PRODUCT_SUB => vm.string("20030107"),
+        NAVIGATOR_ID_PLATFORM => vm.string("MacIntel"),
+        NAVIGATOR_ID_VENDOR | NAVIGATOR_ID_VENDOR_SUB => js.Value.str(js.A_EMPTY),
+        NAVIGATOR_LANGUAGE_LANGUAGE => { let l = Page.identity(page).languages; vm.string(if l.is_empty() { "en-US" } else { l[0].clone() }) }
+        NAVIGATOR_LANGUAGE_LANGUAGES => {
+            let old = kept(mut vm, dom.DOCUMENT, KEPT_LANGUAGES)
+            if !old.is_undefined() { return old }
+            let v = string_array(mut vm, Page.identity(page).languages)
+            vm.close_object(v.handle(), 2)
+            keep(vm, dom.DOCUMENT, KEPT_LANGUAGES, v)
+            v
+        }
+        NAVIGATOR_ON_LINE_ON_LINE | NAVIGATOR_COOKIES_COOKIE_ENABLED => js.TRUE,
+        NAVIGATOR_CONCURRENT_HARDWARE_HARDWARE_CONCURRENCY => js.Value.int(4),
+        NAVIGATOR_MAX_TOUCH_POINTS => js.ZERO,
+        NAVIGATOR_PLUGINS_JAVA_ENABLED | NAVIGATOR_PLUGINS_PDF_VIEWER_ENABLED => js.FALSE,
+        DOCUMENT_COOKIE => { let s = if node_in(me) == dom.DOCUMENT { Page.cookies(page) } else { "" }; vm.string(s) }
+        SET_DOCUMENT_COOKIE => { let s = text_of(mut vm, vm.arg(a, 0)); if node_in(me) == dom.DOCUMENT { Page.set_cookie(page, s) }; js.UNDEFINED }
+        DOCUMENT_REFERRER => { let s = Page.identity(page).referrer; vm.string(s) }
+        DOCUMENT_HIDDEN => js.Value.bool(!Page.view(page).is_shown),
+        DOCUMENT_VISIBILITY_STATE => vm.string(if Page.view(page).is_shown { "visible" } else { "hidden" }),
+        DOCUMENT_HAS_FOCUS => js.Value.bool(Page.view(page).has_focus),
         _ => js.UNDEFINED,
     }
+}
+
+/// `matchMedia(...)`: its text, and what it said when the page last looked.
+struct MediaList { text: str, object: js.Value, matched: bool }
+
+impl std.Default for MediaList { fn default() -> MediaList { MediaList { text: "", object: js.UNDEFINED, matched: false } } }
+
+priv fn media_matches(page: u64, text: str) -> bool needs { Page } {
+    let v = Page.view(page)
+    css.media_matches(text, css.Media { width: v.width.to_f32(), height: v.height.to_f32(), scale: v.density.to_f32(), dark: v.is_dark, scripts: true })
+}
+
+/// The size or the colours of the window have changed: tells the window and the lists of media queries.
+fn view_changed(mut vm: js.Vm, resized: bool) needs { js.Host, Page } {
+    let window = Spot { node: dom.NONE, object: window_value(vm) }
+    if resized { if !(try fire(mut vm, window, I_UI_EVENT, "resize", false, false, false)).is_ok() { report(mut vm) } }
+    let page = page_of(vm.host_data)
+    let all: Vec<(u64, str, bool, js.Value)> = world(vm) { w =>
+        let out: Vec<(u64, str, bool, js.Value)> = []
+        for i in 1..w.queries_of_media.items.len() { let m = w.queries_of_media.items[i]; if m.object.is_object() { out.push((i, m.text.clone(), m.matched, m.object)) } }
+        out
+    }
+    for (i, text, was, object) in all {
+        let now = media_matches(page, text)
+        if now == was { continue }
+        world(vm) { w => w.queries_of_media.items[i].matched = now }
+        let e = own_event(mut vm, I_MEDIA_QUERY_LIST_EVENT, "change", false, false, false)
+        let slot = event_slot(vm, e)
+        let media = vm.string(text.trim())
+        world(vm) { w =>
+            w.events.items[slot].fields[MEDIA_QUERY_LIST_EVENT_INIT_MATCHES.to_u64()] = js.Value.bool(now)
+            w.events.items[slot].fields[MEDIA_QUERY_LIST_EVENT_INIT_MEDIA.to_u64()] = media
+        }
+        if !(try dispatch(mut vm, e, Spot { node: dom.NONE, object })).is_ok() { report(mut vm) }
+    }
+}
+
+/// "Potentially trustworthy": https, and what is on this machine.
+priv fn is_secure(url: str) -> bool {
+    let .Some(u) = base.Url.parse(url) else { return false }
+    if u.scheme() == "https" || u.scheme() == "file" { return true }
+    if u.host() is .Some(h) { h == "localhost" || h.ends_with(".localhost") || h.starts_with("127.") || h == "[::1]" } else { false }
+}
+
+/// Elements by name on the window, 7.2.3: the element with this `id`, or of some kinds with this `name`. Several give a list.
+fn named_element(mut vm: js.Vm, name: str) -> Option<js.Value> {
+    if name.is_empty() { return .None }
+    let found: Vec<dom.NodeId> = world(vm) { w =>
+        let out: Vec<dom.NodeId> = []
+        let at = w.doc.following(dom.DOCUMENT, dom.DOCUMENT)
+        while !at.is_none() {
+            if w.doc.node(at).kind == .Element && !w.doc.node(at).attrs.is_empty() {
+                let is_it = (if w.doc.attr(at, "id") is .Some(v) { v == name } else { false }) || (w.doc.is(at, "embed") || w.doc.is(at, "form") || w.doc.is(at, "img") || w.doc.is(at, "object")) && (if w.doc.attr(at, "name") is .Some(v) { v == name } else { false })
+                if is_it { out.push(at) }
+            }
+            at = w.doc.following(at, dom.DOCUMENT)
+        }
+        out
+    }
+    if found.is_empty() { return .None }
+    if found.len() == 1 { return .Some(wrap(mut vm, found[0])) }
+    .Some(static_list(mut vm, found))
 }

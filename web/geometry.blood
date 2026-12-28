@@ -1,0 +1,145 @@
+/// Where elements are on the screen: CSSOM View, sections 6 and 7, and `DOMRect`. The page answers, because only it has a layout; it brings that up to date first.
+namespace web
+
+/// The boxes of an element, in CSS pixels. Rectangles are relative to the window.
+pub struct Boxes {
+    /// One for each piece: an inline element that breaks has several.
+    pub border: Vec<base.Rect>
+    /// The padding box of the first, without scroll bars, relative to its border box.
+    pub client: base.Rect = base.Rect {}
+    /// What is in it, whether it can be seen or not.
+    pub scroll_size: base.Size = base.Size {}
+    pub scroll: base.Point = base.Point {}
+    /// `offsetParent`, and where the element is in it.
+    pub offset_parent: dom.NodeId = dom.NONE
+    pub offset: base.Point = base.Point {}
+}
+
+@derive(Copy, std.Default)
+struct RectData { x: f64, y: f64, w: f64, h: f64 }
+
+fn new_rect(mut vm: js.Vm, x: f64, y: f64, w: f64, h: f64) -> js.Value {
+    let slot = world(vm) { k => k.rects.put(RectData { x, y, w, h }) }
+    new_thing(mut vm, I_DOM_RECT, slot.to_u64())
+}
+
+priv fn boxes_of(vm: js.Vm, id: dom.NodeId) -> Boxes needs { Page } { world(vm) { w => if w.doc.is_connected(id) { Page.boxes(w.page, mut w.doc, id) } else { Boxes { border: [] } } } }
+
+priv fn whole(x: f32) -> js.Value { js.Value.num(std.f64.round(x.to_f64()) + 0.0) }
+
+/// The smallest rectangle around all pieces that have a size, or the first.
+priv fn around(b: Boxes) -> base.Rect {
+    let out: Option<base.Rect> = .None
+    for r in b.border {
+        if r.w == 0.0 && r.h == 0.0 { continue }
+        if out is .Some(o) {
+            let (x, y) = (std.num.min(o.x, r.x), std.num.min(o.y, r.y))
+            out = .Some(base.Rect { x, y, w: std.num.max(o.right(), r.right()) - x, h: std.num.max(o.bottom(), r.bottom()) - y })
+        } else { out = .Some(r) }
+    }
+    out ?? (if b.border.is_empty() { base.Rect {} } else { b.border[0] })
+}
+
+/// (x, y) or `{ left, top }`. What isn't said stays.
+priv fn scroll_goal(mut vm: js.Vm, a: js.Args) -> (Option<f64>, Option<f64>, bool) needs { js.Host } fails { js.Throw } {
+    if a.n >= 2 && !vm.arg(a, 1).is_undefined() { return (.Some(finite(vm.to_number(vm.arg(a, 0))?)), .Some(finite(vm.to_number(vm.arg(a, 1))?)), false) }
+    let o = vm.arg(a, 0)
+    if !o.is_object() { return (.None, .None, false) }
+    let (left, top, behavior) = (vm.heap.key("left"), vm.heap.key("top"), vm.heap.key("behavior"))
+    let (x, y, b) = (vm.get(o, left)?, vm.get(o, top)?, vm.get(o, behavior)?)
+    let smooth = b.is_string() && vm.heap.text(b.handle()) == "smooth"
+    (if x.is_undefined() { .None } else { .Some(finite(vm.to_number(x)?)) }, if y.is_undefined() { .None } else { .Some(finite(vm.to_number(y)?)) }, smooth)
+}
+
+priv fn finite(x: f64) -> f64 { if x.is_finite() { x } else { 0.0 } }
+
+fn impl_geometry(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let id = node_in(me)
+    let page = page_of(vm.host_data)
+    match op {
+        ELEMENT_GET_BOUNDING_CLIENT_RECT => { let r = around(boxes_of(vm, id)); new_rect(mut vm, r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64()) }
+        ELEMENT_GET_CLIENT_RECTS => {
+            let list = js.Value.obj(vm.new_array([]))
+            vm.heap.keep(list)
+            for r in boxes_of(vm, id).border { let v = new_rect(mut vm, r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64()); vm.array_push(list.handle(), v) }
+            list
+        }
+        HTML_ELEMENT_OFFSET_WIDTH => whole(around(boxes_of(vm, id)).w),
+        HTML_ELEMENT_OFFSET_HEIGHT => whole(around(boxes_of(vm, id)).h),
+        HTML_ELEMENT_OFFSET_LEFT => whole(boxes_of(vm, id).offset.x),
+        HTML_ELEMENT_OFFSET_TOP => whole(boxes_of(vm, id).offset.y),
+        HTML_ELEMENT_OFFSET_PARENT => wrap(mut vm, boxes_of(vm, id).offset_parent),
+        ELEMENT_CLIENT_WIDTH => whole(boxes_of(vm, id).client.w),
+        ELEMENT_CLIENT_HEIGHT => whole(boxes_of(vm, id).client.h),
+        ELEMENT_CLIENT_LEFT => whole(boxes_of(vm, id).client.x),
+        ELEMENT_CLIENT_TOP => whole(boxes_of(vm, id).client.y),
+        ELEMENT_SCROLL_WIDTH => whole(boxes_of(vm, id).scroll_size.w),
+        ELEMENT_SCROLL_HEIGHT => whole(boxes_of(vm, id).scroll_size.h),
+        ELEMENT_SCROLL_LEFT => js.Value.num(boxes_of(vm, id).scroll.x.to_f64()),
+        ELEMENT_SCROLL_TOP => js.Value.num(boxes_of(vm, id).scroll.y.to_f64()),
+        SET_ELEMENT_SCROLL_LEFT => { let x = finite(vm.arg(a, 0).as_f64()); Page.scroll_to(page, id, .Some(x), .None, false); js.UNDEFINED }
+        SET_ELEMENT_SCROLL_TOP => { let y = finite(vm.arg(a, 0).as_f64()); Page.scroll_to(page, id, .None, .Some(y), false); js.UNDEFINED }
+        ELEMENT_SCROLL | ELEMENT_SCROLL_TO => { let (x, y, s) = scroll_goal(mut vm, a)?; Page.scroll_to(page, id, x, y, s); done(mut vm) }
+        ELEMENT_SCROLL_BY => {
+            let (x, y, s) = scroll_goal(mut vm, a)?
+            let now = boxes_of(vm, id).scroll
+            Page.scroll_to(page, id, .Some(now.x.to_f64() + (x ?? 0.0)), .Some(now.y.to_f64() + (y ?? 0.0)), s)
+            done(mut vm)
+        }
+        WINDOW_SCROLL | WINDOW_SCROLL_TO => { let (x, y, s) = scroll_goal(mut vm, a)?; Page.scroll_to(page, dom.DOCUMENT, x, y, s); done(mut vm) }
+        WINDOW_SCROLL_BY => {
+            let (x, y, s) = scroll_goal(mut vm, a)?
+            let v = Page.view(page)
+            Page.scroll_to(page, dom.DOCUMENT, .Some(v.scroll_x + (x ?? 0.0)), .Some(v.scroll_y + (y ?? 0.0)), s)
+            done(mut vm)
+        }
+        ELEMENT_SCROLL_INTO_VIEW => { Page.reveal(page, id); done(mut vm) }
+        DOCUMENT_ELEMENT_FROM_POINT => {
+            let (x, y) = (vm.arg(a, 0).as_f64(), vm.arg(a, 1).as_f64())
+            let n = world(vm) { w => if id == dom.DOCUMENT { Page.hit(w.page, mut w.doc, x, y) } else { dom.NONE } }
+            wrap(mut vm, n)
+        }
+        DOCUMENT_SCROLLING_ELEMENT => { let n = world(vm) { w => if w.doc.quirks == .Yes { w.body(id) } else { w.root(id) } }; wrap(mut vm, n) }
+        // Rectangles
+        NEW_DOM_RECT | NEW_DOM_RECT_READ_ONLY => {
+            let f = class_in(me)
+            let proto = proto_for(mut vm, a.target, f)?
+            let r = RectData { x: vm.arg(a, 0).as_f64(), y: vm.arg(a, 1).as_f64(), w: vm.arg(a, 2).as_f64(), h: vm.arg(a, 3).as_f64() }
+            let slot = world(vm) { w => w.rects.put(r) }
+            vm.new_host_object(proto, f, slot.to_u64(), false)
+        }
+        DOM_RECT_READ_ONLY_X | DOM_RECT_X => js.Value.num(rect_in(vm, me).x),
+        DOM_RECT_READ_ONLY_Y | DOM_RECT_Y => js.Value.num(rect_in(vm, me).y),
+        DOM_RECT_READ_ONLY_WIDTH | DOM_RECT_WIDTH => js.Value.num(rect_in(vm, me).w),
+        DOM_RECT_READ_ONLY_HEIGHT | DOM_RECT_HEIGHT => js.Value.num(rect_in(vm, me).h),
+        DOM_RECT_READ_ONLY_LEFT => { let r = rect_in(vm, me); js.Value.num(std.num.min(r.x, r.x + r.w)) }
+        DOM_RECT_READ_ONLY_RIGHT => { let r = rect_in(vm, me); js.Value.num(std.num.max(r.x, r.x + r.w)) }
+        DOM_RECT_READ_ONLY_TOP => { let r = rect_in(vm, me); js.Value.num(std.num.min(r.y, r.y + r.h)) }
+        DOM_RECT_READ_ONLY_BOTTOM => { let r = rect_in(vm, me); js.Value.num(std.num.max(r.y, r.y + r.h)) }
+        SET_DOM_RECT_X | SET_DOM_RECT_Y | SET_DOM_RECT_WIDTH | SET_DOM_RECT_HEIGHT => {
+            let v = vm.arg(a, 0).as_f64()
+            world(vm) { w =>
+                let r = w.rects.items[me & 0xffff_ffff]
+                w.rects.items[me & 0xffff_ffff] = match op { SET_DOM_RECT_X => RectData { x: v, ..r }, SET_DOM_RECT_Y => RectData { y: v, ..r }, SET_DOM_RECT_WIDTH => RectData { w: v, ..r }, _ => RectData { h: v, ..r } }
+            }
+            js.UNDEFINED
+        }
+        DOM_RECT_READ_ONLY_TO_JSON => {
+            let r = rect_in(vm, me)
+            let o = vm.new_object()
+            vm.heap.keep(js.Value.obj(o))
+            for (name, v) in [("x", r.x), ("y", r.y), ("width", r.w), ("height", r.h), ("top", std.num.min(r.y, r.y + r.h)), ("right", std.num.max(r.x, r.x + r.w)), ("bottom", std.num.max(r.y, r.y + r.h)), ("left", std.num.min(r.x, r.x + r.w))] { vm.put_named(o, name, js.Value.num(v), js.PLAIN) }
+            js.Value.obj(o)
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+priv fn rect_in(vm: js.Vm, me: u64) -> RectData { world(vm) { w => w.rects.items[me & 0xffff_ffff] } }
+
+/// A promise that is kept already.
+fn done(mut vm: js.Vm) -> js.Value needs { js.Host } {
+    let p = vm.new_promise()
+    vm.resolve_promise(p, js.UNDEFINED)
+    p
+}

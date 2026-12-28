@@ -32,12 +32,28 @@ const L_LINKS: u8 = 9
 const L_SCRIPTS: u8 = 10
 const L_EMBEDS: u8 = 11
 const L_ANCHORS: u8 = 12
+const L_OPTIONS: u8 = 13
+const L_SELECTED: u8 = 14
+const L_ELEMENTS: u8 = 15
+const L_ROWS: u8 = 16
+const L_BODIES: u8 = 17
+const L_CELLS: u8 = 18
+const L_AREAS: u8 = 19
+const L_LABELS: u8 = 20
 
 /// The first places in `World.kept` are the kinds of lists above. Others:
 const KEPT_ATTRIBUTES: u64 = 24
 const KEPT_DATASET: u64 = 25
 const KEPT_IMPLEMENTATION: u64 = 26
 const KEPT_PERFORMANCE: u64 = 34
+const KEPT_LOCATION: u64 = 35
+const KEPT_HISTORY: u64 = 36
+const KEPT_NAVIGATOR: u64 = 37
+const KEPT_SCREEN: u64 = 38
+const KEPT_LANGUAGES: u64 = 39
+/// Two of them.
+const KEPT_STORAGE: u64 = 40
+const KEPT_VALIDITY: u64 = 42
 /// From here on one for each entry of `TOKEN_ATTRS`.
 const KEPT_TOKENS: u64 = 27
 
@@ -90,6 +106,22 @@ fn World.refresh(mut w: World, slot: u64) {
 
 priv fn World.collect(w: World, l: List) -> Vec<dom.NodeId> {
     if l.kind == L_NODES { return w.children_of(l.root) }
+    match l.kind {
+        L_OPTIONS => { if w.doc.is(l.root, "select") { return w.options_of(l.root) }; let all: Vec<dom.NodeId> = []; let at = w.doc.following(l.root, l.root); while !at.is_none() { if w.doc.is(at, "option") { all.push(at) }; at = w.doc.following(at, l.root) }; return all }
+        L_SELECTED => return w.selected_options(l.root),
+        L_ELEMENTS => return w.controls_of(l.root),
+        L_ROWS => return w.rows_of(l.root),
+        L_BODIES => return w.children_of(l.root).filter({ c => w.doc.is(c, "tbody") }),
+        L_CELLS => return w.cells_of(l.root),
+        L_LABELS => {
+            let root = w.doc.tree_root(l.root)
+            let all: Vec<dom.NodeId> = []
+            let at = root
+            while !at.is_none() { if w.doc.is(at, "label") && w.labeled(at) == l.root { all.push(at) }; at = w.doc.following(at, root) }
+            return all
+        }
+        _ => {}
+    }
     let out: Vec<dom.NodeId> = []
     if l.kind == L_CHILDREN {
         let at = w.doc.node(l.root).first
@@ -102,12 +134,13 @@ priv fn World.collect(w: World, l: List) -> Vec<dom.NodeId> {
     let classes = if l.kind == L_CLASS { split_tokens(l.name) } else { [] }
     if l.kind == L_CLASS && classes.is_empty() { return out }
     let low = std.text.ascii_lower_str(l.name)
+    let is_html = w.in_html(l.root)
     let at = w.doc.following(l.root, l.root)
     while !at.is_none() {
         let n = w.doc.node(at)
         if n.kind == .Element {
             let is_in = match l.kind {
-                L_TAG => l.name == "*" || w.doc.names.text(n.name) == if n.space == .Html { low } else { l.name },
+                L_TAG => l.name == "*" || w.doc.names.text(n.name) == if n.space == .Html && is_html { low } else { l.name },
                 L_TAG_NS => (l.name == "*" || local_name(w.doc.names.text(n.name).to_owned()) == l.name) && (l.space == "*" || (w.space_of(at) ?? "") == l.space),
                 L_CLASS => w.has_classes(at, classes),
                 L_NAME => n.space == .Html && w.doc.attr(at, "name") is .Some(v) && v == l.name,
@@ -116,6 +149,7 @@ priv fn World.collect(w: World, l: List) -> Vec<dom.NodeId> {
                 L_LINKS => (w.doc.is(at, "a") || w.doc.is(at, "area")) && w.doc.attr(at, "href").is_some(),
                 L_SCRIPTS => w.doc.is(at, "script"),
                 L_EMBEDS => w.doc.is(at, "embed"),
+                L_AREAS => w.doc.is(at, "area"),
                 L_ANCHORS => w.doc.is(at, "a") && w.doc.attr(at, "name").is_some(),
                 _ => false,
             }
@@ -183,7 +217,7 @@ fn list_item(mut vm: js.Vm, slot: u64, i: u64) -> js.Value {
 // Objects whose properties are what they stand for: Web IDL section 3.9
 
 /// Interfaces with indexed or named properties.
-fn is_exotic(f: u32) -> bool { f == I_NODE_LIST || is_a(f, I_HTML_COLLECTION) || f == I_NAMED_NODE_MAP || f == I_DOM_TOKEN_LIST || f == I_DOM_STRING_MAP }
+fn is_exotic(f: u32) -> bool { is_a(f, I_NODE_LIST) || f == I_HTML_FORM_ELEMENT || f == I_HTML_SELECT_ELEMENT || is_a(f, I_HTML_COLLECTION) || f == I_NAMED_NODE_MAP || f == I_DOM_TOKEN_LIST || f == I_DOM_STRING_MAP || f == I_STORAGE || f == NAMED_ELEMENTS }
 
 /// Whether the object has this name anyway, by its prototypes. Then it isn't looked for among its own names.
 priv fn is_inherited(mut vm: js.Vm, object: u32, key: js.Key) -> bool {
@@ -203,6 +237,10 @@ fn exotic_get(mut vm: js.Vm, object: u32, key: js.Key) -> Option<js.Value> needs
             I_NAMED_NODE_MAP => attr_item(mut vm, node_in(h.slot), i),
             I_DOM_TOKEN_LIST => token_item(mut vm, h.slot, i),
             I_DOM_STRING_MAP => return data_get(mut vm, node_in(h.slot), "$i"),
+            I_STORAGE => { let v = storage_get(vm, h.slot, "$i"); return if v is .Some(s) { .Some(vm.string(s)) } else { .None } }
+            NAMED_ELEMENTS => return .None,
+            I_HTML_FORM_ELEMENT => { let n = world(vm) { w => let all = w.controls_of(node_in(h.slot)); if i < all.len() { all[i] } else { dom.NONE } }; wrap(mut vm, n) }
+            I_HTML_SELECT_ELEMENT => { let n = world(vm) { w => let all = w.options_of(node_in(h.slot)); if i < all.len() { all[i] } else { dom.NONE } }; wrap(mut vm, n) }
             _ => {
                 world(vm) { w => w.refresh(h.slot) }
                 list_item(mut vm, h.slot, i)
@@ -210,10 +248,14 @@ fn exotic_get(mut vm: js.Vm, object: u32, key: js.Key) -> Option<js.Value> needs
         }
         return if v.is_null() { .None } else { .Some(v) }
     }
-    if key.is_symbol() || h.class == I_NODE_LIST || h.class == I_DOM_TOKEN_LIST { return .None }
+    if key.is_symbol() || is_a(h.class, I_NODE_LIST) || h.class == I_DOM_TOKEN_LIST || h.class == I_HTML_SELECT_ELEMENT { return .None }
     let name = vm.heap.text(key.handle())
     if h.class == I_DOM_STRING_MAP { return data_get(mut vm, node_in(h.slot), name) }
+    if h.class == NAMED_ELEMENTS { return named_element(mut vm, name) }
+    // The names of its controls go before everything else a form has.
+    if h.class == I_HTML_FORM_ELEMENT { let v = form_item(mut vm, node_in(h.slot), name); return if v.is_null() { .None } else { .Some(v) } }
     if is_inherited(mut vm, object, key) { return .None }
+    if h.class == I_STORAGE { let v = storage_get(vm, h.slot, name); return if v is .Some(s) { .Some(vm.string(s)) } else { .None } }
     if h.class == I_NAMED_NODE_MAP {
         let v = attr_object_named(mut vm, node_in(h.slot), name)
         return if v.is_null() { .None } else { .Some(v) }
@@ -232,8 +274,31 @@ fn exotic_set(mut vm: js.Vm, object: u32, key: js.Key, value: js.Value) -> bool 
         data_set(mut vm, node_in(h.slot), name, text)?
         return true
     }
+    if h.class == I_STORAGE {
+        if key.is_symbol() || is_inherited(mut vm, object, key) { return false }
+        let name = if key.is_index() { "${key.as_index()}" } else { vm.heap.text(key.handle()) }
+        let text = vm.to_text(value)?
+        storage_set(mut vm, h.slot, name, text)?
+        return true
+    }
+    if h.class == NAMED_ELEMENTS || h.class == I_HTML_FORM_ELEMENT { return false }
+    if h.class == I_HTML_SELECT_ELEMENT || h.class == I_HTML_OPTIONS_COLLECTION { return if key.is_index() { put_option(mut vm, object, key.as_index(), value)?; true } else { false } }
     // The others can't be written to, and an index never becomes an ordinary property.
     key.is_index()
+}
+
+/// `options[i] = option`: another one there, more of them, or null to take one away.
+priv fn put_option(mut vm: js.Vm, object: u32, i: u32, v: js.Value) needs { js.Host, Page } fails { js.Throw } {
+    let .Some(h) = vm.host_of(js.Value.obj(object)) else { return }
+    let select = if h.class == I_HTML_SELECT_ELEMENT { node_in(h.slot) } else { list_root(vm, h.slot) }
+    let all = world(vm) { w => w.options_of(select) }
+    if v.is_nullish() { if i.to_u64() < all.len() { remove(mut vm, all[i.to_u64()]) }; return }
+    let n = node_of(vm, v)
+    let is_option = !n.is_none() && world(vm) { w => w.doc.is(n, "option") }
+    if !is_option { fail vm.type_error("The provided value is not of type 'HTMLOptionElement'") }
+    if i.to_u64() < all.len() { return replace(mut vm, world_parent(vm, all[i.to_u64()]), n, all[i.to_u64()])? }
+    set_option_count(mut vm, select, i.to_u64())
+    insert(mut vm, select, n, dom.NONE)?
 }
 
 fn exotic_delete(mut vm: js.Vm, object: u32, key: js.Key) -> Option<bool> needs { js.Host, Page } fails { js.Throw } {
@@ -244,6 +309,7 @@ fn exotic_delete(mut vm: js.Vm, object: u32, key: js.Key) -> Option<bool> needs 
         change_attr(mut vm, node_in(h.slot), data_name(name), .None)
         return .Some(true)
     }
+    if h.class == I_STORAGE { let name = if key.is_index() { "${key.as_index()}" } else { vm.heap.text(key.handle()) }; return if storage_remove(vm, h.slot, name) { .Some(true) } else { .None } }
     if exotic_get(mut vm, object, key)?.is_some() { .Some(false) } else { .None }
 }
 
@@ -252,20 +318,22 @@ fn exotic_keys(mut vm: js.Vm, object: u32) -> Vec<js.Key> needs { js.Host, Page 
     let .Some(h) = vm.host_of(js.Value.obj(object)) else { return out }
     let node = node_in(h.slot)
     let count: u64 = match h.class {
-        I_DOM_STRING_MAP => 0,
+        I_DOM_STRING_MAP | I_STORAGE | NAMED_ELEMENTS => 0,
+        I_HTML_FORM_ELEMENT => world(vm) { w => w.controls_of(node).len() },
+        I_HTML_SELECT_ELEMENT => world(vm) { w => w.options_of(node).len() },
         I_NAMED_NODE_MAP => world(vm) { w => w.doc.node(node).attrs.len() },
         I_DOM_TOKEN_LIST => tokens_of(vm, h.slot).len(),
         _ => world(vm) { w => w.refresh(h.slot); w.lists.items[h.slot].nodes.len() },
     }
     for i in 0..count { out.push(js.Key.index(i.to_u32())) }
-    let names: Vec<str> = world(vm) { w =>
+    let names: Vec<str> = if h.class == I_STORAGE { storage_names(vm, h.slot) } else if h.class == NAMED_ELEMENTS { [] } else { world(vm) { w =>
         match h.class {
             I_DOM_STRING_MAP => w.data_names(node),
             I_NAMED_NODE_MAP => w.attr_names(node),
-            I_NODE_LIST | I_DOM_TOKEN_LIST => [],
+            I_NODE_LIST | I_RADIO_NODE_LIST | I_DOM_TOKEN_LIST | I_HTML_FORM_ELEMENT | I_HTML_SELECT_ELEMENT => [],
             _ => w.names_in(h.slot),
         }
-    }
+    } }
     for n in names { out.push(vm.heap.key(n)) }
     out
 }

@@ -1,0 +1,184 @@
+/// Where the document is: `location`, `history`, and the addresses of links. HTML sections 7.2.4, 7.2.5 and 4.6.3.
+namespace web
+
+/// An entry of the history that belongs to this document.
+struct Entry { url: str, state: js.Value }
+
+/// The kinds of parts that `Location` and links have in common.
+priv fn part_of(op: u32) -> str {
+    match op {
+        LOCATION_HREF | HTML_HYPERLINK_ELEMENT_UTILS_HREF => "href",
+        LOCATION_ORIGIN | HYPERLINK_ELEMENT_UTILS_ORIGIN => "origin",
+        LOCATION_PROTOCOL | SET_LOCATION_PROTOCOL | HYPERLINK_ELEMENT_UTILS_PROTOCOL | SET_HYPERLINK_ELEMENT_UTILS_PROTOCOL => "protocol",
+        HYPERLINK_ELEMENT_UTILS_USERNAME | SET_HYPERLINK_ELEMENT_UTILS_USERNAME => "username",
+        HYPERLINK_ELEMENT_UTILS_PASSWORD | SET_HYPERLINK_ELEMENT_UTILS_PASSWORD => "password",
+        LOCATION_HOST | SET_LOCATION_HOST | HYPERLINK_ELEMENT_UTILS_HOST | SET_HYPERLINK_ELEMENT_UTILS_HOST => "host",
+        LOCATION_HOSTNAME | SET_LOCATION_HOSTNAME | HYPERLINK_ELEMENT_UTILS_HOSTNAME | SET_HYPERLINK_ELEMENT_UTILS_HOSTNAME => "hostname",
+        LOCATION_PORT | SET_LOCATION_PORT | HYPERLINK_ELEMENT_UTILS_PORT | SET_HYPERLINK_ELEMENT_UTILS_PORT => "port",
+        LOCATION_PATHNAME | SET_LOCATION_PATHNAME | HYPERLINK_ELEMENT_UTILS_PATHNAME | SET_HYPERLINK_ELEMENT_UTILS_PATHNAME => "pathname",
+        LOCATION_SEARCH | SET_LOCATION_SEARCH | HYPERLINK_ELEMENT_UTILS_SEARCH | SET_HYPERLINK_ELEMENT_UTILS_SEARCH => "search",
+        _ => "hash",
+    }
+}
+
+fn location_object(mut vm: js.Vm) -> js.Value {
+    let old = kept(mut vm, dom.DOCUMENT, KEPT_LOCATION)
+    if !old.is_undefined() { return old }
+    let v = new_thing(mut vm, I_LOCATION, 0)
+    add_own(mut vm, v.handle(), I_LOCATION)
+    keep(vm, dom.DOCUMENT, KEPT_LOCATION, v)
+    v
+}
+
+/// "Location-object navigate". An address that differs only after `#` stays in the document.
+fn go_to(mut vm: js.Vm, url: base.Url, replaces: bool) needs { js.Host, Page } {
+    let (page, old) = world(vm) { w => (w.page, w.url.clone()) }
+    let new = url.href().to_owned()
+    if url.scheme() == "javascript" { return }
+    let same = if base.Url.parse(old) is .Some(o) { o.without_fragment() == url.without_fragment() && url.fragment().is_some() } else { false }
+    if !same { return Page.navigate(page, new, replaces) }
+    let is_new = new != old
+    world(vm) { w => w.move_to(new, js.NULL, replaces || !is_new) }
+    Page.address(page, new, replaces || !is_new)
+    if is_new { queue_task(vm, Task.HashChange { from: old, to: new }) }
+}
+
+/// Another address for the same document, as a new entry or in the place of the last.
+fn World.move_to(mut w: World, url: str, state: js.Value, replaces: bool) {
+    w.url = url.clone()
+    w.doc.revision += 1
+    if replaces { w.entries[w.entry] = Entry { url: url.clone(), state }; return }
+    w.entries.truncate(w.entry + 1)
+    w.entries.push(Entry { url: url.clone(), state })
+    w.entry += 1
+}
+
+/// `history.go()` and the buttons of the browser. Entries of this document are reached here, others by the page.
+fn travel(mut vm: js.Vm, by: i64) needs { js.Host, Page } {
+    let page = page_of(vm.host_data)
+    if by == 0 { return Page.reload(page) }
+    let to = world(vm) { w => w.entry.to_i64() + by }
+    let is_ours = to >= 0 && to.to_u64() < world(vm) { w => w.entries.len() }
+    if !is_ours { return Page.travel(page, by) }
+    let (old, new, state) = world(vm) { w =>
+        let old = w.url.clone()
+        w.entry = to.to_u64()
+        w.url = w.entries[w.entry].url.clone()
+        w.doc.revision += 1
+        (old, w.url.clone(), w.entries[w.entry].state)
+    }
+    Page.address(page, new, true)
+    queue_task(vm, Task.PopState { state })
+    if fragment_of(old) != fragment_of(new) { queue_task(vm, Task.HashChange { from: old, to: new }) }
+}
+
+priv fn fragment_of(url: str) -> Option<str> { if std.bytes.find_byte_opt(url, '#') is .Some(i) { .Some(url[i + 1..url.len()].clone()) } else { .None } }
+
+/// The address that a link leads to.
+priv fn link_url(vm: js.Vm, id: dom.NodeId) -> Option<base.Url> {
+    world(vm) { w =>
+        let Option.Some(h) = w.doc.attr(id, "href") else { return .None }
+        if w.resolve(h.to_owned()) is .Some(whole) { base.Url.parse(whole) } else { .None }
+    }
+}
+
+fn impl_place(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let id = node_in(me)
+    match op {
+        WINDOW_LOCATION => location_object(mut vm),
+        DOCUMENT_LOCATION => if id == dom.DOCUMENT { location_object(mut vm) } else { js.NULL },
+        LOCATION_HREF | LOCATION_ORIGIN | LOCATION_PROTOCOL | LOCATION_HOST | LOCATION_HOSTNAME | LOCATION_PORT | LOCATION_PATHNAME | LOCATION_SEARCH | LOCATION_HASH => {
+            let s = world(vm) { w => if base.Url.parse(w.url) is .Some(u) { url_part(u, part_of(op)) } else { "" } }
+            vm.string(s)
+        }
+        SET_LOCATION_HREF | LOCATION_ASSIGN | LOCATION_REPLACE => {
+            let text = text_of(mut vm, vm.arg(a, 0))
+            let whole = world(vm) { w => w.resolve(text) }
+            let u: Option<base.Url> = if whole is .Some(h) { base.Url.parse(h) } else { .None }
+            let .Some(to) = u else { fail dom_error(mut vm, "SyntaxError", "'$text' is not a valid URL") }
+            // Before the page has loaded, going elsewhere leaves no way back to it.
+            let is_early = world(vm) { w => w.progress != DOC_COMPLETE }
+            go_to(mut vm, to, op == LOCATION_REPLACE || is_early)
+            js.UNDEFINED
+        }
+        SET_LOCATION_PROTOCOL | SET_LOCATION_HOST | SET_LOCATION_HOSTNAME | SET_LOCATION_PORT | SET_LOCATION_PATHNAME | SET_LOCATION_SEARCH | SET_LOCATION_HASH => {
+            let text = text_of(mut vm, vm.arg(a, 0))
+            let old = world(vm) { w => base.Url.parse(w.url) }
+            let .Some(u) = old else { return js.UNDEFINED }
+            let was = u.fragment().is_some()
+            set_url_part(mut u, part_of(op), text)
+            // Taking away what follows `#` stays in the document as well.
+            if op == SET_LOCATION_HASH && text.is_empty() && was {
+                let (page, new, before) = world(vm) { w => (w.page, u.href().to_owned(), w.url.clone()) }
+                world(vm) { w => w.move_to(new, js.NULL, false) }
+                Page.address(page, new, false)
+                queue_task(vm, Task.HashChange { from: before, to: new })
+                return js.UNDEFINED
+            }
+            if op == SET_LOCATION_HASH && u.fragment().is_none() { return js.UNDEFINED }
+            go_to(mut vm, u, false)
+            js.UNDEFINED
+        }
+        LOCATION_RELOAD => { Page.reload(page_of(vm.host_data)); js.UNDEFINED }
+        WINDOW_HISTORY => {
+            let old = kept(mut vm, dom.DOCUMENT, KEPT_HISTORY)
+            if !old.is_undefined() { return old }
+            let v = new_thing(mut vm, I_HISTORY, 0)
+            keep(vm, dom.DOCUMENT, KEPT_HISTORY, v)
+            v
+        }
+        HISTORY_LENGTH => js.Value.from_u64(world(vm) { w => w.entries.len() }),
+        HISTORY_STATE => world(vm) { w => w.entries[w.entry].state },
+        HISTORY_SCROLL_RESTORATION => { let m = world(vm) { w => w.keeps_scroll }; vm.string(if m { "auto" } else { "manual" }) }
+        SET_HISTORY_SCROLL_RESTORATION => { let s = text_of(mut vm, vm.arg(a, 0)); world(vm) { w => w.keeps_scroll = s == "auto" }; js.UNDEFINED }
+        HISTORY_PUSH_STATE | HISTORY_REPLACE_STATE => {
+            let (state, _) = clone_with(mut vm, vm.arg(a, 0), js.UNDEFINED)?
+            let url = world(vm) { w => w.url.clone() }
+            if !vm.arg(a, 2).is_nullish() {
+                let text = text_of(mut vm, vm.arg(a, 2))
+                let whole = world(vm) { w => w.resolve(text) }
+                let is_fine = if whole is .Some(h) { may_become(url, h) } else { false }
+                if !is_fine { fail dom_error(mut vm, "SecurityError", "A history state object with URL '$text' cannot be created in a document with URL '$url'") }
+                url = whole ?? url
+            }
+            let page = page_of(vm.host_data)
+            world(vm) { w => w.move_to(url, state, op == HISTORY_REPLACE_STATE) }
+            Page.address(page, url, op == HISTORY_REPLACE_STATE)
+            js.UNDEFINED
+        }
+        HISTORY_GO => { let by = vm.arg(a, 0).as_f64(); vm_travel_later(vm, by); js.UNDEFINED }
+        HISTORY_BACK => { vm_travel_later(vm, -1.0); js.UNDEFINED }
+        HISTORY_FORWARD => { vm_travel_later(vm, 1.0); js.UNDEFINED }
+        HTML_HYPERLINK_ELEMENT_UTILS_HREF => {
+            let given = attr_of(vm, id, "href") ?? ""
+            let s = if link_url(vm, id) is .Some(u) { u.href().to_owned() } else { given }
+            vm.string(s)
+        }
+        HYPERLINK_ELEMENT_UTILS_ORIGIN | HYPERLINK_ELEMENT_UTILS_PROTOCOL | HYPERLINK_ELEMENT_UTILS_USERNAME | HYPERLINK_ELEMENT_UTILS_PASSWORD | HYPERLINK_ELEMENT_UTILS_HOST | HYPERLINK_ELEMENT_UTILS_HOSTNAME | HYPERLINK_ELEMENT_UTILS_PORT | HYPERLINK_ELEMENT_UTILS_PATHNAME | HYPERLINK_ELEMENT_UTILS_SEARCH | HYPERLINK_ELEMENT_UTILS_HASH => {
+            let s = if link_url(vm, id) is .Some(u) { url_part(u, part_of(op)) } else if op == HYPERLINK_ELEMENT_UTILS_PROTOCOL { ":" } else { "" }
+            vm.string(s)
+        }
+        SET_HYPERLINK_ELEMENT_UTILS_PROTOCOL | SET_HYPERLINK_ELEMENT_UTILS_USERNAME | SET_HYPERLINK_ELEMENT_UTILS_PASSWORD | SET_HYPERLINK_ELEMENT_UTILS_HOST | SET_HYPERLINK_ELEMENT_UTILS_HOSTNAME | SET_HYPERLINK_ELEMENT_UTILS_PORT | SET_HYPERLINK_ELEMENT_UTILS_PATHNAME | SET_HYPERLINK_ELEMENT_UTILS_SEARCH | SET_HYPERLINK_ELEMENT_UTILS_HASH => {
+            let text = text_of(mut vm, vm.arg(a, 0))
+            let .Some(u) = link_url(vm, id) else { return js.UNDEFINED }
+            set_url_part(mut u, part_of(op), text)
+            change_attr(mut vm, id, "href", .Some(u.href().to_owned()))
+            js.UNDEFINED
+        }
+        HTML_ANCHOR_ELEMENT_TEXT => { let s = world(vm) { w => w.text_below(id) }; vm.string(s) }
+        SET_HTML_ANCHOR_ELEMENT_TEXT => { let s = text_of(mut vm, vm.arg(a, 0)); set_all_text(mut vm, id, s); js.UNDEFINED }
+        _ => js.UNDEFINED,
+    }
+}
+
+/// Going back and forth happens after the script.
+priv fn vm_travel_later(vm: js.Vm, by: f64) { queue_task(vm, Task.Travel { by: by.to_i64() }) }
+
+/// "Can have its URL rewritten": only path, query and fragment may differ, and for files only the last two.
+priv fn may_become(old: str, new: str) -> bool {
+    let .Some(o) = base.Url.parse(old) else { return false }
+    let .Some(n) = base.Url.parse(new) else { return false }
+    if o.protocol() != n.protocol() || o.username() != n.username() || o.password() != n.password() || o.host_and_port() != n.host_and_port() { return false }
+    if o.scheme() == "https" || o.scheme() == "http" { return true }
+    o.path() == n.path() && (o.scheme() == "file" || o.search() == n.search())
+}

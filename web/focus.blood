@@ -1,0 +1,104 @@
+/// The focus, HTML section 6.6, and the parts of `HTMLElement` that are about it.
+namespace web
+
+/// "Focusable area": what can have the focus.
+fn World.can_focus(w: World, n: dom.NodeId) -> bool {
+    let x = w.doc.node(n)
+    if x.kind != .Element || !w.doc.is_connected(n) || w.is_disabled(n) { return false }
+    if w.doc.attr(n, "tabindex") is .Some(t) && parse_integer(t).is_some() || w.is_editing_host(n) { return true }
+    if x.space != .Html { return false }
+    match w.doc.names.text(x.name) {
+        "a" | "area" => w.doc.attr(n, "href").is_some(),
+        "input" => w.input_type(n) != "hidden",
+        "button" | "select" | "textarea" | "iframe" => true,
+        "summary" => { let p = x.parent; !p.is_none() && w.doc.is(p, "details") && w.child_named(p, "summary") == n }
+        _ => false,
+    }
+}
+
+fn World.is_editing_host(w: World, n: dom.NodeId) -> bool { if w.doc.attr(n, "contenteditable") is .Some(v) { v.is_empty() || std.text.eq_ignore_ascii_case(v, "true") || std.text.eq_ignore_ascii_case(v, "plaintext-only") } else { false } }
+
+/// "Focus update steps". `node` is `dom.NONE` when nothing has it any more.
+fn move_focus(mut vm: js.Vm, node: dom.NodeId) needs { js.Host, Page } fails { js.Throw } {
+    let (page, old) = world(vm) { w => let o = w.focused; w.focused = node; (w.page, o) }
+    if old == node { return }
+    Page.focused(page, node)
+    if !old.is_none() {
+        fire_focus(mut vm, old, node, "blur", false)?
+        fire_focus(mut vm, old, node, "focusout", true)?
+    }
+    // A listener may have moved it on.
+    let still = world(vm) { w => w.focused == node }
+    if node.is_none() || !still { return }
+    fire_focus(mut vm, node, old, "focus", false)?
+    fire_focus(mut vm, node, old, "focusin", true)?
+}
+
+priv fn fire_focus(mut vm: js.Vm, at: dom.NodeId, other: dom.NodeId, kind: str, bubbles: bool) needs { js.Host, Page } fails { js.Throw } {
+    let e = own_event(mut vm, I_FOCUS_EVENT, kind, bubbles, false, true)
+    let slot = event_slot(vm, e)
+    let window = window_value(vm)
+    let related = wrap(mut vm, other)
+    world(vm) { w =>
+        w.events.items[slot].related = node_spot(other)
+        w.events.items[slot].fields[FOCUS_EVENT_INIT_VIEW.to_u64()] = window
+        w.events.items[slot].fields[FOCUS_EVENT_INIT_RELATED_TARGET.to_u64()] = related
+    }
+    let _ = dispatch(mut vm, e, node_spot(at))?
+}
+
+fn impl_focus(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let id = node_in(me)
+    match op {
+        HTML_OR_SVG_OR_MATH_ML_ELEMENT_FOCUS => {
+            let (can, page) = world(vm) { w => (w.can_focus(id), w.page) }
+            if !can { return js.UNDEFINED }
+            move_focus(mut vm, id)?
+            let k = vm.heap.key("preventScroll")
+            let o = vm.arg(a, 0)
+            let stays = o.is_object() && { let v = vm.get(o, k)?; vm.to_bool(v) }
+            if !stays { Page.reveal(page, id) }
+            js.UNDEFINED
+        }
+        HTML_OR_SVG_OR_MATH_ML_ELEMENT_BLUR => { let has = world(vm) { w => w.focused == id }; if has { move_focus(mut vm, dom.NONE)? }; js.UNDEFINED }
+        DOCUMENT_OR_SHADOW_ROOT_ACTIVE_ELEMENT => {
+            let n = world(vm) { w =>
+                let f = w.focused
+                if !f.is_none() && w.doc.is_connected(f) {
+                    // From outside, what has the focus in a shadow tree is its host.
+                    let at = w.retarget(node_spot(f), node_spot(id)).node
+                    if !at.is_none() && w.doc.tree_root(at) == id { return at }
+                }
+                if w.doc.node(id).kind != .Document { return dom.NONE }
+                let b = w.body(id)
+                if b.is_none() { w.root(id) } else { b }
+            }
+            wrap(mut vm, n)
+        }
+        HTML_OR_SVG_OR_MATH_ML_ELEMENT_TAB_INDEX => {
+            js.Value.int(world(vm) { w =>
+                if w.doc.attr(id, "tabindex") is .Some(t) && parse_integer(t) is .Some(n) && n >= -2147483648 && n <= 2147483647 { return n.to_i32() }
+                match w.doc.names.text(w.doc.node(id).name) { "a" | "area" | "button" | "frame" | "iframe" | "input" | "object" | "select" | "textarea" => 0, "summary" => if w.can_focus(id) { 0 } else { -1 }, _ => if w.is_editing_host(id) { 0 } else { -1 } }
+            })
+        }
+        ELEMENT_CONTENT_EDITABLE_CONTENT_EDITABLE => {
+            let s = match std.text.ascii_lower_str(attr_of(vm, id, "contenteditable") ?? "inherit") { "" | "true" => "true", "false" => "false", "plaintext-only" => "plaintext-only", _ => "inherit" }
+            vm.string(s)
+        }
+        SET_ELEMENT_CONTENT_EDITABLE_CONTENT_EDITABLE => {
+            let s = std.text.ascii_lower_str(text_of(mut vm, vm.arg(a, 0)))
+            if s == "inherit" { change_attr(mut vm, id, "contenteditable", .None) } else if s == "true" || s == "false" || s == "plaintext-only" { change_attr(mut vm, id, "contenteditable", .Some(s)) } else { fail dom_error(mut vm, "SyntaxError", "The value provided ('$s') is not one of 'true', 'false', 'plaintext-only', or 'inherit'") }
+            js.UNDEFINED
+        }
+        ELEMENT_CONTENT_EDITABLE_IS_CONTENT_EDITABLE => js.Value.bool(world(vm) { w =>
+            let at = id
+            while !at.is_none() && w.doc.node(at).kind == .Element {
+                if w.is_editing_host(at) { return true }
+                if w.doc.attr(at, "contenteditable") is .Some(v) && std.text.eq_ignore_ascii_case(v, "false") { return false }
+                at = w.doc.node(at).parent
+            }
+            false
+        }),
+        _ => js.UNDEFINED,
+    }
+}

@@ -32,7 +32,7 @@ pub fn wrap(mut vm: js.Vm, id: dom.NodeId) -> js.Value {
         vm.heap.keep(v)
         return v
     }
-    let v = vm.new_host_object(proto, face, id.at(), false)
+    let v = vm.new_host_object(proto, face, id.at(), is_exotic(face))
     world(vm) { w =>
         w.objects[id.at()] = v.handle()
         w.bits[id.at()] |= NB_OBJECT
@@ -121,6 +121,8 @@ priv fn mark_task(x: Task, mut t: js.Tracer) {
         .Fire { at, .. } => t.value(at.object),
         .Message { at, data, ports, .. } => { t.value(at.object); t.value(data); for p in ports { t.value(p) } }
         .Call { f, arg } => { t.value(f); t.value(arg) }
+        .PopState { state } => t.value(state),
+        .HashChange { .. } | .Travel { .. } => {}
     }
 }
 
@@ -136,6 +138,10 @@ fn trace_roots(data: u64, mut t: js.Tracer) {
         t.value(w.event_now)
         for x in w.tasks { mark_task(x, mut t) }
         for x in w.tasks_due { mark_task(x, mut t) }
+        for x in w.entries { t.value(x.state) }
+        for o in w.pair_protos.values() { t.value(js.Value.obj(o)) }
+        // A list with listeners hears of changes even if nothing else knows it.
+        for i in 1..w.queries_of_media.items.len() { if w.listeners.contains(me_of(I_MEDIA_QUERY_LIST, i)) { t.value(w.queries_of_media.items[i].object) } }
         for x in w.timers { t.value(x.f); for v in x.args { t.value(v) } }
         for x in w.frames { t.value(x.1) }
         for x in w.idle { t.value(x.1) }
@@ -148,7 +154,7 @@ fn trace_object(data: u64, class: u32, slot: u64, mut t: js.Tracer) { std.hot.wi
 
 priv fn World.trace(mut w: World, class: u32, slot: u64, mut t: js.Tracer) {
     if is_tree_node(class) { return w.mark_tree(node_in(slot), mut t) }
-    if is_a(class, I_HTML_COLLECTION) || class == I_NODE_LIST {
+    if is_a(class, I_HTML_COLLECTION) || is_a(class, I_NODE_LIST) {
         let (root, nodes) = (w.lists.items[slot].root, w.lists.items[slot].nodes.clone())
         w.mark_tree(root, mut t)
         if w.lists.items[slot].kind == L_STATIC { for n in nodes { w.mark_tree(n, mut t) } }
@@ -170,10 +176,12 @@ priv fn World.trace(mut w: World, class: u32, slot: u64, mut t: js.Tracer) {
             t.value(w.ports.items[w.ports.items[slot].other.to_u64()].object)
             for (data, ports) in w.ports.items[slot].waiting { t.value(data); for p in ports { t.value(p) } }
         }
+        PAIR_ITER => t.value(w.pair_iters.items[slot].target),
+        I_URL => t.value(w.urls.items[slot].params),
         I_ABORT_CONTROLLER => t.value(w.signals.items[slot].object),
         I_ABORT_SIGNAL => { t.value(w.signals.items[slot].reason); for s in w.signals.items[slot].followers { t.value(w.signals.items[s.to_u64()].object) } }
         I_ATTR => { let owner = w.attrs.items[slot].owner; w.mark_tree(owner, mut t) }
-        I_DOM_TOKEN_LIST | I_NAMED_NODE_MAP | I_DOM_STRING_MAP | I_DOM_IMPLEMENTATION => w.mark_tree(node_in(slot), mut t),
+        I_DOM_TOKEN_LIST | I_NAMED_NODE_MAP | I_DOM_STRING_MAP | I_DOM_IMPLEMENTATION | I_VALIDITY_STATE => w.mark_tree(node_in(slot), mut t),
         I_MUTATION_OBSERVER => {
             t.value(w.observers.items[slot].callback)
             t.value(w.observers.items[slot].object)
@@ -202,7 +210,7 @@ priv fn World.forget(mut w: World, class: u32, slot: u64) {
         w.bits[slot] &= ~NB_OBJECT
         return
     }
-    if is_a(class, I_HTML_COLLECTION) || class == I_NODE_LIST {
+    if is_a(class, I_HTML_COLLECTION) || is_a(class, I_NODE_LIST) {
         let (root, place) = (w.lists.items[slot].root, w.lists.items[slot].keep)
         if place != NOT_KEPT { let _ = w.kept.remove(root.ix.to_u64() << 8u64 | place) }
         w.lists.drop_at(slot.to_u32())
@@ -213,6 +221,21 @@ priv fn World.forget(mut w: World, class: u32, slot: u64) {
     let node = slot & 0xffff_ffff
     match class {
         I_ABORT_SIGNAL => w.signals.drop_at(slot.to_u32()),
+        PAIR_ITER => w.pair_iters.drop_at(slot.to_u32()),
+        I_URL => {
+            for p in mut w.params.items { if p.owner.to_u64() == slot { p.owner = 0 } }
+            w.urls.drop_at(slot.to_u32())
+        }
+        I_URL_SEARCH_PARAMS => w.params.drop_at(slot.to_u32()),
+        I_DOM_RECT | I_DOM_RECT_READ_ONLY => w.rects.drop_at(slot.to_u32()),
+        I_VALIDITY_STATE => { let _ = w.kept.remove(node << 8u64 | KEPT_VALIDITY) }
+        I_TEXT_DECODER => w.codings.drop_at(slot.to_u32()),
+        I_MEDIA_QUERY_LIST => w.queries_of_media.drop_at(slot.to_u32()),
+        I_LOCATION => { let _ = w.kept.remove(KEPT_LOCATION) }
+        I_HISTORY => { let _ = w.kept.remove(KEPT_HISTORY) }
+        I_NAVIGATOR => { let _ = w.kept.remove(KEPT_NAVIGATOR) }
+        I_SCREEN => { let _ = w.kept.remove(KEPT_SCREEN) }
+        I_STORAGE => { let _ = w.kept.remove(KEPT_STORAGE + slot) }
         I_MESSAGE_PORT => w.ports.drop_at(slot.to_u32()),
         I_PERFORMANCE => { let _ = w.kept.remove(KEPT_PERFORMANCE) }
         I_DOM_EXCEPTION => w.errors.drop_at(slot.to_u32()),
@@ -239,4 +262,4 @@ priv fn World.forget(mut w: World, class: u32, slot: u64) {
 }
 
 /// The places in `World.kept` for each node.
-const KEPT_KINDS: u64 = 40
+const KEPT_KINDS: u64 = 48

@@ -19,6 +19,25 @@ layer web.Page.Files: web.Page {
     fn follow(_page: u64, _link: dom.NodeId) {}
     fn submit(_page: u64, _form: dom.NodeId, _button: dom.NodeId) {}
     fn fetch(page: u64, id: u64, r: web.Request) { std.hot.with_box_mut<Desk, ()>(page) { d => d.asked.push((id, r.url.clone())) } }
+    fn view(_page: u64) -> web.View { web.View {} }
+    fn identity(_page: u64) -> web.Identity { web.Identity { user_agent: "Mozilla/5.0 (Macintosh) Carmine", languages: ["en-US", "en"], referrer: "" } }
+    fn boxes(_page: u64, mut _doc: dom.Document, _node: dom.NodeId) -> web.Boxes { web.Boxes { border: [] } }
+    fn hit(_page: u64, mut _doc: dom.Document, _x: f64, _y: f64) -> dom.NodeId { dom.NONE }
+    fn shown_text(_page: u64, mut _doc: dom.Document, _node: dom.NodeId) -> Option<str> { .None }
+    fn picture(_page: u64, _node: dom.NodeId) -> base.Size { base.Size {} }
+    fn scroll_to(_page: u64, _node: dom.NodeId, _x: Option<f64>, _y: Option<f64>, _smooth: bool) {}
+    fn reveal(_page: u64, _node: dom.NodeId) {}
+    fn focused(_page: u64, _node: dom.NodeId) {}
+    fn navigate(_page: u64, _url: str, _replaces: bool) {}
+    fn reload(_page: u64) {}
+    fn address(_page: u64, _url: str, _replaces: bool) {}
+    fn travel(_page: u64, _by: i64) {}
+    fn open_window(_page: u64, _url: str) {}
+    fn ask(_page: u64, _what: web.Dialog, _text: str, _initial: str) -> Option<str> { .None }
+    fn cookies(_page: u64) -> str { "" }
+    fn set_cookie(_page: u64, _line: str) {}
+    fn stored(_page: u64, _is_local: bool) -> Vec<(str, str)> { [] }
+    fn store(_page: u64, _is_local: bool, _name: Option<str>, _value: Option<str>) {}
     fn blocks_scripts(_page: u64) -> bool { false }
 }
 

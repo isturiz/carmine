@@ -4,9 +4,15 @@ namespace web
 /// "Notify mutation observers"
 const INNER_NOTIFY: u32 = 1
 
-fn inner(mut vm: js.Vm, id: u32, _a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+/// The methods of interfaces with `iterable<K, V>`, and `next` of their iterators.
+const INNER_PAIRS: u32 = 2
+const INNER_PAIR_NEXT: u32 = 3
+
+fn inner(mut vm: js.Vm, id: u32, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
     match id {
         INNER_NOTIFY => notify_observers(mut vm)?,
+        INNER_PAIRS => return pair_method(mut vm, a)?,
+        INNER_PAIR_NEXT => return pair_next(mut vm, a)?,
         _ => {}
     }
     js.UNDEFINED

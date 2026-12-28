@@ -12,7 +12,7 @@ pub struct Answer { pub status: u16, pub url: str, pub headers: Vec<(str, str)>,
 /// Gives a document its scripts, which have it until `swap` or `close`. `page` is a number that `Page` gets back; `key` and `random` are drawn by the caller.
 pub fn open(move doc: dom.Document, page: u64, url: str, key: std.crypto.SipKey, random: u64) -> Scripts needs { Page } {
     let vm = js.Vm.new(js.VmOptions { key, random })
-    vm.host_data = std.hot.box_new<World>(World.new(move doc, page, url))
+    vm.host_data = std.hot.box_new<World>(World.new(move doc, page, url, key))
     build_faces(mut vm)
     let now = Page.now(page)
     world(vm) { w => w.start = now }
@@ -146,6 +146,25 @@ pub fn Scripts.frame(mut s: Scripts) needs { Page } {
         rest(mut s.vm)
     }
 }
+
+/// The size, density or colours of the window have changed.
+pub fn Scripts.view_changed(mut s: Scripts, resized: bool) needs { Page } {
+    provide { js.Host.Web } {
+        view_changed(mut s.vm, resized)
+        rest(mut s.vm)
+    }
+}
+
+/// Goes back or forth among the entries of this document. The page has to know whether there are such.
+pub fn Scripts.travel(mut s: Scripts, by: i64) needs { Page } {
+    provide { js.Host.Web } {
+        travel(mut s.vm, by)
+        rest(mut s.vm)
+    }
+}
+
+/// The address of the document, which scripts can change.
+pub fn Scripts.url(s: Scripts) -> str { world(s.vm) { w => w.url.clone() } }
 
 /// Runs a script by itself, and the jobs that it leaves. What goes wrong is reported.
 pub fn Scripts.run(mut s: Scripts, source: str, url: str, line: u32 = 1) needs { Page } {

@@ -1,13 +1,13 @@
-/// What a control says apart from its attributes: "value", "checkedness" and their "dirty" flags, HTML section 4.10.18.1. An entry is made when a script or a person changes something; until then the attributes hold.
+/// What a control says apart from its attributes: "value", "checkedness", "selectedness" and their "dirty" flags, HTML section 4.10.18. An entry is made when a script or a person changes something; until then the attributes hold.
 namespace web
 
-struct Control { value: Option<str>, checked: Option<bool>, is_mixed: bool }
+struct Control { value: Option<str>, checked: Option<bool>, is_mixed: bool, custom_error: str, from: u64, to: u64, direction: u8 }
 
 fn World.is_checked(w: World, n: dom.NodeId) -> bool { if w.controls.get_view(n.ix) is .Some(c) && c.checked is .Some(b) { b } else { w.doc.attr(n, "checked").is_some() } }
 fn World.is_mixed(w: World, n: dom.NodeId) -> bool { if w.controls.get_view(n.ix) is .Some(c) { c.is_mixed } else { false } }
 
 fn World.change_control(mut w: World, n: dom.NodeId, f: |mut Control| -> ()) {
-    let c = w.controls.remove(n.ix) ?? Control { value: .None, checked: .None, is_mixed: false }
+    let c = w.controls.remove(n.ix) ?? Control { value: .None, checked: .None, is_mixed: false, custom_error: "", from: 0, to: 0, direction: 0 }
     f(mut c)
     w.controls.insert(n.ix, move c)
     w.doc.revision += 1
@@ -38,36 +38,268 @@ fn World.checked_in_group(w: World, n: dom.NodeId) -> dom.NodeId {
     dom.NONE
 }
 
-fn impl_controls(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
-    let id = node_in(me)
-    match op {
-        HTML_ELEMENT_CLICK => { click(mut vm, id, false)?; js.UNDEFINED }
-        HTML_INPUT_ELEMENT_CHECKED => js.Value.bool(world(vm) { w => w.is_checked(id) }),
-        SET_HTML_INPUT_ELEMENT_CHECKED => { let to = vm.arg(a, 0) == js.TRUE; world(vm) { w => w.set_checked(id, to) }; js.UNDEFINED }
-        HTML_INPUT_ELEMENT_INDETERMINATE => js.Value.bool(world(vm) { w => w.is_mixed(id) }),
-        SET_HTML_INPUT_ELEMENT_INDETERMINATE => { let to = vm.arg(a, 0) == js.TRUE; world(vm) { w => w.set_mixed(id, to) }; js.UNDEFINED }
-        HTML_INPUT_ELEMENT_FORM | HTML_BUTTON_ELEMENT_FORM | HTML_SELECT_ELEMENT_FORM | HTML_TEXT_AREA_ELEMENT_FORM | HTML_FIELD_SET_ELEMENT_FORM | HTML_OUTPUT_ELEMENT_FORM | HTML_OBJECT_ELEMENT_FORM => {
-            let n = world(vm) { w => w.form_of(id) }
-            wrap(mut vm, n)
+// Values
+
+/// "Mode default" and "default/on": the value is the attribute.
+fn takes_text(kind: str) -> bool { match kind { "hidden" | "submit" | "image" | "reset" | "button" | "checkbox" | "radio" | "file" => false, _ => true } }
+
+/// What a control says: its value as `form.elements.x.value` gives it.
+fn World.value_of(w: World, n: dom.NodeId) -> str {
+    let own: Option<str> = if w.controls.get_view(n.ix) is .Some(c) { c.value.clone() } else { .None }
+    match w.doc.names.text(w.doc.node(n).name) {
+        "input" => {
+            let kind = w.input_type(n)
+            let given: Option<str> = if w.doc.attr(n, "value") is .Some(v) { .Some(v.to_owned()) } else { .None }
+            if kind == "file" { return "" }
+            if kind == "checkbox" || kind == "radio" { return given ?? "on" }
+            if !takes_text(kind) { return given ?? "" }
+            sanitize(kind, own ?? given ?? "")
         }
-        HTML_LABEL_ELEMENT_CONTROL => { let n = world(vm) { w => w.labeled(id) }; wrap(mut vm, n) }
-        HTML_LABEL_ELEMENT_FORM => { let n = world(vm) { w => let c = w.labeled(id); if c.is_none() { c } else { w.form_of(c) } }; wrap(mut vm, n) }
-        HTML_FORM_ELEMENT_SUBMIT => {
-            let (page, ok) = world(vm) { w => (w.page, w.doc.is_connected(id)) }
-            if ok { Page.submit(page, id, dom.NONE) }
-            js.UNDEFINED
-        }
-        HTML_FORM_ELEMENT_REQUEST_SUBMIT => {
-            let b = node_of(vm, vm.arg(a, 0))
-            if !b.is_none() {
-                let (is_button, owner) = world(vm) { w => let t = w.input_type(b); (t == "submit" || t == "image" || w.doc.is(b, "button") && (if w.doc.attr(b, "type") is .Some(v) { !std.text.eq_ignore_ascii_case(v, "button") && !std.text.eq_ignore_ascii_case(v, "reset") } else { true }), w.form_of(b)) }
-                if !is_button { fail vm.type_error("Failed to execute 'requestSubmit' on 'HTMLFormElement': the specified element is not a submit button") }
-                if owner != id { fail dom_error(mut vm, "NotFoundError", "The specified element is not owned by this form element") }
-            }
-            request_submit(mut vm, id, b)?
-            js.UNDEFINED
-        }
-        HTML_FORM_ELEMENT_RESET => { reset_form(mut vm, id)?; js.UNDEFINED }
-        _ => js.UNDEFINED,
+        "textarea" => (own ?? w.child_text(n)).replace("\r\n", "\n").replace("\r", "\n"),
+        "select" => { let all = w.selected_options(n); if all.is_empty() { "" } else { w.value_of(all[0]) } }
+        "option" => if w.doc.attr(n, "value") is .Some(v) { v.to_owned() } else { w.option_text(n) },
+        "output" => own ?? w.text_below(n),
+        _ => if w.doc.attr(n, "value") is .Some(v) { v.to_owned() } else { "" },
     }
+}
+
+/// "Value sanitization algorithm"
+fn sanitize(kind: str, v: str) -> str {
+    match kind {
+        "text" | "search" | "tel" | "password" => v.replace("\n", "").replace("\r", ""),
+        "url" | "email" => v.replace("\n", "").replace("\r", "").trim(),
+        "number" => if is_number(v) { v.clone() } else { "" },
+        "range" => if is_number(v) { v.clone() } else { "50" },
+        "color" => if is_color(v) { std.text.ascii_lower_str(v) } else { "#000000" },
+        _ => v.clone(),
+    }
+}
+
+/// "Valid floating-point number"
+fn is_number(v: str) -> bool {
+    let b: [u8] = v
+    if b.is_empty() || !(b[0] == '-' || b[0] == '.' || b[0] >= '0' && b[0] <= '9') || b[b.len() - 1] == '.' { return false }
+    b.all({ c => c >= '0' && c <= '9' || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E' }) && (try std.num.parse_f64(v)).is_ok()
+}
+
+priv fn is_color(v: str) -> bool {
+    let b: [u8] = v
+    b.len() == 7 && b[0] == '#' && b[1..7].all({ c => std.enc.hex_nibble(c).is_some() })
+}
+
+/// Stripped and collapsed, as an option shows it.
+fn World.option_text(w: World, n: dom.NodeId) -> str { std.text.join(split_tokens(w.text_below(n)), " ") }
+
+/// The options of a `<select>`, those in groups with them.
+fn World.options_of(w: World, n: dom.NodeId) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    for c in w.children_of(n) {
+        if w.doc.is(c, "option") { out.push(c) } else if w.doc.is(c, "optgroup") { for d in w.children_of(c) { if w.doc.is(d, "option") { out.push(d) } } }
+    }
+    out
+}
+
+/// "Selectedness", with the rule that a select which shows one line always has one.
+fn World.selected_options(w: World, select: dom.NodeId) -> Vec<dom.NodeId> {
+    let all = w.options_of(select)
+    let is_many = w.doc.attr(select, "multiple").is_some()
+    let out: Vec<dom.NodeId> = []
+    for o in all { if w.is_selected(o) { if !is_many { out.clear() }; out.push(o) } }
+    let lines = if w.doc.attr(select, "size") is .Some(s) { parse_integer(s) ?? 0 } else { 0 }
+    if out.is_empty() && !is_many && lines <= 1 {
+        // A script that chose none keeps it that way.
+        let is_none = if w.controls.get_view(select.ix) is .Some(c) { c.checked == .Some(false) } else { false }
+        if !is_none { for o in all { if !w.is_disabled(o) { return [o] } } }
+    }
+    out
+}
+
+fn World.is_selected(w: World, o: dom.NodeId) -> bool { if w.controls.get_view(o.ix) is .Some(c) && c.checked is .Some(b) { b } else { w.doc.attr(o, "selected").is_some() } }
+
+/// The `<select>` that an option is in.
+fn World.select_of(w: World, o: dom.NodeId) -> dom.NodeId {
+    let p = w.doc.node(o).parent
+    if p.is_none() { return p }
+    if w.doc.is(p, "select") { return p }
+    let q = w.doc.node(p).parent
+    if w.doc.is(p, "optgroup") && !q.is_none() && w.doc.is(q, "select") { q } else { dom.NONE }
+}
+
+/// Selects one option and none else, or none at all.
+fn World.select_only(mut w: World, select: dom.NodeId, o: dom.NodeId) {
+    for x in w.options_of(select) { let is_it = x == o; w.change_control(x) { c => c.checked = .Some(is_it) } }
+    let has = !o.is_none()
+    w.change_control(select) { c => c.checked = .Some(has) }
+}
+
+fn World.set_value(mut w: World, n: dom.NodeId, v: str) {
+    let end = units_in(v)
+    w.change_control(n) { c => c.value = .Some(v.clone()); c.from = end; c.to = end; c.direction = 0 }
+}
+
+/// The controls that belong to a form or a fieldset, in tree order: "listed elements".
+fn World.controls_of(w: World, n: dom.NodeId) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    let is_form = w.doc.is(n, "form")
+    let root = if is_form { w.doc.tree_root(n) } else { n }
+    let at = w.doc.following(root, root)
+    while !at.is_none() {
+        if w.doc.node(at).kind == .Element && w.doc.node(at).space == .Html {
+            let is_listed = match w.doc.names.text(w.doc.node(at).name) { "button" | "fieldset" | "object" | "output" | "select" | "textarea" => true, "input" => w.input_type(at) != "image", _ => false }
+            if is_listed && (!is_form || w.form_of(at) == n) { out.push(at) }
+        }
+        at = w.doc.following(at, root)
+    }
+    out
+}
+
+/// "Constructing the entry list" (4.10.22.4): names and values of what a form would send. Files count as empty.
+fn World.form_entries(w: World, form: dom.NodeId, button: dom.NodeId) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for n in w.controls_of(form) {
+        let tag = w.doc.names.text(w.doc.node(n).name)
+        let kind = w.input_type(n)
+        if tag == "fieldset" || tag == "output" || tag == "object" || w.is_disabled(n) { continue }
+        let is_button = tag == "button" || kind == "submit" || kind == "reset" || kind == "button"
+        if is_button && n != button || (kind == "checkbox" || kind == "radio") && !w.is_checked(n) { continue }
+        let name = if w.doc.attr(n, "name") is .Some(v) { v.to_owned() } else { "" }
+        if name.is_empty() { continue }
+        if tag == "select" { for o in w.selected_options(n) { if !w.is_disabled(o) { out.push((name.clone(), w.value_of(o))) } }; continue }
+        out.push((name, w.value_of(n)))
+    }
+    out
+}
+
+// Validity, 4.10.21
+
+/// The bits of `ValidityState`, in the order of its attributes.
+const V_MISSING: u32 = 1
+const V_TYPE: u32 = 2
+const V_PATTERN: u32 = 4
+const V_LONG: u32 = 8
+const V_SHORT: u32 = 16
+const V_UNDER: u32 = 32
+const V_OVER: u32 = 64
+const V_STEP: u32 = 128
+const V_BAD: u32 = 256
+const V_CUSTOM: u32 = 512
+
+/// "Barred from constraint validation" the other way round.
+fn World.will_validate(w: World, n: dom.NodeId) -> bool {
+    let tag = w.doc.names.text(w.doc.node(n).name)
+    if tag == "fieldset" || tag == "output" || tag == "object" || w.is_disabled(n) { return false }
+    if tag == "input" { let k = w.input_type(n); if k == "hidden" || k == "reset" || k == "button" || w.doc.attr(n, "readonly").is_some() { return false } }
+    if tag == "button" { if !(w.doc.attr(n, "type") is .None) && w.doc.attr(n, "type") is .Some(t) && (std.text.eq_ignore_ascii_case(t, "reset") || std.text.eq_ignore_ascii_case(t, "button")) { return false } }
+    if tag == "textarea" && w.doc.attr(n, "readonly").is_some() { return false }
+    let at = w.doc.node(n).parent
+    while !at.is_none() { if w.doc.is(at, "datalist") { return false }; at = w.doc.node(at).parent }
+    true
+}
+
+/// What is wrong with a control, apart from `pattern`, which needs the engine.
+fn World.faults(w: World, n: dom.NodeId) -> u32 {
+    let out: u32 = 0
+    if w.controls.get_view(n.ix) is .Some(c) && !c.custom_error.is_empty() { out |= V_CUSTOM }
+    let tag = w.doc.names.text(w.doc.node(n).name)
+    let kind = w.input_type(n)
+    let v = w.value_of(n)
+    let is_open = w.doc.attr(n, "readonly").is_none() && !w.is_disabled(n)
+    if w.doc.attr(n, "required").is_some() && is_open {
+        let is_missing = if tag == "select" { let all = w.selected_options(n); all.is_empty() || w.value_of(all[0]).is_empty() && w.doc.attr(n, "multiple").is_none() } else if kind == "checkbox" { !w.is_checked(n) } else if kind == "radio" { w.checked_in_group(n).is_none() } else if tag == "input" && kind != "hidden" && kind != "range" && kind != "color" && !is_push(kind) || tag == "textarea" { v.is_empty() } else { false }
+        if is_missing { out |= V_MISSING }
+    }
+    if v.is_empty() { return out }
+    if kind == "url" && base.Url.parse(v).is_none() { out |= V_TYPE }
+    if kind == "email" && !(if w.doc.attr(n, "multiple").is_some() { v.split(",").all({ p => is_email(p.trim()) }) } else { is_email(v) }) { out |= V_TYPE }
+    if kind == "number" || kind == "range" {
+        let x = parse_float(v) ?? 0.0
+        let (low, high) = (w.number_attr(n, "min"), w.number_attr(n, "max"))
+        if low is .Some(m) && x < m { out |= V_UNDER }
+        if high is .Some(m) && x > m { out |= V_OVER }
+        let any = if w.doc.attr(n, "step") is .Some(s) { std.text.eq_ignore_ascii_case(s, "any") } else { false }
+        let step = if w.number_attr(n, "step") is .Some(s) && s > 0.0 { s } else { 1.0 }
+        let k = (x - (low ?? w.number_attr(n, "value") ?? 0.0)) / step
+        if !any && kind == "number" && std.f64.abs(k - std.f64.round(k)) > 1e-7 { out |= V_STEP }
+    }
+    out
+}
+
+priv fn is_push(kind: str) -> bool { kind == "submit" || kind == "image" || kind == "reset" || kind == "button" }
+
+fn World.number_attr(w: World, n: dom.NodeId, name: str) -> Option<f64> { if w.doc.attr(n, name) is .Some(v) { parse_float(v) } else { .None } }
+
+/// "Valid email address"
+priv fn is_email(v: str) -> bool {
+    let b: [u8] = v
+    let .Some(at) = std.bytes.find_byte_opt(b, '@') else { return false }
+    let host = b[at + 1..b.len()]
+    if at == 0 || host.is_empty() { return false }
+    if !b[0..at].all({ c => c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || std.bytes.find_byte_opt(".!#$%&'*+/=?^_`{|}~-", c).is_some() }) { return false }
+    let start: u64 = 0
+    for i in 0..host.len() + 1 {
+        if i < host.len() && host[i] != '.' { if !is_alnum(host[i]) && host[i] != '-' { return false }; continue }
+        if i == start || i - start > 63 || host[start] == '-' || host[i - 1] == '-' { return false }
+        start = i + 1
+    }
+    true
+}
+
+priv fn is_alnum(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+
+/// All that is wrong with a control.
+fn faults_of(mut vm: js.Vm, n: dom.NodeId) -> u32 needs { js.Host } {
+    let (bits, pattern, v) = world(vm) { w =>
+        let kind = w.input_type(n)
+        let has = kind == "text" || kind == "search" || kind == "url" || kind == "tel" || kind == "email" || kind == "password"
+        let p: Option<str> = if has && w.doc.attr(n, "pattern") is .Some(p) { .Some(p.to_owned()) } else { .None }
+        (w.faults(n), p, w.value_of(n))
+    }
+    let .Some(p) = pattern else { return bits }
+    if v.is_empty() { return bits }
+    // A pattern that is no regular expression counts for nothing.
+    let source = vm.heap.str_from("^(?:$p)$$")
+    let flags = vm.heap.str_from("v")
+    let fits = try {
+        let r = vm.new_regexp(source, flags)?
+        let k = vm.heap.key("test")
+        let f = vm.get(r, k)?
+        let s = vm.string(v)
+        vm.call(f, r, [s])? != js.FALSE
+    } catch { js.Throw { .. } => true }
+    if fits { bits } else { bits | V_PATTERN }
+}
+
+/// "Check validity": a control with a fault gets the event `invalid`. True if there is none.
+fn check_validity(mut vm: js.Vm, n: dom.NodeId) -> bool needs { js.Host, Page } fails { js.Throw } {
+    let is_in = world(vm) { w => w.will_validate(n) }
+    if !is_in || faults_of(mut vm, n) == 0 { return true }
+    let _ = fire(mut vm, node_spot(n), I_EVENT, "invalid", false, true, false)?
+    false
+}
+
+/// What the browser says about a fault, in its own words.
+priv fn fault_text(bits: u32) -> str {
+    if (bits & V_MISSING) != 0 { "Please fill out this field." } else if (bits & V_TYPE) != 0 { "Please enter a valid value." } else if (bits & V_PATTERN) != 0 { "Please match the requested format." } else if (bits & V_UNDER) != 0 { "Value is too low." } else if (bits & V_OVER) != 0 { "Value is too high." } else if (bits & V_STEP) != 0 { "Please enter one of the allowed values." } else { "" }
+}
+
+fn validity_object(mut vm: js.Vm, id: dom.NodeId) -> js.Value {
+    let old = kept(mut vm, id, KEPT_VALIDITY)
+    if !old.is_undefined() { return old }
+    let v = new_thing(mut vm, I_VALIDITY_STATE, id.ix.to_u64())
+    keep(vm, id, KEPT_VALIDITY, v)
+    v
+}
+
+fn validation_message(mut vm: js.Vm, id: dom.NodeId) -> js.Value needs { js.Host } {
+    let (is_in, custom) = world(vm) { w => (w.will_validate(id), if w.controls.get_view(id.ix) is .Some(c) { c.custom_error.clone() } else { "" }) }
+    if !is_in { return js.Value.str(js.A_EMPTY) }
+    if !custom.is_empty() { return vm.string(custom) }
+    let bits = faults_of(mut vm, id)
+    vm.string(fault_text(bits))
+}
+
+fn set_custom_error(mut vm: js.Vm, id: dom.NodeId, a: js.Args) -> js.Value {
+    let s = text_of(mut vm, vm.arg(a, 0))
+    world(vm) { w => w.change_control(id) { c => c.custom_error = s.clone() } }
+    js.UNDEFINED
 }

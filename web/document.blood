@@ -6,7 +6,7 @@ fn impl_document(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs 
     match op {
         NEW_DOCUMENT => {
             let proto = proto_for(mut vm, a.target, I_DOCUMENT)?
-            let n = world(vm) { w => w.new_document() }
+            let n = world(vm) { w => let d = w.new_document(); w.xml.insert(d.ix, "application/xml"); d }
             let v = wrap(mut vm, n)
             vm.heap.set_proto(v.handle(), proto)
             v
@@ -47,11 +47,16 @@ fn impl_document(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs 
         DOCUMENT_URL | DOCUMENT_DOCUMENT_URI => { let s = world(vm) { w => if id == dom.DOCUMENT { w.url.clone() } else { "about:blank" } }; vm.string(s) }
         DOCUMENT_COMPAT_MODE => { let quirks = world(vm) { w => id == dom.DOCUMENT && w.doc.quirks == .Yes }; vm.string(if quirks { "BackCompat" } else { "CSS1Compat" }) }
         DOCUMENT_CHARACTER_SET | DOCUMENT_CHARSET | DOCUMENT_INPUT_ENCODING => { let s = world(vm) { w => w.charset.clone() }; vm.string(s) }
-        DOCUMENT_CONTENT_TYPE => vm.string("text/html"),
+        DOCUMENT_CONTENT_TYPE => { let s = world(vm) { w => w.xml.get_cloned(id.ix) ?? "text/html" }; vm.string(s) }
         DOCUMENT_CREATE_ELEMENT => {
             let given = text_of(mut vm, vm.arg(a, 0))
             if !is_name(given) { fail dom_error(mut vm, "InvalidCharacterError", "The tag name provided ('$given') is not a valid name") }
-            let n = world(vm) { w => w.new_element(std.text.ascii_lower_str(given), .Html) }
+            let n = world(vm) { w =>
+                if w.in_html(id) { return w.owned(w.new_element(std.text.ascii_lower_str(given), .Html), id) }
+                // Outside of HTML an element has a namespace only in XHTML.
+                let is_xhtml = w.xml.get_cloned(id.ix) is .Some(t) && t == "application/xhtml+xml"
+                w.owned(w.new_element(given, if is_xhtml { .Html } else { .Other }), id)
+            }
             wrap(mut vm, n)
         }
         DOCUMENT_CREATE_ELEMENT_NS => {
@@ -62,24 +67,32 @@ fn impl_document(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs 
             let n = world(vm) { w =>
                 let x = w.new_element(name, kind)
                 if kind == .Other && space is .Some(s) { w.spaces.insert(x.ix, s.clone()) }
-                x
+                w.owned(x, id)
             }
             wrap(mut vm, n)
         }
-        DOCUMENT_CREATE_DOCUMENT_FRAGMENT => { let n = world(vm) { w => w.doc.create_fragment() }; wrap(mut vm, n) }
-        DOCUMENT_CREATE_TEXT_NODE => { let s = text_of(mut vm, vm.arg(a, 0)); let n = world(vm) { w => w.doc.create_text(s) }; wrap(mut vm, n) }
-        DOCUMENT_CREATE_COMMENT => { let s = text_of(mut vm, vm.arg(a, 0)); let n = world(vm) { w => w.doc.create_comment(s) }; wrap(mut vm, n) }
+        DOCUMENT_CREATE_DOCUMENT_FRAGMENT => { let n = world(vm) { w => w.owned(w.doc.create_fragment(), id) }; wrap(mut vm, n) }
+        DOCUMENT_CREATE_TEXT_NODE => { let s = text_of(mut vm, vm.arg(a, 0)); let n = world(vm) { w => w.owned(w.doc.create_text(s), id) }; wrap(mut vm, n) }
+        DOCUMENT_CREATE_COMMENT => { let s = text_of(mut vm, vm.arg(a, 0)); let n = world(vm) { w => w.owned(w.doc.create_comment(s), id) }; wrap(mut vm, n) }
         DOCUMENT_CREATE_PROCESSING_INSTRUCTION => {
             let (target, data) = (text_of(mut vm, vm.arg(a, 0)), text_of(mut vm, vm.arg(a, 1)))
             if !is_name(target) || data.contains("?>") { fail dom_error(mut vm, "InvalidCharacterError", "The target or the data is not valid") }
-            let n = world(vm) { w => w.doc.create_instruction(target, data) }
+            let n = world(vm) { w => w.owned(w.doc.create_instruction(target, data), id) }
             wrap(mut vm, n)
         }
-        DOCUMENT_CREATE_CDATA_SECTION => fail dom_error(mut vm, "NotSupportedError", "This document does not support CDATA sections"),
+        DOCUMENT_CREATE_CDATA_SECTION => {
+            let is_html = world(vm) { w => w.in_html(id) }
+            if is_html { fail dom_error(mut vm, "NotSupportedError", "This document does not support CDATA sections") }
+            let s = text_of(mut vm, vm.arg(a, 0))
+            if s.contains("]]>") { fail dom_error(mut vm, "InvalidCharacterError", "The data contains ']]>'") }
+            let n = world(vm) { w => w.owned(w.doc.create_text(s), id) }
+            wrap(mut vm, n)
+        }
         DOCUMENT_CREATE_ATTRIBUTE => {
             let name = text_of(mut vm, vm.arg(a, 0))
             if !is_attr_name(name) { fail dom_error(mut vm, "InvalidCharacterError", "'$name' is not a valid attribute name") }
-            new_attr(mut vm, dom.NONE, std.text.ascii_lower_str(name), .None, "")
+            let is_html = world(vm) { w => w.in_html(id) }
+            new_attr(mut vm, dom.NONE, if is_html { std.text.ascii_lower_str(name) } else { name }, .None, "")
         }
         DOCUMENT_CREATE_ATTRIBUTE_NS => {
             let name = text_of(mut vm, vm.arg(a, 1))
@@ -93,7 +106,7 @@ fn impl_document(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs 
             // A boolean, or `{ selfOnly }`.
             let how = vm.arg(a, 1)
             let deep = if how.is_object() { let k = vm.heap.key("selfOnly"); let v = vm.get(how, k)?; !vm.to_bool(v) } else { vm.to_bool(how) }
-            let n = world(vm) { w => w.duplicate(from, deep) }
+            let n = world(vm) { w => w.owned(w.duplicate(from, deep), id) }
             wrap(mut vm, n)
         }
         DOCUMENT_ADOPT_NODE => {
@@ -103,6 +116,7 @@ fn impl_document(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs 
             if kind == .Document { fail dom_error(mut vm, "NotSupportedError", "The node provided is a document, which cannot be adopted") }
             if role == .Shadow { fail hierarchy_error(mut vm, "The node provided is a shadow root, which cannot be adopted") }
             remove(mut vm, n)
+            world(vm) { w => let _ = w.owned(n, id) }
             vm.arg(a, 0)
         }
         DOCUMENT_GET_ELEMENTS_BY_TAG_NAME => { let s = text_of(mut vm, vm.arg(a, 0)); named_list(mut vm, I_HTML_COLLECTION, L_TAG, id, s, "") }
@@ -121,8 +135,30 @@ fn impl_document(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs 
             let (name, public, system) = (text_of(mut vm, vm.arg(a, 0)), text_of(mut vm, vm.arg(a, 1)), text_of(mut vm, vm.arg(a, 2)))
             let b: [u8] = name
             if b.any({ c => is_html_space(c) || c == 0 || c == '>' }) { fail dom_error(mut vm, "InvalidCharacterError", "'$name' is not a valid doctype name") }
-            let n = world(vm) { w => w.doc.create_doctype(name, public, system) }
+            let n = world(vm) { w => w.owned(w.doc.create_doctype(name, public, system), id) }
             wrap(mut vm, n)
+        }
+        DOM_IMPLEMENTATION_CREATE_DOCUMENT => {
+            let name = text_of(mut vm, vm.arg(a, 1))
+            let space: Option<str> = if name.is_empty() { space_arg(mut vm, vm.arg(a, 0)) } else { checked_space(mut vm, vm.arg(a, 0), name, true)? }
+            let doctype = node_of(vm, vm.arg(a, 2))
+            let n = world(vm) { w =>
+                let d = w.new_document()
+                let s = space.clone() ?? ""
+                w.xml.insert(d.ix, if s == HTML_SPACE { "application/xhtml+xml" } else if s == SVG_SPACE { "image/svg+xml" } else { "application/xml" })
+                if !doctype.is_none() { w.doc.insert(d, doctype) }
+                if !name.is_empty() {
+                    let kind: dom.Space = if s == HTML_SPACE { .Html } else if s == SVG_SPACE { .Svg } else if s == MATH_SPACE { .MathMl } else { .Other }
+                    let x = w.new_element(name, kind)
+                    if kind == .Other && !s.is_empty() { w.spaces.insert(x.ix, "$s") }
+                    w.doc.insert(d, x)
+                }
+                d
+            }
+            let v = wrap(mut vm, n)
+            let proto = world(vm) { w => w.protos[I_XML_DOCUMENT.to_u64()] }
+            vm.heap.set_proto(v.handle(), proto)
+            v
         }
         DOM_IMPLEMENTATION_CREATE_HTML_DOCUMENT => {
             let given = vm.arg(a, 0)
@@ -156,6 +192,12 @@ fn World.new_document(mut w: World) -> dom.NodeId {
     let d = w.doc.create_fragment()
     w.doc.nodes[d.at()].kind = .Document
     d
+}
+
+/// Notes for which document a node was made.
+fn World.owned(mut w: World, n: dom.NodeId, document: dom.NodeId) -> dom.NodeId {
+    if document != dom.DOCUMENT { w.owners.insert(n.ix, document.ix) } else if !w.owners.is_empty() { let _ = w.owners.remove(n.ix) }
+    n
 }
 
 /// An element with what belongs to it from the start.

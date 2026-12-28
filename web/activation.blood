@@ -88,16 +88,17 @@ fn after_dispatch(mut vm: js.Vm, slot: u64, active: Spot, is_canceled: bool) nee
     let n = active.node
     if n.is_none() { return }
     let (page, tag, kind, is_off, is_connected) = world(vm) { w => (w.page, w.doc.names.text(w.doc.node(n).name).to_owned(), w.input_type(n), w.is_disabled(n), w.doc.is_connected(n)) }
-    if kind == "checkbox" || kind == "radio" {
-        let changed = world(vm) { w =>
-            let .Some(u) = w.undo.try_pop() else { return false }
-            if !is_canceled { return is_connected && w.is_checked(n) != u.was_checked || is_connected && kind == "checkbox" }
-            w.set_checked(n, u.was_checked)
-            w.set_mixed(n, u.was_mixed)
-            if !u.other.is_none() && u.other != n { w.set_checked(u.other, true) }
-            false
-        }
-        if changed {
+    // What was a checkbox before the click counts, whatever a listener has made of it.
+    let undone: Option<bool> = world(vm) { w =>
+        if w.undo.is_empty() || w.undo[w.undo.len() - 1].node != n { return .None }
+        let Option.Some(u) = w.undo.try_pop() else { return .None }
+        if !is_canceled { return .Some(is_connected && w.is_checked(n) != u.was_checked) }
+        w.change_control(n) { c => c.checked = .Some(u.was_checked); c.is_mixed = u.was_mixed }
+        if !u.other.is_none() && u.other != n { w.set_checked(u.other, true) }
+        .Some(false)
+    }
+    if undone is .Some(changed) {
+        if changed && (kind == "checkbox" || kind == "radio") {
             fire(mut vm, active, I_EVENT, "input", true, false, true)?
             fire(mut vm, active, I_EVENT, "change", true, false, false)?
         }

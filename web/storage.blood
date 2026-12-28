@@ -1,0 +1,79 @@
+/// `localStorage` and `sessionStorage`, HTML section 11.2. The page keeps what is written; here lies a copy since the first use.
+namespace web
+
+const AREA_LOCAL: u64 = 0
+const AREA_SESSION: u64 = 1
+/// The most that an area holds, in bytes of names and values.
+priv const MAX_AREA: u64 = 10_000_000
+
+struct Area { is_read: bool, items: std.SecureMap<str, str>, size: u64 }
+
+fn World.area(mut w: World, i: u64) needs { Page } {
+    if w.areas[i].is_read { return }
+    let size: u64 = 0
+    for (k, v) in Page.stored(w.page, i == AREA_LOCAL) {
+        size += k.len() + v.len()
+        w.areas[i].items.insert(k.clone(), v.clone())
+    }
+    w.areas[i].size = size
+    w.areas[i].is_read = true
+}
+
+fn storage_get(vm: js.Vm, i: u64, name: str) -> Option<str> needs { Page } { world(vm) { w => w.area(i); w.areas[i].items.get_cloned(name) } }
+
+fn storage_set(mut vm: js.Vm, i: u64, name: str, value: str) needs { js.Host, Page } fails { js.Throw } {
+    let (fits, page) = world(vm) { w =>
+        w.area(i)
+        let old = if w.areas[i].items.get_cloned(name) is .Some(o) { name.len() + o.len() } else { 0 }
+        let size = w.areas[i].size - old + name.len() + value.len()
+        if size > MAX_AREA { return (false, w.page) }
+        w.areas[i].size = size
+        w.areas[i].items.insert(name.clone(), value.clone())
+        (true, w.page)
+    }
+    if !fits { fail dom_error(mut vm, "QuotaExceededError", "Setting the value of '$name' exceeded the quota") }
+    Page.store(page, i == AREA_LOCAL, .Some(name.clone()), .Some(value.clone()))
+}
+
+fn storage_remove(vm: js.Vm, i: u64, name: str) -> bool needs { Page } {
+    let (was, page) = world(vm) { w =>
+        w.area(i)
+        let old = w.areas[i].items.remove(name)
+        if old is .Some(v) { w.areas[i].size -= name.len() + v.len(); (true, w.page) } else { (false, w.page) }
+    }
+    if was { Page.store(page, i == AREA_LOCAL, .Some(name.clone()), .None) }
+    was
+}
+
+fn storage_names(vm: js.Vm, i: u64) -> Vec<str> needs { Page } { world(vm) { w => w.area(i); w.areas[i].items.keys() } }
+
+fn impl_storage(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let i = me & 1
+    match op {
+        WINDOW_LOCAL_STORAGE_LOCAL_STORAGE | WINDOW_SESSION_STORAGE_SESSION_STORAGE => {
+            let which = if op == WINDOW_LOCAL_STORAGE_LOCAL_STORAGE { AREA_LOCAL } else { AREA_SESSION }
+            let origin = world(vm) { w => origin_of(w.url) }
+            if origin == "null" { fail dom_error(mut vm, "SecurityError", "Access is denied for this document") }
+            let old = kept(mut vm, dom.DOCUMENT, KEPT_STORAGE + which)
+            if !old.is_undefined() { return old }
+            let v = new_thing(mut vm, I_STORAGE, which)
+            keep(vm, dom.DOCUMENT, KEPT_STORAGE + which, v)
+            v
+        }
+        STORAGE_LENGTH => js.Value.from_u64(storage_names(vm, i).len()),
+        STORAGE_KEY => {
+            let names = storage_names(vm, i)
+            let n = vm.arg(a, 0).as_f64().to_u64()
+            if n < names.len() { vm.string(names[n]) } else { js.NULL }
+        }
+        STORAGE_GET_ITEM => { let k = text_of(mut vm, vm.arg(a, 0)); let v = storage_get(vm, i, k); maybe(mut vm, v) }
+        STORAGE_SET_ITEM => { let (k, v) = (text_of(mut vm, vm.arg(a, 0)), text_of(mut vm, vm.arg(a, 1))); storage_set(mut vm, i, k, v)?; js.UNDEFINED }
+        STORAGE_REMOVE_ITEM => { let k = text_of(mut vm, vm.arg(a, 0)); let _ = storage_remove(vm, i, k); js.UNDEFINED }
+        STORAGE_CLEAR => {
+            let page = world(vm) { w => w.area(i); w.areas[i].items.clear(); w.areas[i].size = 0; w.page }
+            Page.store(page, i == AREA_LOCAL, .None, .None)
+            js.UNDEFINED
+        }
+        _ => js.UNDEFINED,
+    }
+}

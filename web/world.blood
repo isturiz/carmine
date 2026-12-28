@@ -19,9 +19,64 @@ pub service Page {
     fn submit(page: u64, form: dom.NodeId, button: dom.NodeId)
     /// Asks for a file. The answer goes to `Scripts.answer` with the same number.
     fn fetch(page: u64, id: u64, r: Request)
+    fn view(page: u64) -> View
+    fn identity(page: u64) -> Identity
+    /// The boxes of an element, after everything that changed was laid out. None for one that isn't shown.
+    fn boxes(page: u64, mut doc: dom.Document, node: dom.NodeId) -> Boxes
+    /// The innermost element at a place in the window, or `dom.NONE`.
+    fn hit(page: u64, mut doc: dom.Document, x: f64, y: f64) -> dom.NodeId
+    /// The text of an element as it is shown, for `innerText`. `None` if it isn't shown.
+    fn shown_text(page: u64, mut doc: dom.Document, node: dom.NodeId) -> Option<str>
+    /// The size of the picture of an `<img>`, zero as long as there is none.
+    fn picture(page: u64, node: dom.NodeId) -> base.Size
+    /// Scrolls an element, or the window for `dom.DOCUMENT`. What is `None` stays.
+    fn scroll_to(page: u64, node: dom.NodeId, x: Option<f64>, y: Option<f64>, smooth: bool)
+    /// Scrolls until an element is in sight.
+    fn reveal(page: u64, node: dom.NodeId)
+    /// A script has moved the focus, or taken it away for `dom.NONE`. The events are fired already.
+    fn focused(page: u64, node: dom.NodeId)
+    /// Goes to another document, once the script is over. `replaces` leaves no way back to this one.
+    fn navigate(page: u64, url: str, replaces: bool)
+    fn reload(page: u64)
+    /// The document has another address now, by itself: what follows `#`, or `history.pushState`.
+    fn address(page: u64, url: str, replaces: bool)
+    /// Goes back or forth to an entry of the history that isn't of this document.
+    fn travel(page: u64, by: i64)
+    fn open_window(page: u64, url: str)
+    /// Shows a dialog and waits. `None` is what a person gives who closes it, and what a page gets that can't show any.
+    fn ask(page: u64, what: Dialog, text: str, initial: str) -> Option<str>
+    /// The cookies that a script may see, as `document.cookie` gives them, and setting one.
+    fn cookies(page: u64) -> str
+    fn set_cookie(page: u64, line: str)
+    /// What `localStorage` holds for this origin, or `sessionStorage` when `is_local` is false.
+    fn stored(page: u64, is_local: bool) -> Vec<(str, str)>
+    /// A change there: a new value, or `None` for one that goes. Without a name all go.
+    fn store(page: u64, is_local: bool, name: Option<str>, value: Option<str>)
     /// "Has a style sheet that is blocking scripts": one before the place that was read last hasn't come.
     fn blocks_scripts(page: u64) -> bool
 }
+
+/// The window as scripts see it, in CSS pixels.
+pub struct View {
+    pub width: f64 = 800.0
+    pub height: f64 = 600.0
+    pub scroll_x: f64 = 0.0
+    pub scroll_y: f64 = 0.0
+    /// Device pixels to a CSS pixel.
+    pub density: f64 = 1.0
+    pub screen_width: f64 = 800.0
+    pub screen_height: f64 = 600.0
+    pub is_dark: bool = false
+    pub is_shown: bool = true
+    pub has_focus: bool = true
+}
+
+/// How the browser presents itself to the page.
+pub struct Identity { pub user_agent: str, pub languages: Vec<str>, pub referrer: str }
+
+/// What `alert`, `confirm` and `prompt` ask.
+@derive(Copy, Eq, Show)
+pub enum Dialog { Alert, Confirm, Prompt }
 
 /// What the page is asked to get.
 pub struct Request { pub url: str, pub method: str, pub headers: Vec<(str, str)>, pub body: Vec<u8>, pub is_script: bool }
@@ -48,6 +103,10 @@ pub struct World {
     tag_faces: Vec<u16>
     /// Exceptions of the class `DOMException`: name and message.
     errors: js.Slab<DomError>
+    /// Documents that are of XML, with their type. The first one is of HTML unless it is here.
+    pub xml: Map<u32, str>
+    /// The document of nodes that were made for another than the first and are in no tree.
+    owners: Map<u32, u32>
     /// The namespaces of elements that aren't of HTML, SVG or MathML.
     spaces: Map<u32, str>
     lists: js.Slab<List>
@@ -115,7 +174,27 @@ pub struct World {
     requests: Map<u64, Wanted>
     /// The addresses of classic scripts, for their `import()`: `host_id` is the place + 1.
     bases: Vec<str>
-    modules: Map<str, ModuleFile>
+    modules: std.SecureMap<str, ModuleFile>
+    /// The iterators of pairs, and their prototypes by row.
+    pair_iters: js.Slab<PairIter>
+    pair_protos: Map<u32, u32>
+    urls: js.Slab<UrlData>
+    params: js.Slab<ParamData>
+    codings: js.Slab<Coding>
+    rects: js.Slab<RectData>
+    /// What has the focus.
+    pub focused: dom.NodeId
+    queries_of_media: js.Slab<MediaList>
+    /// The entries of the history that belong to this document, and which it is at.
+    entries: Vec<Entry>
+    entry: u64
+    keeps_scroll: bool
+    window_name: str
+    areas: Vec<Area>
+    /// For `console`: how many groups are open, counters and clocks.
+    groups: u64
+    counts: std.SecureMap<str, u64>
+    clocks: std.SecureMap<str, f64>
     import_map: ImportMap
     /// The promise of each module script that runs, its element, and whether it came from a file.
     running_modules: Vec<(js.Value, dom.NodeId, bool)>
@@ -138,14 +217,19 @@ const NB_LISTENERS: u8 = 16
 @derive(std.Default)
 struct DomError { name: str, message: str }
 
-fn World.new(move doc: dom.Document, page: u64, url: str) -> World {
+/// `key` keeps a page from choosing names that collide.
+fn World.new(move doc: dom.Document, page: u64, url: str, key: std.crypto.SipKey) -> World {
     World {
         doc: move doc, page, url: url.clone(), charset: "UTF-8", objects: [], bits: [], marks: [], round: 0, kept: Map.new<u64, u32>(), protos: [], makers: [], tag_faces: []
-        errors: std.Default.default<js.Slab<DomError>>(), spaces: Map.new<u32, str>(), lists: std.Default.default<js.Slab<List>>(), attrs: std.Default.default<js.Slab<AttrNode>>(), attr_objects: Map.new<u64, u64>()
+        errors: std.Default.default<js.Slab<DomError>>(), xml: Map.new<u32, str>(), owners: Map.new<u32, u32>(), spaces: Map.new<u32, str>(), lists: std.Default.default<js.Slab<List>>(), attrs: std.Default.default<js.Slab<AttrNode>>(), attr_objects: Map.new<u64, u64>()
         observers: std.Default.default<js.Slab<Observer>>(), watches: Map.new<u32, Vec<Watch>>(), records: std.Default.default<js.Slab<Record>>(), record_lists: Map.new<u64, u32>(), has_news: false, will_notify: false, events: std.Default.default<js.Slab<Event>>(), event_now: js.UNDEFINED, listeners: Map.new<u64, Vec<Listener>>(), last_listener: 0, last_target: 0, unload_text: "", signals: std.Default.default<js.Slab<Signal>>(), start: 0.0, controls: Map.new<u32, Control>(), undo: [], clicking: [], submitting: []
         tasks: [], tasks_due: [], timers: [], last_timer: 0, timer_depth: 0, frames: [], frames_off: [], last_frame: 0, idle: [], idle_until: 0.0, ports: std.Default.default<js.Slab<Port>>(), parser: .None, progress: DOC_COMPLETE, is_open: false
         jobs: Map.new<u64, Job>(), last_job: 0, blocking: 0, deferred: [], ordered: [], current_script: dom.NONE, quiet_writes: 0, writers: 0, started: Set.new<u32>(), unforced: Set.new<u32>(), requests: Map.new<u64, Wanted>(), bases: []
-        modules: Map.new<str, ModuleFile>(), import_map: ImportMap { imports: [], scopes: [] }, running_modules: [], is_reporting: false, queries: []
+        modules: std.SecureMap.with_key<str, ModuleFile>(key)
+        pair_iters: std.Default.default<js.Slab<PairIter>>(), pair_protos: Map.new<u32, u32>(), urls: std.Default.default<js.Slab<UrlData>>(), params: std.Default.default<js.Slab<ParamData>>(), codings: std.Default.default<js.Slab<Coding>>(), rects: std.Default.default<js.Slab<RectData>>(), focused: dom.NONE
+        queries_of_media: std.Default.default<js.Slab<MediaList>>(), entries: [Entry { url: url.clone(), state: js.NULL }], entry: 0, keeps_scroll: true, window_name: ""
+        areas: [Area { is_read: false, items: std.SecureMap.with_key<str, str>(key), size: 0 }, Area { is_read: false, items: std.SecureMap.with_key<str, str>(key), size: 0 }]
+        groups: 0, counts: std.SecureMap.with_key<str, u64>(key), clocks: std.SecureMap.with_key<str, f64>(key), import_map: ImportMap { imports: [], scopes: [] }, running_modules: [], is_reporting: false, queries: []
     }
 }
 

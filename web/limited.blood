@@ -1,0 +1,89 @@
+/// Attributes that know only certain values, "limited to only known values" (HTML section 2.6.1). The interfaces don't list the values, so they stand here, from the definitions of the elements.
+namespace web
+
+/// The content attribute, its keywords, what a missing and what an unknown one means, and whether that is null when `is_nullable`.
+struct Limited { attr: str, words: Vec<str>, missing: str, invalid: str, is_nullable: bool }
+
+const REFERRER_POLICIES: [str; 9] = ["", "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"]
+const FORM_TYPES: [str; 3] = ["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"]
+const DESTINATIONS: [str; 21] = ["audio", "audioworklet", "document", "embed", "fetch", "font", "frame", "iframe", "image", "json", "manifest", "object", "paintworklet", "report", "script", "sharedworker", "style", "track", "video", "worker", "xslt"]
+
+priv fn limited(attr: str, words: [str], missing: str, invalid: str) -> Limited { Limited { attr: attr.clone(), words: words.to_vec(), missing: missing.clone(), invalid: invalid.clone(), is_nullable: false } }
+
+priv fn limited_of(op: u32) -> Limited {
+    match op {
+        HTML_ANCHOR_ELEMENT_REFERRER_POLICY | HTML_AREA_ELEMENT_REFERRER_POLICY | HTML_IMAGE_ELEMENT_REFERRER_POLICY | HTML_LINK_ELEMENT_REFERRER_POLICY | HTML_SCRIPT_ELEMENT_REFERRER_POLICY | HTMLI_FRAME_ELEMENT_REFERRER_POLICY
+        | SET_HTML_ANCHOR_ELEMENT_REFERRER_POLICY | SET_HTML_AREA_ELEMENT_REFERRER_POLICY | SET_HTML_IMAGE_ELEMENT_REFERRER_POLICY | SET_HTML_LINK_ELEMENT_REFERRER_POLICY | SET_HTML_SCRIPT_ELEMENT_REFERRER_POLICY | SET_HTMLI_FRAME_ELEMENT_REFERRER_POLICY => limited("referrerpolicy", REFERRER_POLICIES, "", ""),
+        HTML_IMAGE_ELEMENT_CROSS_ORIGIN | HTML_LINK_ELEMENT_CROSS_ORIGIN | HTML_SCRIPT_ELEMENT_CROSS_ORIGIN | HTML_MEDIA_ELEMENT_CROSS_ORIGIN
+        | SET_HTML_IMAGE_ELEMENT_CROSS_ORIGIN | SET_HTML_LINK_ELEMENT_CROSS_ORIGIN | SET_HTML_SCRIPT_ELEMENT_CROSS_ORIGIN | SET_HTML_MEDIA_ELEMENT_CROSS_ORIGIN => Limited { attr: "crossorigin", words: ["anonymous", "use-credentials"], missing: "", invalid: "anonymous", is_nullable: true },
+        HTML_IMAGE_ELEMENT_FETCH_PRIORITY | HTML_LINK_ELEMENT_FETCH_PRIORITY | HTML_SCRIPT_ELEMENT_FETCH_PRIORITY | SET_HTML_IMAGE_ELEMENT_FETCH_PRIORITY | SET_HTML_LINK_ELEMENT_FETCH_PRIORITY | SET_HTML_SCRIPT_ELEMENT_FETCH_PRIORITY => limited("fetchpriority", ["high", "low", "auto"], "auto", "auto"),
+        HTML_IMAGE_ELEMENT_LOADING | HTMLI_FRAME_ELEMENT_LOADING | SET_HTML_IMAGE_ELEMENT_LOADING | SET_HTMLI_FRAME_ELEMENT_LOADING => limited("loading", ["lazy", "eager"], "eager", "eager"),
+        HTML_IMAGE_ELEMENT_DECODING | SET_HTML_IMAGE_ELEMENT_DECODING => limited("decoding", ["sync", "async", "auto"], "auto", "auto"),
+        HTML_FORM_ELEMENT_METHOD | SET_HTML_FORM_ELEMENT_METHOD => limited("method", ["get", "post", "dialog"], "get", "get"),
+        HTML_FORM_ELEMENT_ENCTYPE | HTML_FORM_ELEMENT_ENCODING | SET_HTML_FORM_ELEMENT_ENCTYPE | SET_HTML_FORM_ELEMENT_ENCODING => limited("enctype", FORM_TYPES, FORM_TYPES[0], FORM_TYPES[0]),
+        HTML_FORM_ELEMENT_AUTOCOMPLETE | SET_HTML_FORM_ELEMENT_AUTOCOMPLETE => limited("autocomplete", ["on", "off"], "on", "on"),
+        HTML_BUTTON_ELEMENT_TYPE | SET_HTML_BUTTON_ELEMENT_TYPE => limited("type", ["submit", "reset", "button"], "submit", "submit"),
+        HTML_BUTTON_ELEMENT_FORM_METHOD | HTML_INPUT_ELEMENT_FORM_METHOD | SET_HTML_BUTTON_ELEMENT_FORM_METHOD | SET_HTML_INPUT_ELEMENT_FORM_METHOD => limited("formmethod", ["get", "post", "dialog"], "", "get"),
+        HTML_BUTTON_ELEMENT_FORM_ENCTYPE | HTML_INPUT_ELEMENT_FORM_ENCTYPE | SET_HTML_BUTTON_ELEMENT_FORM_ENCTYPE | SET_HTML_INPUT_ELEMENT_FORM_ENCTYPE => limited("formenctype", FORM_TYPES, "", FORM_TYPES[0]),
+        HTML_INPUT_ELEMENT_TYPE | SET_HTML_INPUT_ELEMENT_TYPE => limited("type", ["hidden", "text", "search", "tel", "url", "email", "password", "date", "month", "week", "time", "datetime-local", "number", "range", "color", "checkbox", "radio", "file", "submit", "image", "reset", "button"], "text", "text"),
+        HTML_TRACK_ELEMENT_KIND | SET_HTML_TRACK_ELEMENT_KIND => limited("kind", ["subtitles", "captions", "descriptions", "chapters", "metadata"], "subtitles", "metadata"),
+        HTML_TABLE_CELL_ELEMENT_SCOPE | SET_HTML_TABLE_CELL_ELEMENT_SCOPE => limited("scope", ["row", "col", "rowgroup", "colgroup"], "", ""),
+        HTML_LINK_ELEMENT_AS | SET_HTML_LINK_ELEMENT_AS => limited("as", DESTINATIONS, "", ""),
+        HTML_MEDIA_ELEMENT_PRELOAD | SET_HTML_MEDIA_ELEMENT_PRELOAD => limited("preload", ["none", "metadata", "auto"], "metadata", "metadata"),
+        HTML_ELEMENT_DIR | SET_HTML_ELEMENT_DIR => limited("dir", ["ltr", "rtl", "auto"], "", ""),
+        ELEMENT_CONTENT_EDITABLE_ENTER_KEY_HINT | SET_ELEMENT_CONTENT_EDITABLE_ENTER_KEY_HINT => limited("enterkeyhint", ["enter", "done", "go", "next", "previous", "search", "send"], "", ""),
+        ELEMENT_CONTENT_EDITABLE_INPUT_MODE | SET_ELEMENT_CONTENT_EDITABLE_INPUT_MODE => limited("inputmode", ["none", "text", "tel", "url", "email", "numeric", "decimal", "search"], "", ""),
+        POPOVER_TARGET_ATTRIBUTES_POPOVER_TARGET_ACTION | SET_POPOVER_TARGET_ATTRIBUTES_POPOVER_TARGET_ACTION => limited("popovertargetaction", ["toggle", "show", "hide"], "toggle", "toggle"),
+        _ => limited("", [], "", ""),
+    }
+}
+
+/// What an attribute says after its table.
+fn limited_text(given: Option<str>, l: Limited) -> Option<str> {
+    let .Some(v) = given else { return if l.is_nullable { .None } else { .Some(l.missing.clone()) } }
+    let low = std.text.ascii_lower_str(v)
+    for w in l.words { if w == low { return .Some(w.clone()) } }
+    .Some(l.invalid.clone())
+}
+
+fn impl_limited(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let id = node_in(me)
+    let l = limited_of(op)
+    match op {
+        HTML_ANCHOR_ELEMENT_REFERRER_POLICY | HTML_AREA_ELEMENT_REFERRER_POLICY | HTML_IMAGE_ELEMENT_REFERRER_POLICY | HTML_LINK_ELEMENT_REFERRER_POLICY | HTML_SCRIPT_ELEMENT_REFERRER_POLICY | HTMLI_FRAME_ELEMENT_REFERRER_POLICY => get_limited(mut vm, id, l),
+        SET_HTML_ANCHOR_ELEMENT_REFERRER_POLICY | SET_HTML_AREA_ELEMENT_REFERRER_POLICY | SET_HTML_IMAGE_ELEMENT_REFERRER_POLICY | SET_HTML_LINK_ELEMENT_REFERRER_POLICY | SET_HTML_SCRIPT_ELEMENT_REFERRER_POLICY | SET_HTMLI_FRAME_ELEMENT_REFERRER_POLICY => set_limited(mut vm, id, l, a),
+        HTML_IMAGE_ELEMENT_CROSS_ORIGIN | HTML_LINK_ELEMENT_CROSS_ORIGIN | HTML_SCRIPT_ELEMENT_CROSS_ORIGIN | HTML_MEDIA_ELEMENT_CROSS_ORIGIN => get_limited(mut vm, id, l),
+        SET_HTML_IMAGE_ELEMENT_CROSS_ORIGIN | SET_HTML_LINK_ELEMENT_CROSS_ORIGIN | SET_HTML_SCRIPT_ELEMENT_CROSS_ORIGIN | SET_HTML_MEDIA_ELEMENT_CROSS_ORIGIN => set_limited(mut vm, id, l, a),
+        HTML_IMAGE_ELEMENT_FETCH_PRIORITY | HTML_LINK_ELEMENT_FETCH_PRIORITY | HTML_SCRIPT_ELEMENT_FETCH_PRIORITY => get_limited(mut vm, id, l),
+        SET_HTML_IMAGE_ELEMENT_FETCH_PRIORITY | SET_HTML_LINK_ELEMENT_FETCH_PRIORITY | SET_HTML_SCRIPT_ELEMENT_FETCH_PRIORITY => set_limited(mut vm, id, l, a),
+        HTML_IMAGE_ELEMENT_LOADING | HTMLI_FRAME_ELEMENT_LOADING | HTML_IMAGE_ELEMENT_DECODING => get_limited(mut vm, id, l),
+        SET_HTML_IMAGE_ELEMENT_LOADING | SET_HTMLI_FRAME_ELEMENT_LOADING | SET_HTML_IMAGE_ELEMENT_DECODING => set_limited(mut vm, id, l, a),
+        HTML_FORM_ELEMENT_METHOD | HTML_FORM_ELEMENT_ENCTYPE | HTML_FORM_ELEMENT_ENCODING | HTML_FORM_ELEMENT_AUTOCOMPLETE => get_limited(mut vm, id, l),
+        SET_HTML_FORM_ELEMENT_METHOD | SET_HTML_FORM_ELEMENT_ENCTYPE | SET_HTML_FORM_ELEMENT_ENCODING | SET_HTML_FORM_ELEMENT_AUTOCOMPLETE => set_limited(mut vm, id, l, a),
+        HTML_BUTTON_ELEMENT_TYPE | HTML_BUTTON_ELEMENT_FORM_METHOD | HTML_INPUT_ELEMENT_FORM_METHOD | HTML_BUTTON_ELEMENT_FORM_ENCTYPE | HTML_INPUT_ELEMENT_FORM_ENCTYPE | HTML_INPUT_ELEMENT_TYPE => get_limited(mut vm, id, l),
+        SET_HTML_BUTTON_ELEMENT_TYPE | SET_HTML_BUTTON_ELEMENT_FORM_METHOD | SET_HTML_INPUT_ELEMENT_FORM_METHOD | SET_HTML_BUTTON_ELEMENT_FORM_ENCTYPE | SET_HTML_INPUT_ELEMENT_FORM_ENCTYPE | SET_HTML_INPUT_ELEMENT_TYPE => set_limited(mut vm, id, l, a),
+        HTML_TRACK_ELEMENT_KIND | HTML_TABLE_CELL_ELEMENT_SCOPE | HTML_LINK_ELEMENT_AS | HTML_MEDIA_ELEMENT_PRELOAD | HTML_ELEMENT_DIR | ELEMENT_CONTENT_EDITABLE_ENTER_KEY_HINT | ELEMENT_CONTENT_EDITABLE_INPUT_MODE | POPOVER_TARGET_ATTRIBUTES_POPOVER_TARGET_ACTION => get_limited(mut vm, id, l),
+        SET_HTML_TRACK_ELEMENT_KIND | SET_HTML_TABLE_CELL_ELEMENT_SCOPE | SET_HTML_LINK_ELEMENT_AS | SET_HTML_MEDIA_ELEMENT_PRELOAD | SET_HTML_ELEMENT_DIR | SET_ELEMENT_CONTENT_EDITABLE_ENTER_KEY_HINT | SET_ELEMENT_CONTENT_EDITABLE_INPUT_MODE | SET_POPOVER_TARGET_ATTRIBUTES_POPOVER_TARGET_ACTION => set_limited(mut vm, id, l, a),
+        DOCUMENT_DIR => {
+            let root = world(vm) { w => let r = w.root(id); if !r.is_none() && w.doc.is(r, "html") { r } else { dom.NONE } }
+            if root.is_none() { js.Value.str(js.A_EMPTY) } else { get_limited(mut vm, root, limited_of(HTML_ELEMENT_DIR)) }
+        }
+        SET_DOCUMENT_DIR => {
+            let root = world(vm) { w => let r = w.root(id); if !r.is_none() && w.doc.is(r, "html") { r } else { dom.NONE } }
+            if !root.is_none() { let _ = set_limited(mut vm, root, limited_of(HTML_ELEMENT_DIR), a) }
+            js.UNDEFINED
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+priv fn get_limited(mut vm: js.Vm, id: dom.NodeId, l: Limited) -> js.Value {
+    let s = limited_text(attr_of(vm, id, l.attr), l)
+    maybe(mut vm, s)
+}
+
+priv fn set_limited(mut vm: js.Vm, id: dom.NodeId, l: Limited, a: js.Args) -> js.Value needs { js.Host, Page } {
+    let v = vm.arg(a, 0)
+    change_attr(mut vm, id, l.attr, if l.is_nullable && v.is_null() { .None } else { .Some(text_of(mut vm, v)) })
+    js.UNDEFINED
+}

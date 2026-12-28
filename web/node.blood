@@ -147,8 +147,11 @@ fn world_has_text(vm: js.Vm, id: dom.NodeId) -> bool { world(vm) { w => w.has_te
 fn World.owner_of(w: World, id: dom.NodeId) -> dom.NodeId {
     let r = w.doc.tree_root(id)
     while w.doc.node(r).role == .Shadow { r = w.doc.tree_root(w.doc.host(r)) }
-    if w.doc.node(r).kind == .Document { r } else { dom.DOCUMENT }
+    if w.doc.node(r).kind == .Document { r } else { dom.NodeId { ix: w.owners.get_cloned(r.ix) ?? 0 } }
 }
+
+/// Whether a node is in, or for, a document of HTML. In others names keep their case.
+fn World.in_html(w: World, id: dom.NodeId) -> bool { w.xml.is_empty() || !w.xml.contains((if w.doc.node(id).kind == .Document { id } else { w.owner_of(id) }).ix) }
 
 fn World.has_text(w: World, id: dom.NodeId) -> bool { match w.doc.node(id).kind { .Text | .Comment | .Instruction => true, _ => false } }
 
@@ -178,7 +181,7 @@ fn World.node_name(w: World, id: dom.NodeId) -> str {
 fn World.tag_name(w: World, id: dom.NodeId) -> str {
     let n = w.doc.node(id)
     let name = w.doc.names.text(n.name)
-    if n.space == .Html { std.text.ascii_upper_str(name.to_owned()) } else { name.to_owned() }
+    if n.space == .Html && w.in_html(id) { std.text.ascii_upper_str(name.to_owned()) } else { name.to_owned() }
 }
 
 /// `compareDocumentPosition`: 1 disconnected, 2 before, 4 after, 8 contains, 16 is inside, 32 decided somehow.

@@ -22,6 +22,7 @@ A member without an arm **isn't there**: `'foo' in element` is false, as in a br
    | `NODE_FIRST_CHILD` | getting `Node.firstChild`, or calling an operation |
    | `SET_NODE_TEXT_CONTENT` | setting an attribute |
    | `NEW_URL_SEARCH_PARAMS` | the constructor |
+   | `PAIRS_URL_SEARCH_PARAMS` | pair number `a[0]` of an interface with `iterable<K, V>`, or `js.EMPTY` past the end |
 
    The name is that of the interface **or mixin** that declares the member: `PARENT_NODE_APPEND`, not `ELEMENT_APPEND`. An arm that the IDL doesn't know is an error.
 3. Run `build/idl FOLDER`, where FOLDER is `interfaces/` of web-platform-tests (`third_party/wpt/interfaces` by default). It finds the arms, numbers them and writes the tables. After a merge conflict in the three files, run it again instead of resolving it.
@@ -33,6 +34,7 @@ An interface exists as soon as it has an arm, or when the code names it (`I_HTML
 - `me` is the object that the member was called on. For nodes and what belongs to a node, `node_in(me)` is the node; `class_in(me)` is its interface.
 - `vm.arg(a, i)` is converted already. A string is a string value (`text_of`), a number a number (`v.as_f64()`), a node an object of the right interface (`node_of`; `dom.NONE` for null). An optional argument without a default is undefined when it is missing. Unions, sequences and overloads that differ come as they are. `read_dict(vm, v, D_EVENT_INIT)` reads a dictionary, and `EVENT_INIT_BUBBLES` is the place of a field in what it gives.
 - `wrap(vm, node)` gives the object of a node, always the same one; `vm.string(s)` a string.
+- Attributes that know only certain values (`form.method`, `img.loading`) are rows of the table in `limited.blood`.
 - `fail dom_error(mut vm, "NotFoundError", "...")` throws a `DOMException`, `fail vm.type_error("...")` a `TypeError`.
 - `world(vm) { w => ... }` opens the state: the document and all that belongs to it. Keep it short, and never call a script, `wrap` or anything else with `vm` inside. A script can do anything in between, so look again at what you knew before you called one.
 - `fire(mut vm, spot, I_EVENT, "change", bubbles, cancelable, composed)?` fires an event of the browser's own and is false when a listener called `preventDefault`; `node_spot(n)` is the target. For one with fields: `own_event`, put them in, `dispatch`.

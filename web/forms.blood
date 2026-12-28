@@ -1,0 +1,300 @@
+/// The members of controls and forms: HTML section 4.10.
+namespace web
+
+fn impl_forms(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let id = node_in(me)
+    match op {
+        HTML_ELEMENT_CLICK => { click(mut vm, id, false)?; js.UNDEFINED }
+        HTML_INPUT_ELEMENT_CHECKED => js.Value.bool(world(vm) { w => w.is_checked(id) }),
+        SET_HTML_INPUT_ELEMENT_CHECKED => { let to = vm.arg(a, 0) == js.TRUE; world(vm) { w => w.set_checked(id, to) }; js.UNDEFINED }
+        HTML_INPUT_ELEMENT_INDETERMINATE => js.Value.bool(world(vm) { w => w.is_mixed(id) }),
+        SET_HTML_INPUT_ELEMENT_INDETERMINATE => { let to = vm.arg(a, 0) == js.TRUE; world(vm) { w => w.set_mixed(id, to) }; js.UNDEFINED }
+        HTML_BUTTON_ELEMENT_FORM | HTML_FIELD_SET_ELEMENT_FORM | HTML_INPUT_ELEMENT_FORM | HTML_OBJECT_ELEMENT_FORM | HTML_OUTPUT_ELEMENT_FORM | HTML_SELECT_ELEMENT_FORM | HTML_TEXT_AREA_ELEMENT_FORM | HTML_LEGEND_ELEMENT_FORM => {
+            let n = world(vm) { w => if w.doc.is(id, "legend") { let p = w.doc.node(id).parent; if !p.is_none() && w.doc.is(p, "fieldset") { w.form_of(p) } else { dom.NONE } } else { w.form_of(id) } }
+            wrap(mut vm, n)
+        }
+        HTML_OPTION_ELEMENT_FORM => { let n = world(vm) { w => let s = w.select_of(id); if s.is_none() { s } else { w.form_of(s) } }; wrap(mut vm, n) }
+        HTML_LABEL_ELEMENT_CONTROL => { let n = world(vm) { w => w.labeled(id) }; wrap(mut vm, n) }
+        HTML_LABEL_ELEMENT_FORM => { let n = world(vm) { w => let c = w.labeled(id); if c.is_none() { c } else { w.form_of(c) } }; wrap(mut vm, n) }
+        HTML_BUTTON_ELEMENT_LABELS | HTML_INPUT_ELEMENT_LABELS | HTML_METER_ELEMENT_LABELS | HTML_OUTPUT_ELEMENT_LABELS | HTML_PROGRESS_ELEMENT_LABELS | HTML_SELECT_ELEMENT_LABELS | HTML_TEXT_AREA_ELEMENT_LABELS => {
+            let is_none = world(vm) { w => !w.is_labelable(id) }
+            if is_none { return js.NULL }
+            live_list(mut vm, I_NODE_LIST, L_LABELS, id)
+        }
+        // Validity
+        HTML_BUTTON_ELEMENT_WILL_VALIDATE | HTML_FIELD_SET_ELEMENT_WILL_VALIDATE | HTML_INPUT_ELEMENT_WILL_VALIDATE | HTML_OBJECT_ELEMENT_WILL_VALIDATE | HTML_OUTPUT_ELEMENT_WILL_VALIDATE | HTML_SELECT_ELEMENT_WILL_VALIDATE | HTML_TEXT_AREA_ELEMENT_WILL_VALIDATE => js.Value.bool(world(vm) { w => w.will_validate(id) }),
+        HTML_BUTTON_ELEMENT_VALIDITY | HTML_FIELD_SET_ELEMENT_VALIDITY | HTML_INPUT_ELEMENT_VALIDITY | HTML_OBJECT_ELEMENT_VALIDITY | HTML_OUTPUT_ELEMENT_VALIDITY | HTML_SELECT_ELEMENT_VALIDITY | HTML_TEXT_AREA_ELEMENT_VALIDITY => validity_object(mut vm, id),
+        HTML_BUTTON_ELEMENT_VALIDATION_MESSAGE | HTML_FIELD_SET_ELEMENT_VALIDATION_MESSAGE | HTML_INPUT_ELEMENT_VALIDATION_MESSAGE | HTML_OBJECT_ELEMENT_VALIDATION_MESSAGE | HTML_OUTPUT_ELEMENT_VALIDATION_MESSAGE | HTML_SELECT_ELEMENT_VALIDATION_MESSAGE | HTML_TEXT_AREA_ELEMENT_VALIDATION_MESSAGE => validation_message(mut vm, id),
+        HTML_BUTTON_ELEMENT_CHECK_VALIDITY | HTML_FIELD_SET_ELEMENT_CHECK_VALIDITY | HTML_INPUT_ELEMENT_CHECK_VALIDITY | HTML_OBJECT_ELEMENT_CHECK_VALIDITY | HTML_OUTPUT_ELEMENT_CHECK_VALIDITY | HTML_SELECT_ELEMENT_CHECK_VALIDITY | HTML_TEXT_AREA_ELEMENT_CHECK_VALIDITY => js.Value.bool(check_validity(mut vm, id)?),
+        HTML_BUTTON_ELEMENT_REPORT_VALIDITY | HTML_FIELD_SET_ELEMENT_REPORT_VALIDITY | HTML_INPUT_ELEMENT_REPORT_VALIDITY | HTML_OBJECT_ELEMENT_REPORT_VALIDITY | HTML_OUTPUT_ELEMENT_REPORT_VALIDITY | HTML_SELECT_ELEMENT_REPORT_VALIDITY | HTML_TEXT_AREA_ELEMENT_REPORT_VALIDITY => js.Value.bool(check_validity(mut vm, id)?),
+        HTML_BUTTON_ELEMENT_SET_CUSTOM_VALIDITY | HTML_FIELD_SET_ELEMENT_SET_CUSTOM_VALIDITY | HTML_INPUT_ELEMENT_SET_CUSTOM_VALIDITY | HTML_OBJECT_ELEMENT_SET_CUSTOM_VALIDITY | HTML_OUTPUT_ELEMENT_SET_CUSTOM_VALIDITY | HTML_SELECT_ELEMENT_SET_CUSTOM_VALIDITY | HTML_TEXT_AREA_ELEMENT_SET_CUSTOM_VALIDITY => set_custom_error(mut vm, id, a),
+        VALIDITY_STATE_VALUE_MISSING => js.Value.bool((faults_of(mut vm, id) & V_MISSING) != 0),
+        VALIDITY_STATE_TYPE_MISMATCH => js.Value.bool((faults_of(mut vm, id) & V_TYPE) != 0),
+        VALIDITY_STATE_PATTERN_MISMATCH => js.Value.bool((faults_of(mut vm, id) & V_PATTERN) != 0),
+        VALIDITY_STATE_TOO_LONG => js.Value.bool((faults_of(mut vm, id) & V_LONG) != 0),
+        VALIDITY_STATE_TOO_SHORT => js.Value.bool((faults_of(mut vm, id) & V_SHORT) != 0),
+        VALIDITY_STATE_RANGE_UNDERFLOW => js.Value.bool((faults_of(mut vm, id) & V_UNDER) != 0),
+        VALIDITY_STATE_RANGE_OVERFLOW => js.Value.bool((faults_of(mut vm, id) & V_OVER) != 0),
+        VALIDITY_STATE_STEP_MISMATCH => js.Value.bool((faults_of(mut vm, id) & V_STEP) != 0),
+        VALIDITY_STATE_BAD_INPUT => js.Value.bool((faults_of(mut vm, id) & V_BAD) != 0),
+        VALIDITY_STATE_CUSTOM_ERROR => js.Value.bool((faults_of(mut vm, id) & V_CUSTOM) != 0),
+        VALIDITY_STATE_VALID => js.Value.bool(faults_of(mut vm, id) == 0),
+        // Values
+        HTML_INPUT_ELEMENT_VALUE | HTML_TEXT_AREA_ELEMENT_VALUE | HTML_SELECT_ELEMENT_VALUE | HTML_OPTION_ELEMENT_VALUE | HTML_OUTPUT_ELEMENT_VALUE => { let s = world(vm) { w => w.value_of(id) }; vm.string(s) }
+        SET_HTML_INPUT_ELEMENT_VALUE => {
+            let s = text_of(mut vm, vm.arg(a, 0))
+            let kind = world(vm) { w => w.input_type(id) }
+            if kind == "file" { if !s.is_empty() { fail dom_error(mut vm, "InvalidStateError", "This input element accepts a filename, which may only be programmatically set to the empty string") }; return js.UNDEFINED }
+            if takes_text(kind) { world(vm) { w => w.set_value(id, sanitize(kind, s)) } } else { change_attr(mut vm, id, "value", .Some(s)) }
+            js.UNDEFINED
+        }
+        SET_HTML_TEXT_AREA_ELEMENT_VALUE => { let s = text_of(mut vm, vm.arg(a, 0)); world(vm) { w => w.set_value(id, s.replace("\r\n", "\n").replace("\r", "\n")) }; js.UNDEFINED }
+        SET_HTML_OPTION_ELEMENT_VALUE => { let s = text_of(mut vm, vm.arg(a, 0)); change_attr(mut vm, id, "value", .Some(s)); js.UNDEFINED }
+        SET_HTML_SELECT_ELEMENT_VALUE => {
+            let s = text_of(mut vm, vm.arg(a, 0))
+            world(vm) { w =>
+                let all = w.options_of(id)
+                let at = all.find_index({ o => w.value_of(o) == s })
+                w.select_only(id, if at is .Some(i) { all[i] } else { dom.NONE })
+            }
+            js.UNDEFINED
+        }
+        HTML_INPUT_ELEMENT_VALUE_AS_NUMBER => { let x = world(vm) { w => let k = w.input_type(id); if k == "number" || k == "range" { parse_float(w.value_of(id)) } else { Option.None } }; if x is .Some(n) { js.Value.num(n) } else { js.NAN } }
+        SET_HTML_INPUT_ELEMENT_VALUE_AS_NUMBER => {
+            let kind = world(vm) { w => w.input_type(id) }
+            if kind != "number" && kind != "range" { fail dom_error(mut vm, "InvalidStateError", "This input element does not support Number values") }
+            let v = vm.arg(a, 0)
+            if v.is_double() && v.as_f64() - v.as_f64() != 0.0 && !v.as_f64().is_nan() { fail vm.type_error("The value provided is infinite") }
+            let s = if v.as_f64().is_nan() { "" } else { vm.to_text(v)? }
+            world(vm) { w => w.set_value(id, sanitize(kind, s)) }
+            js.UNDEFINED
+        }
+        HTML_INPUT_ELEMENT_STEP_UP | HTML_INPUT_ELEMENT_STEP_DOWN => {
+            let by = vm.arg(a, 0).as_f64() * (if op == HTML_INPUT_ELEMENT_STEP_UP { 1.0 } else { -1.0 })
+            let kind = world(vm) { w => w.input_type(id) }
+            if kind != "number" && kind != "range" { fail dom_error(mut vm, "InvalidStateError", "This form element does not have steps") }
+            let next = world(vm) { w =>
+                let step = if w.number_attr(id, "step") is .Some(s) && s > 0.0 { s } else { 1.0 }
+                let x = (parse_float(w.value_of(id)) ?? 0.0) + by * step
+                if w.number_attr(id, "min") is .Some(m) && x < m { x = m }
+                if w.number_attr(id, "max") is .Some(m) && x > m { x = m }
+                x
+            }
+            let s = vm.to_text(js.Value.num(next))?
+            world(vm) { w => w.set_value(id, s) }
+            js.UNDEFINED
+        }
+        HTML_TEXT_AREA_ELEMENT_DEFAULT_VALUE => { let s = world(vm) { w => w.child_text(id) }; vm.string(s) }
+        SET_HTML_TEXT_AREA_ELEMENT_DEFAULT_VALUE | SET_HTML_TITLE_ELEMENT_TEXT => { let s = text_of(mut vm, vm.arg(a, 0)); set_all_text(mut vm, id, s); js.UNDEFINED }
+        HTML_TITLE_ELEMENT_TEXT => { let s = world(vm) { w => w.child_text(id) }; vm.string(s) }
+        HTML_TEXT_AREA_ELEMENT_TEXT_LENGTH => js.Value.from_u64(world(vm) { w => units_in(w.value_of(id)) }),
+        HTML_TEXT_AREA_ELEMENT_TYPE => vm.string("textarea"),
+        HTML_SELECT_ELEMENT_TYPE => { let m = attr_of(vm, id, "multiple").is_some(); vm.string(if m { "select-multiple" } else { "select-one" }) }
+        HTML_FIELD_SET_ELEMENT_TYPE => vm.string("fieldset"),
+        HTML_OUTPUT_ELEMENT_TYPE => vm.string("output"),
+        SET_HTML_OUTPUT_ELEMENT_VALUE => { let s = text_of(mut vm, vm.arg(a, 0)); set_all_text(mut vm, id, s); js.UNDEFINED }
+        // Selection in a text
+        HTML_INPUT_ELEMENT_SELECT | HTML_TEXT_AREA_ELEMENT_SELECT => { world(vm) { w => let n = units_in(w.value_of(id)); w.change_control(id) { c => c.from = 0; c.to = n; c.direction = 0 } }; js.UNDEFINED }
+        HTML_INPUT_ELEMENT_SELECTION_START | HTML_TEXT_AREA_ELEMENT_SELECTION_START => selection_get(vm, id, 0),
+        HTML_INPUT_ELEMENT_SELECTION_END | HTML_TEXT_AREA_ELEMENT_SELECTION_END => selection_get(vm, id, 1),
+        HTML_INPUT_ELEMENT_SELECTION_DIRECTION | HTML_TEXT_AREA_ELEMENT_SELECTION_DIRECTION => {
+            if selection_get(vm, id, 0).is_null() { return js.NULL }
+            let d = world(vm) { w => if w.controls.get_view(id.ix) is .Some(c) { c.direction } else { 0 } }
+            vm.string(match d { 1 => "forward", 2 => "backward", _ => "none" })
+        }
+        SET_HTML_INPUT_ELEMENT_SELECTION_START | SET_HTML_TEXT_AREA_ELEMENT_SELECTION_START => { let v = vm.arg(a, 0).as_f64().to_u64(); let e = selection_get(vm, id, 1); select_range(mut vm, id, v, std.num.max(v, e.as_f64().to_u64()), 0)?; js.UNDEFINED }
+        SET_HTML_INPUT_ELEMENT_SELECTION_END | SET_HTML_TEXT_AREA_ELEMENT_SELECTION_END => { let v = vm.arg(a, 0).as_f64().to_u64(); let s = selection_get(vm, id, 0); select_range(mut vm, id, s.as_f64().to_u64(), v, 0)?; js.UNDEFINED }
+        HTML_INPUT_ELEMENT_SET_SELECTION_RANGE | HTML_TEXT_AREA_ELEMENT_SET_SELECTION_RANGE => {
+            let d = if vm.arg(a, 2).is_string() { text_of(mut vm, vm.arg(a, 2)) } else { "none" }
+            select_range(mut vm, id, vm.arg(a, 0).as_f64().to_u64(), vm.arg(a, 1).as_f64().to_u64(), match d { "forward" => 1, "backward" => 2, _ => 0 })?
+            js.UNDEFINED
+        }
+        // Forms
+        HTML_FORM_ELEMENT_SUBMIT => {
+            let (page, ok) = world(vm) { w => (w.page, w.doc.is_connected(id)) }
+            if ok { Page.submit(page, id, dom.NONE) }
+            js.UNDEFINED
+        }
+        HTML_FORM_ELEMENT_REQUEST_SUBMIT => {
+            let b = node_of(vm, vm.arg(a, 0))
+            if !b.is_none() {
+                let (is_button, owner) = world(vm) { w => (w.is_submit(b), w.form_of(b)) }
+                if !is_button { fail vm.type_error("Failed to execute 'requestSubmit' on 'HTMLFormElement': the specified element is not a submit button") }
+                if owner != id { fail dom_error(mut vm, "NotFoundError", "The specified element is not owned by this form element") }
+            }
+            request_submit(mut vm, id, b)?
+            js.UNDEFINED
+        }
+        HTML_FORM_ELEMENT_RESET => { reset_form(mut vm, id)?; js.UNDEFINED }
+        HTML_FORM_ELEMENT_ELEMENTS => live_list(mut vm, I_HTML_FORM_CONTROLS_COLLECTION, L_ELEMENTS, id),
+        HTML_FIELD_SET_ELEMENT_ELEMENTS => live_list(mut vm, I_HTML_COLLECTION, L_ELEMENTS, id),
+        HTML_FORM_ELEMENT_LENGTH => js.Value.from_u64(world(vm) { w => w.controls_of(id).len() }),
+        HTML_FORM_ELEMENT_CHECK_VALIDITY | HTML_FORM_ELEMENT_REPORT_VALIDITY => js.Value.bool(form_is_valid(mut vm, id)?),
+        HTML_FORM_ELEMENT_ACTION | HTML_BUTTON_ELEMENT_FORM_ACTION | HTML_INPUT_ELEMENT_FORM_ACTION => {
+            let given = attr_of(vm, id, if op == HTML_FORM_ELEMENT_ACTION { "action" } else { "formaction" }) ?? ""
+            let s = world(vm) { w => if given.is_empty() { w.url.clone() } else { w.resolve(given) ?? given } }
+            vm.string(s)
+        }
+        SET_HTML_FORM_ELEMENT_ACTION => { let s = text_of(mut vm, vm.arg(a, 0)); change_attr(mut vm, id, "action", .Some(s)); js.UNDEFINED }
+        SET_HTML_BUTTON_ELEMENT_FORM_ACTION | SET_HTML_INPUT_ELEMENT_FORM_ACTION => { let s = text_of(mut vm, vm.arg(a, 0)); change_attr(mut vm, id, "formaction", .Some(s)); js.UNDEFINED }
+        // Select and options
+        HTML_SELECT_ELEMENT_OPTIONS => live_list(mut vm, I_HTML_OPTIONS_COLLECTION, L_OPTIONS, id),
+        HTML_DATA_LIST_ELEMENT_OPTIONS => live_list(mut vm, I_HTML_COLLECTION, L_OPTIONS, id),
+        HTML_SELECT_ELEMENT_SELECTED_OPTIONS => live_list(mut vm, I_HTML_COLLECTION, L_SELECTED, id),
+        HTML_SELECT_ELEMENT_LENGTH => js.Value.from_u64(world(vm) { w => w.options_of(id).len() }),
+        HTML_OPTIONS_COLLECTION_LENGTH => js.Value.from_u64(world(vm) { w => let s = w.lists.items[me & 0xffff_ffff].root; w.options_of(s).len() }),
+        SET_HTML_SELECT_ELEMENT_LENGTH => { set_option_count(mut vm, id, vm.arg(a, 0).as_f64().to_u64()); js.UNDEFINED }
+        SET_HTML_OPTIONS_COLLECTION_LENGTH => { let s = list_root(vm, me); set_option_count(mut vm, s, vm.arg(a, 0).as_f64().to_u64()); js.UNDEFINED }
+        HTML_SELECT_ELEMENT_SELECTED_INDEX => selected_index(vm, id),
+        HTML_OPTIONS_COLLECTION_SELECTED_INDEX => selected_index(vm, list_root(vm, me)),
+        SET_HTML_SELECT_ELEMENT_SELECTED_INDEX => { select_at(vm, id, vm.arg(a, 0).as_f64()); js.UNDEFINED }
+        SET_HTML_OPTIONS_COLLECTION_SELECTED_INDEX => { select_at(vm, list_root(vm, me), vm.arg(a, 0).as_f64()); js.UNDEFINED }
+        HTML_SELECT_ELEMENT_ITEM => { let n = option_at(vm, id, vm.arg(a, 0).as_f64()); wrap(mut vm, n) }
+        HTML_SELECT_ELEMENT_NAMED_ITEM => {
+            let s = text_of(mut vm, vm.arg(a, 0))
+            let n = world(vm) { w => for o in w.options_of(id) { if w.doc.attr(o, "id") is .Some(v) && v == s || w.doc.attr(o, "name") is .Some(x) && x == s { return o } }; dom.NONE }
+            wrap(mut vm, n)
+        }
+        HTML_SELECT_ELEMENT_ADD => { add_option(mut vm, id, a)?; js.UNDEFINED }
+        HTML_OPTIONS_COLLECTION_ADD => { add_option(mut vm, list_root(vm, me), a)?; js.UNDEFINED }
+        HTML_SELECT_ELEMENT_REMOVE => {
+            if a.n == 0 { remove(mut vm, id); return js.UNDEFINED }
+            let i = vm.to_int32(vm.arg(a, 0))?
+            let n = option_at(vm, id, i.to_f64())
+            if !n.is_none() { remove(mut vm, n) }
+            js.UNDEFINED
+        }
+        HTML_OPTIONS_COLLECTION_REMOVE => { let n = option_at(vm, list_root(vm, me), vm.arg(a, 0).as_f64()); if !n.is_none() { remove(mut vm, n) }; js.UNDEFINED }
+        HTML_OPTION_ELEMENT_SELECTED => js.Value.bool(world(vm) { w => let s = w.select_of(id); if s.is_none() { w.is_selected(id) } else { w.selected_options(s).contains(id) } }),
+        SET_HTML_OPTION_ELEMENT_SELECTED => {
+            let to = vm.arg(a, 0) == js.TRUE
+            world(vm) { w =>
+                let s = w.select_of(id)
+                if to && !s.is_none() && w.doc.attr(s, "multiple").is_none() { w.select_only(s, id) } else { w.change_control(id) { c => c.checked = .Some(to) } }
+            }
+            js.UNDEFINED
+        }
+        HTML_OPTION_ELEMENT_TEXT => { let s = world(vm) { w => w.option_text(id) }; vm.string(s) }
+        SET_HTML_OPTION_ELEMENT_TEXT => { let s = text_of(mut vm, vm.arg(a, 0)); set_all_text(mut vm, id, s); js.UNDEFINED }
+        HTML_OPTION_ELEMENT_LABEL => { let s = attr_of(vm, id, "label") ?? world(vm) { w => w.option_text(id) }; vm.string(s) }
+        SET_HTML_OPTION_ELEMENT_LABEL => { let s = text_of(mut vm, vm.arg(a, 0)); change_attr(mut vm, id, "label", .Some(s)); js.UNDEFINED }
+        HTML_OPTION_ELEMENT_INDEX => js.Value.from_u64(world(vm) { w => let s = w.select_of(id); if s.is_none() { 0 } else { w.options_of(s).find_index({ o => o == id }) ?? 0 } }),
+        // Bars
+        HTML_PROGRESS_ELEMENT_VALUE | HTML_METER_ELEMENT_VALUE => js.Value.num(world(vm) { w => let (low, high) = w.bar(id); std.num.min(std.num.max(w.number_attr(id, "value") ?? 0.0, low), high) }),
+        HTML_PROGRESS_ELEMENT_POSITION => js.Value.num(world(vm) { w => if w.doc.attr(id, "value").is_none() { -1.0 } else { let (_, high) = w.bar(id); std.num.min(std.num.max(w.number_attr(id, "value") ?? 0.0, 0.0), high) / high } }),
+        HTML_METER_ELEMENT_MIN => js.Value.num(world(vm) { w => w.bar(id).0 }),
+        HTML_METER_ELEMENT_MAX => js.Value.num(world(vm) { w => w.bar(id).1 }),
+        HTML_METER_ELEMENT_LOW => js.Value.num(world(vm) { w => let (l, h) = w.bar(id); std.num.min(std.num.max(w.number_attr(id, "low") ?? l, l), h) }),
+        HTML_METER_ELEMENT_HIGH => js.Value.num(world(vm) { w => let (l, h) = w.bar(id); let low = std.num.min(std.num.max(w.number_attr(id, "low") ?? l, l), h); std.num.min(std.num.max(w.number_attr(id, "high") ?? h, low), h) }),
+        HTML_METER_ELEMENT_OPTIMUM => js.Value.num(world(vm) { w => let (l, h) = w.bar(id); std.num.min(std.num.max(w.number_attr(id, "optimum") ?? (l + h) / 2.0, l), h) }),
+        SET_HTML_PROGRESS_ELEMENT_VALUE | SET_HTML_METER_ELEMENT_VALUE => set_number(mut vm, id, "value", a)?,
+        SET_HTML_METER_ELEMENT_MIN => set_number(mut vm, id, "min", a)?,
+        SET_HTML_METER_ELEMENT_MAX => set_number(mut vm, id, "max", a)?,
+        SET_HTML_METER_ELEMENT_LOW => set_number(mut vm, id, "low", a)?,
+        SET_HTML_METER_ELEMENT_HIGH => set_number(mut vm, id, "high", a)?,
+        SET_HTML_METER_ELEMENT_OPTIMUM => set_number(mut vm, id, "optimum", a)?,
+        HTML_MAP_ELEMENT_AREAS => live_list(mut vm, I_HTML_COLLECTION, L_AREAS, id),
+        HTML_FORM_CONTROLS_COLLECTION_NAMED_ITEM => { let s = text_of(mut vm, vm.arg(a, 0)); form_item(mut vm, list_root(vm, me), s) }
+        RADIO_NODE_LIST_VALUE => { let s = world(vm) { w => for n in w.lists.items[me & 0xffff_ffff].nodes { if w.input_type(n) == "radio" && w.is_checked(n) { return w.value_of(n) } }; "" }; vm.string(s) }
+        SET_RADIO_NODE_LIST_VALUE => {
+            let s = text_of(mut vm, vm.arg(a, 0))
+            world(vm) { w => for n in w.lists.items[me & 0xffff_ffff].nodes.clone() { if w.input_type(n) == "radio" && w.value_of(n) == s { w.set_checked(n, true); return } } }
+            js.UNDEFINED
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+fn list_root(vm: js.Vm, me: u64) -> dom.NodeId { world(vm) { w => w.lists.items[me & 0xffff_ffff].root } }
+
+/// Whether a button sends its form.
+fn World.is_submit(w: World, b: dom.NodeId) -> bool {
+    let t = w.input_type(b)
+    if t == "submit" || t == "image" { return true }
+    if !w.doc.is(b, "button") { return false }
+    if w.doc.attr(b, "type") is .Some(v) { !std.text.eq_ignore_ascii_case(v, "button") && !std.text.eq_ignore_ascii_case(v, "reset") } else { true }
+}
+
+/// The element of a form with a name, or a list if several have it.
+fn form_item(mut vm: js.Vm, form: dom.NodeId, name: str) -> js.Value {
+    if name.is_empty() { return js.NULL }
+    let found: Vec<dom.NodeId> = world(vm) { w => w.controls_of(form).filter({ n => (if w.doc.attr(n, "id") is .Some(v) { v == name } else { false }) || (if w.doc.attr(n, "name") is .Some(v) { v == name } else { false }) }) }
+    if found.is_empty() { return js.NULL }
+    if found.len() == 1 { return wrap(mut vm, found[0]) }
+    let slot = world(vm) { w => w.lists.put(List { kind: L_STATIC, root: dom.NONE, name: "", space: "", nodes: found.clone(), seen: 0, keep: NOT_KEPT }) }
+    new_thing(mut vm, I_RADIO_NODE_LIST, slot.to_u64())
+}
+
+/// "Statically validate the constraints": every control that has a fault hears of it.
+fn form_is_valid(mut vm: js.Vm, form: dom.NodeId) -> bool needs { js.Host, Page } fails { js.Throw } {
+    let good = true
+    let all = world(vm) { w => w.controls_of(form) }
+    for n in all { if !check_validity(mut vm, n)? { good = false } }
+    good
+}
+
+/// The ends of a `<progress>` or `<meter>`.
+priv fn World.bar(w: World, n: dom.NodeId) -> (f64, f64) {
+    if w.doc.is(n, "progress") { let m = w.number_attr(n, "max") ?? 1.0; return (0.0, if m > 0.0 { m } else { 1.0 }) }
+    let low = w.number_attr(n, "min") ?? 0.0
+    (low, std.num.max(w.number_attr(n, "max") ?? 1.0, low))
+}
+
+priv fn set_number(mut vm: js.Vm, id: dom.NodeId, name: str, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let s = vm.to_text(vm.arg(a, 0))?
+    change_attr(mut vm, id, name, .Some(s))
+    js.UNDEFINED
+}
+
+/// The start or the end of the selection, or null for a type that has none.
+priv fn selection_get(vm: js.Vm, id: dom.NodeId, which: u8) -> js.Value {
+    world(vm) { w =>
+        let k = w.input_type(id)
+        if k != "" && k != "text" && k != "search" && k != "url" && k != "tel" && k != "password" { return js.NULL }
+        let len = units_in(w.value_of(id))
+        let at = if w.controls.get_view(id.ix) is .Some(c) { if which == 0 { c.from } else { c.to } } else { len }
+        js.Value.from_u64(std.num.min(at, len))
+    }
+}
+
+priv fn select_range(mut vm: js.Vm, id: dom.NodeId, from: u64, to: u64, direction: u8) needs { js.Host } fails { js.Throw } {
+    if selection_get(vm, id, 0).is_null() { fail dom_error(mut vm, "InvalidStateError", "The input element's type does not support selection") }
+    world(vm) { w =>
+        let len = units_in(w.value_of(id))
+        let end = std.num.min(to, len)
+        w.change_control(id) { c => c.from = std.num.min(from, end); c.to = end; c.direction = direction }
+    }
+}
+
+priv fn selected_index(vm: js.Vm, select: dom.NodeId) -> js.Value {
+    world(vm) { w =>
+        let s = w.selected_options(select)
+        if s.is_empty() { return js.Value.int(-1) }
+        js.Value.from_u64(w.options_of(select).find_index({ o => o == s[0] }) ?? 0)
+    }
+}
+
+priv fn option_at(vm: js.Vm, select: dom.NodeId, i: f64) -> dom.NodeId { world(vm) { w => let all = w.options_of(select); if i >= 0.0 && i < all.len().to_f64() { all[i.to_u64()] } else { dom.NONE } } }
+
+priv fn select_at(vm: js.Vm, select: dom.NodeId, i: f64) { let o = option_at(vm, select, i); world(vm) { w => w.select_only(select, o) } }
+
+fn set_option_count(mut vm: js.Vm, select: dom.NodeId, want: u64) needs { js.Host, Page } {
+    let all = world(vm) { w => w.options_of(select) }
+    if want > 100_000 { return }
+    for i in all.len()..want { let n = world(vm) { w => w.doc.create_element("option") }; insert_unchecked(mut vm, select, n, dom.NONE) }
+    for i in want..std.num.max(all.len(), want) { remove(mut vm, all[i]) }
+}
+
+/// `select.add(element, before)`, where `before` is an element or a number.
+priv fn add_option(mut vm: js.Vm, select: dom.NodeId, a: js.Args) needs { js.Host, Page } fails { js.Throw } {
+    let n = node_of(vm, vm.arg(a, 0))
+    let is_good = !n.is_none() && world(vm) { w => w.doc.is(n, "option") || w.doc.is(n, "optgroup") }
+    if !is_good { fail vm.type_error("Failed to execute 'add': the provided value is not of type '(HTMLOptionElement or HTMLOptGroupElement)'") }
+    let v = vm.arg(a, 1)
+    let before = node_of(vm, v)
+    if before.is_none() && !v.is_nullish() { let i = vm.to_int32(v)?; before = option_at(vm, select, i.to_f64()) }
+    let parent = if before.is_none() { select } else { world_parent(vm, before) }
+    let is_inside = before.is_none() || world_contains(vm, select, before)
+    if !is_inside { fail dom_error(mut vm, "NotFoundError", "The element is not in this list") }
+    insert(mut vm, parent, n, before)?
+}

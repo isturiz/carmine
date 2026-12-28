@@ -11,6 +11,25 @@ layer Page.Test: Page {
     fn is_overdue(page: u64) -> bool { std.hot.with_box<TestPage, bool>(page) { p => p.is_late } }
     fn console(page: u64, level: str, text: str) { note(page, "$level: $text") }
     fn fetch(page: u64, id: u64, r: Request) { std.hot.with_box_mut<TestPage, ()>(page) { p => p.asked.push((id, r.url.clone())) } }
+    fn view(_page: u64) -> View { View { width: 1000.0, height: 700.0, density: 2.0 } }
+    fn identity(_page: u64) -> Identity { Identity { user_agent: "Mozilla/5.0 (Test)", languages: ["es-CO", "en"], referrer: "" } }
+    fn boxes(_page: u64, mut _doc: dom.Document, node: dom.NodeId) -> Boxes { Boxes { border: [base.Rect { x: node.ix.to_f32(), y: 20.0, w: 30.5, h: 40.0 }], client: base.Rect { x: 1.0, y: 1.0, w: 28.0, h: 38.0 } } }
+    fn hit(_page: u64, mut _doc: dom.Document, _x: f64, _y: f64) -> dom.NodeId { dom.NONE }
+    fn shown_text(_page: u64, mut _doc: dom.Document, _node: dom.NodeId) -> Option<str> { .None }
+    fn picture(_page: u64, _node: dom.NodeId) -> base.Size { base.Size {} }
+    fn scroll_to(page: u64, _node: dom.NodeId, x: Option<f64>, y: Option<f64>, _smooth: bool) { note(page, "scroll ${x ?? -1.0} ${y ?? -1.0}") }
+    fn reveal(_page: u64, _node: dom.NodeId) {}
+    fn focused(_page: u64, _node: dom.NodeId) {}
+    fn navigate(page: u64, url: str, replaces: bool) { note(page, "navigate $url $replaces") }
+    fn reload(page: u64) { note(page, "reload") }
+    fn address(page: u64, url: str, replaces: bool) { note(page, "address $url $replaces") }
+    fn travel(page: u64, by: i64) { note(page, "travel $by") }
+    fn open_window(page: u64, url: str) { note(page, "open $url") }
+    fn ask(page: u64, _what: Dialog, text: str, initial: str) -> Option<str> { note(page, "ask $text"); if initial.is_empty() { .None } else { .Some(initial.clone()) } }
+    fn cookies(_page: u64) -> str { "a=1" }
+    fn set_cookie(page: u64, line: str) { note(page, "cookie $line") }
+    fn stored(_page: u64, is_local: bool) -> Vec<(str, str)> { if is_local { [("old", "kept")] } else { [] } }
+    fn store(page: u64, is_local: bool, name: Option<str>, value: Option<str>) { note(page, "store $is_local ${name ?? "all"} ${value ?? "gone"}") }
     fn blocks_scripts(page: u64) -> bool { std.hot.with_box<TestPage, bool>(page) { p => p.is_blocked } }
     fn follow(page: u64, link: dom.NodeId) { note(page, "follow ${link.ix}") }
     fn submit(page: u64, form: dom.NodeId, button: dom.NodeId) { note(page, "submit ${form.ix}${if button.is_none() { "" } else { " with ${button.ix}" }}") }

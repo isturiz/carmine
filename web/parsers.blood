@@ -1,0 +1,141 @@
+/// `DOMParser` and `XMLSerializer`, HTML sections 8.5.1 and 8.5.8, and documents that aren't shown.
+namespace web
+
+/// Copies a document that was parsed by itself into the arena of this one, as another document.
+fn World.adopt_parsed(mut w: World, from: dom.Document) -> dom.NodeId {
+    let top = w.new_document()
+    let todo: Vec<(dom.NodeId, dom.NodeId)> = [(dom.DOCUMENT, top)]
+    while todo.try_pop() is .Some((x, to)) {
+        let c = from.node(x).first
+        while !c.is_none() {
+            let y = w.copy_from(from, c)
+            w.doc.insert(to, y)
+            // The parser knows only the namespaces of the web; others are named by the attributes around.
+            if from.node(c).kind == .Element && from.node(c).space == .Other && w.named_space(y) is .Some(s) { w.spaces.insert(y.ix, s) }
+            todo.push((c, y))
+            c = from.node(c).next
+        }
+        let content = from.node(x).content
+        if !content.is_none() && from.node(content).role == .Contents { todo.push((content, w.doc.node(to).content)) }
+    }
+    top
+}
+
+/// The namespace that `xmlns` attributes give an element.
+priv fn World.named_space(w: World, id: dom.NodeId) -> Option<str> {
+    let prefix = prefix_of(w.doc.names.text(w.doc.node(id).name).to_owned())
+    let name = if prefix is .Some(p) { "xmlns:$p" } else { "xmlns" }
+    let at = id
+    while !at.is_none() && w.doc.node(at).kind == .Element {
+        if w.doc.attr(at, name) is .Some(v) { return if v.is_empty() { .None } else { .Some(v.to_owned()) } }
+        at = w.doc.node(at).parent
+    }
+    .None
+}
+
+/// One node of another arena.
+priv fn World.copy_from(mut w: World, from: dom.Document, id: dom.NodeId) -> dom.NodeId {
+    let n = from.node(id)
+    match n.kind {
+        .Text => w.doc.create_text(n.text),
+        .Comment => w.doc.create_comment(n.text),
+        .Instruction => w.doc.create_instruction(from.names.text(n.name).to_owned(), n.text),
+        .Doctype | .Element => {
+            let attrs: Vec<dom.Attr> = []
+            for x in n.attrs { attrs.push(dom.Attr { name: w.doc.names.intern(from.names.text(x.name).to_owned()), value: x.value.clone(), space: x.space }) }
+            let name = w.doc.names.intern(from.names.text(n.name).to_owned())
+            let y = w.doc.create_element_of(name, n.space, move attrs)
+            if n.kind == .Doctype { w.doc.nodes[y.at()].kind = .Doctype }
+            if w.doc.is(y, "template") { let _ = w.doc.create_contents(y) }
+            // Scripts in it never run.
+            if w.doc.is(y, "script") { w.started.insert(y.ix) }
+            y
+        }
+        _ => w.doc.create_fragment(),
+    }
+}
+
+/// What stands for a document that isn't well-formed, as other browsers have it.
+priv const BAD_XML: str = "<parsererror xmlns=\"http://www.mozilla.org/newlayout/xml/parsererror.xml\">XML Parsing Error</parsererror>"
+
+fn impl_parsers(mut vm: js.Vm, op: u32, _me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    match op {
+        NEW_DOM_PARSER => { let proto = proto_for(mut vm, a.target, I_DOM_PARSER)?; vm.new_host_object(proto, I_DOM_PARSER, 0, false) }
+        DOM_PARSER_PARSE_FROM_STRING => {
+            let (text, kind) = (text_of(mut vm, vm.arg(a, 0)), text_of(mut vm, vm.arg(a, 1)))
+            let key = vm.seed
+            let options = markup.Options { charset: .Some("utf-8"), scripting: false }
+            let doc = if kind == "text/html" { markup.parse(text, options, world_key(key)) } else {
+                let r = markup.parse_xml(text, options, world_key(key))
+                if r.error.is_none() { r.document } else { markup.parse_xml(BAD_XML, markup.Options { charset: .Some("utf-8") }, world_key(key)).document }
+            }
+            let n = world(vm) { w => let d = w.adopt_parsed(doc); if kind != "text/html" { w.xml.insert(d.ix, kind.clone()) }; d }
+            wrap(mut vm, n)
+        }
+        NEW_XML_SERIALIZER => { let proto = proto_for(mut vm, a.target, I_XML_SERIALIZER)?; vm.new_host_object(proto, I_XML_SERIALIZER, 0, false) }
+        XML_SERIALIZER_SERIALIZE_TO_STRING => {
+            let n = node_of(vm, vm.arg(a, 0))
+            let s = world(vm) { w => let out: str = ""; if !n.is_none() { w.write_xml(n, "", mut out) }; out }
+            vm.string(s)
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+/// A key for the names of another document, from the one of the engine.
+priv fn world_key(seed: u64) -> std.crypto.SipKey {
+    let b = Vec.filled<u8>(16, 0)
+    for i in 0..8u64 { b[i] = (seed >> i * 8 & 255).to_u8(); b[i + 8] = (seed >> i * 8 & 255).to_u8() ^ 0x5a }
+    std.crypto.SipKey.from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]])
+}
+
+/// "XML serialization" (DOM Parsing, section 3.2.1), with the namespace named where it changes.
+fn World.write_xml(w: World, id: dom.NodeId, around: str, mut out: str) {
+    // Each entry is a node to write, or the end tag of one that was begun, and the namespace around it.
+    let todo: Vec<(dom.NodeId, bool, str)> = [(id, false, around.clone())]
+    while todo.try_pop() is .Some((at, is_end, space)) {
+        let n = w.doc.node(at)
+        let name = w.doc.names.text(n.name)
+        if is_end { out.push("</$name>"); continue }
+        match n.kind {
+            .Text => out.push(escaped(n.text, false)),
+            .Comment => out.push("<!--${n.text}-->"),
+            .Instruction => out.push("<?$name ${n.text}?>"),
+            .Doctype => {
+                out.push("<!DOCTYPE $name")
+                let (p, s) = (if w.doc.attr(at, "public") is .Some(v) { v.to_owned() } else { "" }, if w.doc.attr(at, "system") is .Some(v) { v.to_owned() } else { "" })
+                if !p.is_empty() { out.push(" PUBLIC \"$p\"") } else if !s.is_empty() { out.push(" SYSTEM") }
+                if !s.is_empty() { out.push(" \"$s\"") }
+                out.push(">")
+            }
+            .Document | .Fragment => for c in reversed(w.children_of(at)) { todo.push((c, false, space.clone())) },
+            .Element => {
+                let own = w.space_of(at) ?? ""
+                out.push("<$name")
+                if own != space && prefix_of(name.to_owned()).is_none() && w.doc.attr(at, "xmlns").is_none() { out.push(" xmlns=\"${escaped(own, true)}\"") }
+                for x in n.attrs { out.push(" ${w.doc.names.text(x.name)}=\"${escaped(x.value, true)}\"") }
+                let inside = if n.content.is_none() || n.role == .Host { at } else { n.content }
+                let children = w.children_of(inside)
+                if children.is_empty() {
+                    // Elements of HTML that may have content get an end tag even without it.
+                    out.push(if n.space != .Html { "/>" } else if is_void(name) { " />" } else { "></$name>" })
+                    continue
+                }
+                out.push(">")
+                todo.push((at, true, space.clone()))
+                for c in reversed(children) { todo.push((c, false, own.clone())) }
+            }
+        }
+    }
+}
+
+priv fn reversed(move all: Vec<dom.NodeId>) -> Vec<dom.NodeId> { all.reverse(); all }
+
+priv fn is_void(name: str) -> bool {
+    match name { "area" | "base" | "basefont" | "bgsound" | "br" | "col" | "embed" | "frame" | "hr" | "img" | "input" | "keygen" | "link" | "meta" | "param" | "source" | "track" | "wbr" => true, _ => false }
+}
+
+priv fn escaped(text: str, in_attribute: bool) -> str {
+    let s = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    if in_attribute { s.replace("\"", "&quot;").replace("\t", "&#9;").replace("\n", "&#10;").replace("\r", "&#13;") } else { s }
+}

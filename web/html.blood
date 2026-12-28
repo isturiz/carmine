@@ -1,4 +1,4 @@
-/// `HTMLElement` and the elements that need little: `<template>` and `<slot>`. HTML sections 3.2, 4.12.3 and 4.12.4.
+/// `HTMLElement` and the elements that need little: `<template>`, `<slot>`, `<base>`, `<dialog>`. HTML sections 3.2, 4.11 and 4.12.
 namespace web
 
 fn impl_html(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
@@ -11,6 +11,55 @@ fn impl_html(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js
             keep(vm, id, KEPT_DATASET, v)
             v
         }
+        HTML_ELEMENT_HIDDEN => {
+            let .Some(v) = attr_of(vm, id, "hidden") else { return js.FALSE }
+            if std.text.eq_ignore_ascii_case(v, "until-found") { vm.string("until-found") } else { js.TRUE }
+        }
+        SET_HTML_ELEMENT_HIDDEN => {
+            let v = vm.arg(a, 0)
+            if v.is_string() && std.text.eq_ignore_ascii_case(vm.heap.text(v.handle()), "until-found") { change_attr(mut vm, id, "hidden", .Some("until-found")); return js.UNDEFINED }
+            let is_on = if v.is_double() && v.as_f64().is_nan() { false } else { vm.to_bool(v) }
+            change_attr(mut vm, id, "hidden", if is_on { .Some("") } else { .None })
+            js.UNDEFINED
+        }
+        HTML_ELEMENT_TRANSLATE => js.Value.bool(inherits(vm, id, "translate", "yes", "no", true)),
+        SET_HTML_ELEMENT_TRANSLATE => { change_attr(mut vm, id, "translate", .Some(if vm.arg(a, 0) == js.TRUE { "yes" } else { "no" })); js.UNDEFINED }
+        HTML_ELEMENT_SPELLCHECK => js.Value.bool(inherits(vm, id, "spellcheck", "true", "false", true)),
+        SET_HTML_ELEMENT_SPELLCHECK => { change_attr(mut vm, id, "spellcheck", .Some(if vm.arg(a, 0) == js.TRUE { "true" } else { "false" })); js.UNDEFINED }
+        HTML_ELEMENT_DRAGGABLE => {
+            js.Value.bool(world(vm) { w =>
+                if w.doc.attr(id, "draggable") is .Some(v) { if std.text.eq_ignore_ascii_case(v, "true") { return true }; if std.text.eq_ignore_ascii_case(v, "false") { return false } }
+                w.doc.is(id, "img") || w.doc.is(id, "a") && w.doc.attr(id, "href").is_some()
+            })
+        }
+        SET_HTML_ELEMENT_DRAGGABLE => { change_attr(mut vm, id, "draggable", .Some(if vm.arg(a, 0) == js.TRUE { "true" } else { "false" })); js.UNDEFINED }
+        HTML_ELEMENT_AUTOCAPITALIZE => {
+            let s = match std.text.ascii_lower_str(attr_of(vm, id, "autocapitalize") ?? "-") { "-" | "" => "", "off" | "none" => "none", "words" => "words", "characters" => "characters", _ => "sentences" }
+            vm.string(s)
+        }
+        HTML_OR_SVG_OR_MATH_ML_ELEMENT_NONCE => { let s = attr_of(vm, id, "nonce") ?? ""; vm.string(s) }
+        SET_HTML_OR_SVG_OR_MATH_ML_ELEMENT_NONCE => { let s = text_of(mut vm, vm.arg(a, 0)); change_attr(mut vm, id, "nonce", .Some(s)); js.UNDEFINED }
+        HTML_ELEMENT_INNER_TEXT | HTML_ELEMENT_OUTER_TEXT | HTML_SCRIPT_ELEMENT_INNER_TEXT => { let s = world(vm) { w => if w.doc.is_connected(id) { Page.shown_text(w.page, mut w.doc, id) ?? w.text_below(id) } else { w.text_below(id) } }; vm.string(s) }
+        SET_HTML_ELEMENT_INNER_TEXT => {
+            let s = text_of(mut vm, vm.arg(a, 0))
+            let f = text_with_breaks(vm, s)
+            replace_all(mut vm, id, f)
+            js.UNDEFINED
+        }
+        SET_HTML_ELEMENT_OUTER_TEXT => {
+            let parent = world_parent(vm, id)
+            if parent.is_none() { fail dom_error(mut vm, "NoModificationAllowedError", "The element has no parent") }
+            let s = text_of(mut vm, vm.arg(a, 0))
+            let f = text_with_breaks(vm, s)
+            let is_empty = world(vm) { w => w.doc.node(f).first.is_none() }
+            if is_empty { f = world(vm) { w => w.doc.create_text("") } }
+            replace(mut vm, parent, f, id)?
+            js.UNDEFINED
+        }
+        SET_HTML_SCRIPT_ELEMENT_INNER_TEXT | SET_HTML_SCRIPT_ELEMENT_TEXT_CONTENT => { let s = text_of(mut vm, vm.arg(a, 0)); set_all_text(mut vm, id, s); js.UNDEFINED }
+        HTML_SCRIPT_ELEMENT_TEXT_CONTENT => { let s = world(vm) { w => w.text_below(id) }; vm.string(s) }
+        HTML_BASE_ELEMENT_HREF => { let s = world(vm) { w => let h = if w.doc.attr(id, "href") is .Some(v) { v.to_owned() } else { "" }; join(w.url, h) ?? h }; vm.string(s) }
+        SET_HTML_BASE_ELEMENT_HREF => { let s = text_of(mut vm, vm.arg(a, 0)); change_attr(mut vm, id, "href", .Some(s)); js.UNDEFINED }
         HTML_TEMPLATE_ELEMENT_CONTENT => {
             let n = world(vm) { w => if w.doc.node(id).content.is_none() { w.doc.create_contents(id) } else { w.doc.node(id).content } }
             wrap(mut vm, n)
@@ -40,6 +89,53 @@ fn impl_html(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js
             world(vm) { w => w.doc.assign_by_hand(id, nodes); w.doc.revision += 1 }
             js.UNDEFINED
         }
+        HTML_DIALOG_ELEMENT_SHOW | HTML_DIALOG_ELEMENT_SHOW_MODAL => {
+            let is_open = attr_of(vm, id, "open").is_some()
+            if op == HTML_DIALOG_ELEMENT_SHOW_MODAL {
+                let is_in = world(vm) { w => w.doc.is_connected(id) }
+                if is_open || !is_in { fail dom_error(mut vm, "InvalidStateError", "The dialog is already open, or not in a document") }
+            }
+            if !is_open { change_attr(mut vm, id, "open", .Some("")) }
+            js.UNDEFINED
+        }
+        HTML_DIALOG_ELEMENT_CLOSE => {
+            if a.n > 0 && !vm.arg(a, 0).is_undefined() { let s = text_of(mut vm, vm.arg(a, 0)); world(vm) { w => w.change_control(id) { c => c.value = .Some(s.clone()) } } }
+            if attr_of(vm, id, "open").is_none() { return js.UNDEFINED }
+            change_attr(mut vm, id, "open", .None)
+            queue_task(vm, Task.Fire { at: node_spot(id), kind: "close", bubbles: false })
+            js.UNDEFINED
+        }
+        HTML_DIALOG_ELEMENT_RETURN_VALUE => { let s = world(vm) { w => if w.controls.get_view(id.ix) is .Some(c) { c.value.clone() ?? "" } else { "" } }; vm.string(s) }
+        SET_HTML_DIALOG_ELEMENT_RETURN_VALUE => { let s = text_of(mut vm, vm.arg(a, 0)); world(vm) { w => w.change_control(id) { c => c.value = .Some(s.clone()) } }; js.UNDEFINED }
         _ => js.UNDEFINED,
+    }
+}
+
+/// An attribute with two values that counts for everything below it.
+priv fn inherits(vm: js.Vm, id: dom.NodeId, name: str, yes: str, no: str, usual: bool) -> bool {
+    world(vm) { w =>
+        let at = id
+        while !at.is_none() {
+            if w.doc.attr(at, name) is .Some(v) {
+                if v.is_empty() || std.text.eq_ignore_ascii_case(v, yes) { return true }
+                if std.text.eq_ignore_ascii_case(v, no) { return false }
+            }
+            at = w.doc.node(at).parent
+        }
+        usual
+    }
+}
+
+/// "Rendered text fragment": a text whose line breaks are `<br>`.
+priv fn text_with_breaks(vm: js.Vm, s: str) -> dom.NodeId {
+    world(vm) { w =>
+        let f = w.doc.create_fragment()
+        let is_first = true
+        for line in s.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+            if !is_first { let b = w.doc.create_element("br"); w.doc.insert(f, b) }
+            is_first = false
+            if !line.is_empty() { let t = w.doc.create_text(line); w.doc.insert(f, t) }
+        }
+        f
     }
 }

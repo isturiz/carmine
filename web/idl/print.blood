@@ -38,10 +38,10 @@ fn Maker.tables(mut m: Maker) -> str {
     for i in 0..m.rows.len() {
         let name = m.text(m.rows[i].name.clone())
         let r = m.rows[i]
-        rows.push(name | r.kind << 16u64 | r.flags << 20u64 | r.get << 28u64 | r.set << 38u64 | r.extra << 48u64)
+        rows.push(name | r.kind << 13u64 | r.flags << 17u64 | r.get << 22u64 | r.set << 34u64 | r.extra << 46u64)
         owners.push(r.face)
     }
-    out.push("/// For each member: 16 bits of name, 4 of kind, 8 of `RF_...`, 10 for the arm that gets or calls, 10 for the one that sets, 16 for what the kind needs besides.\n")
+    out.push("/// For each member: 13 bits of name, 4 of kind, 5 of `RF_...`, 12 for the arm that gets or calls, 12 for the one that sets, 18 for what the kind needs besides.\n")
     out.push(numbers("ROWS", "u64", rows))
     out.push("/// The interface of each member.\n")
     out.push(numbers("ROW_FACES", "u16", owners))

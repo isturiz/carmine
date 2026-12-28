@@ -1,0 +1,133 @@
+/// `<table>` and its parts, HTML section 4.9.
+namespace web
+
+/// The first child with a tag.
+fn World.child_named(w: World, n: dom.NodeId, tag: str) -> dom.NodeId {
+    let at = w.doc.node(n).first
+    while !at.is_none() && !w.doc.is(at, tag) { at = w.doc.node(at).next }
+    at
+}
+
+priv fn World.is_section(w: World, n: dom.NodeId) -> bool { w.doc.is(n, "tbody") || w.doc.is(n, "thead") || w.doc.is(n, "tfoot") }
+
+/// The rows of a table: those of heads first, those of feet last. Of a section: its own.
+fn World.rows_of(w: World, n: dom.NodeId) -> Vec<dom.NodeId> {
+    if w.is_section(n) { return w.children_of(n).filter({ c => w.doc.is(c, "tr") }) }
+    let (head, body, foot): (Vec<dom.NodeId>, Vec<dom.NodeId>, Vec<dom.NodeId>) = ([], [], [])
+    for c in w.children_of(n) {
+        if w.doc.is(c, "tr") { body.push(c); continue }
+        if !w.is_section(c) { continue }
+        let rows = w.children_of(c).filter({ r => w.doc.is(r, "tr") })
+        if w.doc.is(c, "thead") { head.append_copy(rows) } else if w.doc.is(c, "tfoot") { foot.append_copy(rows) } else { body.append_copy(rows) }
+    }
+    head.append_copy(body)
+    head.append_copy(foot)
+    head
+}
+
+fn World.cells_of(w: World, row: dom.NodeId) -> Vec<dom.NodeId> { w.children_of(row).filter({ c => w.doc.is(c, "td") || w.doc.is(c, "th") }) }
+
+priv fn table_of(w: World, row: dom.NodeId) -> dom.NodeId {
+    let p = w.doc.node(row).parent
+    if p.is_none() || w.doc.is(p, "table") { return p }
+    let q = w.doc.node(p).parent
+    if w.is_section(p) && !q.is_none() && w.doc.is(q, "table") { q } else { dom.NONE }
+}
+
+priv fn make(vm: js.Vm, tag: str) -> dom.NodeId { world(vm) { w => w.doc.create_element(tag) } }
+
+/// Puts a caption, head or foot where it belongs in a table.
+priv fn place_part(mut vm: js.Vm, table: dom.NodeId, n: dom.NodeId, tag: str) needs { js.Host, Page } fails { js.Throw } {
+    let before = world(vm) { w =>
+        if tag == "caption" { return w.doc.node(table).first }
+        if tag == "tfoot" { return dom.NONE }
+        // A head goes behind captions and columns.
+        let at = w.doc.node(table).first
+        while !at.is_none() && (w.doc.node(at).kind != .Element || w.doc.is(at, "caption") || w.doc.is(at, "colgroup")) { at = w.doc.node(at).next }
+        at
+    }
+    insert(mut vm, table, n, before)?
+}
+
+fn impl_table_parts(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let id = node_in(me)
+    match op {
+        HTML_TABLE_ELEMENT_ROWS | HTML_TABLE_SECTION_ELEMENT_ROWS => live_list(mut vm, I_HTML_COLLECTION, L_ROWS, id),
+        HTML_TABLE_ELEMENT_T_BODIES => live_list(mut vm, I_HTML_COLLECTION, L_BODIES, id),
+        HTML_TABLE_ROW_ELEMENT_CELLS => live_list(mut vm, I_HTML_COLLECTION, L_CELLS, id),
+        HTML_TABLE_ELEMENT_CAPTION | HTML_TABLE_ELEMENT_T_HEAD | HTML_TABLE_ELEMENT_T_FOOT => {
+            let tag = if op == HTML_TABLE_ELEMENT_CAPTION { "caption" } else if op == HTML_TABLE_ELEMENT_T_HEAD { "thead" } else { "tfoot" }
+            let n = world(vm) { w => w.child_named(id, tag) }
+            wrap(mut vm, n)
+        }
+        SET_HTML_TABLE_ELEMENT_CAPTION | SET_HTML_TABLE_ELEMENT_T_HEAD | SET_HTML_TABLE_ELEMENT_T_FOOT => {
+            let tag = if op == SET_HTML_TABLE_ELEMENT_CAPTION { "caption" } else if op == SET_HTML_TABLE_ELEMENT_T_HEAD { "thead" } else { "tfoot" }
+            let n = node_of(vm, vm.arg(a, 0))
+            let (old, fits) = world(vm) { w => (w.child_named(id, tag), n.is_none() || w.doc.is(n, tag)) }
+            if !fits { fail hierarchy_error(mut vm, "Not a $tag element") }
+            if !old.is_none() { remove(mut vm, old) }
+            if !n.is_none() { place_part(mut vm, id, n, tag)? }
+            js.UNDEFINED
+        }
+        HTML_TABLE_ELEMENT_CREATE_CAPTION | HTML_TABLE_ELEMENT_CREATE_T_HEAD | HTML_TABLE_ELEMENT_CREATE_T_FOOT => {
+            let tag = if op == HTML_TABLE_ELEMENT_CREATE_CAPTION { "caption" } else if op == HTML_TABLE_ELEMENT_CREATE_T_HEAD { "thead" } else { "tfoot" }
+            let old = world(vm) { w => w.child_named(id, tag) }
+            if !old.is_none() { return wrap(mut vm, old) }
+            let n = make(vm, tag)
+            place_part(mut vm, id, n, tag)?
+            wrap(mut vm, n)
+        }
+        HTML_TABLE_ELEMENT_DELETE_CAPTION | HTML_TABLE_ELEMENT_DELETE_T_HEAD | HTML_TABLE_ELEMENT_DELETE_T_FOOT => {
+            let tag = if op == HTML_TABLE_ELEMENT_DELETE_CAPTION { "caption" } else if op == HTML_TABLE_ELEMENT_DELETE_T_HEAD { "thead" } else { "tfoot" }
+            let old = world(vm) { w => w.child_named(id, tag) }
+            if !old.is_none() { remove(mut vm, old) }
+            js.UNDEFINED
+        }
+        HTML_TABLE_ELEMENT_CREATE_T_BODY => {
+            let n = make(vm, "tbody")
+            let before = world(vm) { w => let last = dom.NONE; for c in w.children_of(id) { if w.doc.is(c, "tbody") { last = c } }; if last.is_none() { last } else { w.doc.node(last).next } }
+            insert(mut vm, id, n, before)?
+            wrap(mut vm, n)
+        }
+        HTML_TABLE_ELEMENT_INSERT_ROW => {
+            let i = vm.arg(a, 0).as_f64()
+            let (rows, body) = world(vm) { w => let last = dom.NONE; for c in w.children_of(id) { if w.doc.is(c, "tbody") { last = c } }; (w.rows_of(id), last) }
+            if i < -1.0 || i > rows.len().to_f64() { fail dom_error(mut vm, "IndexSizeError", "The index provided (${i.to_i64()}) is outside the range [-1, ${rows.len()}]") }
+            let row = make(vm, "tr")
+            if rows.is_empty() {
+                if body.is_none() { body = make(vm, "tbody"); insert(mut vm, id, body, dom.NONE)? }
+                insert(mut vm, body, row, dom.NONE)?
+            } else {
+                let at_end = i < 0.0 || i.to_u64() == rows.len()
+                let near = if at_end { rows[rows.len() - 1] } else { rows[i.to_u64()] }
+                insert(mut vm, world_parent(vm, near), row, if at_end { world(vm) { w => w.doc.node(near).next } } else { near })?
+            }
+            wrap(mut vm, row)
+        }
+        HTML_TABLE_SECTION_ELEMENT_INSERT_ROW | HTML_TABLE_ROW_ELEMENT_INSERT_CELL => {
+            let is_row = op == HTML_TABLE_ROW_ELEMENT_INSERT_CELL
+            let i = vm.arg(a, 0).as_f64()
+            let all = world(vm) { w => if is_row { w.cells_of(id) } else { w.rows_of(id) } }
+            if i < -1.0 || i > all.len().to_f64() { fail dom_error(mut vm, "IndexSizeError", "The value provided (${i.to_i64()}) is outside the range [-1, ${all.len()}]") }
+            let n = make(vm, if is_row { "td" } else { "tr" })
+            insert(mut vm, id, n, if i < 0.0 || i.to_u64() == all.len() { dom.NONE } else { all[i.to_u64()] })?
+            wrap(mut vm, n)
+        }
+        HTML_TABLE_ELEMENT_DELETE_ROW | HTML_TABLE_SECTION_ELEMENT_DELETE_ROW | HTML_TABLE_ROW_ELEMENT_DELETE_CELL => {
+            let i = vm.arg(a, 0).as_f64()
+            let all = world(vm) { w => if op == HTML_TABLE_ROW_ELEMENT_DELETE_CELL { w.cells_of(id) } else { w.rows_of(id) } }
+            if i < -1.0 || i >= all.len().to_f64() { fail dom_error(mut vm, "IndexSizeError", "The index provided (${i.to_i64()}) is outside the range") }
+            if all.is_empty() { return js.UNDEFINED }
+            remove(mut vm, if i < 0.0 { all[all.len() - 1] } else { all[i.to_u64()] })
+            js.UNDEFINED
+        }
+        HTML_TABLE_ROW_ELEMENT_ROW_INDEX => js.Value.int(world(vm) { w => let t = table_of(w, id); if t.is_none() { -1 } else { (w.rows_of(t).find_index({ r => r == id }) ?? 0).to_i32() } }),
+        HTML_TABLE_ROW_ELEMENT_SECTION_ROW_INDEX => js.Value.int(world(vm) { w =>
+            let p = w.doc.node(id).parent
+            if p.is_none() || !(w.is_section(p) || w.doc.is(p, "table")) { return -1 }
+            (w.rows_of(p).find_index({ r => r == id }) ?? 0).to_i32()
+        }),
+        HTML_TABLE_CELL_ELEMENT_CELL_INDEX => js.Value.int(world(vm) { w => let p = w.doc.node(id).parent; if p.is_none() || !w.doc.is(p, "tr") { -1 } else { (w.cells_of(p).find_index({ c => c == id }) ?? 0).to_i32() } }),
+        _ => js.UNDEFINED,
+    }
+}

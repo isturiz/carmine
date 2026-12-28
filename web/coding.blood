@@ -1,0 +1,119 @@
+/// Text and bytes: `TextEncoder`, `TextDecoder` (https://encoding.spec.whatwg.org/, section 7), `atob` and `btoa`.
+namespace web
+
+struct Coding { label: str, is_fatal: bool, keeps_bom: bool, decoder: Option<base.Decoder>, is_begun: bool }
+
+impl std.Default for Coding { fn default() -> Coding { Coding { label: "UTF-8", is_fatal: false, keeps_bom: false, decoder: .None, is_begun: false } } }
+
+/// The bytes of a buffer or a view on one.
+fn bytes_in(mut vm: js.Vm, v: js.Value) -> Vec<u8> fails { js.Throw } {
+    let .Some(b) = vm.bytes_of(v) else { fail vm.type_error("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'") }
+    b
+}
+
+fn impl_coding(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let slot = me & 0xffff_ffff
+    match op {
+        NEW_TEXT_ENCODER => { let proto = proto_for(mut vm, a.target, I_TEXT_ENCODER)?; vm.new_host_object(proto, I_TEXT_ENCODER, 0, false) }
+        TEXT_ENCODER_COMMON_ENCODING => vm.string("utf-8"),
+        TEXT_ENCODER_ENCODE => { let s = text_of(mut vm, vm.arg(a, 0)); vm.new_bytes(std.bytes.of_str(s))? }
+        TEXT_ENCODER_ENCODE_INTO => {
+            let s = text_of(mut vm, vm.arg(a, 0))
+            let room = bytes_in(mut vm, vm.arg(a, 1))?.len()
+            let b: [u8] = s
+            let end: u64 = 0
+            let read: u64 = 0
+            while end < b.len() {
+                let n: u64 = if b[end] < 0x80 { 1 } else if b[end] < 0xE0 { 2 } else if b[end] < 0xF0 { 3 } else { 4 }
+                if end + n > room { break }
+                end += n
+                read += if n == 4 { 2 } else { 1 }
+            }
+            vm.write_bytes(vm.arg(a, 1), b[0..end])
+            let o = vm.new_object()
+            vm.heap.keep(js.Value.obj(o))
+            vm.put_named(o, "read", js.Value.from_u64(read), js.PLAIN)
+            vm.put_named(o, "written", js.Value.from_u64(end), js.PLAIN)
+            js.Value.obj(o)
+        }
+        NEW_TEXT_DECODER => {
+            let proto = proto_for(mut vm, a.target, I_TEXT_DECODER)?
+            let label = text_of(mut vm, vm.arg(a, 0))
+            let d = read_dict(mut vm, vm.arg(a, 1), D_TEXT_DECODER_OPTIONS)?
+            let found = base.Encoding.from_label(label)
+            let .Some(e) = found else { fail vm.range_error("Failed to construct 'TextDecoder': The encoding label provided ('$label') is invalid") }
+            if e == .Replacement { fail vm.range_error("Failed to construct 'TextDecoder': The encoding label provided ('$label') is invalid") }
+            let c = Coding { label: e.name(), is_fatal: d[TEXT_DECODER_OPTIONS_FATAL.to_u64()] == js.TRUE, keeps_bom: d[TEXT_DECODER_OPTIONS_IGNORE_BOM.to_u64()] == js.TRUE, decoder: .None, is_begun: false }
+            let s = world(vm) { w => w.codings.put(c.clone()) }
+            vm.new_host_object(proto, I_TEXT_DECODER, s.to_u64(), false)
+        }
+        TEXT_DECODER_COMMON_ENCODING => { let s = world(vm) { w => std.text.ascii_lower_str(w.codings.items[slot].label.clone()) }; vm.string(s) }
+        TEXT_DECODER_COMMON_FATAL => js.Value.bool(world(vm) { w => w.codings.items[slot].is_fatal }),
+        TEXT_DECODER_COMMON_IGNORE_BOM => js.Value.bool(world(vm) { w => w.codings.items[slot].keeps_bom }),
+        TEXT_DECODER_DECODE => {
+            let bytes: Vec<u8> = if vm.arg(a, 0).is_undefined() { [] } else { bytes_in(mut vm, vm.arg(a, 0))? }
+            let d = read_dict(mut vm, vm.arg(a, 1), D_TEXT_DECODE_OPTIONS)?
+            let goes_on = d[TEXT_DECODE_OPTIONS_STREAM.to_u64()] == js.TRUE
+            let r: Option<str> = world(vm) { w =>
+                let c = std.mem.take(mut w.codings.items[slot])
+                let r = c.decode(bytes, goes_on)
+                w.codings.items[slot] = move c
+                r
+            }
+            if r is .Some(s) { vm.string(s) } else { fail vm.type_error("The encoded data was not valid") }
+        }
+        WINDOW_OR_WORKER_GLOBAL_SCOPE_BTOA => {
+            let s = vm.arg(a, 0).handle()
+            let bytes: Vec<u8> = []
+            for u in vm.heap.units(s) {
+                if u > 255 { fail dom_error(mut vm, "InvalidCharacterError", "The string to be encoded contains characters outside of the Latin1 range") }
+                bytes.push(u.to_u8())
+            }
+            let out = std.enc.base64_str(bytes, .Standard)
+            vm.string(out)
+        }
+        WINDOW_OR_WORKER_GLOBAL_SCOPE_ATOB => {
+            let s = text_of(mut vm, vm.arg(a, 0))
+            let .Some(b) = forgiving_base64(s) else { fail dom_error(mut vm, "InvalidCharacterError", "The string to be decoded is not correctly encoded") }
+            js.Value.str(vm.heap.str_from_latin1(b))
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+/// Decodes the next bytes. `None` if they are wrong and the decoder is fatal.
+priv fn Coding.decode(mut c: Coding, bytes: Vec<u8>, goes_on: bool) -> Option<str> {
+    let d = std.mem.take(mut c.decoder) ?? base.Decoder.new(base.Encoding.from_label(c.label) ?? base.Encoding.Utf8)
+    let out = std.bytes.Bytes.new()
+    d.push(bytes, mut out)
+    if goes_on { c.decoder = .Some(move d) } else { d.finish(mut out) }
+    let text = std.text.from_utf8_lossy(out)
+    if c.is_fatal && text.contains("\u{FFFD}") && !(c.label == "UTF-8" && (try std.text.from_utf8_slice(bytes)).is_ok()) { c.decoder = .None; c.is_begun = false; return .None }
+    // The mark at the beginning is no part of the text.
+    if !c.is_begun && !text.is_empty() {
+        c.is_begun = true
+        if !c.keeps_bom && c.label.starts_with("UTF-") && text.starts_with("\u{FEFF}") { text = text[3..text.len()].clone() }
+    }
+    if !goes_on { c.is_begun = false }
+    .Some(text)
+}
+
+/// "Forgiving-base64 decode" (https://infra.spec.whatwg.org/).
+fn forgiving_base64(text: str) -> Option<Vec<u8>> {
+    let b: Vec<u8> = []
+    for c in std.bytes.of_str(text) { if !is_html_space(c) { b.push(c) } }
+    if b.len() % 4 == 0 {
+        if b.len() > 0 && b[b.len() - 1] == '=' { b.truncate(b.len() - 1) }
+        if b.len() > 0 && b.len() % 4 == 3 && b[b.len() - 1] == '=' { b.truncate(b.len() - 1) }
+    }
+    if b.len() % 4 == 1 { return .None }
+    let out: Vec<u8> = []
+    let (bits, count): (u32, u32) = (0, 0)
+    for c in b {
+        let v = if c >= 'A' && c <= 'Z' { c - 'A' } else if c >= 'a' && c <= 'z' { c - 'a' + 26 } else if c >= '0' && c <= '9' { c - '0' + 52 } else if c == '+' { 62 } else if c == '/' { 63 } else { return .None }
+        bits = (bits << 6u32 | v.to_u32()) & 0xffffff
+        count += 6
+        if count >= 8 { count -= 8; out.push((bits >> count & 255).to_u8()) }
+    }
+    .Some(out)
+}

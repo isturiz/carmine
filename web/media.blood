@@ -1,0 +1,52 @@
+/// Pictures, sound and film as far as this browser has them: what can't be played says so, as the standard provides for.
+namespace web
+
+fn impl_media(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let id = node_in(me)
+    match op {
+        HTML_MEDIA_ELEMENT_CAN_PLAY_TYPE => js.Value.str(js.A_EMPTY),
+        HTML_MEDIA_ELEMENT_PLAY => fail dom_error(mut vm, "NotSupportedError", "The element has no supported sources"),
+        HTML_MEDIA_ELEMENT_PAUSE | HTML_MEDIA_ELEMENT_LOAD => js.UNDEFINED,
+        HTML_MEDIA_ELEMENT_PAUSED => js.TRUE,
+        HTML_MEDIA_ELEMENT_ENDED | HTML_MEDIA_ELEMENT_SEEKING => js.FALSE,
+        HTML_MEDIA_ELEMENT_DURATION => js.NAN,
+        HTML_MEDIA_ELEMENT_CURRENT_TIME | HTML_MEDIA_ELEMENT_READY_STATE | HTML_VIDEO_ELEMENT_VIDEO_WIDTH | HTML_VIDEO_ELEMENT_VIDEO_HEIGHT => js.ZERO,
+        SET_HTML_MEDIA_ELEMENT_CURRENT_TIME => js.UNDEFINED,
+        // "No source" once there is one to look at.
+        HTML_MEDIA_ELEMENT_NETWORK_STATE => js.Value.int(if attr_of(vm, id, "src").is_some() { 3 } else { 0 }),
+        HTML_MEDIA_ELEMENT_CURRENT_SRC => js.Value.str(js.A_EMPTY),
+        HTML_MEDIA_ELEMENT_ERROR => js.NULL,
+        HTML_MEDIA_ELEMENT_MUTED => js.Value.bool(world(vm) { w => w.is_mixed(id) || w.doc.attr(id, "muted").is_some() }),
+        SET_HTML_MEDIA_ELEMENT_MUTED => { let to = vm.arg(a, 0) == js.TRUE; world(vm) { w => w.set_mixed(id, to) }; js.UNDEFINED }
+        HTML_CANVAS_ELEMENT_GET_CONTEXT => js.NULL,
+        HTML_CANVAS_ELEMENT_WIDTH | HTML_CANVAS_ELEMENT_HEIGHT => {
+            let (name, usual) = if op == HTML_CANVAS_ELEMENT_WIDTH { ("width", 300i64) } else { ("height", 150i64) }
+            let n = parse_integer(attr_of(vm, id, name) ?? "") ?? usual
+            js.Value.num((if n < 0 || n > 2147483647 { usual } else { n }).to_f64())
+        }
+        SET_HTML_CANVAS_ELEMENT_WIDTH | SET_HTML_CANVAS_ELEMENT_HEIGHT => { let s = vm.to_text(vm.arg(a, 0))?; change_attr(mut vm, id, if op == SET_HTML_CANVAS_ELEMENT_WIDTH { "width" } else { "height" }, .Some(s)); js.UNDEFINED }
+        // Pictures, which the page loads
+        HTML_IMAGE_ELEMENT_NATURAL_WIDTH => js.Value.num(world(vm) { w => Page.picture(w.page, id) }.w.to_f64()),
+        HTML_IMAGE_ELEMENT_NATURAL_HEIGHT => js.Value.num(world(vm) { w => Page.picture(w.page, id) }.h.to_f64()),
+        HTML_IMAGE_ELEMENT_COMPLETE => js.Value.bool(world(vm) { w => (if w.doc.attr(id, "src") is .Some(s) { s.is_empty() } else { w.doc.attr(id, "srcset").is_none() }) || Page.picture(w.page, id).w > 0.0 }),
+        HTML_IMAGE_ELEMENT_CURRENT_SRC => { let s = world(vm) { w => if w.doc.attr(id, "src") is .Some(s) { w.resolve(s.to_owned()) ?? "" } else { "" } }; vm.string(s) }
+        HTML_IMAGE_ELEMENT_WIDTH | HTML_IMAGE_ELEMENT_HEIGHT | HTML_INPUT_ELEMENT_WIDTH | HTML_INPUT_ELEMENT_HEIGHT => {
+            let is_width = op == HTML_IMAGE_ELEMENT_WIDTH || op == HTML_INPUT_ELEMENT_WIDTH
+            // The size on the screen, or without one what the attribute or the picture says.
+            let b = world(vm) { w => if w.doc.is_connected(id) { Page.boxes(w.page, mut w.doc, id) } else { Boxes { border: [] } } }
+            if !b.border.is_empty() { return js.Value.num(std.f64.round((if is_width { b.border[0].w } else { b.border[0].h }).to_f64()) + 0.0) }
+            if op == HTML_INPUT_ELEMENT_WIDTH || op == HTML_INPUT_ELEMENT_HEIGHT { return js.ZERO }
+            let given = parse_integer(attr_of(vm, id, if is_width { "width" } else { "height" }) ?? "")
+            if given is .Some(n) && n >= 0 { return js.Value.num(n.to_f64()) }
+            let p = world(vm) { w => Page.picture(w.page, id) }
+            js.Value.num((if is_width { p.w } else { p.h }).to_f64())
+        }
+        SET_HTML_IMAGE_ELEMENT_WIDTH | SET_HTML_IMAGE_ELEMENT_HEIGHT | SET_HTML_INPUT_ELEMENT_WIDTH | SET_HTML_INPUT_ELEMENT_HEIGHT => {
+            let name = if op == SET_HTML_IMAGE_ELEMENT_WIDTH || op == SET_HTML_INPUT_ELEMENT_WIDTH { "width" } else { "height" }
+            let x = vm.arg(a, 0).as_f64()
+            change_attr(mut vm, id, name, .Some(if x > 2147483647.0 { "0" } else { vm.to_text(vm.arg(a, 0))? }))
+            js.UNDEFINED
+        }
+        _ => js.UNDEFINED,
+    }
+}

@@ -156,6 +156,8 @@ fn Maker.shape(mut m: Maker, all: Vec<Member>) -> u64 {
         required = std.num.min(required, need)
         if x.ty.name == "Promise" { bits |= 0x20000 }
     }
+    // What only some overloads have may be missing.
+    if all.len() > 1 { for i in required..types.len() { types[i] |= TF_OPTIONAL } }
     let row: Vec<u32> = [required.to_u32() | types.len().to_u32() << 8u32 | bits]
     for i in 0..types.len() { row.push(types[i]); row.push(defaults[i]) }
     m.sig(row)

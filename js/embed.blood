@@ -114,3 +114,53 @@ pub fn Vm.error_info(mut vm: Vm, v: Value) -> ErrorInfo {
 
 /// Makes text into a string value.
 pub fn Vm.string(mut vm: Vm, s: str) -> Value { Value.str(vm.heap.str_from(s)) }
+
+/// The bytes of an ArrayBuffer, a typed array or a DataView, copied. `None` for anything else, and for one whose buffer is gone.
+pub fn Vm.bytes_of(vm: Vm, v: Value) -> Option<Vec<u8>> {
+    let .Some((b, from, to)) = vm.byte_range(v) else { return .None }
+    .Some(vm.heap.buffers.items[b].bytes[from..to].to_vec())
+}
+
+/// Writes bytes at the beginning of a buffer or a view. What doesn't fit is left out.
+pub fn Vm.write_bytes(mut vm: Vm, v: Value, bytes: [u8]) {
+    let .Some((b, from, to)) = vm.byte_range(v) else { return }
+    for i in 0..std.num.min(bytes.len(), to - from) { vm.heap.buffers.items[b].bytes[from + i] = bytes[i] }
+}
+
+/// A buffer, and which of its bytes a value stands for.
+priv fn Vm.byte_range(vm: Vm, v: Value) -> Option<(u64, u64, u64)> {
+    if !v.is_object() { return .None }
+    let r = vm.heap.objs[v.handle().to_u64()]
+    if r.class == C_ARRAY_BUFFER {
+        let b = vm.heap.buffers.items[r.data.to_u64()]
+        return if b.detached { .None } else { .Some((r.data.to_u64(), 0, b.bytes.len())) }
+    }
+    if r.class != C_TYPED_ARRAY && r.class != C_DATA_VIEW { return .None }
+    let x = vm.heap.views.items[r.data.to_u64()]
+    let d = vm.buffer_ix(x.buffer)
+    let size = vm.heap.buffers.items[d].bytes.len()
+    if vm.heap.buffers.items[d].detached || x.offset > size { return .None }
+    let unit = if r.class == C_DATA_VIEW { 1 } else { type_size(x.kind) }
+    let end = if x.tracks { size } else { x.offset + x.length * unit }
+    if end > size { .None } else { .Some((d, x.offset, end)) }
+}
+
+/// A Uint8Array with these bytes.
+pub fn Vm.new_bytes(mut vm: Vm, bytes: [u8]) -> Value fails { Throw } {
+    let b = vm.new_buffer(vm.proto(I_ARRAY_BUFFER_PROTO), bytes.len(), false)?
+    vm.heap.keep(Value.obj(b))
+    vm.write_bytes(Value.obj(b), bytes)
+    Value.obj(vm.new_view(vm.proto(I_TYPED_PROTOS + T_U8.to_u32()), ViewData { buffer: b, offset: 0, length: bytes.len(), tracks: false, kind: T_U8 }))
+}
+
+/// The own enumerable properties of an object with names, without asking a proxy or an embedder: name, slot and attributes.
+pub fn Vm.plain_props(mut vm: Vm, o: u32) -> Vec<(str, u32, u8)> {
+    let out: Vec<(str, u32, u8)> = []
+    let i: u32 = 0
+    for p in vm.heap.shape_props(vm.heap.objs[o.to_u64()].shape).to_vec() {
+        let k = Key.of_id(p.id)
+        if p.id != 0 && !k.is_symbol() && (p.attrs & ENUMERABLE) != 0 { out.push((vm.heap.text(k.handle()), i, p.attrs)) }
+        i += 1
+    }
+    out
+}

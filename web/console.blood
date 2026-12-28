@@ -1,0 +1,124 @@
+/// `console` (https://console.spec.whatwg.org/).
+namespace web
+
+/// "Formatter": `%s` and its like take the next value, and the rest follows with spaces between.
+priv fn format(mut vm: js.Vm, values: Vec<js.Value>) -> str needs { js.Host } fails { js.Throw } {
+    let out: str = ""
+    let next: u64 = 0
+    if values.len() > 1 && values[0].is_string() {
+        let text = vm.heap.text(values[0].handle())
+        next = 1
+        let b: [u8] = text
+        let i: u64 = 0
+        while i < b.len() {
+            let at = std.bytes.find_byte(b, i, b.len(), '%')
+            out.push(text[i..at])
+            if at + 1 >= b.len() { out.push(text[at..b.len()]); break }
+            let what = b[at + 1]
+            i = at + 2
+            if what == '%' { out.push("%"); continue }
+            let takes = what == 's' || what == 'd' || what == 'i' || what == 'f' || what == 'o' || what == 'O' || what == 'c'
+            if !takes || next >= values.len() { out.push("%"); i = at + 1; continue }
+            let v = values[next]
+            next += 1
+            match what {
+                's' => out.push(plain(mut vm, v)?),
+                'd' | 'i' => out.push(if v.is_symbol() { "NaN" } else { let x = std.f64.trunc(vm.to_number(v)?); vm.show_value(js.Value.num(x)) }),
+                'f' => out.push(if v.is_symbol() { "NaN" } else { let x = vm.to_number(v)?; vm.show_value(js.Value.num(x)) }),
+                // Styles aren't shown.
+                'c' => {}
+                _ => out.push(vm.show_value(v)),
+            }
+        }
+    }
+    for i in next..values.len() {
+        if i > 0 { out.push(" ") }
+        out.push(plain(mut vm, values[i])?)
+    }
+    out
+}
+
+priv fn plain(mut vm: js.Vm, v: js.Value) -> str needs { js.Host } fails { js.Throw } {
+    if v.is_string() { return vm.heap.text(v.handle()) }
+    if vm.host_of(v) is .Some(h) && h.class == I_DOM_EXCEPTION { return world(vm) { w => "${w.errors.items[h.slot].name}: ${w.errors.items[h.slot].message}" } }
+    if v.is_object() && vm.heap.class_of(v.handle()) == js.C_ERROR { return vm.plain_text(v, js.A_STACK, "Error") }
+    inspect(mut vm, v, 0)
+}
+
+/// How many entries of an object are shown, and how deep.
+priv const MAX_SHOWN: u64 = 30
+priv const MAX_DEPTH: u32 = 2
+
+/// A value for people: what is in arrays and plain objects, and elements by their start tag. Getters aren't called.
+priv fn inspect(mut vm: js.Vm, v: js.Value, depth: u32) -> str {
+    if v.is_string() { return "'${vm.heap.text(v.handle())}'" }
+    if !v.is_object() { return vm.show_value(v) }
+    let n = node_of(vm, v)
+    if !n.is_none() {
+        return world(vm) { w =>
+            if w.doc.node(n).kind != .Element { return w.node_name(n) }
+            let out = "<${w.doc.names.text(w.doc.node(n).name)}"
+            for x in w.doc.node(n).attrs { out.push(" ${w.doc.names.text(x.name)}=\"${x.value}\"") }
+            "$out>"
+        }
+    }
+    if vm.is_callable(v) { return "function ${vm.function_name(v.handle())}" }
+    let class = vm.heap.class_of(v.handle())
+    if class != js.C_ARRAY && class != js.C_OBJECT { return vm.show_value(v) }
+    let is_array = class == js.C_ARRAY
+    if depth >= MAX_DEPTH { return if is_array { "[…]" } else { "{…}" } }
+    let parts: Vec<str> = []
+    if is_array {
+        for i in vm.heap.elem_indices(v.handle()) {
+            if parts.len() >= MAX_SHOWN { parts.push("…"); break }
+            let (x, attrs) = vm.heap.find_elem(v.handle(), i)
+            parts.push(if (attrs & js.ACCESSOR) != 0 { "(getter)" } else { inspect(mut vm, x, depth + 1) })
+        }
+        return "[${std.text.join(parts, ", ")}]"
+    }
+    for (name, slot, attrs) in vm.plain_props(v.handle()) {
+        if parts.len() >= MAX_SHOWN { parts.push("…"); break }
+        parts.push("$name: ${if (attrs & js.ACCESSOR) != 0 { "(getter)" } else { let x = vm.slot_value(v.handle(), slot); inspect(mut vm, x, depth + 1) }}")
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+fn impl_console(mut vm: js.Vm, op: u32, _me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let page = page_of(vm.host_data)
+    match op {
+        CONSOLE_LOG | CONSOLE_INFO | CONSOLE_DEBUG | CONSOLE_WARN | CONSOLE_ERROR | CONSOLE_TRACE | CONSOLE_DIRXML | CONSOLE_GROUP | CONSOLE_GROUP_COLLAPSED => {
+            let text = format(mut vm, vm.args_from(a, 0))?
+            let level = match op { CONSOLE_WARN => "warn", CONSOLE_ERROR => "error", CONSOLE_INFO => "info", CONSOLE_DEBUG => "debug", CONSOLE_TRACE => "trace", _ => "log" }
+            if op == CONSOLE_TRACE { let s = vm.stack_text("Trace", 0); text = "$text\n${vm.heap.text(s)}" }
+            let depth = world(vm) { w => w.groups }
+            Page.console(page, level, "${std.text.repeat("  ", depth)}$text")
+            if op == CONSOLE_GROUP || op == CONSOLE_GROUP_COLLAPSED { world(vm) { w => if w.groups < 20 { w.groups += 1 } } }
+            js.UNDEFINED
+        }
+        CONSOLE_GROUP_END => { world(vm) { w => if w.groups > 0 { w.groups -= 1 } }; js.UNDEFINED }
+        CONSOLE_DIR | CONSOLE_TABLE => { let s = vm.show_value(vm.arg(a, 0)); Page.console(page, "log", s); js.UNDEFINED }
+        CONSOLE_ASSERT => {
+            if vm.arg(a, 0) == js.TRUE { return js.UNDEFINED }
+            let text = format(mut vm, vm.args_from(a, 1))?
+            Page.console(page, "error", if text.is_empty() { "Assertion failed" } else { "Assertion failed: $text" })
+            js.UNDEFINED
+        }
+        CONSOLE_CLEAR => js.UNDEFINED,
+        CONSOLE_COUNT => {
+            let label = text_of(mut vm, vm.arg(a, 0))
+            let n = world(vm) { w => let n = (w.counts.get_cloned(label) ?? 0) + 1; w.counts.insert(label.clone(), n); n }
+            Page.console(page, "log", "$label: $n")
+            js.UNDEFINED
+        }
+        CONSOLE_COUNT_RESET => { let label = text_of(mut vm, vm.arg(a, 0)); world(vm) { w => let _ = w.counts.remove(label) }; js.UNDEFINED }
+        CONSOLE_TIME => { let label = text_of(mut vm, vm.arg(a, 0)); let now = time_now(vm); world(vm) { w => w.clocks.insert(label.clone(), now) }; js.UNDEFINED }
+        CONSOLE_TIME_LOG | CONSOLE_TIME_END => {
+            let label = text_of(mut vm, vm.arg(a, 0))
+            let now = time_now(vm)
+            let start: Option<f64> = world(vm) { w => if op == CONSOLE_TIME_END { w.clocks.remove(label) } else { w.clocks.get_cloned(label) } }
+            if start is .Some(t) { Page.console(page, "log", "$label: ${std.text.fmt_f64_fixed(now - t, 3)} ms") } else { Page.console(page, "warn", "Timer '$label' does not exist") }
+            js.UNDEFINED
+        }
+        _ => js.UNDEFINED,
+    }
+}

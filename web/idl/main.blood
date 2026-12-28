@@ -197,8 +197,12 @@ fn make(move lib: Library, hand: Vec<(str, str)>) -> Maker fails { Wrong } {
         if is_dict && m.names_it("D_${constant(n)}") { let _ = m.dict(n) }
     }
     for f in 1..m.faces.len() { m.fill(f) }
-    for a in m.arms { if !a.is_used { fail Wrong { what: "${m.files[a.file]}: no member for ${a.name}" } } }
+    let unknown: str = ""
+    for a in m.arms { if !a.is_used { unknown.push("\n${m.files[a.file]}: ${a.name}") } }
+    if !unknown.is_empty() { fail Wrong { what: "arms for which there is no member:$unknown" } }
     m.missing.sort()
+    // What `tables` packs into a row.
+    if m.arms.len() > 4095 || m.texts.len() > 7000 || m.sigs.len() > 262143 { fail Wrong { what: "the rows have no room for so much" } }
     m
 }
 

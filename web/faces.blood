@@ -33,12 +33,12 @@ const FACE_INIT: u64 = 8
 fn face(f: u32, what: u64) -> u32 { FACES[f.to_u64() * FACE_SIZE + what] }
 fn face_name(f: u32) -> str { TEXTS[face(f, FACE_NAME).to_u64()] }
 
-fn row_name(row: u64) -> str { TEXTS[row & 0xffff] }
-fn row_kind(row: u64) -> u32 { (row >> 16u64 & 15).to_u32() }
-fn row_flags(row: u64) -> u64 { row >> 20u64 & 255 }
-fn row_get(row: u64) -> u32 { (row >> 28u64 & 1023).to_u32() }
-fn row_set(row: u64) -> u32 { (row >> 38u64 & 1023).to_u32() }
-fn row_extra(row: u64) -> u32 { (row >> 48u64).to_u32() }
+fn row_name(row: u64) -> str { TEXTS[row & 0x1fff] }
+fn row_kind(row: u64) -> u32 { (row >> 13u64 & 15).to_u32() }
+fn row_flags(row: u64) -> u64 { row >> 17u64 & 31 }
+fn row_get(row: u64) -> u32 { (row >> 22u64 & 4095).to_u32() }
+fn row_set(row: u64) -> u32 { (row >> 34u64 & 4095).to_u32() }
+fn row_extra(row: u64) -> u32 { (row >> 46u64).to_u32() }
 
 /// How many interfaces there are, with the empty one.
 fn face_count() -> u32 { (FACES.len() / FACE_SIZE).to_u32() }
@@ -75,6 +75,10 @@ fn build_faces(mut vm: js.Vm) {
         if (flags & FF_HIDDEN) == 0 { vm.put_named(g, name, js.Value.obj(maker), js.HIDDEN) }
     }
     vm.heap.set_proto(g, protos[I_WINDOW.to_u64()])
+    // Between the prototype of the window and EventTarget's stands the object that knows elements by name, 3.7.4.
+    let named = vm.new_host_object(protos[I_EVENT_TARGET.to_u64()], NAMED_ELEMENTS, 0, true)
+    vm.put_tag(named.handle(), "WindowProperties")
+    vm.heap.set_proto(protos[I_WINDOW.to_u64()], named.handle())
     world(vm) { w =>
         w.protos = protos.clone()
         w.makers = makers.clone()
@@ -126,8 +130,8 @@ priv fn add_member(mut vm: js.Vm, object: u32, maker: u32, i: u32) {
             share(mut vm, object, "values", "@@iterator", js.HIDDEN)
             for n in ["entries", "keys", "values", "forEach"] { share(mut vm, object, n, n, js.PLAIN) }
         }
-        // Not there until pairs are.
-        K_PAIRS | K_NONE => {}
+        K_PAIRS => add_pairs(mut vm, object, i),
+        K_NONE => {}
         _ => {
             let get = vm.host_function(i * 2, "get $name", 0, js.UNDEFINED, js.UNDEFINED, js.UNDEFINED)
             let set = if can_set(row) { vm.host_function(i * 2 + 1, "set $name", 1, js.UNDEFINED, js.UNDEFINED, js.UNDEFINED) } else { js.UNDEFINED }
