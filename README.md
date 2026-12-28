@@ -5,6 +5,15 @@ A web browser written from scratch in [Blood](https://blood-lang.org): its own H
 > [!WARNING]
 > **Carmine can't browse the web yet.** It is at its very start. When it can, it will still be an experiment: nobody has audited its security or the TLS it uses. Don't sign in anywhere with it, and don't use it for anything that matters.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/design/pictures/classic-dark-new-tab.png">
+  <img alt="The new tab page in Carmine's default style, with a clock and four favourite sites" src="docs/design/pictures/classic-light-new-tab.png">
+</picture>
+
+The interface is data, so it can be exchanged as a whole. This is the second style, with tabs at the side. The page in it is a drawn stand-in, since the engine isn't joined to the window yet, and the sites are invented.
+
+<img alt="Carmine with its tabs in a column at the left, showing a drawn test page" src="docs/design/pictures/side-light-page.png">
+
 ## Where it stands
 
 The packages and what they hand each other are settled, and the engine is being written. [`docs/STATE.md`](docs/STATE.md) has the list of what the first version must do, and what is done. [`docs/PLAN.md`](docs/PLAN.md) has the phases after that, each with a measurable end.
