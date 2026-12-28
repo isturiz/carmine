@@ -32,10 +32,10 @@ fn Page.input(mut p: Page, event: ipc.Input) needs { Wire, Engine, Scripts } {
         .KeyDown { key, text: typed, keys, repeat: _ } => p.key(key, typed, keys)
         .KeyUp { key: _, keys: _ } => { let _ = Scripts.event(mut p.doc, p.key_target(), "keyup") }
         .Insert { text: typed } => p.type_text(typed)
-        .Marked { text: marked, caret: _ } => p.mark_text(marked)
+        .Marked { text: marked, caret } => p.mark_text(marked, caret)
         .Focus { on } => {
             p.window.focused = on
-            if p.field is .Some(f) { p.field = .Some(Field { is_lit: on, turns: Wire.now_ms() + BLINK_MS, ..f }); p.screen.spoil() }
+            p.light_caret(.Some(on), Wire.now_ms())
         }
     }
 }
@@ -46,8 +46,7 @@ priv fn Page.mouse_to(mut p: Page, x: f32, y: f32) needs { Wire, Engine } {
     let (cx, cy) = (x / p.window.zoom, y / p.window.zoom)
     p.mouse.at = .Some(base.Point { x, y })
     if p.mouse.is_selecting {
-        if p.field.is_some() { p.caret_to(cx, cy, true) }
-        else if p.selection is .Some(s) && p.place_at(cx, cy) is .Some(to) { p.select(.Some(Selection { from: s.from, to })) }
+        if p.field.is_some() { p.caret_to(cx, cy, .None, true) } else { p.drag_selection(cx, cy) }
         return
     }
     let hit = p.hit(cx, cy)
@@ -109,8 +108,7 @@ priv fn Page.press(mut p: Page, x: f32, y: f32, button: u8, clicks: u8, keys: ip
     if !target.is_none() && is_text_field(p.doc, target) && !is_off(p.doc, target) {
         p.select(.None)
         p.focus(target, false)
-        p.caret_to(cx, cy, keys.shift)
-        if clicks >= 2 { p.caret_takes(clicks >= 3) }
+        p.caret_to(cx, cy, .Some(clicks), keys.shift)
         p.mouse.is_selecting = true
         return
     }
@@ -118,31 +116,8 @@ priv fn Page.press(mut p: Page, x: f32, y: f32, button: u8, clicks: u8, keys: ip
     p.focus(if p.can_focus(target) { target } else { dom.NONE }, false)
     let is_control = !target.is_none() && !p.doc.is(target, "a") && !p.doc.is(target, "area") && !p.doc.is(target, "label") && !p.doc.is(target, "summary")
     if is_control { return }
-    let .Some(at) = p.place_at(cx, cy) else { p.select(.None); return }
-    if keys.shift && p.selection is .Some(s) { p.select(.Some(Selection { from: s.from, to: at })) }
-    else if clicks == 2 {
-        let (from, to) = word_around(p.doc.node(at.node).text, at.byte.to_u64())
-        p.select(.Some(Selection { from: Place { node: at.node, byte: from.to_u32() }, to: Place { node: at.node, byte: to.to_u32() } }))
-    } else if clicks >= 3 { p.select(.Some(p.paragraph_of(at))) }
-    else { p.select(.Some(Selection { from: at, to: at })) }
-    p.mouse.is_selecting = clicks < 2
-}
-
-/// All text of the block around a place.
-priv fn Page.paragraph_of(p: Page, at: Place) -> Selection {
-    let block = p.element(at.node)
-    while !block.is_none() && !is_block(p.style_of(block).display) && !p.doc.node(block).parent.is_none() { block = p.doc.node(block).parent }
-    if block.is_none() { return Selection { from: at, to: at } }
-    let (from, to) = (at, at)
-    let walk = p.doc.following(block, block)
-    while !walk.is_none() {
-        if p.doc.node(walk).kind == .Text && p.index.first.contains(walk.ix) {
-            if p.rank(walk) <= p.rank(from.node) { from = Place { node: if p.rank(walk) < p.rank(from.node) { walk } else { from.node }, byte: 0 } }
-            if p.rank(walk) >= p.rank(to.node) { to = Place { node: walk, byte: p.doc.node(walk).text.len().to_u32() } }
-        }
-        walk = p.doc.following(walk, block)
-    }
-    Selection { from, to }
+    p.begin_selection(cx, cy, clicks, keys.shift)
+    p.mouse.is_selecting = p.drag.is_some()
 }
 
 priv fn Page.release(mut p: Page, x: f32, y: f32, button: u8, keys: ipc.Keys) needs { Wire, Engine, Scripts } {
@@ -156,7 +131,7 @@ priv fn Page.release(mut p: Page, x: f32, y: f32, button: u8, keys: ipc.Keys) ne
     let pressed = p.mouse.pressed
     p.mouse.pressed = dom.NONE
     // Only what the button went down on is clicked, and not when text was selected on the way.
-    if target != pressed || was_selecting && p.selected().is_some() { return }
+    if target != pressed || was_selecting && p.has_selection() { return }
     if button == 1 && !target.is_none() && p.doc.is(target, "a") { p.follow(target, if keys.shift { .Front } else { .Behind }); return }
     if button != 0 { return }
     if target.is_none() { let _ = Scripts.event(mut p.doc, if node.is_none() { dom.DOCUMENT } else { node }, "click"); return }
@@ -306,11 +281,16 @@ priv fn Page.key(mut p: Page, key: str, typed: str, keys: ipc.Keys) needs { Wire
     if !Scripts.event(mut p.doc, target, "keydown") { return }
     if key == "Tab" && !keys.command && !keys.control && !keys.option { p.tab(keys.shift); return }
     if key == "Escape" { p.focus(dom.NONE, true); p.select(.None); return }
-    if p.edit(key, typed, keys) { return }
+    if p.edit_key(key, typed, keys) { return }
+    // Shift with an arrow moves the end of a selection that is there.
+    if keys.shift && p.has_selection() && edit.motion_for(key, edit.Keys { shift: true, control: keys.control, option: keys.option, command: keys.command }) is .Some(to) {
+        if p.selection is .Some(s) { p.select(.Some(p.reading.extend(s, to, p.reading.lines(p.tree)))) }
+        return
+    }
     if keys.command {
         match key {
-            "a" => p.select_all(),
-            "c" | "x" => Wire.send(.Selection { text: clipped(p.copied(), ipc.MAX_TEXT) }),
+            "a" => p.select(p.reading.everything()),
+            "c" | "x" => Wire.send(.Selection { text: if p.selection is .Some(s) { clipped(p.reading.copied(s), ipc.MAX_TEXT) } else { "" } }),
             "ArrowUp" => p.scroll_to(base.Point { x: p.scroll.x, y: 0.0 }),
             "ArrowDown" => p.scroll_to(base.Point { x: p.scroll.x, y: p.tree.size.h }),
             _ => (),
@@ -360,16 +340,16 @@ priv fn tab_index(doc: dom.Document, node: dom.NodeId) -> Option<i64> {
 
 /// Moves the focus to the next element that can have it, and after the last to the first (HTML, "sequential focus navigation").
 priv fn Page.tab(mut p: Page, back: bool) needs { Wire, Scripts } {
-    let stops: Vec<(i64, dom.NodeId)> = []
+    let stops: Vec<(i64, dom.NodeId, u64)> = []
     let at = p.doc.flat_following(dom.DOCUMENT, dom.DOCUMENT)
     while !at.is_none() {
         let n = tab_index(p.doc, at) ?? 0
-        if n >= 0 && p.can_focus(at) { stops.push((if n == 0 { std.i64.MAX } else { n }, at)) }
+        if n >= 0 && p.can_focus(at) { stops.push((if n == 0 { std.i64.MAX } else { n }, at, stops.len())) }
         at = p.doc.flat_following(at, dom.DOCUMENT)
     }
     if stops.is_empty() { return }
     // Those with a number of their own come first, in its order. The order of the document decides between equal ones.
-    stops.sort_by({ (a, b) -> std.Ordering => if a.0 == b.0 { p.rank(a.1).cmp(p.rank(b.1)) } else { a.0.cmp(b.0) } })
+    stops.sort_by({ (a, b) -> std.Ordering => if a.0 == b.0 { a.2.cmp(b.2) } else { a.0.cmp(b.0) } })
     let count = stops.len()
     let focus = p.at.focus
     let next = if stops.find_index({ s => s.1 == focus }) is .Some(now) { if back { (now + count - 1) % count } else { (now + 1) % count } } else if back { count - 1 } else { 0 }

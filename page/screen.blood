@@ -156,10 +156,10 @@ priv fn Page.paint_area(mut p: Page, a: Area, mut out: paint.Surface) needs { En
 /// Draws a part of the page, with the marks that lie on it.
 fn Page.paint_part(mut p: Page, part: base.Rect, mut out: paint.Surface) needs { Engine } {
     let d = p.density()
-    Engine.draw(p.list, mut p.fonts, p.loading.pictures, p.scrolls, part, d, mut out)
+    Engine.draw(mut p.painter, paint.Look { list: p.list, pictures: p.loading.pictures, scrolls: p.scrolls, marks: p.marks }, mut p.fonts, part, d, mut out)
     // Edges are rounded from the corner of the page and not of the part, so that a mark looks the same whichever part is drawn.
     let (left, top) = ((part.x * d).round(), (part.y * d).round())
-    for m in p.marks(part) {
+    for m in p.overlays(part) {
         let (x0, y0) = ((m.rect.x * d).round() - left, (m.rect.y * d).round() - top)
         blend(mut out, base.Rect { x: x0, y: y0, w: (m.rect.right() * d).round() - left - x0, h: (m.rect.bottom() * d).round() - top - y0 }, m.color)
     }

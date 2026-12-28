@@ -43,11 +43,11 @@ layer Engine.Toy: Engine, Toy {
         tree
     }
     fn list(doc: dom.Document, styles: css.Styles, tree: layout.Tree) -> paint.List { paint.list(doc, styles, tree) }
-    fn draw(_l: paint.List, mut _fonts: text.Fonts, pictures: paint.Pictures, scrolls: paint.Scrolls, area: base.Rect, scale: f32, mut out: paint.Surface) {
+    fn draw(mut _painter: paint.Painter, look: paint.Look, mut _fonts: text.Fonts, area: base.Rect, scale: f32, mut out: paint.Surface) {
         bench.with { mut b =>
             b.log.push("draw")
             b.draws.push(area)
-            toy_draw(b, pictures, scrolls, area, scale, mut out)
+            toy_draw(b, look.pictures, look.scrolls, area, scale, mut out)
         }
     }
     fn hit(_l: paint.List, tree: layout.Tree, scrolls: paint.Scrolls, at: base.Point) -> Option<paint.Hit> { bench.with { mut b => toy_hit(tree, b.parents, scrolls, at) } }

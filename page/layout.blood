@@ -9,8 +9,6 @@ struct Index {
     first: Map<u32, u32> = Map.new<u32, u32>()
     /// The fragments that show each text or the text of each control, from the first to the last.
     lines: Map<u32, Vec<u32>> = Map.new<u32, Vec<u32>>()
-    /// The place of each node in the document, by its number.
-    rank: Vec<u32> = []
     /// Something doesn't move with the page, so scrolling has to draw all of it.
     has_fixed: bool = false
 }
@@ -37,12 +35,15 @@ fn Page.update(mut p: Page) needs { Wire, Engine, Scripts } {
     p.list = Engine.list(p.doc, p.styler.styles(), p.tree)
     p.loading.is_new = false
     p.make_index()
+    p.reading = edit.Reading.of(p.doc, p.styler.styles(), p.tree)
     p.screen.spoil()
     p.scroll_inside()
     let where_it_was = p.scroll
     p.scroll_to(where_it_was)
     p.reach_goal()
     p.want_near()
+    p.place_field()
+    p.select_again()
     p.find_again()
     p.tell_scroll()
 }
@@ -71,7 +72,7 @@ priv fn Page.restyle(mut p: Page) -> bool needs { Wire, Engine, Scripts } {
 
 priv fn Page.make_index(mut p: Page) {
     let count = p.tree.fragments.len()
-    p.index = Index { parents: Vec.filled<u32>(count, 0), rank: Vec.filled<u32>(p.doc.nodes.len(), 0) }
+    p.index = Index { parents: Vec.filled<u32>(count, 0) }
     for at in 0..count {
         let f = p.tree.fragments[at]
         for child in f.children { if child.to_u64() < count { p.index.parents[child.to_u64()] = at.to_u32() } }
@@ -82,13 +83,6 @@ priv fn Page.make_index(mut p: Page) {
             p.index.lines.insert(f.node.ix, lines)
         }
         if !p.index.has_fixed && f.style.to_u64() < p.styles().list.len() { p.index.has_fixed = p.styles().list[f.style.to_u64()].position is .Fixed | .Sticky }
-    }
-    let rank = 0u32
-    let at = dom.DOCUMENT
-    while !at.is_none() {
-        p.index.rank[at.at()] = rank
-        rank += 1
-        at = p.doc.flat_following(at, dom.DOCUMENT)
     }
 }
 

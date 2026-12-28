@@ -1,110 +1,71 @@
-/// Finding text in the page.
+/// Finding text in the page, with the model of `page.edit`.
 namespace page
 
-/// More places than this aren't counted.
-priv const MAX_FOUND: u64 = 10_000
+priv const FOUND: base.Color = base.Color { r: 255, g: 214, b: 10, a: 110 }
+priv const FOUND_NOW: base.Color = base.Color { r: 255, g: 140, b: 0, a: 150 }
 
 struct Find {
-    text: str = ""
-    found: Vec<(Place, Place)> = []
-    now: u64 = 0
+    search: Option<edit.Search> = .None
+    /// Where everything that was found stands, made once after each search and layout.
+    marks: Vec<Mark> = []
     /// The last `Found`.
     told: Option<(u32, u32)> = .None
 }
 
-/// Looks for a text, or goes to the next or previous place where it is.
+/// Looks for a text, or goes to the next or previous place where it is. An empty one ends it.
 fn Page.search(mut p: Page, wanted: str, step: i32) needs { Wire, Engine, Scripts } {
     p.update()
-    if wanted != p.find.text {
-        p.find.text = wanted.clone()
-        p.find.found = p.places_of(wanted)
-        // The first one from where the reader is.
-        let top = p.scroll.y
-        p.find.now = p.find.found.find_index({ f => p.line_of(f.0) is .Some(r) && r.1.y >= top }) ?? 0
-        p.screen.spoil()
-    } else if !p.find.found.is_empty() && step != 0 {
-        let count = p.find.found.len()
-        p.find.now = if step > 0 { (p.find.now + 1) % count } else { (p.find.now + count - 1) % count }
-        p.screen.spoil()
-    }
+    p.screen.spoil()
     p.find.told = .None
+    let is_same = p.find.search is .Some(s) && s.wanted == wanted
+    if wanted.is_empty() { p.find.search = .None }
+    else if !is_same { p.find.search = .Some(edit.Search.start(p.reading, wanted, p.first_in_sight())) }
+    else if std.mem.take(mut p.find.search) is .Some(s) {
+        s.step(step.to_i64())
+        p.find.search = .Some(move s)
+    }
+    p.mark_all_found()
     p.tell_found()
-    if p.find.now < p.find.found.len() && p.line_of(p.find.found[p.find.now].0) is .Some((fragment, line)) { p.show_part(line, fragment) }
+    if p.find.search is .Some(s) && s.present() is .Some(found) {
+        for part in p.reading.parts(found) {
+            for line in p.lines_of(part.0) { if p.line_mark(line.to_u64(), part.1, part.2) is .Some(r) { p.show_part(r, line); return } }
+        }
+    }
 }
 
 /// The page was laid out again, and may have another text.
 fn Page.find_again(mut p: Page) needs { Wire } {
-    if p.find.text.is_empty() { return }
-    let wanted = p.find.text.clone()
-    p.find.found = p.places_of(wanted)
-    p.find.now = std.num.min(p.find.now, p.find.found.len().saturating_sub(1))
-    p.tell_found()
+    if std.mem.take(mut p.find.search) is .Some(s) {
+        s.renew(p.reading)
+        p.find.search = .Some(move s)
+        p.mark_all_found()
+        p.tell_found()
+    }
 }
 
 priv fn Page.tell_found(mut p: Page) needs { Wire } {
-    let of = p.find.found.len().to_u32()
-    let now = (if of == 0 { 0 } else { p.find.now.to_u32() + 1 }, of)
+    let now: (u32, u32) = if p.find.search is .Some(s) && !s.found.is_empty() { (s.now.to_u32() + 1, s.found.len().to_u32()) } else { (0, 0) }
     if p.find.told is .Some(t) && t == now { return }
     p.find.told = .Some(now)
-    Wire.send(.Found { at: now.0, of })
+    Wire.send(.Found { at: now.0, of: now.1 })
 }
 
-/// The fragment that a place is in, and its box in the page.
-priv fn Page.line_of(p: Page, at: Place) -> Option<(u32, base.Rect)> {
-    for n in p.lines_of(at.node) {
-        let f = p.tree.fragments[n.to_u64()]
-        let content = f.content
-        if content is .Text { start, end, .. } && at.byte >= start && at.byte < end { return .Some((n, f.rect)) }
+/// The first text that the window shows, which is where a search begins.
+priv fn Page.first_in_sight(p: Page) -> Option<edit.Place> {
+    let v = p.visible_part()
+    for f in p.tree.fragments {
+        if p.is_page_text(f) && f.rect.y >= v.y && f.content is .Text { start, .. } { return .Some(edit.Place { node: f.node, byte: start }) }
     }
     .None
 }
 
-/// All places where a text is shown, whatever the size of its letters. It may go through several elements but not from one block to another.
-priv fn Page.places_of(p: Page, wanted: str) -> Vec<(Place, Place)> {
-    let needle = std.text.lower(one_line(wanted))
-    let out: Vec<(Place, Place)> = []
-    if needle.is_empty() { return out }
-    // The text of the page in small letters, and for each of its bytes the place of its character.
-    let hay = std.bytes.Bytes.new()
-    let places: Vec<Place> = []
-    let at = p.doc.following(dom.DOCUMENT, dom.DOCUMENT)
-    while !at.is_none() {
-        let n = p.doc.node(at)
-        if n.kind == .Element && (p.doc.is(at, "br") || is_block(p.style_of(at).display)) { hay.push_byte('\n'); places.push(Place { node: at, byte: 0 }) }
-        if n.kind == .Text && p.index.first.contains(at.ix) {
-            let byte = 0u64
-            while byte < n.text.len() {
-                let c = std.text.decode_char(n.text, byte)
-                let is_space = c.c == ' ' || c.c == '\n' || c.c == '\t' || c.c == '\r' || c.c == 0xa0
-                if is_space {
-                    if hay.len() > 0 && hay.byte(hay.len() - 1) != ' ' && hay.byte(hay.len() - 1) != '\n' { hay.push_byte(' '); places.push(Place { node: at, byte: byte.to_u32() }) }
-                } else {
-                    let one = ""
-                    one.push_char(c.c)
-                    for b in std.bytes.of_str(std.text.lower(one)) { hay.push_byte(b); places.push(Place { node: at, byte: byte.to_u32() }) }
-                }
-                byte += c.len
-            }
+priv fn Page.mark_all_found(mut p: Page) {
+    let out: Vec<Mark> = []
+    if p.find.search is .Some(s) {
+        for at in 0..s.found.len() {
+            let color = if at == s.now { FOUND_NOW } else { FOUND }
+            for part in p.reading.parts(s.found[at]) { for line in p.lines_of(part.0) { if p.line_mark(line.to_u64(), part.1, part.2) is .Some(rect) { out.push(Mark { rect, color }) } } }
         }
-        at = p.doc.following(at, dom.DOCUMENT)
     }
-    let from = 0u64
-    while out.len() < MAX_FOUND {
-        let found = std.bytes.find(hay, from, hay.len(), needle)
-        if found >= hay.len() { break }
-        let last = places[found + needle.len() - 1]
-        let content = p.doc.node(last.node).text
-        let end = Place { node: last.node, byte: (last.byte.to_u64() + (if last.byte.to_u64() < content.len() { std.text.decode_char(content, last.byte.to_u64()).len } else { 0 })).to_u32() }
-        out.push((places[found], end))
-        from = found + needle.len()
-    }
-    out
-}
-
-/// Marks what was found, the present one in another colour.
-fn Page.mark_found(p: Page, part: base.Rect, color: base.Color, now: base.Color, mut out: Vec<Mark>) {
-    for at in 0..p.find.found.len() {
-        let (from, to) = p.find.found[at]
-        p.mark_range(from, to, if at == p.find.now { now } else { color }, part, mut out)
-    }
+    p.find.marks = out
 }

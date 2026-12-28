@@ -164,11 +164,11 @@ test "a link to a place in the page gives it another address, and going back und
     }
 }
 
-/// The value of the field with the focus, and what is selected in it.
+/// The value of the field with the focus, and what an input method is working on in it.
 priv fn in_field(p: Page) -> (str, str) {
     let .Some(f) = p.field else { return ("no field", "") }
     let value = value_of(p.doc, f.node)
-    (value.clone(), value[std.num.min(f.at, f.anchor)..std.num.max(f.at, f.anchor)].clone())
+    (value.clone(), if f.edit.marked is .Some(m) { value[m.0..m.1].clone() } else { "" })
 }
 
 test "an accent waits for its letter in the field" {
@@ -186,8 +186,8 @@ test "an accent waits for its letter in the field" {
         // It can also give the letter at once, and more than one letter.
         p.take(.Input { event: .Marked { text: "n", caret: 1 } })
         p.take(.Input { event: .Marked { text: "ni", caret: 2 } })
-        // Only four fit.
-        assert in_field(p) == ("\u{e1}nyz", "n")
+        // Only four fit, but that counts when the input method is done.
+        assert in_field(p) == ("\u{e1}niyz", "ni")
         p.take(.Input { event: .Insert { text: "\u{4f60}" } })
         assert in_field(p) == ("\u{e1}\u{4f60}yz", "")
         // The end of a text that was never there takes nothing away, and neither does one outside a field.
@@ -431,7 +431,7 @@ test "keys edit a field" {
         let more = ipc.Keys { shift: true }
         press_at(mut p, 399.0, 10.0)
         let field = p.at.focus
-        assert p.field is .Some(f) && f.at == value_of(p.doc, field).len()
+        assert p.field is .Some(f) && f.edit.cursor.caret.at == value_of(p.doc, field).len()
         hit_key(mut p, "Backspace", word)
         assert value_of(p.doc, field) == "h\u{e9}llo "
         hit_key(mut p, "ArrowLeft", word)
@@ -441,18 +441,18 @@ test "keys edit a field" {
         hit_key(mut p, "ArrowRight", more)
         hit_key(mut p, "ArrowRight", more)
         p.take(.Input { event: .Insert { text: "ELL\nxxxxxxxxxxxxxxxxxx" } })
-        assert value_of(p.doc, field) == "hELLxxxxxxxxo "
+        assert value_of(p.doc, field) == "hELL xxxxxxxo "
         // Copy and cut.
         let _ = Desk.sent()
         hit_key(mut p, "a", all)
         hit_key(mut p, "c", all)
-        assert Desk.sent().contains(.Selection { text: "hELLxxxxxxxxo " })
+        assert Desk.sent().contains(.Selection { text: "hELL xxxxxxxo " })
         hit_key(mut p, "x", all)
-        assert Desk.sent().contains(.Selection { text: "hELLxxxxxxxxo " }) && value_of(p.doc, field) == ""
+        assert Desk.sent().contains(.Selection { text: "hELL xxxxxxxo " }) && value_of(p.doc, field) == ""
         // The text area has lines.
-        press_at(mut p, 5.0, 25.0)
+        press_at(mut p, 2.0, 25.0)
         let area = p.at.focus
-        assert area != field && p.field is .Some(f) && f.at == 0
+        assert area != field && p.field is .Some(f) && f.edit.cursor.caret.at == 0
         hit_key(mut p, "End")
         hit_key(mut p, "Enter")
         hit_key(mut p, "x")
@@ -462,8 +462,8 @@ test "keys edit a field" {
         hit_key(mut p, "y")
         assert value_of(p.doc, area) == "one\nx\nytwo"
         // Nobody gets to copy a password, and its dots stand for characters.
-        press_at(mut p, 25.0, 20.0 * 4.0 + 10.0)
-        assert input_type(p.doc, p.at.focus) == "password" && p.field is .Some(f) && f.at == 3
+        press_at(mut p, 22.0, 20.0 * 4.0 + 10.0)
+        assert input_type(p.doc, p.at.focus) == "password" && p.field is .Some(f) && f.edit.cursor.caret.at == 3
         let _ = Desk.sent()
         hit_key(mut p, "a", all)
         hit_key(mut p, "c", all)
@@ -528,7 +528,7 @@ test "text is selected by dragging, by words and as a whole, and copied as it's 
         p.turn()
         let copy = ipc.Keys { command: true }
         hit_key(mut p, "c", copy)
-        assert Desk.sent().contains(.Selection { text: "two three\nFo" })
+        assert Desk.sent().contains(.Selection { text: "two three\n\nFo" })
         click_with(mut p, 62.0, 10.0, 0, 2, ipc.Keys {})
         hit_key(mut p, "c", copy)
         assert Desk.sent().contains(.Selection { text: "two" })
@@ -537,7 +537,7 @@ test "text is selected by dragging, by words and as a whole, and copied as it's 
         assert Desk.sent().contains(.Selection { text: "Four five" })
         hit_key(mut p, "a", copy)
         hit_key(mut p, "c", copy)
-        assert Desk.sent().contains(.Selection { text: "One two three\nFour five" })
+        assert Desk.sent().contains(.Selection { text: "One two three\n\nFour five" })
         // A click anywhere takes it away.
         press_at(mut p, 5.0, 150.0)
         hit_key(mut p, "c", copy)
@@ -560,7 +560,7 @@ test "text is found over the borders of elements, and the page goes there" {
         p.take(.Find { text: "nowhere", step: 0 })
         assert Desk.sent().contains(.Found { at: 0, of: 0 })
         p.take(.Find { text: "", step: 0 })
-        assert Desk.sent().contains(.Found { at: 0, of: 0 }) && p.marks(p.visible_part()).is_empty()
+        assert Desk.sent().contains(.Found { at: 0, of: 0 }) && p.overlays(p.visible_part()).is_empty()
     }
 }
 
@@ -669,7 +669,7 @@ test "after any scrolling the picture is the one that drawing it anew gives" (se
             p.paint_canvas()
             if got != p.screen.canvas.pixels {
                 let first = std.bytes.common_prefix_len(got, p.screen.canvas.pixels)
-                std.test.fail_msg("step $step: pixel ${first / 4 % 400}, ${first / 1600} differs at scroll ${p.scroll}, field ${p.field}, selection ${p.selection}, inner ${p.scrolls.by_fragment.entries()}")
+                std.test.fail_msg("step $step: pixel ${first / 4 % 400}, ${first / 1600} differs at scroll ${p.scroll}, selection ${p.selection}, inner ${p.scrolls.by_fragment.entries()}")
             }
             for slot in last { p.take(.FrameShown { slot }) }
         }

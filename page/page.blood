@@ -25,12 +25,6 @@ struct Window {
     focused: bool = true
 }
 
-/// A place in a text of the document: before the byte `byte` of a text node.
-@derive(Copy, Eq, Show) struct Place { node: dom.NodeId, byte: u32 }
-
-/// What is selected, from where the mouse went down to where it is now, so `to` may come first.
-@derive(Copy, Eq, Show) struct Selection { from: Place, to: Place }
-
 /// A place in the page that isn't there yet.
 @derive(Eq, Show)
 enum Goal {
@@ -79,8 +73,14 @@ pub struct Page {
 
     at: css.Interaction = css.Interaction {}
     mouse: Mouse = Mouse {}
-    selection: Option<Selection> = .None
-    field: Option<Field> = .None
+    /// The text of the page as it is shown, for selecting, copying and finding.
+    reading: edit.Reading
+    selection: Option<edit.Selection> = .None
+    drag: Option<Drag> = .None
+    /// What `paint` shows of the selection.
+    marks: paint.Marks
+    painter: paint.Painter
+    field: Option<Focused> = .None
     /// The caret has moved and should be in sight.
     follows_caret: bool = false
     /// What controls said before a person changed them, for `<input type=reset>`: the value, or whether it was checked.
@@ -98,11 +98,12 @@ pub fn Page.new(key: std.crypto.SipKey) -> Page {
     let styler = css.Styler.new(doc, [], css.Media { width: 0.0, height: 0.0 })
     let tree = layout.Tree { fragments: [], size: base.Size {} }
     let list = paint.list(doc, styler.styles(), tree)
+    let reading = edit.Reading.of(doc, styler.styles(), tree)
     Page {
         key, window: Window {}, doc: move doc, fonts: text.Fonts.new(), loading: Loading.new(key)
         styler: move styler, tree: move tree, list: move list
         index: Index {}, inner: Map.new<u32, base.Point>(), defaults: Map.new<u32, str>(), scrolls: paint.Scrolls { by_fragment: Map.new<u32, base.Point>() }
-        find: Find {}, screen: Screen.new()
+        reading: move reading, marks: paint.Marks.new(), painter: paint.Painter.new(), find: Find {}, screen: Screen.new()
     }
 }
 

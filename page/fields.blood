@@ -1,15 +1,14 @@
-/// Text fields: the caret, typing, and the state of all form controls.
+/// The focus, text fields, and the state of all form controls. What a key does to a text is decided in `page.edit`.
 ///
 /// What a control holds is kept in the document, in the attributes and texts that `layout` and `paint` show: `value`, `checked`, `selected`, and the text of a `<textarea>`. When scripts come, the difference between an attribute and the present value has to be kept somewhere else.
 namespace page
 
-/// The field that the keys go to. Bytes are those of its value.
-@derive(Copy, Eq, Show)
-struct Field {
+/// The field that the keys go to.
+struct Focused {
     node: dom.NodeId
-    at: u64
-    /// Where the selection in it began. The same as `at` when nothing is selected.
-    anchor: u64
+    edit: edit.Field
+    /// Where its text stands since the last layout.
+    lines: edit.Lines
     is_lit: bool = true
     /// When the caret goes on or off the next time.
     turns: u64 = 0
@@ -20,8 +19,7 @@ struct Field {
 }
 
 priv const BLINK_MS: u64 = 530
-/// The most text that fits in a field.
-priv const MAX_VALUE: u64 = 4u64 * 1024u64 * 1024u64
+priv const SELECTED: base.Color = base.Color { r: 60, g: 130, b: 246, a: 90 }
 
 fn input_type(doc: dom.Document, node: dom.NodeId) -> str { if doc.is(node, "input") { std.text.ascii_lower_str(attribute(doc, node, "type")) } else { "" } }
 
@@ -84,27 +82,69 @@ fn Page.reset_control(mut p: Page, node: dom.NodeId) {
 
 fn set_flag(mut doc: dom.Document, node: dom.NodeId, name: str, on: bool) { if on { doc.set_attr(node, name, "") } else { remove_attr(mut doc, node, name) } }
 
+/// What the field accepts, by its attributes.
+priv fn rules_of(doc: dom.Document, node: dom.NodeId) -> edit.Rules {
+    let kind = input_type(doc, node)
+    let most: Option<u64> = (try std.num.parse_u64(attribute(doc, node, "maxlength").trim())).ok()
+    edit.Rules { lines: doc.is(node, "textarea"), secret: kind == "password", read_only: is_disabled(doc, node) || doc.attr(node, "readonly").is_some(), max_units: most, numeric: kind == "number" }
+}
+
 /// Moves the focus to an element, or away from all with `dom.NONE`.
 fn Page.focus(mut p: Page, node: dom.NodeId, by_key: bool) needs { Wire, Scripts } {
     if p.at.focus == node { return }
     let old = p.at.focus
-    if p.field is .Some(f) {
+    if std.mem.take(mut p.field) is .Some(f) {
         p.damage_field(f.node)
         if f.is_changed { let _ = Scripts.event(mut p.doc, f.node, "change") }
     }
-    p.field = .None
     if !old.is_none() { let _ = Scripts.event(mut p.doc, old, "blur") }
     p.moved(css.Interaction { focus: node, focus_visible: by_key || !node.is_none() && is_text_field(p.doc, node), ..p.at })
     if node.is_none() { return }
     let _ = Scripts.event(mut p.doc, node, "focus")
     if is_text_field(p.doc, node) {
-        let len = value_of(p.doc, node).len()
+        let rules = rules_of(p.doc, node)
+        let field = edit.Field.new(value_of(p.doc, node), rules)
         // Tab selects what is there, so that typing replaces it.
-        p.field = .Some(Field { node, at: len, anchor: if by_key && !p.doc.is(node, "textarea") { 0 } else { len }, turns: Wire.now_ms() + BLINK_MS })
+        if by_key && !rules.lines { field.select(0, field.text.len()) }
+        p.field = .Some(Focused { node, edit: move field, lines: edit.Lines.plain(""), turns: Wire.now_ms() + BLINK_MS })
+        p.place_field()
         p.select(.None)
         p.damage_field(node)
         p.follows_caret = by_key
     } else if by_key && p.box_of(node) is .Some(r) && p.index.first.get_cloned(node.ix) is .Some(fragment) { p.show_part(r, fragment) }
+}
+
+/// Reads again where the text of the field stands, after a layout, and takes over what a script has put into it.
+fn Page.place_field(mut p: Page) {
+    let .Some(f) = p.field else { return }
+    let node = f.node
+    if node.at() >= p.doc.nodes.len() || !is_text_field(p.doc, node) { p.field = .None; return }
+    let value = value_of(p.doc, node)
+    let lines = edit.Lines.of(p.tree, p.field_lines(node), value, input_type(p.doc, node) == "password", p.first_line(node), p.style_of(node).text.direction == .Rtl)
+    if std.mem.take(mut p.field) is .Some(own) {
+        own.edit.set_text(value)
+        own.lines = move lines
+        p.field = .Some(move own)
+    }
+}
+
+/// The lines of a field: those of the control itself, or of the text inside it.
+priv fn Page.field_lines(p: Page, node: dom.NodeId) -> Vec<u32> {
+    let own = p.lines_of(node)
+    let child = p.doc.node(node).first
+    if own.is_empty() && !child.is_none() { p.lines_of(child) } else { own }
+}
+
+/// The content box of a field's first line, where the caret stands while there is no text.
+priv fn Page.first_line(p: Page, node: dom.NodeId) -> base.Rect {
+    let .Some(at) = p.index.first.get_cloned(node.ix) else { return base.Rect {} }
+    let c = p.tree.fragments[at.to_u64()]
+    let size = p.style_of(node).text.font_size * 1.2
+    let room = c.rect.h - c.border.top - c.border.bottom
+    // One line stands in the middle, several begin at the top.
+    let top = if p.doc.is(node, "textarea") { c.padding.top } else { std.f32.max((room - size) / 2.0, 0.0) }
+    let w = c.rect.w - c.border.left - c.border.right - c.padding.left - c.padding.right
+    base.Rect { x: c.rect.x + c.border.left + c.padding.left, y: c.rect.y + c.border.top + top, w: std.f32.max(w, 0.0), h: std.f32.min(size, room) }
 }
 
 /// Everything in a field is drawn again.
@@ -115,225 +155,104 @@ priv fn Page.damage_field(mut p: Page, node: dom.NodeId) {
     p.screen.damage(base.Rect { x: r.x - 4.0, y: r.y - 4.0, w: r.w + 8.0, h: r.h + 8.0 })
 }
 
-/// Puts the caret somewhere. With `extends` the selection grows to there.
-priv fn Page.put_caret(mut p: Page, to: u64, extends: bool) needs { Wire } {
-    let .Some(f) = p.field else { return }
-    let value = value_of(p.doc, f.node)
-    let at = value.floor_char_boundary(std.num.min(to, value.len()))
-    p.field = .Some(Field { at, anchor: if extends { value.floor_char_boundary(std.num.min(f.anchor, value.len())) } else { at }, is_lit: true, turns: Wire.now_ms() + BLINK_MS, is_marked: false, ..f })
-    p.damage_field(f.node)
-    p.follows_caret = true
-}
-
-/// Replaces what is selected in the field.
-fn Page.type_text(mut p: Page, typed: str) needs { Wire, Scripts } {
-    let .Some(f) = p.field else { return }
-    if is_disabled(p.doc, f.node) || p.doc.attr(f.node, "readonly").is_some() { return }
-    let value = value_of(p.doc, f.node)
-    let at = value.floor_char_boundary(std.num.min(f.at, value.len()))
-    let anchor = value.floor_char_boundary(std.num.min(f.anchor, value.len()))
-    let (from, to) = (std.num.min(at, anchor), std.num.max(at, anchor))
-    let plain = typed.replace("\r\n", "\n").replace("\r", "\n")
-    if !p.doc.is(f.node, "textarea") { plain = plain.replace("\n", "") }
-    let kept = value.len() - (to - from)
-    plain = clipped(plain, MAX_VALUE.saturating_sub(kept))
-    let most = std.num.parse_u64(attribute(p.doc, f.node, "maxlength")) ?? std.u64.MAX
-    if most != std.u64.MAX {
-        // Counted as scripts count, in units of UTF-16.
-        let room = most.saturating_sub(units(value) - units(value[from..to]))
-        while units(plain) > room { plain = plain[0..plain.floor_char_boundary(plain.len() - 1)].clone() }
-    }
-    if plain.is_empty() && from == to { return }
-    let next = value[0..from].clone()
-    next.push(plain)
-    next.push(value[to..value.len()])
-    p.set_value(f.node, next)
-    p.field = .Some(Field { is_changed: true, ..f })
-    p.put_caret(from + plain.len(), false)
-    let _ = Scripts.event(mut p.doc, f.node, "input")
-}
-
-/// Shows text that an input method is still working on. It's selected, so that the text it becomes takes its place.
-fn Page.mark_text(mut p: Page, marked: str) needs { Wire, Scripts } {
-    let .Some(before) = p.field else { return }
-    if marked.is_empty() && !before.is_marked { return }
-    p.type_text(marked)
-    let .Some(f) = p.field else { return }
-    // A field that takes no more has nothing to select.
-    let start = std.num.min(before.at, before.anchor)
-    if f.at <= start || marked.is_empty() { return }
-    p.field = .Some(Field { anchor: start, is_marked: true, ..f })
-}
-
-priv fn units(text: view str) -> u64 {
-    let n = 0u64
-    for c in text.chars() { n += if c >= 0x10000 { 2 } else { 1 } }
-    n
-}
-
 /// A key in the focused field. Says `false` when the field has no use for it.
-fn Page.edit(mut p: Page, key: str, typed: str, keys: ipc.Keys) -> bool needs { Wire, Engine, Scripts } {
-    let .Some(f) = p.field else { return false }
-    let value = value_of(p.doc, f.node)
-    let at = value.floor_char_boundary(std.num.min(f.at, value.len()))
-    let anchor = value.floor_char_boundary(std.num.min(f.anchor, value.len()))
-    let (from, to) = (std.num.min(at, anchor), std.num.max(at, anchor))
-    let is_area = p.doc.is(f.node, "textarea")
-    let line_start = if is_area && from > 0 && std.bytes.rfind_byte(value[0..at], '\n') is .Some(n) { n + 1 } else { 0 }
-    let line_end = if is_area { std.bytes.find_byte(value, at, value.len(), '\n') } else { value.len() }
-    match key {
-        "ArrowLeft" => p.put_caret(if keys.command { line_start } else if keys.option { previous_word(value, at) } else if from != to && !keys.shift { from } else if at > 0 { value.floor_char_boundary(at - 1) } else { 0 }, keys.shift),
-        "ArrowRight" => p.put_caret(if keys.command { line_end } else if keys.option { next_word(value, at) } else if from != to && !keys.shift { to } else { after_char(value, at) }, keys.shift),
-        "ArrowUp" => p.put_caret(if is_area && !keys.command { p.line_beside(-1) ?? 0 } else { 0 }, keys.shift),
-        "ArrowDown" => p.put_caret(if is_area && !keys.command { p.line_beside(1) ?? value.len() } else { value.len() }, keys.shift),
-        "Home" => p.put_caret(line_start, keys.shift),
-        "End" => p.put_caret(line_end, keys.shift),
-        "Backspace" => {
-            if from == to { p.put_caret(if keys.command { line_start } else if keys.option { previous_word(value, at) } else if at > 0 { value.floor_char_boundary(at - 1) } else { 0 }, true) }
-            p.type_text("")
-        }
-        "Delete" => {
-            if from == to { p.put_caret(if keys.option { next_word(value, at) } else { after_char(value, at) }, true) }
-            p.type_text("")
-        }
-        "Enter" => {
-            if is_area { p.type_text("\n") } else { p.submit_from(f.node) }
-        }
-        "a" if keys.command => {
-            p.put_caret(0, false)
-            p.put_caret(value.len(), true)
-        }
-        "c" | "x" if keys.command => {
-            // Nobody gets to copy a password.
-            let is_secret = input_type(p.doc, f.node) == "password"
-            Wire.send(.Selection { text: if is_secret { "" } else { clipped(value[from..to].clone(), ipc.MAX_TEXT) } })
-            if key == "x" && from != to && !is_secret { p.type_text("") }
-        }
-        _ => {
-            if typed.is_empty() || keys.command || keys.control { return false }
-            p.type_text(typed)
-        }
-    }
+fn Page.edit_key(mut p: Page, key: str, typed: str, keys: ipc.Keys) -> bool needs { Wire, Engine, Scripts } {
+    if p.field.is_none() { return false }
+    let .Some(command) = edit.command_for(key, typed, edit.Keys { shift: keys.shift, control: keys.control, option: keys.option, command: keys.command }) else { return false }
+    // Pasting comes back as `Insert` from the browser process, which has the clipboard.
+    if command is .Paste { return true }
+    // A letter that comes while a text is marked is what the input method made of it.
+    if command is .Insert { text } { p.type_text(text) } else { p.command(command) }
     true
 }
 
-priv fn after_char(value: str, at: u64) -> u64 { if at < value.len() { at + std.text.decode_char(value, at).len } else { at } }
+/// Text from the keyboard, the clipboard or an input method. It takes the place of a marked one.
+fn Page.type_text(mut p: Page, typed: str) needs { Wire, Engine, Scripts } { p.command(if p.field is .Some(f) && f.edit.marked.is_some() { .Commit { text: typed.clone() } } else { .Insert { text: typed.clone() } }) }
 
-/// The bytes of the text that is shown for a byte of the value: a password shows a dot of three bytes for each character.
-priv fn Page.shown_byte(p: Page, node: dom.NodeId, byte: u64) -> u32 {
-    if input_type(p.doc, node) != "password" { return byte.to_u32() }
-    let value = value_of(p.doc, node)
-    let n = 0u32
-    for _ in value[0..value.floor_char_boundary(std.num.min(byte, value.len()))].chars() { n += 3 }
-    n
+/// Text that an input method is still working on, such as an accent before its letter. An empty one ends it.
+fn Page.mark_text(mut p: Page, marked: str, caret: u32) needs { Wire, Engine, Scripts } {
+    if marked.is_empty() && !(p.field is .Some(f) && f.edit.marked.is_some()) { return }
+    let at = std.num.min(caret.to_u64(), marked.len())
+    p.command(.Mark { text: marked.clone(), from: at, to: at })
 }
 
-priv fn Page.value_byte(p: Page, node: dom.NodeId, shown: u32) -> u64 {
-    if input_type(p.doc, node) != "password" { return shown.to_u64() }
-    let value = value_of(p.doc, node)
-    let at = 0u64
-    for _ in 0..shown / 3 { at = after_char(value, at) }
-    at
+/// Carries out what a key or a menu asks of the focused field.
+priv fn Page.command(mut p: Page, command: edit.Command) needs { Wire, Engine, Scripts } {
+    if command.needs_lines() && p.is_stale() { p.update() }
+    let copies = command is .Copy | .Cut
+    let .Some(f) = std.mem.take(mut p.field) else { return }
+    let node = f.node
+    let outcome = f.edit.apply(command.clone(), f.lines)
+    f.is_lit = true
+    f.turns = Wire.now_ms() + BLINK_MS
+    if outcome.changed { f.is_changed = true }
+    let text = f.edit.text.clone()
+    p.field = .Some(move f)
+    if copies { Wire.send(.Selection { text: clipped(outcome.copy ?? "", ipc.MAX_TEXT) }) }
+    if outcome.changed {
+        p.set_value(node, text)
+        let _ = Scripts.event(mut p.doc, node, "input")
+    }
+    if outcome.changed || outcome.moved {
+        p.damage_field(node)
+        p.follows_caret = true
+    }
+    if outcome.submits { p.submit_from(node) }
 }
 
-/// The lines of a field: those of the control itself, or of the text inside it.
-priv fn Page.field_lines(p: Page, node: dom.NodeId) -> Vec<u32> {
-    let own = p.lines_of(node)
-    let child = p.doc.node(node).first
-    if own.is_empty() && !child.is_none() { p.lines_of(child) } else { own }
+/// The mouse went down in the focused field, or moves with its button down.
+fn Page.caret_to(mut p: Page, x: f32, y: f32, clicks: Option<u8>, extends: bool) needs { Wire } {
+    let .Some(f) = std.mem.take(mut p.field) else { return }
+    let node = f.node
+    let lines = p.field_lines(node)
+    let s = if lines.is_empty() { base.Point {} } else { p.shift(lines[0].to_u64()) }
+    let to = f.lines.nearest(x + p.scroll.x + s.x, y + p.scroll.y + s.y)
+    if clicks is .Some(n) { f.edit.press(to, n.to_u32(), extends) } else { f.edit.drag(to) }
+    f.is_lit = true
+    f.turns = Wire.now_ms() + BLINK_MS
+    p.field = .Some(move f)
+    p.damage_field(node)
 }
 
-/// The caret as a box in the window's part of the page, and the fragment it's in.
+/// The caret as it is seen, and the fragment it's in.
 priv fn Page.caret_box(p: Page) -> Option<(base.Rect, u32)> {
     let .Some(f) = p.field else { return .None }
-    let .Some(control) = p.index.first.get_cloned(f.node.ix) else { return .None }
-    let c = p.tree.fragments[control.to_u64()]
-    let value = value_of(p.doc, f.node)
     let lines = p.field_lines(f.node)
-    if value.is_empty() || lines.is_empty() {
-        // The place where the first character will stand. A line that is there shows a placeholder.
-        let s = p.shift(control.to_u64())
-        let left = c.rect.x + c.border.left + c.padding.left
-        let r = if lines.is_empty() {
-            let size = p.style_of(f.node).text.font_size * 1.2
-            let room = c.rect.h - c.border.top - c.border.bottom
-            base.Rect { x: left, y: c.rect.y + c.border.top + (if p.doc.is(f.node, "textarea") { c.padding.top } else { std.f32.max((room - size) / 2.0, 0.0) }), w: 1.0, h: std.f32.min(size, room) }
-        } else { base.Rect { x: p.tree.fragments[lines[0].to_u64()].rect.x, y: p.tree.fragments[lines[0].to_u64()].rect.y, w: 1.0, h: p.tree.fragments[lines[0].to_u64()].rect.h } }
-        return .Some((r.moved(-s.x, -s.y), control))
-    }
-    let byte = p.shown_byte(f.node, f.at)
-    // The last line that starts at or before the caret.
-    let line = lines[0]
-    for n in lines {
-        let content = p.tree.fragments[n.to_u64()].content
-        if content is .Text { start, .. } && start <= byte { line = n }
-    }
-    let t = p.tree.fragments[line.to_u64()]
-    let s = p.shift(line.to_u64())
-    let x = t.rect.x + x_of(t, byte) - s.x
-    .Some((base.Rect { x, y: t.rect.y - s.y, w: 1.0, h: t.rect.h }, line))
-}
-
-/// The byte of the value on the line above or below the caret.
-priv fn Page.line_beside(p: Page, step: i32) -> Option<u64> {
-    let .Some(f) = p.field else { return .None }
-    let .Some((caret, line)) = p.caret_box() else { return .None }
-    let lines = p.field_lines(f.node)
-    let .Some(at) = lines.find_index({ n => n == line }) else { return .None }
-    if step < 0 && at == 0 || step > 0 && at + 1 >= lines.len() { return .None }
-    let to = p.tree.fragments[lines[if step < 0 { at - 1 } else { at + 1 }].to_u64()]
-    let s = p.shift(line.to_u64())
-    .Some(p.value_byte(f.node, byte_at(to, caret.x + s.x - to.rect.x)))
-}
-
-/// Puts the caret where the mouse is.
-fn Page.caret_to(mut p: Page, x: f32, y: f32, extends: bool) needs { Wire } {
-    let .Some(f) = p.field else { return }
-    if value_of(p.doc, f.node).is_empty() { p.put_caret(0, false); return }
-    let best = 0u64
-    let least = std.f32.INFINITY
-    for n in p.field_lines(f.node) {
-        let t = p.tree.fragments[n.to_u64()]
-        let s = p.shift(n.to_u64())
-        let (px, py) = (x + p.scroll.x + s.x, y + p.scroll.y + s.y)
-        let d = if py < t.rect.y { t.rect.y - py } else if py > t.rect.bottom() { py - t.rect.bottom() } else { 0.0 }
-        if d < least {
-            least = d
-            best = p.value_byte(f.node, byte_at(t, px - t.rect.x))
-        }
-    }
-    p.put_caret(best, extends)
-}
-
-/// Selects the word at the caret, or everything.
-fn Page.caret_takes(mut p: Page, everything: bool) needs { Wire } {
-    let .Some(f) = p.field else { return }
-    let value = value_of(p.doc, f.node)
-    let (from, to) = if everything { (0u64, value.len()) } else { word_around(value, value.floor_char_boundary(std.num.min(f.at, value.len()))) }
-    p.put_caret(from, false)
-    p.put_caret(to, true)
+    let at = if lines.is_empty() { p.index.first.get_cloned(f.node.ix) } else { Option.Some(lines[0]) }
+    let .Some(fragment) = at else { return .None }
+    let s = p.shift(fragment.to_u64())
+    .Some((f.lines.caret(f.edit.cursor.caret).moved(-s.x, -s.y), fragment))
 }
 
 /// Scrolls to the caret, after the field was laid out.
 fn Page.show_caret(mut p: Page) needs { Wire } {
     p.follows_caret = false
-    let .Some((_, line)) = p.caret_box() else { return }
-    let s = p.shift(line.to_u64())
-    if p.caret_box() is .Some(c) { p.show_part(c.0.moved(s.x, s.y), line) }
+    let .Some((caret, fragment)) = p.caret_box() else { return }
+    let s = p.shift(fragment.to_u64())
+    p.show_part(caret.moved(s.x, s.y), fragment)
 }
 
-/// The selection inside the field, and its caret.
-fn Page.mark_field(p: Page, part: base.Rect, color: base.Color, mut out: Vec<Mark>) {
+/// The selection inside the field, or its caret, and a line under what an input method is working on.
+fn Page.mark_field(p: Page, part: base.Rect, mut out: Vec<Mark>) {
     let .Some(f) = p.field else { return }
-    if f.at != f.anchor {
-        let from = p.shown_byte(f.node, std.num.min(f.at, f.anchor))
-        let to = p.shown_byte(f.node, std.num.max(f.at, f.anchor))
-        for n in p.field_lines(f.node) { p.mark_line(n.to_u64(), from, to, color, part, mut out) }
+    let .Some((caret, fragment)) = p.caret_box() else { return }
+    if f.edit.marked is .Some(m) {
+        let s = p.shift(fragment.to_u64())
+        for r in f.lines.marked(m.0, m.1) {
+            let line = p.clipped_by_boxes(fragment.to_u64(), base.Rect { x: r.x - s.x, y: r.bottom() - 1.0 - s.y, w: r.w, h: 1.0 })
+            if !line.is_empty() && touches(line, part) { out.push(Mark { rect: line, color: p.style_of(f.node).text.color }) }
+        }
+    }
+    if !f.edit.cursor.is_empty() {
+        let s = p.shift(fragment.to_u64())
+        for r in f.lines.marked(f.edit.cursor.from(), f.edit.cursor.to()) {
+            let seen = p.clipped_by_boxes(fragment.to_u64(), r.moved(-s.x, -s.y))
+            if !seen.is_empty() && touches(seen, part) { out.push(Mark { rect: seen, color: SELECTED }) }
+        }
         return
     }
     if !f.is_lit || !p.window.focused { return }
-    let .Some((caret, line)) = p.caret_box() else { return }
-    let seen = p.clipped_by_boxes(line.to_u64(), caret)
+    let seen = p.clipped_by_boxes(fragment.to_u64(), caret)
     if !seen.is_empty() && touches(seen, part) { out.push(Mark { rect: seen, color: p.style_of(f.node).text.color }) }
 }
 
@@ -342,8 +261,15 @@ fn Page.next_blink(p: Page) -> Option<u64> { if p.field is .Some(f) && p.window.
 
 fn Page.blink(mut p: Page, now: u64) {
     let .Some(due) = p.next_blink() else { return }
-    let .Some(f) = p.field else { return }
-    if now < due { return }
-    p.field = .Some(Field { is_lit: !f.is_lit, turns: now + BLINK_MS, ..f })
+    if now >= due { p.light_caret(.None, now) }
+}
+
+/// Switches the caret on or off, or to the other state, and has it drawn.
+fn Page.light_caret(mut p: Page, on: Option<bool>, now: u64) {
+    if std.mem.take(mut p.field) is .Some(f) {
+        f.is_lit = on ?? !f.is_lit
+        f.turns = now + BLINK_MS
+        p.field = .Some(move f)
+    }
     if p.caret_box() is .Some(c) { p.screen.damage(base.Rect { x: c.0.x - 1.0, y: c.0.y, w: c.0.w + 2.0, h: c.0.h }) }
 }
