@@ -27,6 +27,8 @@ The goal ahead of all phases: a browser a person can open and use for reading. I
 
 ## Done
 
+- `shell`, `look` and `app`: the window in both styles, light, dark and private, with drawn test pages. `Pages.Drawn`, `Loader.Drawn` and `Store.Memory` in `app/main.blood` wait for layers over the real packages. `blood run app.bundle.main` builds `build/Carmine.app`.
+
 - `markup` and `base`: HTML parsing, URLs and encodings, fed in pieces and stopping at scripts. Measured with `blood run --release html5lib.main -- THIRD_PARTY tests/expected`.
 
 - `spikes/frame`: page-sized frames reach the window fast enough (`docs/DECISIONS.md`, 2).
@@ -49,6 +51,9 @@ The suites are in `third_party/`, which isn't in Git: `html5lib-tests` c5495c5 (
 Nothing yet.
 
 ## Notes for the next session
+
+- The operations of `Pages`, `Loader` and `Store` are called on the window's thread and must not wait. `app/services.blood` says what each has to do. `Loader` keeps the cookies of private windows apart and forgets them.
+- Open in the window: dragging a tab in `classic` probably moves the window too, until `mac` can set `movable`; mouse and keyboard haven't been tried in a real window; the page reflows only at the end of a resize; the system's menus stay in English.
 
 - `markup.Parser`: `feed`, then `step` until `Input`. At `Script { node }`: `begin_script`, run it (`write` is `document.write`), `end_script`. At `Restart { encoding }`, begin again with a new document and that charset. Without a charset in the header it waits for 1024 bytes or `finish`.
 - Trees can be 1024 levels deep. `dom` never uses a node's slot again, so pages that set `innerHTML` often keep growing.
