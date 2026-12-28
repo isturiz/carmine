@@ -35,11 +35,28 @@ fn Canvas.draw(mut c: Canvas, o: Outline, scale: f32, shift: f32) -> Mask {
     c.h = h.to_u64()
     c.cells.clear()
     c.cells.append_copy(Vec.filled<f32>(c.stride * c.h, 0.0))
-    let dots = [Dot { x: d.x * scale + shift - left, y: top - d.y * scale, kind: d.kind } for d in o.dots]
-    let start: u64 = 0
-    for end in o.ends {
-        c.contour(dots.view_of()[start..end.to_u64()])
-        start = end.to_u64()
+    let start = Spot { x: 0.0, y: 0.0 }
+    let at = start
+    for step in o.steps(scale, shift - left, top) {
+        match step {
+            .Move { x, y } => {
+                start = Spot { x, y }
+                at = start
+            }
+            .Line { x, y } => {
+                c.line(at, Spot { x, y })
+                at = Spot { x, y }
+            }
+            .Quad { ax, ay, x, y } => {
+                c.quad(at, Spot { x: ax, y: ay }, Spot { x, y })
+                at = Spot { x, y }
+            }
+            .Cubic { ax, ay, bx, by, x, y } => {
+                c.cubic(at, Spot { x: ax, y: ay }, Spot { x: bx, y: by }, Spot { x, y })
+                at = Spot { x, y }
+            }
+            .Close => c.line(at, start)
+        }
     }
     let coverage: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * c.h)
     for y in 0..c.h {
@@ -51,51 +68,6 @@ fn Canvas.draw(mut c: Canvas, o: Outline, scale: f32, shift: f32) -> Mask {
     }
     Mask { left: left.to_i32(), top: top.to_i32(), w: w.to_u32(), h: h.to_u32(), coverage: move coverage }
 }
-
-/// Follows one closed contour. Between two control points of a TrueType curve lies a point on the curve that the file leaves out.
-priv fn Canvas.contour(mut c: Canvas, dots: [Dot]) {
-    let n = dots.len()
-    let first: u64 = 0
-    while first < n && dots[first].kind != .On { first += 1 }
-    let start = if first < n { spot(dots, first) } else {
-        first = 0
-        halfway(spot(dots, n - 1), spot(dots, 0))
-    }
-    let steps = if dots[first].kind == .On { n } else { n + 1 }
-    let at = start
-    let k: u64 = if dots[first].kind == .On { 1 } else { 0 }
-    while k < steps {
-        let i = first + k
-        match dots[i % n].kind {
-            .On => {
-                let to = spot(dots, i)
-                c.line(at, to)
-                at = to
-                k += 1
-            }
-            .Quad => {
-                let to = if k + 1 >= steps { start } else if dots[(i + 1) % n].kind == .On { spot(dots, i + 1) } else { halfway(spot(dots, i), spot(dots, i + 1)) }
-                c.quad(at, spot(dots, i), to)
-                at = to
-                k += if k + 1 < steps && dots[(i + 1) % n].kind == .On { 2 } else { 1 }
-            }
-            .Cubic => {
-                let to = if k + 2 >= steps { start } else { spot(dots, i + 2) }
-                c.cubic(at, spot(dots, i), spot(dots, i + 1), to)
-                at = to
-                k += 3
-            }
-        }
-    }
-    c.line(at, start)
-}
-
-priv fn spot(dots: [Dot], i: u64) -> Spot {
-    let d = dots[i % dots.len()]
-    Spot { x: d.x, y: d.y }
-}
-
-priv fn halfway(a: Spot, b: Spot) -> Spot { Spot { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 } }
 
 priv fn Canvas.quad(mut c: Canvas, a: Spot, b: Spot, d: Spot) {
     let bend = length(a.x - 2.0 * b.x + d.x, a.y - 2.0 * b.y + d.y)

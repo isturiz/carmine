@@ -180,6 +180,14 @@ fn Font.usual_advance(f: Font, data: [u8], glyph: u32) -> f32 {
     u16_at(data, f.tables.hmtx.at + at * 4).to_f32()
 }
 
+/// Where the left edge of a glyph is.
+fn Font.side_bearing(f: Font, data: [u8], glyph: u32) -> f32 {
+    let g = glyph.to_u64()
+    let t = f.tables.hmtx.of(data)
+    let at = if g < f.advances { g * 4 + 2 } else { f.advances * 4 + (g - f.advances) * 2 }
+    i16_at(t, at).to_f32()
+}
+
 priv const MAX_NAMES: u64 = 512
 
 /// The names 1 (family) and 16 (typographic family) in all languages, in lower case.

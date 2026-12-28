@@ -1,6 +1,6 @@
 /// Draws lines of text into a PNG file, the way the page's painter does: black on white, or the other way around with `--dark`.
 ///
-/// `blood run textview.main -- [OPTIONS] OUT.png TEXT...` with `--font FILE` (may repeat), `--family NAME`, `--size 12,16,32`, `--scale 1,2`, `--weight 400`, `--italic`, `--rtl`, `--thin` for `-webkit-font-smoothing: antialiased`, `--lang tr`, `--letter 0`, `--glyphs` to list the glyphs too. Without `--font` it uses the system's list.
+/// `blood run textview.main -- [OPTIONS] OUT.png TEXT...` with `--font FILE` (may repeat), `--family NAME`, `--size 12,16,32`, `--scale 1,2`, `--weight 400`, `--italic`, `--rtl`, `--thin` for `-webkit-font-smoothing: antialiased`, `--lang tr`, `--letter 0`, `--glyphs` to list the glyphs too. Without `--font` it has the fonts of a page: the system's at the start, and more as the text wants them.
 namespace textview
 
 struct Options {
@@ -85,6 +85,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
     let o = options(std.os.args())
     let fonts = text.Fonts.new()
     for path in o.fonts { let _ = fonts.add_all(std.sys.Fs.read(path)?)? }
+    if o.fonts.is_empty() { for s in text.system_fonts() { if s.at_start { let _ = fonts.add_all(std.sys.Fs.read(s.path)?)? } } }
     let q = text.Query { families: o.families.clone(), weight: o.weight, italic: o.italic, lang: o.lang.clone(), antialiased: o.thin }
     let w: f32 = 0.0
     let h: f32 = 0.0
@@ -93,6 +94,17 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
         for scale in o.scales {
             for size in o.sizes {
                 let runs = fonts.shape(t, q, size, text.Spacing { letter: o.letter }, o.rtl)
+                // What a page would ask the browser process for.
+                for _ in 0..8 {
+                    let wanted = fonts.take_wanted()
+                    if wanted.is_empty() || !o.fonts.is_empty() { break }
+                    for path in wanted {
+                        let file = std.sys.Fs.read(path)?
+                        if path.ends_with("Emoji.ttc") { file = text.slim_emoji(file, 64)? }
+                        let _ = fonts.add_all(move file)?
+                    }
+                    runs = fonts.shape(t, q, size, text.Spacing { letter: o.letter }, o.rtl)
+                }
                 let width: f32 = 0.0
                 for r in runs { width += r.width }
                 if o.glyphs {

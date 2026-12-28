@@ -49,12 +49,68 @@ fn Font.outline(f: Font, data: [u8], coords: [f32], glyph: u32) -> Outline {
     let budget = Budget {}
     if f.tables.glyf.is_there() {
         f.add_glyf(data, coords, glyph, mut out, mut budget, 0)
+        // The left edge belongs where `hmtx` says, whatever the coordinates are. Marks of older fonts rely on it.
+        let moved = f.side_bearing(data, glyph) - i16_at(glyf_range(f, data, glyph), 2).to_f32()
+        if moved != 0.0 { for i in 0..out.dots.len() { out.dots[i].x += moved } }
     } else if f.tables.cff.is_there() || f.tables.cff2.is_there() {
         f.add_charstring(data, coords, glyph, mut out)
     }
     for d in out.dots { if !std.f32.is_finite(d.x) || !std.f32.is_finite(d.y) { return Outline.new() } }
     out
 }
+
+/// A piece of a glyph's shape. Each contour starts with a `Move` and ends with a `Close`; `x` and `y` are where a piece ends, the others are its control points.
+@derive(Copy, Eq, Show)
+pub enum PathStep { Move { x: f32, y: f32 }, Line { x: f32, y: f32 }, Quad { ax: f32, ay: f32, x: f32, y: f32 }, Cubic { ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32 }, Close }
+
+/// The shape as pieces, `scale` times as large, moved right by `dx`, with y downwards from `top`.
+fn Outline.steps(o: Outline, scale: f32, dx: f32, top: f32) -> Vec<PathStep> {
+    let out: Vec<PathStep> = Vec.with_capacity(o.dots.len() + o.ends.len() * 2)
+    let start: u64 = 0
+    for end in o.ends {
+        let dots = [Dot { x: d.x * scale + dx, y: top - d.y * scale, kind: d.kind } for d in o.dots.view_of()[start..end.to_u64()]]
+        add_contour(dots, mut out)
+        start = end.to_u64()
+    }
+    out
+}
+
+/// One closed contour. Between two control points of a TrueType curve lies a point on the curve that the file leaves out.
+priv fn add_contour(dots: [Dot], mut out: Vec<PathStep>) {
+    let n = dots.len()
+    let first: u64 = 0
+    while first < n && dots[first].kind != .On { first += 1 }
+    let on = first < n
+    if !on { first = 0 }
+    let start = if on { dots[first] } else { halfway(dots[n - 1], dots[0]) }
+    out.push(PathStep.Move { x: start.x, y: start.y })
+    // Without a point on the curve every one is a control point, the first too.
+    let k: u64 = if on { 1 } else { 0 }
+    while k < n {
+        let d = dots[(first + k) % n]
+        let next = if k + 1 < n { dots[(first + k + 1) % n] } else { start }
+        match d.kind {
+            .On => {
+                out.push(PathStep.Line { x: d.x, y: d.y })
+                k += 1
+            }
+            .Quad => {
+                let real = k + 1 >= n || next.kind == .On
+                let to = if real { next } else { halfway(d, next) }
+                out.push(PathStep.Quad { ax: d.x, ay: d.y, x: to.x, y: to.y })
+                k += if real { 2 } else { 1 }
+            }
+            .Cubic => {
+                let to = if k + 2 < n { dots[(first + k + 2) % n] } else { start }
+                out.push(PathStep.Cubic { ax: d.x, ay: d.y, bx: next.x, by: next.y, x: to.x, y: to.y })
+                k += 3
+            }
+        }
+    }
+    out.push(PathStep.Close)
+}
+
+priv fn halfway(a: Dot, b: Dot) -> Dot { Dot { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, kind: Kind.On } }
 
 /// Leans the shape to the right, for an italic that the family doesn't have.
 fn Outline.lean(mut o: Outline) { for i in 0..o.dots.len() { o.dots[i].x += o.dots[i].y * 0.25 } }

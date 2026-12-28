@@ -242,3 +242,15 @@ priv fn drawn(font: Font, from: Instance, data: [u8], key: MaskKey, size: f32, m
     }
     canvas.draw(shape, scale, shift)
 }
+
+/// The shape of a glyph at `size` pixels, with y downwards from the baseline, for text that is turned, stretched or too large for a `mask`. Empty for glyphs that are pictures. It is as thin as the font has it.
+pub fn Fonts.outline(f: Fonts, face: Face, glyph: u32, size: f32) -> Vec<PathStep> {
+    if face.ix.to_u64() >= f.instances.len() { return [] }
+    let from = f.instances[face.ix.to_u64()]
+    let font = f.fonts[from.font.to_u64()]
+    if font.tables.sbix.is_there() { return [] }
+    let shape = font.outline(f.files[font.file.to_u64()], from.coords, glyph)
+    if from.wanted.bold { shape.embolden(font.units / 32.0) }
+    if from.wanted.slant { shape.lean() }
+    shape.steps(size / font.units, 0.0, 0.0)
+}

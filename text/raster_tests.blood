@@ -1,0 +1,145 @@
+namespace text
+
+/// The area of a mask in pixels.
+priv fn area(m: Mask) -> f32 {
+    let sum: u64 = 0
+    for c in m.coverage { sum += c.to_u64() }
+    sum.to_f32() / 255.0
+}
+
+priv fn polygon(points: [(f32, f32)]) -> Outline {
+    let o = Outline.new()
+    for p in points { o.dots.push(Dot { x: p.0, y: p.1, kind: Kind.On }) }
+    o.end_contour()
+    o
+}
+
+test "coverage is the exact area" {
+    let canvas = Canvas.new()
+    // A square between the pixels: a quarter in each corner, halves on the sides.
+    let m = canvas.draw(polygon([(0.5, 0.5), (0.5, 2.5), (2.5, 2.5), (2.5, 0.5)]), 1.0, 0.0)
+    assert (m.left, m.top, m.w, m.h) == (0, 3, 3, 3)
+    assert m.coverage == [64, 128, 64, 128, 255, 128, 64, 128, 64]
+    // Moved a quarter pixel to the right.
+    let q = canvas.draw(polygon([(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0)]), 1.0, 0.25)
+    assert q.coverage == [191, 64]
+    // Half of each pixel on the diagonal.
+    let t = canvas.draw(polygon([(0.0, 0.0), (4.0, 4.0), (4.0, 0.0)]), 1.0, 0.0)
+    for i in 0u64..4 { assert t.coverage[(3 - i) * 4 + i] == 128u8 }
+    assert std.f32.abs(area(t) - 8.0) < 0.05
+}
+
+test "polygons of any shape have the area of their corners" (seed: u64) {
+    let dice = Dice { state: seed * 77_777 }
+    let canvas = Canvas.new()
+    for _ in 0..200 {
+        // Points around a centre, in order, so that the sides don't cross.
+        let n = 3 + dice.roll(9)
+        let points: Vec<(f32, f32)> = []
+        for i in 0..n {
+            let angle = i.to_f32() / n.to_f32() * 6.2831853
+            let r = 2.0 + dice.roll(3000).to_f32() / 100.0
+            points.push((40.0 + std.f32.cos(angle) * r, 40.0 + std.f32.sin(angle) * r))
+        }
+        let want: f32 = 0.0
+        for i in 0..n {
+            let a = points[i]
+            let b = points[(i + 1) % n]
+            want += (a.0 * b.1 - b.0 * a.1) / 2.0
+        }
+        let m = canvas.draw(polygon(points), 1.0, dice.roll(4).to_f32() / 4.0)
+        // Each pixel on the edge is rounded to a 255th.
+        assert std.f32.abs(area(m) - std.f32.abs(want)) < 0.6
+    }
+}
+
+test "a circle of curves has the area of a circle" {
+    // Four quadratic curves of a TrueType circle, without a single point on the curve in the file.
+    let o = Outline.new()
+    for i in 0..8 {
+        let angle = (i.to_f32() + 0.5) * 0.78539816
+        let r = 20.0 / std.f32.cos(0.39269908)
+        o.dots.push(Dot { x: std.f32.cos(angle) * r, y: std.f32.sin(angle) * r, kind: Kind.Quad })
+    }
+    o.end_contour()
+    let canvas = Canvas.new()
+    let m = canvas.draw(o, 1.0, 0.0)
+    assert std.f32.abs(area(m) - 1256.6) < 4.0
+}
+
+test "colour layers lie over each other" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("/System/Library/Fonts/Supplemental/Georgia.ttf")?
+        let t = find_tables(file, 0)
+        // Glyph 36 becomes itself in red under glyph 37 in half-transparent blue.
+        let colr: Vec<u8> = []
+        for v in [0u16, 1, 0, 14, 0, 20, 2, 36, 0, 2, 36, 0, 37, 1] { colr.push_u16_be(v) }
+        let cpal: Vec<u8> = []
+        for v in [0u16, 2, 1, 2, 0, 14, 0] { cpal.push_u16_be(v) }
+        for v in [0u8, 0u8, 255u8, 255u8, 255u8, 0u8, 0u8, 128u8] { cpal.push(v) }
+        let tables: Vec<Unpacked> = [Unpacked { tag: tag("COLR"), bytes: move colr }, Unpacked { tag: tag("CPAL"), bytes: move cpal }]
+        for (name, at) in [("head", t.head), ("hhea", t.hhea), ("hmtx", t.hmtx), ("maxp", t.maxp), ("glyf", t.glyf), ("loca", t.loca), ("cmap", t.cmap)] { tables.push(Unpacked { tag: tag(name), bytes: at.of(file).to_vec() }) }
+        let f = Fonts.new()
+        let all = [i for i in 0..tables.len()]
+        let face = f.add(build_file(tables, [(0x10000, move all)]))?
+        let m = f.mask(face, 36, 40.0, 0u8)
+        assert m.coverage.is_empty() && m.rgba.len() == m.w.to_u64() * m.h.to_u64() * 4
+        let red = false
+        let both = false
+        for i in 0..m.w.to_u64() * m.h.to_u64() {
+            let (r, g, b, a) = (m.rgba[i * 4], m.rgba[i * 4 + 1], m.rgba[i * 4 + 2], m.rgba[i * 4 + 3])
+            assert g == 0u8
+            if r == 255u8 && b == 0u8 && a == 255u8 { red = true }
+            if a == 255u8 && b > 120u8 && b < 136u8 && r > 120u8 && r < 136u8 { both = true }
+        }
+        assert red && both
+        // Other glyphs of the font stay plain.
+        assert f.mask(face, 38, 40.0, 0u8).rgba.is_empty()
+    }
+}
+
+test "the caches stay within their limits" {
+    provide { std.sys.Host } {
+        let f = Fonts.new()
+        let face = f.add(std.sys.Fs.read("/System/Library/Fonts/Supplemental/Georgia.ttf")?)?
+        for i in 0..12000 { let _ = f.mask(face, (i % 400).to_u32(), 10.0 + (i / 400).to_f32(), (i % 4).to_u8()) }
+        let kept: u64 = 0
+        for s in f.masks.slots { kept += s.mask.coverage.len() }
+        assert kept == f.masks.bytes && kept <= MAX_MASK_BYTES
+        assert f.masks.slots.len() == MASK_SETS * MASK_WAYS
+        for i in 0..20000 { let _ = f.shape("w$i", Query { families: ["Georgia"] }, 16.0) }
+        let glyphs: u64 = 0
+        for w in f.words.slots { glyphs += w.glyphs.len() }
+        assert glyphs == f.words.glyphs && glyphs <= MAX_WORD_GLYPHS
+        // Large glyphs don't stay forever either.
+        for i in 0..60 { let _ = f.mask(face, 40 + i.to_u32(), 2000.0, 0u8) }
+        assert f.masks.bytes <= MAX_MASK_BYTES + 4_000_000
+    }
+}
+
+test "an outline closes, and fills the same area as the mask" {
+    provide { std.sys.Host } {
+        let f = Fonts.new()
+        let face = f.add(std.sys.Fs.read("/System/Library/Fonts/Supplemental/Georgia.ttf")?)?
+        let steps = f.outline(face, 36, 100.0)
+        assert steps[0] is .Move { .. }
+        assert steps[steps.len() - 1] == PathStep.Close
+        for s in steps { if s is .Line { x, y } { assert x > -10.0 && x < 90.0 && y > -90.0 && y < 10.0 } }
+        assert f.outline(Face { ix: 99 }, 36, 100.0).is_empty()
+    }
+}
+
+/// CoreText's rectangles for the same glyphs. The file has other left edges for them than side bearings.
+test "a glyph starts at its side bearing" {
+    provide { std.sys.Host } {
+        let f = Fonts.new()
+        let times = f.add_all(std.sys.Fs.read("/System/Library/Fonts/Times.ttc")?)?[0]
+        let lao = f.add(std.sys.Fs.read("/System/Library/Fonts/Supplemental/Lao Sangam MN.ttf")?)?
+        for (face, glyph, want) in [(times, 189u32, 26.0f32), (times, 210, 105.0), (times, 616, 11.0), (lao, 179, -1005.0), (lao, 120, 82.0)] {
+            let from = f.instances[face.ix.to_u64()]
+            let font = f.fonts[from.font.to_u64()]
+            let left = font.outline(f.files[font.file.to_u64()], from.coords, glyph).bounds().left
+            assert left == want
+        }
+    }
+}

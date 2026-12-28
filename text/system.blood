@@ -142,6 +142,8 @@ priv fn need_of(ch: u32, lang: str) -> str {
 
 /// Notes the first file that may have a character and wasn't asked for yet.
 fn Fonts.want_for(mut f: Fonts, ch: u32, lang: str) {
+    // Icon fonts of pages use the private characters, which mean nothing to a font of the system.
+    if ch >= 0xE000 && ch < 0xF900 || ch >= 0xF0000 { return }
     let need = need_of(ch, lang)
     // Whoever has only some ideographs or no such script leaves the rest to the others.
     let order = match need {

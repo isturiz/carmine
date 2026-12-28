@@ -39,6 +39,14 @@ test "a font for the script is asked for, and then used" {
     }
 }
 
+test "icons of a page's own font don't ask for the system's" {
+    provide { std.sys.Host } {
+        let f = with("Helvetica.ttc")?
+        assert ids(f.shape("\u{E001}\u{F0001}", asks("Helvetica"), 16.0)) == [0, 0]
+        assert f.take_wanted().is_empty()
+    }
+}
+
 test "a named family of the system is asked for" {
     provide { std.sys.Host } {
         let f = with("Helvetica.ttc")?

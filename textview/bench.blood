@@ -54,9 +54,23 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
     let family = if args.len() > 1 { args[1].clone() } else { "Helvetica" }
     let f = text.Fonts.new()
     let start = std.perf.now_ns()
-    for name in ["Helvetica.ttc", "Times.ttc", "Menlo.ttc", "SFNS.ttf", "SFArabic.ttf", "Supplemental/Arial.ttf", "Supplemental/Georgia.ttf"] { let _ = f.add_all(std.sys.Fs.read("/System/Library/Fonts/$name")?)? }
-    std.sys.Stdio.eprintln("fonts read in ${(std.perf.now_ns() - start) / 1000} us")
+    for s in text.system_fonts() { if s.at_start { let _ = f.add_all(std.sys.Fs.read(s.path)?)? } }
+    std.sys.Stdio.eprintln("fonts of the start read in ${(std.perf.now_ns() - start) / 1000} us")
     let q = text.Query { families: [move family] }
+    // What the page's letters need on top, before the clock starts.
+    for _ in 0..8 {
+        for line in page_lines { let _ = f.shape(line, q, 16.0) }
+        let wanted = f.take_wanted()
+        if wanted.is_empty() { break }
+        for path in wanted {
+            let file = std.sys.Fs.read(path)?
+            start = std.perf.now_ns()
+            if path.ends_with("Emoji.ttc") { file = text.slim_emoji(file, 48)? }
+            let _ = f.add_all(move file)?
+            std.sys.Stdio.eprintln("$path added in ${(std.perf.now_ns() - start) / 1000} us")
+        }
+    }
+    let _ = f.add(std.sys.Fs.read("/System/Library/Fonts/Symbol.ttf")?)?
     for pass in ["first", "again", "again"] {
         let allocations = std.perf.heap_allocs()
         let t = page(mut f, page_lines, q)
