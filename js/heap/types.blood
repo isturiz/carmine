@@ -187,7 +187,14 @@ pub const R_AWAIT: u8 = 1
 pub const R_AWAIT_RETURN: u8 = 2
 
 @derive(std.Default)
-pub struct PromiseData { pub state: u8, pub handled: bool, pub value: Value, pub reactions: Vec<Reaction> }
+pub struct PromiseData {
+    pub state: u8
+    pub handled: bool
+    /// The embedder was told that nobody handles its rejection.
+    pub reported: bool
+    pub value: Value
+    pub reactions: Vec<Reaction>
+}
 
 pub const CO_START: u8 = 0
 pub const CO_SUSPENDED: u8 = 1

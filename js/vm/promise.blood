@@ -88,7 +88,7 @@ pub fn Vm.add_reaction(mut vm: Vm, p: Value, r: Reaction) {
     let state = vm.heap.promises.items[d].state
     if state == P_PENDING { vm.heap.promises.items[d].reactions.push(r) } else {
         let v = vm.heap.promises.items[d].value
-        if state == P_REJECTED && !vm.heap.promises.items[d].handled { vm.rejections.push(Rejection { promise: p, reason: v, handled: true }) }
+        if vm.heap.promises.items[d].reported && !vm.heap.promises.items[d].handled { vm.rejections.push(Rejection { promise: p, reason: v, handled: true }) }
         vm.jobs.push_back(Job.Settled { reaction: r, value: v, failed: state == P_REJECTED })
     }
     vm.heap.promises.items[d].handled = true

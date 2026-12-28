@@ -40,7 +40,7 @@ priv fn Vm.pause(mut vm: Vm) needs { Host } fails { Throw } {
     if vm.fuel == 0 {
         vm.fuel = FUEL
         vm.steps += FUEL.to_u64()
-        if vm.max_steps > 0 && vm.steps > vm.max_steps || Host.interrupted() { fail vm.stop("Script execution was interrupted") }
+        if vm.max_steps > 0 && vm.steps > vm.max_steps || Host.interrupted(vm.host_data) { fail vm.stop("Script execution was interrupted") }
     }
     if vm.heap.debt > vm.collect_at {
         vm.heap.scoped.truncate(vm.scoped_floor)
@@ -522,4 +522,11 @@ priv fn Vm.outer_env(vm: Vm, hops: u64) -> u64 {
     let e = vm.closure_env(vm.frames[vm.frames.len() - 1].func)
     for _ in 0..hops { e = vm.heap.envs[e.to_u64()].parent }
     vm.heap.envs[e.to_u64()].base.to_u64()
+}
+
+/// Lets scripts run again after one was stopped.
+pub fn Vm.resume_scripts(mut vm: Vm) {
+    vm.stopped = false
+    vm.steps = 0
+    vm.fuel = FUEL
 }

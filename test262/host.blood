@@ -11,15 +11,16 @@ pub struct TestHost {
 /// A layer without state: what there is lies in `Vm.host_data`.
 pub layer js.Host.Test: js.Host {
     fn call(mut vm: js.Vm, id: u32, a: js.Args) -> js.Value fails { js.Throw } { provide { js.Host.Test } { host_call(mut vm, id, a)? } }
-    fn now() -> f64 { std.perf.now_ns().to_f64() / 1000000.0 + 1798329600000.0 }
-    fn utc_offset(_at: f64) -> f64 { 0.0 }
-    fn interrupted() -> bool { false }
+    fn now(_data: u64) -> f64 { std.perf.now_ns().to_f64() / 1000000.0 + 1798329600000.0 }
+    fn utc_offset(_data: u64, _at: f64) -> f64 { 0.0 }
+    fn interrupted(_data: u64) -> bool { false }
     fn get_own(mut _vm: js.Vm, _object: u32, _key: js.Key) -> Option<js.Value> fails { js.Throw } { .None }
     fn set_own(mut _vm: js.Vm, _object: u32, _key: js.Key, _value: js.Value) -> bool fails { js.Throw } { false }
     fn delete_own(mut _vm: js.Vm, _object: u32, _key: js.Key) -> Option<bool> fails { js.Throw } { .None }
     fn own_keys(mut _vm: js.Vm, _object: u32) -> Vec<js.Key> fails { js.Throw } { [] }
     fn import_meta(mut _vm: js.Vm, _module: u32, _object: u32) {}
-    fn trace(_class: u32, _slot: u64, mut _t: js.Tracer) {}
+    fn trace_roots(_data: u64, mut _t: js.Tracer) {}
+    fn trace(_data: u64, _class: u32, _slot: u64, mut _t: js.Tracer) {}
 }
 
 pub fn print(vm: js.Vm, line: str) { std.hot.with_box_mut<TestHost, ()>(vm.host_data) { h => h.printed.push(line.clone()) } }

@@ -163,6 +163,7 @@ pub fn Parser.class_expression(mut p: Parser) -> u32 fails { SyntaxFault } {
 
 /// `extends` and the body.
 pub fn Parser.class_rest(mut p: Parser, start: u32, name: u32, name_pos: u32) -> u32 fails { SyntaxFault } {
+    p.enter()?
     let was_strict = p.strict
     p.strict = true
     let scope = p.push_scope(S_CLASS)
@@ -185,6 +186,7 @@ pub fn Parser.class_rest(mut p: Parser, start: u32, name: u32, name_pos: u32) ->
         p.tree.vars[v.to_u64()].init_end = c.end
     }
     p.pop_scope()
+    p.leave()
     p.strict = was_strict
     p.next()?
     let ix = p.tree.classes.len().to_u32()

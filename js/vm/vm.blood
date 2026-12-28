@@ -6,15 +6,17 @@ namespace js
 pub struct Throw {}
 
 /// What the engine asks of its embedder. A layer for it is needed wherever a script runs.
+///
+/// The layer has no state of its own, because built-in functions call scripts that call built-in functions again. What the embedder needs lies in a `std.hot` box, whose handle is `Vm.host_data`; operations without a `Vm` get that handle as `data`.
 pub service Host {
-    /// Runs the embedder's function number `id`. See `Vm.host_function`.
+    /// Runs the embedder's function number `id`. See `Vm.define_host`.
     fn call(mut vm: Vm, id: u32, a: Args) -> Value from {} fails { Throw }
     /// Milliseconds since 1970, for `Date.now`.
-    fn now() -> f64
+    fn now(data: u64) -> f64
     /// Minutes that local time is ahead of UTC at a UTC time in milliseconds.
-    fn utc_offset(at: f64) -> f64
+    fn utc_offset(data: u64, at: f64) -> f64
     /// Asked every few thousand steps. True ends the script with an exception that it can't catch.
-    fn interrupted() -> bool
+    fn interrupted(data: u64) -> bool
     /// An own property of a host object that has named or indexed getters. `None` leaves it to the ordinary ones.
     fn get_own(mut vm: Vm, object: u32, key: Key) -> Option<Value> from {} fails { Throw }
     /// Sets such a property. False leaves it to the ordinary ones.
@@ -25,8 +27,10 @@ pub service Host {
     fn own_keys(mut vm: Vm, object: u32) -> Vec<Key> from {} fails { Throw }
     /// Fills the new object that `import.meta` gives in a module.
     fn import_meta(mut vm: Vm, module: u32, object: u32)
-    /// Marks what a host object keeps alive, with `Tracer.value`.
-    fn trace(class: u32, slot: u64, mut t: Tracer)
+    /// Called once at the start of a collection, to report values that the embedder itself keeps, such as listeners and timers.
+    fn trace_roots(data: u64, mut t: Tracer)
+    /// Reports what a host object keeps alive. Called at most once for each object that is reached.
+    fn trace(data: u64, class: u32, slot: u64, mut t: Tracer)
 }
 
 /// The arguments of a call to a built-in function. They lie on the stack, where the collector sees them.

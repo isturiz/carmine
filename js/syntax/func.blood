@@ -70,6 +70,7 @@ pub fn Parser.function_rest(mut p: Parser, f: FuncShape, start: u32, name: u32, 
 
 /// Reads the body after the parameters and enters the function.
 priv fn Parser.function_body(mut p: Parser, f: FuncShape, move saved: Saved, scope: u32, start: u32, name: u32, name_scope: u32, name_tok: Token, move params: Vec<u32>, first_var: u64) -> u32 fails { SyntaxFault } {
+    p.enter()?
     let simple = true
     let has_expr = false
     let arity: u32 = 0
@@ -122,6 +123,7 @@ priv fn Parser.function_body(mut p: Parser, f: FuncShape, move saved: Saved, sco
     if body_scope != scope { p.pop_scope() }
     p.pop_scope()
     p.close_function(saved)
+    p.leave()
     // The token after the brace belongs to the surroundings again.
     if !expr_body { p.next()? }
     ix

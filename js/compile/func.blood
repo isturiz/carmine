@@ -432,7 +432,11 @@ pub fn Compiler.program(mut c: Compiler) -> u32 fails { TooLarge } {
         c.hoist(at, n)?
         if kind == F_MODULE { c.emit(OP_START, 0, 0, 0, 0) }
     }
-    if c.wants_result { c.fns[t].result = c.reg()? }
+    if c.wants_result {
+        let r = c.reg()?
+        c.load_value(r, UNDEFINED)
+        c.fns[t].result = r
+    }
     for i in at..at + n { c.statement(c.tree.item(i))? }
     let r = c.fns[t].result
     if r == NO_REG {

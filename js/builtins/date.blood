@@ -76,15 +76,15 @@ pub fn make_date(p: DateParts) -> f64 {
 /// TimeClip, 21.4.1.31.
 pub fn time_clip(t: f64) -> f64 { if !std.f64.is_finite(t) || std.f64.abs(t) > 8640000000000000.0 { std.f64.NAN } else { std.f64.trunc(t) + 0.0 } }
 
-pub fn to_local(t: f64) -> f64 needs { Host } { t + Host.utc_offset(t) * 60000.0 }
+pub fn to_local(data: u64, t: f64) -> f64 needs { Host } { t + Host.utc_offset(data, t) * 60000.0 }
 
 /// UTC of a local time, 21.4.1.26. Of two that fit the earlier one is meant.
-pub fn from_local(t: f64) -> f64 needs { Host } {
+pub fn from_local(data: u64, t: f64) -> f64 needs { Host } {
     if !std.f64.is_finite(t) { return std.f64.NAN }
-    let before = t - Host.utc_offset(t - DAY) * 60000.0
-    if to_local(before) == t { return before }
-    let after = t - Host.utc_offset(t + DAY) * 60000.0
-    if to_local(after) == t { return after }
+    let before = t - Host.utc_offset(data, t - DAY) * 60000.0
+    if to_local(data, before) == t { return before }
+    let after = t - Host.utc_offset(data, t + DAY) * 60000.0
+    if to_local(data, after) == t { return after }
     // The clock jumped over it.
     before
 }
@@ -107,10 +107,10 @@ priv fn time_text(p: DateParts, offset: f64) -> str {
 }
 
 /// `Date.prototype.toString` of a time.
-pub fn date_string(t: f64) -> str needs { Host } {
+pub fn date_string(data: u64, t: f64) -> str needs { Host } {
     if t != t { return "Invalid Date" }
-    let p = date_parts(to_local(t))
-    "${date_text(p)} ${time_text(p, Host.utc_offset(t))}"
+    let p = date_parts(to_local(data, t))
+    "${date_text(p)} ${time_text(p, Host.utc_offset(data, t))}"
 }
 
 pub fn iso_text(t: f64) -> str {
@@ -132,20 +132,20 @@ pub fn Vm.date_fn(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { 
     let x = vm.arg(a, 0)
     match id {
         0 => {
-            if a.target.is_undefined() { return Value.str(vm.heap.str_from(date_string(std.f64.floor(Host.now())))) }
+            if a.target.is_undefined() { return Value.str(vm.heap.str_from(date_string(vm.host_data, std.f64.floor(Host.now(vm.host_data))))) }
             let t: f64 = 0.0
-            if a.n == 0 { t = std.f64.floor(Host.now()) } else if a.n == 1 {
+            if a.n == 0 { t = std.f64.floor(Host.now(vm.host_data)) } else if a.n == 1 {
                 if x.is_object() && vm.heap.class_of(x.handle()) == C_DATE { t = vm.heap.inner(x.handle()).as_f64() } else {
                     let p = vm.to_primitive(x, 0)?
                     t = if p.is_string() { vm.parse_date(p.handle()) } else { time_clip(vm.to_number(p)?) }
                 }
-            } else { t = time_clip(from_local(vm.date_from_args(a)?)) }
+            } else { t = time_clip(from_local(vm.host_data, vm.date_from_args(a)?)) }
             let p = vm.proto_for(a.target, I_DATE_PROTO)?
             let o = vm.new_classed(C_DATE, p, 0)
             vm.heap.set_inner(o, Value.num(t))
             return Value.obj(o)
         }
-        1 => return Value.num(std.f64.floor(Host.now())),
+        1 => return Value.num(std.f64.floor(Host.now(vm.host_data))),
         2 => return Value.num(vm.parse_date(vm.to_str(x)?)),
         3 => return Value.num(time_clip(vm.date_from_args(a)?)),
         52 => {
@@ -178,21 +178,21 @@ pub fn Vm.date_fn(mut vm: Vm, id: u32, a: Args) -> Value needs { Host } fails { 
     if id == 18 { return Value.num(t) }
     if id < 30 {
         if t != t { return NAN }
-        if id == 19 { return Value.num(0.0 - Host.utc_offset(t)) }
-        let p = date_parts(if id < 20 || id == 28 { to_local(t) } else { t })
+        if id == 19 { return Value.num(0.0 - Host.utc_offset(vm.host_data, t)) }
+        let p = date_parts(if id < 20 || id == 28 { to_local(vm.host_data, t) } else { t })
         return Value.num(match if id == 28 { 28 } else { id % 10 } { 0 => p.day, 1 => p.week, 2 => p.year, 3 => p.hour, 4 => p.ms, 5 => p.minute, 6 => p.month, 7 => p.second, _ => p.year - 1900.0 })
     }
     if id == 51 && t != t { fail vm.range_error("Invalid time value") }
     if id >= 53 && id <= 55 { return vm.date_locale_string(t, id, x, vm.arg(a, 1))? }
     if t != t { return Value.str(vm.heap.str_from("Invalid Date")) }
-    let l = date_parts(to_local(t))
+    let l = date_parts(to_local(vm.host_data, t))
     let u = date_parts(t)
     Value.str(vm.heap.str_from(match id {
         50 => date_text(l),
         51 => iso_text(t),
-        57 => time_text(l, Host.utc_offset(t)),
+        57 => time_text(l, Host.utc_offset(vm.host_data, t)),
         58 => "${DAYS[u.week.to_u64()]}, ${pad(u.day, 2)} ${MONTHS[u.month.to_u64()]} ${year_text(u.year)} ${pad(u.hour, 2)}:${pad(u.minute, 2)}:${pad(u.second, 2)} GMT",
-        _ => date_string(t),
+        _ => date_string(vm.host_data, t),
     }))
 }
 
@@ -210,7 +210,7 @@ priv fn Vm.set_date(mut vm: Vm, id: u32, o: u32, t: f64, a: Args) -> Value needs
         // Only setting the year makes an invalid date valid.
         if id != 31 && id != 41 && id != 38 { return NAN }
         base = 0.0
-    } else if local { base = to_local(t) }
+    } else if local { base = to_local(vm.host_data, t) }
     let p = date_parts(base)
     match id {
         30 | 40 => p.day = v[0],
@@ -245,7 +245,7 @@ priv fn Vm.set_date(mut vm: Vm, id: u32, o: u32, t: f64, a: Args) -> Value needs
         }
     }
     let r = make_date(p)
-    let n = Value.num(time_clip(if local { from_local(r) } else { r }))
+    let n = Value.num(time_clip(if local { from_local(vm.host_data, r) } else { r }))
     vm.heap.set_inner(o, n)
     n
 }
@@ -256,11 +256,11 @@ pub fn Vm.parse_date(mut vm: Vm, s: u32) -> f64 needs { Host } {
     let b = std.bytes.of_str(text.trim())
     if parse_iso(b) is .Some(r) {
         let (t, local) = r
-        return time_clip(if local { from_local(t) } else { t })
+        return time_clip(if local { from_local(vm.host_data, t) } else { t })
     }
     if parse_loose(b) is .Some(r) {
         let (t, local) = r
-        return time_clip(if local { from_local(t) } else { t })
+        return time_clip(if local { from_local(vm.host_data, t) } else { t })
     }
     std.f64.NAN
 }

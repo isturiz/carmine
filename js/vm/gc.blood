@@ -18,6 +18,7 @@ pub fn Vm.collect(mut vm: Vm) needs { Host } {
     let t = Tracer { gray: [], weak_maps: [] }
     vm.heap.color = 3 - vm.heap.color
     vm.mark_roots(mut t)
+    Host.trace_roots(vm.host_data, mut t)
     vm.drain(mut t)
     // Values in weak maps can make more keys reachable, 9.9.3.
     while true {
@@ -222,7 +223,7 @@ priv fn Vm.mark_object(mut vm: Vm, o: u32, mut t: Tracer) needs { Host } {
         }
         C_MAPPED_ARGUMENTS => vm.mark_env(vm.heap.mapped.items[d].env, mut t),
         C_TYPED_ARRAY | C_DATA_VIEW => t.value(Value.obj(vm.heap.views.items[d].buffer)),
-        C_HOST => Host.trace(vm.heap.hosts.items[d].class, vm.heap.hosts.items[d].slot, mut t),
+        C_HOST => Host.trace(vm.host_data, vm.heap.hosts.items[d].class, vm.heap.hosts.items[d].slot, mut t),
         C_INTL | C_TEMPORAL | C_RAW_JSON | C_DISPOSABLE_STACK | C_ASYNC_DISPOSABLE_STACK => { for v in vm.heap.records.items[d] { t.value(v) } }
         _ => {}
     }

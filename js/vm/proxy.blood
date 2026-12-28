@@ -22,7 +22,12 @@ priv fn Vm.trap_error(mut vm: Vm, trap: str, k: Key, why: str) -> Throw { vm.typ
 
 pub fn Vm.proxy_get_proto(mut vm: Vm, o: u32) -> Value needs { Host } fails { Throw } {
     let (f, t, h) = vm.trap(o, "getPrototypeOf")?
-    if f.is_undefined() { return vm.proto_of(t.handle())? }
+    if f.is_undefined() {
+        vm.native_depth += 1
+        let r = try vm.proto_of(t.handle())
+        vm.native_depth -= 1
+        return r?
+    }
     let p = vm.call(f, h, [t])?
     if !p.is_object() && !p.is_null() { fail vm.type_error("'getPrototypeOf' on proxy: trap returned neither object nor null") }
     if vm.is_extensible(t.handle())? { return p }
@@ -32,7 +37,12 @@ pub fn Vm.proxy_get_proto(mut vm: Vm, o: u32) -> Value needs { Host } fails { Th
 
 pub fn Vm.proxy_set_proto(mut vm: Vm, o: u32, p: Value) -> bool needs { Host } fails { Throw } {
     let (f, t, h) = vm.trap(o, "setPrototypeOf")?
-    if f.is_undefined() { return vm.set_proto_of(t.handle(), p)? }
+    if f.is_undefined() {
+        vm.native_depth += 1
+        let r = try vm.set_proto_of(t.handle(), p)
+        vm.native_depth -= 1
+        return r?
+    }
     if !vm.to_bool(vm.call(f, h, [t, p])?) { return false }
     if vm.is_extensible(t.handle())? { return true }
     if vm.proto_of(t.handle())? != p { fail vm.type_error("'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on the non-extensible proxy target") }
@@ -41,7 +51,12 @@ pub fn Vm.proxy_set_proto(mut vm: Vm, o: u32, p: Value) -> bool needs { Host } f
 
 pub fn Vm.proxy_is_extensible(mut vm: Vm, o: u32) -> bool needs { Host } fails { Throw } {
     let (f, t, h) = vm.trap(o, "isExtensible")?
-    if f.is_undefined() { return vm.is_extensible(t.handle())? }
+    if f.is_undefined() {
+        vm.native_depth += 1
+        let r = try vm.is_extensible(t.handle())
+        vm.native_depth -= 1
+        return r?
+    }
     let r = vm.to_bool(vm.call(f, h, [t])?)
     if r != vm.is_extensible(t.handle())? { fail vm.type_error("'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is '${!r}')") }
     r
@@ -49,7 +64,12 @@ pub fn Vm.proxy_is_extensible(mut vm: Vm, o: u32) -> bool needs { Host } fails {
 
 pub fn Vm.proxy_prevent_extensions(mut vm: Vm, o: u32) -> bool needs { Host } fails { Throw } {
     let (f, t, h) = vm.trap(o, "preventExtensions")?
-    if f.is_undefined() { return vm.prevent_extensions(t.handle())? }
+    if f.is_undefined() {
+        vm.native_depth += 1
+        let r = try vm.prevent_extensions(t.handle())
+        vm.native_depth -= 1
+        return r?
+    }
     let r = vm.to_bool(vm.call(f, h, [t])?)
     if r && vm.is_extensible(t.handle())? { fail vm.type_error("'preventExtensions' on proxy: trap returned truish but the proxy target is extensible") }
     r
@@ -57,7 +77,12 @@ pub fn Vm.proxy_prevent_extensions(mut vm: Vm, o: u32) -> bool needs { Host } fa
 
 pub fn Vm.proxy_own_property(mut vm: Vm, o: u32, k: Key) -> Option<Desc> needs { Host } fails { Throw } {
     let (f, t, h) = vm.trap(o, "getOwnPropertyDescriptor")?
-    if f.is_undefined() { return vm.own_property(t.handle(), k)? }
+    if f.is_undefined() {
+        vm.native_depth += 1
+        let r = try vm.own_property(t.handle(), k)
+        vm.native_depth -= 1
+        return r?
+    }
     let r = vm.call(f, h, [t, vm.heap.key_value(k)])?
     if !r.is_object() && !r.is_undefined() { fail vm.trap_error("getOwnPropertyDescriptor", k, "trap returned neither object nor undefined for property %") }
     let old = vm.own_property(t.handle(), k)?
@@ -83,7 +108,12 @@ pub fn Vm.proxy_own_property(mut vm: Vm, o: u32, k: Key) -> Option<Desc> needs {
 
 pub fn Vm.proxy_define(mut vm: Vm, o: u32, k: Key, d: Desc) -> bool needs { Host } fails { Throw } {
     let (f, t, h) = vm.trap(o, "defineProperty")?
-    if f.is_undefined() { return vm.define(t.handle(), k, d)? }
+    if f.is_undefined() {
+        vm.native_depth += 1
+        let r = try vm.define(t.handle(), k, d)
+        vm.native_depth -= 1
+        return r?
+    }
     let x = vm.desc_object(d)
     vm.heap.keep(x)
     if !vm.to_bool(vm.call(f, h, [t, vm.heap.key_value(k), x])?) { return false }
@@ -102,7 +132,12 @@ pub fn Vm.proxy_define(mut vm: Vm, o: u32, k: Key, d: Desc) -> bool needs { Host
 
 pub fn Vm.proxy_has(mut vm: Vm, o: u32, k: Key) -> bool needs { Host } fails { Throw } {
     let (f, t, h) = vm.trap(o, "has")?
-    if f.is_undefined() { return vm.has(t.handle(), k)? }
+    if f.is_undefined() {
+        vm.native_depth += 1
+        let r = try vm.has(t.handle(), k)
+        vm.native_depth -= 1
+        return r?
+    }
     if vm.to_bool(vm.call(f, h, [t, vm.heap.key_value(k)])?) { return true }
     if vm.own_property(t.handle(), k)? is .Some(x) {
         if (x.attrs & CONFIGURABLE) == 0 { fail vm.trap_error("has", k, "trap returned falsish for property % which exists in the proxy target as non-configurable") }
@@ -113,7 +148,12 @@ pub fn Vm.proxy_has(mut vm: Vm, o: u32, k: Key) -> bool needs { Host } fails { T
 
 pub fn Vm.proxy_get(mut vm: Vm, o: u32, k: Key, receiver: Value) -> Value needs { Host } fails { Throw } {
     let (f, t, h) = vm.trap(o, "get")?
-    if f.is_undefined() { return vm.get_from(t.handle(), k, receiver)? }
+    if f.is_undefined() {
+        vm.native_depth += 1
+        let r = try vm.get_from(t.handle(), k, receiver)
+        vm.native_depth -= 1
+        return r?
+    }
     let v = vm.call(f, h, [t, vm.heap.key_value(k), receiver])?
     if vm.own_property(t.handle(), k)? is .Some(x) {
         if (x.attrs & CONFIGURABLE) == 0 {
@@ -125,7 +165,12 @@ pub fn Vm.proxy_get(mut vm: Vm, o: u32, k: Key, receiver: Value) -> Value needs 
 
 pub fn Vm.proxy_set(mut vm: Vm, o: u32, k: Key, v: Value, receiver: Value) -> bool needs { Host } fails { Throw } {
     let (f, t, h) = vm.trap(o, "set")?
-    if f.is_undefined() { return vm.set_on(t.handle(), k, v, receiver)? }
+    if f.is_undefined() {
+        vm.native_depth += 1
+        let r = try vm.set_on(t.handle(), k, v, receiver)
+        vm.native_depth -= 1
+        return r?
+    }
     if !vm.to_bool(vm.call(f, h, [t, vm.heap.key_value(k), v, receiver])?) { return false }
     if vm.own_property(t.handle(), k)? is .Some(x) {
         if (x.attrs & CONFIGURABLE) == 0 {
@@ -137,7 +182,12 @@ pub fn Vm.proxy_set(mut vm: Vm, o: u32, k: Key, v: Value, receiver: Value) -> bo
 
 pub fn Vm.proxy_delete(mut vm: Vm, o: u32, k: Key) -> bool needs { Host } fails { Throw } {
     let (f, t, h) = vm.trap(o, "deleteProperty")?
-    if f.is_undefined() { return vm.delete(t.handle(), k)? }
+    if f.is_undefined() {
+        vm.native_depth += 1
+        let r = try vm.delete(t.handle(), k)
+        vm.native_depth -= 1
+        return r?
+    }
     if !vm.to_bool(vm.call(f, h, [t, vm.heap.key_value(k)])?) { return false }
     if vm.own_property(t.handle(), k)? is .Some(x) {
         if (x.attrs & CONFIGURABLE) == 0 { fail vm.trap_error("deleteProperty", k, "trap returned truish for property % which is non-configurable in the proxy target") }
@@ -148,7 +198,12 @@ pub fn Vm.proxy_delete(mut vm: Vm, o: u32, k: Key) -> bool needs { Host } fails 
 
 pub fn Vm.proxy_own_keys(mut vm: Vm, o: u32) -> Vec<Key> needs { Host } fails { Throw } {
     let (f, t, h) = vm.trap(o, "ownKeys")?
-    if f.is_undefined() { return vm.own_keys(t.handle())? }
+    if f.is_undefined() {
+        vm.native_depth += 1
+        let r = try vm.own_keys(t.handle())
+        vm.native_depth -= 1
+        return r?
+    }
     let r = vm.call(f, h, [t])?
     if !r.is_object() { fail vm.type_error("CreateListFromArrayLike called on non-object") }
     let n = vm.length_of(r.handle())?
@@ -180,14 +235,24 @@ pub fn Vm.proxy_own_keys(mut vm: Vm, o: u32) -> Vec<Key> needs { Host } fails { 
 
 pub fn Vm.proxy_call(mut vm: Vm, o: u32, this_val: Value, args: [Value]) -> Value needs { Host } fails { Throw } {
     let (f, t, h) = vm.trap(o, "apply")?
-    if f.is_undefined() { return vm.call(t, this_val, args)? }
+    if f.is_undefined() {
+        vm.native_depth += 1
+        let r = try vm.call(t, this_val, args)
+        vm.native_depth -= 1
+        return r?
+    }
     let list = Value.obj(vm.new_array(args))
     vm.call(f, h, [t, this_val, list])?
 }
 
 pub fn Vm.proxy_construct(mut vm: Vm, o: u32, args: [Value], target: Value) -> Value needs { Host } fails { Throw } {
     let (f, t, h) = vm.trap(o, "construct")?
-    if f.is_undefined() { return vm.construct(t, args, target)? }
+    if f.is_undefined() {
+        vm.native_depth += 1
+        let r = try vm.construct(t, args, target)
+        vm.native_depth -= 1
+        return r?
+    }
     let list = Value.obj(vm.new_array(args))
     let r = vm.call(f, h, [t, list, target])?
     if !r.is_object() { fail vm.type_error("proxy [[Construct]] must return an object") }
