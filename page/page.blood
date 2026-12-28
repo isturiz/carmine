@@ -186,6 +186,9 @@ pub fn Page.take(mut p: Page, move message: ipc.ToPage) needs { Wire, Engine, Sc
         }
         .Find { text, step } => p.search(text, step)
         .FrameShown { slot } => p.screen.give_back(slot)
+        // Scripts can't ask anything yet, and no page minds being left.
+        .Answer { .. } => ()
+        .MayLeave { id } => Wire.send(.Leaves { id, minds: false })
         .Visible { on } => p.window.visible = on
         .Evaluate { id, source } => {
             let result = Scripts.evaluate(mut p.doc, source)
