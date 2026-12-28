@@ -1,0 +1,154 @@
+/// `tokenizer/*.test` of html5lib-tests. Each case runs twice, with its input in one piece and byte by byte, and passes when both give the expected tokens. Parse errors aren't compared: the tokenizer doesn't report any.
+namespace html5lib
+
+pub fn run_tokenizer(dir: str) -> Report needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let r = Report.new("tokenizer")
+    for file in files_in(dir, ".test")? {
+        let text = std.sys.Fs.read_text("$dir/$file")?
+        let doc = std.json.Doc.parse(text)?
+        let root = doc.root()
+        let Option.Some(tests) = if root.get("tests") is .Some(t) { Option.Some(t) } else { root.get("xmlViolationTests") } else { continue }
+        let it = tests.elems()
+        let n: u64 = 0
+        while it.next(tests) is .Some(t) {
+            n += 1
+            let twice = if t.get("doubleEscaped") is .Some(d) { d.as_bool() ?? false } else { false }
+            let input = unescaped(text_of(t, "input"), twice, true)
+            let want = expected_tokens(t, twice)
+            let last = text_of(t, "lastStartTag")
+            let states: Vec<str> = []
+            if t.get("initialStates") is .Some(list) {
+                let s = list.elems()
+                while s.next(list) is .Some(name) { states.push(name.as_str() ?? "") }
+            } else { states.push("Data state") }
+            for state in states {
+                let whole = tokens_of(input, input.len(), state, last)
+                let got = if whole == want { tokens_of(input, 1, state, last) } else { whole }
+                r.check("$file $n ${show(text_of(t, "description"))} $state", want, got)
+            }
+        }
+    }
+    r
+}
+
+/// The files in `dir` that end in `suffix`, sorted.
+pub fn files_in(dir: str, suffix: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(dir)? if e.name.ends_with(suffix)]
+    names.sort()
+    names
+}
+
+/// Undoes `\uHHHH` once more when the test asks for it. `str` can't hold a lone surrogate, so it goes in as U+FFFD, and stays an escape in what is expected: those cases fail.
+priv fn unescaped(s: str, twice: bool, is_input: bool = false) -> str from {} {
+    if !twice { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = s
+    let at: u64 = 0
+    while at < d.len() {
+        if d[at] == '\\' && at + 6 <= d.len() && d[at + 1] == 'u' {
+            let code: u32 = 0
+            for i in at + 2..at + 6 { code = code * 16 + std.enc.HEX_VALUES[d[i].to_u64()].to_u32() }
+            if code < 0xD800 || code >= 0xE000 {
+                let _ = out.push_scalar(code)
+            } else if is_input {
+                let _ = out.push_scalar(0xFFFD)
+            } else {
+                out.push_bytes(d[at..at + 6])
+            }
+            at += 6
+        } else {
+            out.push_byte(d[at])
+            at += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn expected_tokens(t: std.json.DocNode, twice: bool) -> str {
+    let out = ""
+    let Option.Some(list) = t.get("output") else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(token) {
+        let kind = item(token, 0, twice)
+        match kind {
+            "StartTag" => {
+                let attrs: Vec<str> = []
+                if token.at(2) is .Some(map) {
+                    let fields = map.fields()
+                    while fields.next(map) is .Some(f) {
+                        let key = f.key_str()
+                        attrs.push("${show(unescaped(key, twice))}=${show(unescaped(text_of(map, key), twice))}")
+                    }
+                }
+                attrs.sort()
+                out.push("<${show(item(token, 1, twice))} ${std.text.join(attrs, " ")}${if token.at(3).is_some() { "/" } else { "" }}>\n")
+            }
+            "DOCTYPE" => {
+                let correct = if token.at(4) is .Some(c) { c.as_bool() ?? false } else { false }
+                out.push("DOCTYPE ${id_text(token, 1)} ${id_text(token, 2)} ${id_text(token, 3)} $correct\n")
+            }
+            "ProcessingInstruction" => out.push("ProcessingInstruction ${show(item(token, 1, twice))} ${show(item(token, 2, twice))}\n"),
+            _ => out.push("$kind ${show(item(token, 1, twice))}\n"),
+        }
+    }
+    out
+}
+
+priv fn item(token: std.json.DocNode, i: u64, twice: bool) -> str {
+    if token.at(i) is .Some(v) { unescaped(v.as_str() ?? "", twice) } else { "" }
+}
+
+priv fn id_text(token: std.json.DocNode, i: u64) -> str {
+    if token.at(i) is .Some(v) && v.is_str() { show(v.as_str() ?? "") } else { "null" }
+}
+
+/// Feeds `input` in pieces of `size` bytes and writes down the tokens as `expected_tokens` does.
+priv fn tokens_of(input: str, size: u64, state: str, last: str) -> str {
+    let names = base.Names.new(base.fixed_key())
+    let t = markup.Tokenizer.new()
+    t.state = match state {
+        "PLAINTEXT state" => .Plaintext, "RCDATA state" => .Rcdata, "RAWTEXT state" => .Rawtext,
+        "Script data state" => .Script, "CDATA section state" => .Cdata, _ => .Data,
+    }
+    if !last.is_empty() { t.last_start = names.intern(last) }
+    let bytes: [u8] = input
+    let fed: u64 = 0
+    let out = ""
+    // Neighbouring characters count as one token.
+    let text = std.bytes.Bytes.new()
+    while true {
+        let token = t.next(mut names)
+        match token {
+            .Going => {}
+            .Input => {
+                if fed == bytes.len() { t.ended = true; continue }
+                let end = std.num.min(fed + size, bytes.len())
+                t.input.push(bytes[fed..end])
+                fed = end
+                continue
+            }
+            .Text => { text.push_bytes(t.text_view()); continue }
+            .Null => { text.push_byte(0); continue }
+            _ => {}
+        }
+        if !text.is_empty() { out.push("Character ${show(std.text.from_utf8_lossy(text))}\n"); text.clear() }
+        match token {
+            .Start => {
+                let attrs = ["${show(names.text(a.name).to_owned())}=${show(a.value)}" for a in t.attrs]
+                attrs.sort()
+                out.push("<${show(names.text(t.atom).to_owned())} ${std.text.join(attrs, " ")}${if t.self_closing { "/" } else { "" }}>\n")
+            }
+            .End => out.push("EndTag ${show(names.text(t.atom).to_owned())}\n"),
+            .Comment => out.push("Comment ${show(std.text.from_utf8_lossy(t.out))}\n"),
+            .Instruction => out.push("ProcessingInstruction ${show(std.text.from_utf8_lossy(t.name))} ${show(std.text.from_utf8_lossy(t.out))}\n"),
+            .Doctype => {
+                let name = if t.has_name { show(std.text.from_utf8_lossy(t.name)) } else { "null" }
+                let public_id = if t.public_id is .Some(p) { show(p) } else { "null" }
+                let system_id = if t.system_id is .Some(s) { show(s) } else { "null" }
+                out.push("DOCTYPE $name $public_id $system_id ${!t.force_quirks}\n")
+            }
+            _ => return out,
+        }
+    }
+    out
+}

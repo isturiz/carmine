@@ -1,0 +1,12 @@
+namespace markup
+
+test "every tag is found by its name" {
+    assert TAGS == TAG_NAMES.len() + 1
+    for i in 0..TAG_NAMES.len() {
+        assert std.arena.Ordinal.index(Tag.from_name(TAG_NAMES[i])) == i + 1
+    }
+    assert Tag.from_name("annotation-xml") == Tag.AnnotationXml
+    assert Tag.from_name("wbr") == Tag.Wbr
+    assert Tag.from_name("x-y") == Tag.Other
+    assert Tag.from_name("") == Tag.Other
+}

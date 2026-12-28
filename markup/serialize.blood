@@ -1,0 +1,102 @@
+/// A tree back to HTML (section 13.3), for `innerHTML` and `outerHTML`. Scripts can build trees of any depth, so nothing here recurses.
+namespace markup
+
+/// `innerHTML`: what is inside `id`, which can be an element, a fragment or the document. `scripting` says whether scripts run in this document.
+pub fn inner_html(doc: dom.Document, id: dom.NodeId, scripting: bool = false) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = doc.node(id)
+    if n.kind != .Element || n.space != .Html || !Tag.from_name(doc.names.text(n.name)).is_void() {
+        write_siblings(mut out, doc, id, first_inside(doc, id), false, scripting)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `outerHTML`: `id` with what is inside it. Nothing for a document or a fragment, which have only an inside.
+pub fn outer_html(doc: dom.Document, id: dom.NodeId, scripting: bool = false) -> str {
+    let out = std.bytes.Bytes.new()
+    write_siblings(mut out, doc, doc.node(id).parent, id, true, scripting)
+    std.text.from_utf8_lossy(out)
+}
+
+/// The first child, which for a `<template>` is the first of its contents.
+priv fn first_inside(doc: dom.Document, id: dom.NodeId) -> dom.NodeId {
+    let n = doc.node(id)
+    if n.content.is_none() { n.first } else { doc.node(n.content).first }
+}
+
+/// Text in these is written as it is.
+priv fn is_raw(doc: dom.Document, parent: dom.NodeId, scripting: bool) -> bool {
+    if parent.is_none() || doc.node(parent).kind != .Element || doc.node(parent).space != .Html { return false }
+    match Tag.from_name(doc.names.text(doc.node(parent).name)) {
+        .Style | .Script | .Xmp | .Iframe | .Noembed | .Noframes | .Plaintext => true,
+        .Noscript => scripting,
+        _ => false,
+    }
+}
+
+@derive(Copy)
+priv struct Level { parent: dom.NodeId, next: dom.NodeId, raw: bool }
+
+/// Writes `first` and, unless `only` it is wanted, the nodes after it, all of them children of `parent`.
+priv fn write_siblings(mut out: std.bytes.Bytes, doc: dom.Document, parent: dom.NodeId, first: dom.NodeId, only: bool, scripting: bool) {
+    let levels: Vec<Level> = [Level { parent, next: first, raw: is_raw(doc, parent, scripting) }]
+    while !levels.is_empty() {
+        let top = levels.len() - 1
+        let level = levels[top]
+        if level.next.is_none() {
+            levels.truncate(top)
+            if top > 0 {
+                out.push_str("</")
+                out.push_str(doc.names.text(doc.node(level.parent).name))
+                out.push_str(">")
+            }
+            continue
+        }
+        let n = doc.node(level.next)
+        levels[top].next = if only && top == 0 { dom.NONE } else { n.next }
+        let name = doc.names.text(n.name)
+        match n.kind {
+            .Element => {
+                out.push_str("<")
+                out.push_str(name)
+                for a in n.attrs {
+                    out.push_str(" ")
+                    out.push_str(doc.names.text(a.name))
+                    out.push_str("=\"")
+                    push_escaped(mut out, a.value, true)
+                    out.push_str("\"")
+                }
+                out.push_str(">")
+                if n.space == .Html && Tag.from_name(name).is_void() { continue }
+                levels.push(Level { parent: level.next, next: first_inside(doc, level.next), raw: is_raw(doc, level.next, scripting) })
+            }
+            .Text => if level.raw { out.push_str(n.text) } else { push_escaped(mut out, n.text, false) },
+            .Comment => { out.push_str("<!--"); out.push_str(n.text); out.push_str("-->") }
+            .Instruction => { out.push_str("<?"); out.push_str(name); out.push_str(" "); out.push_str(n.text); out.push_str("?>") }
+            .Doctype => { out.push_str("<!DOCTYPE "); out.push_str(name); out.push_str(">") }
+            .Document | .Fragment => {}
+        }
+    }
+}
+
+/// "Escaping a string", in "attribute mode" or not.
+priv fn push_escaped(mut out: std.bytes.Bytes, text: str, in_attr: bool) {
+    let d: [u8] = text
+    let from: u64 = 0
+    for i in 0..d.len() {
+        let mark = match d[i] {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => if in_attr { "&quot;" } else { "" },
+            // U+00A0 is C2 A0.
+            0xA0 => if i > 0 && d[i - 1] == 0xC2 { "&nbsp;" } else { "" },
+            _ => "",
+        }
+        if mark.is_empty() { continue }
+        out.push_bytes(d[from..if d[i] == 0xA0 { i - 1 } else { i }])
+        out.push_str(mark)
+        from = i + 1
+    }
+    out.push_bytes(d[from..])
+}

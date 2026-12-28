@@ -6,10 +6,204 @@ pub struct Options {
     pub charset: Option<str> = .None
     /// Whether scripts run, which decides how `<noscript>` parses.
     pub scripting: bool = false
+    /// The encoding of a page that says nothing about its own.
+    pub fallback: base.Encoding = base.Encoding.Windows1252
 }
 
-/// Parses a whole page. Any input gives a document, as the specification asks.
+/// A parser that takes a page in pieces and stops where a script has to run.
+///
+///     let p = markup.Parser.new(options)
+///     loop: p.feed(bytes), then p.step(mut doc) until it says `Input`; at the end p.finish(), and p.step(mut doc) until it says `Done`
+pub struct Parser {
+    priv tokenizer: Tokenizer
+    priv tree: Tree
+    /// The first bytes, held back until they say what the encoding is.
+    priv head: std.bytes.Bytes
+    priv decoder: base.Decoder
+    /// Whether `decoder` is the right one already.
+    priv is_settled: bool = false
+    /// What the header said.
+    priv header: Option<base.Encoding> = Option.None
+    priv fallback: base.Encoding
+    /// "Confidence": a `<meta>` can't change the encoding any more.
+    priv is_certain: bool = false
+    /// Every byte so far means the same in all encodings that extend ASCII.
+    priv is_plain: bool = true
+}
+
+/// Why `step` came back.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// What was fed is used up. `feed` more, or `finish`. Inside `begin_script`: what the script has written is used up.
+    Input
+    /// The end tag of this script was read, and nothing after it. Run it, between `begin_script` and `end_script`, or leave it; then call `step` again.
+    Script { node: dom.NodeId }
+    /// A `<meta>` came too late: the page isn't in the encoding it was read in so far. Start over with a new document and a new parser whose `Options.charset` is this encoding's name, and feed it the page from the beginning.
+    Restart { encoding: base.Encoding }
+    /// The document is complete.
+    Done
+}
+
+pub fn Parser.new(options: Options) -> Parser {
+    Parser {
+        tokenizer: Tokenizer.new(), tree: Tree.new(options.scripting), head: std.bytes.Bytes.new(), fallback: options.fallback,
+        decoder: base.Decoder.new(options.fallback),
+        header: if options.charset is .Some(label) { base.Encoding.from_label(label) } else { .None },
+    }
+}
+
+/// Adds bytes as they come from the network. When there is no charset in the header, nothing is parsed before `PRESCAN` bytes or the end have come.
+pub fn Parser.feed(mut p: Parser, bytes: [u8]) {
+    if p.is_settled { p.decode(bytes); return }
+    p.head.push_bytes(bytes)
+    if p.head.len() >= if p.header.is_some() { 3 } else { PRESCAN } { p.settle() }
+}
+
+/// No more bytes will come.
+pub fn Parser.finish(mut p: Parser) {
+    if !p.is_settled { p.settle() }
+    let last = std.bytes.Bytes.new()
+    p.decoder.finish(mut last)
+    p.tokenizer.push_page(last)
+    p.tokenizer.ended = true
+}
+
+/// The encoding the page is read in, which is the document's from then on. `None` as long as it isn't known.
+pub fn Parser.encoding(p: Parser) -> Option<base.Encoding> { if p.is_settled { .Some(p.decoder.encoding) } else { .None } }
+
+/// "Determining the character encoding" from what is in `head`.
+priv fn Parser.settle(mut p: Parser) {
+    let head = std.mem.replace(mut p.head, std.bytes.Bytes.new())
+    let marked = base.Encoding.from_bom(head)
+    p.is_certain = marked.is_some() || p.header.is_some()
+    let from: u64 = if marked is .Some(e) { if e == .Utf8 { 3 } else { 2 } } else { 0 }
+    let encoding = marked ?? p.header ?? sniff(head) ?? p.fallback
+    p.decoder = base.Decoder.new(encoding)
+    p.is_settled = true
+    p.decode(head.view_of()[from..])
+}
+
+priv fn Parser.decode(mut p: Parser, bytes: [u8]) {
+    if p.is_plain && !p.is_certain {
+        p.is_plain = std.bytes.is_ascii(bytes) && std.bytes.find_byte(bytes, 0, bytes.len(), 0x1B) == bytes.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    p.decoder.push(bytes, mut out)
+    p.tokenizer.push_page(out)
+}
+
+/// "Changing the encoding while parsing", after a `<meta>` in the page. Returns the encoding to start over with, if there is no other way.
+priv fn Parser.change_encoding(mut p: Parser, label: str) -> Option<base.Encoding> {
+    if p.is_certain { return .None }
+    let Option.Some(new) = declared(label) else { return .None }
+    let old = p.decoder.encoding
+    p.is_certain = true
+    if old == new || old == .Utf16be || old == .Utf16le { return .None }
+    if !p.is_plain { return .Some(new) }
+    p.decoder = base.Decoder.new(new)
+    .None
+}
+
+/// A script runs now: until `end_script`, `write` puts its text right after the script's end tag. Calls can nest, when a script writes another script that runs at once.
+pub fn Parser.begin_script(mut p: Parser) { p.tokenizer.open_input() }
+
+/// Text that the script wrote and that is still unread is read before the rest of the page.
+pub fn Parser.end_script(mut p: Parser) { p.tokenizer.close_input() }
+
+/// `document.write`: adds `text` after whatever the running script has already written. Call `step` until it says `Input` to have it parsed before the script goes on. Outside of a script, the text goes to the end of the page, which is right for a document that a script has opened; `finish` is then `document.close`.
+pub fn Parser.write(mut p: Parser, text: str) { p.tokenizer.input.push(text) }
+
+/// Parses on. `doc` is always the same document; scripts may change it between two calls.
+pub fn Parser.step(mut p: Parser, mut doc: dom.Document) -> Step {
+    loop {
+        if doc.nodes.len() >= MAX_NODES { p.tree.is_done = true }
+        if p.tree.is_done { p.tree.flush_text(mut doc); break .Done }
+        p.tokenizer.foreign = p.tree.allows_cdata()
+        match p.tokenizer.next(mut doc.names) {
+            .Text => { p.tree.characters(mut doc, p.tokenizer.text_view()); continue() }
+            .Null => { p.tree.null_character(mut doc); continue() }
+            .Input | .Going => { p.tree.flush_text(mut doc); break .Input }
+            .Start => { p.tree.flush_text(mut doc); p.tree.start(mut doc, mut p.tokenizer) }
+            .End => { p.tree.flush_text(mut doc); p.tree.end(mut doc, mut p.tokenizer) }
+            .Comment => {
+                p.tree.before_leaf(mut doc)
+                let id = doc.create_comment(std.text.from_utf8_lossy(p.tokenizer.out))
+                p.tree.insert_leaf(mut doc, id)
+            }
+            .Instruction => {
+                p.tree.before_leaf(mut doc)
+                let id = doc.create_instruction(std.text.from_utf8_lossy(p.tokenizer.name), std.text.from_utf8_lossy(p.tokenizer.out))
+                p.tree.insert_leaf(mut doc, id)
+            }
+            .Doctype => { p.tree.before_leaf(mut doc); p.tree.doctype(mut doc, p.tokenizer) }
+            .Eof => { p.tree.flush_text(mut doc); p.tree.end_of_file(mut doc) }
+        }
+        if !p.tree.charset.is_none() {
+            let label = std.mem.replace(mut p.tree.charset, .None) ?? ""
+            if p.change_encoding(label) is .Some(encoding) { break .Restart { encoding } }
+        }
+        if !p.tree.script.is_none() {
+            let node = p.tree.script
+            p.tree.script = dom.NONE
+            break .Script { node }
+        }
+        continue()
+    }
+}
+
+/// Parses a whole page. Any input gives a document, as the specification asks. No script runs.
 pub fn parse(bytes: [u8], options: Options, key: std.crypto.SipKey) -> dom.Document {
-    let _ = bytes.len + (if options.scripting { 1 } else { 0 })
-    dom.Document.new(key)
+    let doc = dom.Document.new(key)
+    let p = Parser.new(options)
+    p.feed(bytes)
+    p.finish()
+    while true {
+        match p.step(mut doc) {
+            .Restart { encoding } => {
+                doc = dom.Document.new(key)
+                p = Parser.new(Options { charset: .Some(encoding.name()), scripting: options.scripting })
+                p.feed(bytes)
+                p.finish()
+            }
+            .Done => break,
+            _ => {}
+        }
+    }
+    doc
+}
+
+/// Parses `text` as `context.innerHTML = text` does (section 13.4) and returns a `Fragment` with the result, which is in the document's arena but not in its tree. The scripts in it are never to run.
+pub fn parse_fragment(mut doc: dom.Document, context: dom.NodeId, text: str, scripting: bool = false) -> dom.NodeId {
+    let root = doc.create_fragment()
+    let p = Parser.new(Options { scripting })
+    let (name, space) = (doc.node(context).name, doc.node(context).space)
+    let tag = Tag.from_name(std.text.ascii_lower_str(doc.names.text(name).to_owned()))
+    let e = Open { id: context, name, tag, space }
+    if space == .MathMl && tag == .AnnotationXml && doc.attr(context, "encoding") is .Some(kind) { e.is_html_point = is_html_type(kind) }
+    if space == .Html { p.tokenizer.state = state_in(tag, scripting) }
+    if e.is(.Template) { p.tree.templates.push(.InTemplate) }
+    p.tree.context = .Some(e)
+    p.tree.push(Open { id: root, name: doc.names.intern("html"), tag: .Html })
+    p.tree.reset_mode()
+    let above = context
+    while !above.is_none() {
+        if doc.is(above, "form") { p.tree.form = above; break }
+        above = doc.node(above).parent
+    }
+    p.write(text)
+    p.tokenizer.ended = true
+    while p.step(mut doc) != .Done {}
+    root
+}
+
+/// The state in which the tokenizer reads the content of a `tag`.
+priv fn state_in(tag: Tag, scripting: bool) -> State {
+    match tag {
+        .Title | .Textarea => .Rcdata,
+        .Style | .Xmp | .Iframe | .Noembed | .Noframes => .Rawtext,
+        .Script => .Script,
+        .Noscript => if scripting { .Rawtext } else { .Data },
+        .Plaintext => .Plaintext,
+        _ => .Data,
+    }
 }

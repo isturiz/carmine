@@ -1,0 +1,146 @@
+namespace markup
+
+priv fn page(html: str, scripting: bool = false) -> str {
+    let doc = parse(html, Options { charset: .Some("utf-8"), scripting }, base.fixed_key())
+    inner_html(doc, dom.DOCUMENT, scripting)
+}
+
+test "a page gets the elements its author left out" {
+    assert page("hi") == "<html><head></head><body>hi</body></html>"
+    assert page("<!doctype html><title>a</title><p>b<p>c") == "<!DOCTYPE html><html><head><title>a</title></head><body><p>b</p><p>c</p></body></html>"
+    assert page("") == "<html><head></head><body></body></html>"
+}
+
+test "misnested tags" {
+    assert page("<b>1<p>2</b>3") == "<html><head></head><body><b>1</b><p><b>2</b>3</p></body></html>"
+    assert page("<table>a<tr>b<td>c") == "<html><head></head><body>ab<table><tbody><tr><td>c</td></tr></tbody></table></body></html>"
+}
+
+priv fn quirks(html: str) -> dom.Quirks { parse(html, Options {}, base.fixed_key()).quirks }
+
+test "doctypes decide about quirks" {
+    assert quirks("<p>") == dom.Quirks.Yes
+    assert quirks("<!DOCTYPE html>") == dom.Quirks.No
+    assert quirks("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">") == dom.Quirks.Yes
+    assert quirks("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">") == dom.Quirks.Limited
+}
+
+test "what is written can be read again" {
+    let html = "<html><head></head><body><a title=\"&lt;&quot;&amp;&nbsp;\">&lt;&amp;&nbsp;\"</a><br><script>a<b&&c</script><!--x--><template><p>t</p></template><?go on?></body></html>"
+    assert page(html) == html
+}
+
+test "a fragment depends on the element around it" {
+    let doc = dom.Document.new(base.fixed_key())
+    let row = doc.create_element("tr")
+    let a = parse_fragment(mut doc, row, "<td>1<td>2")
+    assert inner_html(doc, a) == "<td>1</td><td>2</td>"
+    let div = doc.create_element("div")
+    let b = parse_fragment(mut doc, div, "<td>1<td>2")
+    assert inner_html(doc, b) == "12"
+    let title = doc.create_element("title")
+    let c = parse_fragment(mut doc, title, "<b>&amp;")
+    assert inner_html(doc, c) == "&lt;b&gt;&amp;"
+    assert doc.node(dom.DOCUMENT).first.is_none()
+}
+
+/// Runs a page whose scripts consist of text to write: `write:TEXT`.
+priv fn run_step(mut p: Parser, mut doc: dom.Document) {
+    while true {
+        match p.step(mut doc) {
+            .Script { node } => {
+                let source = if doc.node(node).first.is_none() { "" } else { doc.node(doc.node(node).first).text.clone() }
+                p.begin_script()
+                if source.starts_with("write:") { p.write(source[6..].clone().replace("[", "<").replace("]", ">")); run_step(mut p, mut doc) }
+                p.end_script()
+            }
+            _ => return,
+        }
+    }
+}
+
+priv fn page_with_scripts(html: str, size: u64) -> str {
+    let doc = dom.Document.new(base.fixed_key())
+    let p = Parser.new(Options { charset: .Some("utf-8"), scripting: true })
+    let d: [u8] = html
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.num.min(at + size, d.len())
+        p.feed(d[at..end])
+        run_step(mut p, mut doc)
+        at = end
+    }
+    p.finish()
+    run_step(mut p, mut doc)
+    // The scripts themselves are of no interest here.
+    let out = ""
+    let at_node = doc.following(dom.DOCUMENT, dom.DOCUMENT)
+    while !at_node.is_none() {
+        let n = doc.node(at_node)
+        if n.kind == .Element && !doc.is(at_node, "script") { out.push("<${doc.names.text(n.name)}>") }
+        if n.kind == .Text && !doc.is(n.parent, "script") { out.push(n.text) }
+        at_node = doc.following(at_node, dom.DOCUMENT)
+    }
+    out
+}
+
+test "document.write inserts where the script stands" {
+    for size in [1u64, 7, 10000] {
+        assert page_with_scripts("1<script>write:2</script>3", size) == "<html><head><body>123"
+        // A script that is written runs at once, and what it writes comes before the rest.
+        assert page_with_scripts("1<script>write:[script]write:2[/script]3</script>4", size) == "<html><head><body>1234"
+        // A tag, a reference and a comment can be begun by the script and ended by the page.
+        assert page_with_scripts("1<script>write:[i</script> class=x>2", size) == "<html><head><body>1<i>2"
+        assert page_with_scripts("1<script>write:&am</script>p;2", size) == "<html><head><body>1&2"
+        assert page_with_scripts("1<script>write:[!-</script>-x-->2", size) == "<html><head><body>12"
+    }
+}
+
+test "text before a script is there when it runs, and grows after it" {
+    let doc = dom.Document.new(base.fixed_key())
+    let p = Parser.new(Options { charset: .Some("utf-8"), scripting: true })
+    p.feed("<p>a<script></script>")
+    let Step.Script { node } = p.step(mut doc) else { assert false; return }
+    assert doc.is(node, "script") && doc.node(doc.node(node).prev).text == "a"
+    assert p.step(mut doc) == Step.Input
+    p.feed("b")
+    assert p.step(mut doc) == Step.Input
+    p.feed("c")
+    p.finish()
+    assert p.step(mut doc) == Step.Done
+    assert inner_html(doc, dom.DOCUMENT) == "<html><head></head><body><p>a<script></script>bc</p></body></html>"
+}
+
+priv fn body_text(bytes: [u8], charset: Option<str> = Option.None) -> str {
+    let doc = parse(bytes, Options { charset: charset.clone() }, base.fixed_key())
+    let last = doc.nodes.len() - 1
+    doc.nodes[last].text.clone()
+}
+
+test "a page tells its encoding" {
+    assert body_text(b"<p>\xe9") == "é"
+    assert body_text(b"<p>\xe9", .Some("windows-1251")) == "й"
+    assert body_text(b"<meta charset=windows-1251><p>\xe9") == "й"
+    // The header counts more than the page, and a byte order mark more than both.
+    assert body_text(b"<meta charset=windows-1251><p>\xe9", .Some("latin1")) == "é"
+    assert body_text(b"\xef\xbb\xbf<meta charset=windows-1251><p>\xc3\xa9", .Some("latin1")) == "é"
+    assert body_text(b"<meta http-equiv=content-type content='text/html; charset=\"koi8-r\"'><p>\xe9") == "И"
+    // A page that can say this in ASCII isn't in UTF-16.
+    assert body_text(b"<meta charset=utf-16><p>\xc3\xa9") == "é"
+}
+
+test "an encoding that is declared late" {
+    let padding = repeated(" ", 2000)
+    let ascii = std.bytes.of_str("<!--$padding--><meta charset=windows-1251><p>")
+    ascii.push(0xe9)
+    assert body_text(ascii) == "й"
+    let mixed: Vec<u8> = std.bytes.of_str("<!--$padding")
+    mixed.push(0xe9)
+    mixed.append_copy(std.bytes.of_str("--><meta charset=windows-1251><p>"))
+    mixed.push(0xe9)
+    assert body_text(mixed) == "й"
+    let p = Parser.new(Options {})
+    let doc = dom.Document.new(base.fixed_key())
+    p.feed(mixed)
+    assert p.step(mut doc) == Step.Restart { encoding: .Windows1251 }
+}

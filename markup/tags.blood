@@ -1,0 +1,94 @@
+/// The element names that the parser treats specially, as small numbers. Every other name is `Other`, and only its atom tells it apart.
+namespace markup
+
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub enum Tag {
+    Other,
+    A, Address, AnnotationXml, Applet, Area, Article, Aside, B, Base, Basefont, Bgsound, Big, Blockquote, Body, Br, Button, Caption, Center, Code, Col, Colgroup, Dd,
+    Desc, Details, Dialog, Dir, Div, Dl, Dt, Em, Embed, Fieldset, Figcaption, Figure, Font, Footer, ForeignObject, Form, Frame, Frameset, H1, H2, H3, H4, H5, H6, Head,
+    Header, Hgroup, Hr, Html, I, Iframe, Image, Img, Input, Keygen, Li, Link, Listing, Main, Malignmark, Marquee, Math, Menu, Meta, Mglyph, Mi, Mn, Mo, Ms, Mtext, Nav,
+    Nobr, Noembed, Noframes, Noscript, Object, Ol, Optgroup, Option, P, Param, Plaintext, Pre, Rb, Rp, Rt, Rtc, Ruby, S, Script, Search, Section, Select, Small, Source,
+    Span, Strike, Strong, Style, Sub, Summary, Sup, Svg, Table, Tbody, Td, Template, Textarea, Tfoot, Th, Thead, Title, Tr, Track, Tt, U, Ul, Var, Wbr, Xmp,
+}
+
+priv const TAGS: u64 = 123
+
+/// In the order of `Tag`, without `Other`.
+priv const TAG_NAMES: [str; 122] = [
+    "a", "address", "annotation-xml", "applet", "area", "article", "aside", "b", "base", "basefont", "bgsound", "big", "blockquote", "body", "br", "button", "caption",
+    "center", "code", "col", "colgroup", "dd", "desc", "details", "dialog", "dir", "div", "dl", "dt", "em", "embed", "fieldset", "figcaption", "figure", "font",
+    "footer", "foreignobject", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html", "i", "iframe", "image", "img",
+    "input", "keygen", "li", "link", "listing", "main", "malignmark", "marquee", "math", "menu", "meta", "mglyph", "mi", "mn", "mo", "ms", "mtext", "nav", "nobr",
+    "noembed", "noframes", "noscript", "object", "ol", "optgroup", "option", "p", "param", "plaintext", "pre", "rb", "rp", "rt", "rtc", "ruby", "s", "script", "search",
+    "section", "select", "small", "source", "span", "strike", "strong", "style", "sub", "summary", "sup", "svg", "table", "tbody", "td", "template", "textarea", "tfoot",
+    "th", "thead", "title", "tr", "track", "tt", "u", "ul", "var", "wbr", "xmp",
+]
+
+/// The hash of a name in the table below and in `NameCache`. It isn't keyed: a page that makes names collide only loses the shortcut.
+@overflow(wrap)
+priv fn name_hash(name: [u8]) -> u64 {
+    let h: u64 = name.len()
+    for b in name { h = (h ^ b.to_u64()) * 0x9E37_79B9_7F4A_7C15 }
+    h >> 40
+}
+
+/// Open addressing: each slot holds the place of a name in `TAG_NAMES`, plus one.
+priv const TAG_SLOTS: [u8; 512] = build_tag_slots()
+
+priv fn build_tag_slots() -> [u8; 512] {
+    let slots: [u8; 512] = [0; 512]
+    for i in 0..TAG_NAMES.len() {
+        let at = name_hash(TAG_NAMES[i]) & 511
+        while slots[at] != 0 { at = (at + 1) & 511 }
+        slots[at] = (i + 1).to_u8()
+    }
+    slots
+}
+
+/// The tag with this lower-case name.
+pub fn Tag.from_name(name: [u8]) -> Tag {
+    let at = name_hash(name) & 511
+    while TAG_SLOTS[at] != 0 {
+        let i = TAG_SLOTS[at].to_u64()
+        if std.bytes.eq(TAG_NAMES[i - 1], name) { return std.arena.Ordinal.of(i) }
+        at = (at + 1) & 511
+    }
+    .Other
+}
+
+/// "Special" elements of the HTML namespace (section 13.2.4.2).
+fn Tag.is_special(t: Tag) -> bool {
+    match t {
+        .Address | .Applet | .Area | .Article | .Aside | .Base | .Basefont | .Bgsound | .Blockquote | .Body | .Br | .Button | .Caption
+        | .Center | .Col | .Colgroup | .Dd | .Details | .Dir | .Div | .Dl | .Dt | .Embed | .Fieldset | .Figcaption | .Figure | .Footer
+        | .Form | .Frame | .Frameset | .H1 | .H2 | .H3 | .H4 | .H5 | .H6 | .Head | .Header | .Hgroup | .Hr | .Html | .Iframe | .Img
+        | .Input | .Keygen | .Li | .Link | .Listing | .Main | .Marquee | .Menu | .Meta | .Nav | .Noembed | .Noframes | .Noscript
+        | .Object | .Ol | .P | .Param | .Plaintext | .Pre | .Script | .Search | .Section | .Select | .Source | .Style | .Summary
+        | .Table | .Tbody | .Td | .Template | .Textarea | .Tfoot | .Th | .Thead | .Title | .Tr | .Track | .Ul | .Wbr | .Xmp => true,
+        _ => false,
+    }
+}
+
+/// "Generate implied end tags" closes these.
+fn Tag.end_is_implied(t: Tag) -> bool {
+    match t { .Dd | .Dt | .Li | .Optgroup | .Option | .P | .Rb | .Rp | .Rt | .Rtc => true, _ => false }
+}
+
+/// "Generate all implied end tags thoroughly" closes these as well.
+fn Tag.end_is_implied_thoroughly(t: Tag) -> bool {
+    match t { .Caption | .Colgroup | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr => true, _ => t.end_is_implied() }
+}
+
+fn Tag.is_heading(t: Tag) -> bool { match t { .H1 | .H2 | .H3 | .H4 | .H5 | .H6 => true, _ => false } }
+
+/// Where text and elements that don't belong are moved out in front of the table.
+fn Tag.is_table_part(t: Tag) -> bool { match t { .Table | .Tbody | .Tfoot | .Thead | .Tr => true, _ => false } }
+
+/// "Serializes as void": these have no end tag.
+fn Tag.is_void(t: Tag) -> bool {
+    match t {
+        .Area | .Base | .Basefont | .Bgsound | .Br | .Col | .Embed | .Frame | .Hr | .Img | .Input | .Keygen | .Link | .Meta | .Param
+        | .Source | .Track | .Wbr => true,
+        _ => false,
+    }
+}

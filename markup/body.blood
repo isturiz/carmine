@@ -1,0 +1,271 @@
+/// The rules for "in body" (section 13.2.6.4.7), which most other modes fall back on.
+namespace markup
+
+/// `true` when the token is done with.
+fn Tree.start_in_body(mut t: Tree, mut doc: dom.Document, mut token: Tokenizer) -> bool {
+    let tag = token.tag
+    match tag {
+        .Html => { if !t.has(.Template) { t.add_missing_attrs(mut doc, t.open[0].id, token) } }
+        .Base | .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Script | .Style | .Template | .Title => return t.start_in_head(mut doc, mut token),
+        .Body => {
+            if t.open.len() < 2 || !t.open[1].is(.Body) || t.has(.Template) { return true }
+            t.frameset_ok = false
+            t.add_missing_attrs(mut doc, t.open[1].id, token)
+        }
+        .Frameset => {
+            if t.open.len() < 2 || !t.open[1].is(.Body) || !t.frameset_ok { return true }
+            doc.detach(t.open[1].id)
+            t.close_to(1)
+            let _ = t.insert_token(mut doc, mut token)
+            t.mode = .InFrameset
+        }
+        .Address | .Article | .Aside | .Blockquote | .Center | .Details | .Dialog | .Dir | .Div | .Dl | .Fieldset | .Figcaption | .Figure
+        | .Footer | .Header | .Hgroup | .Main | .Menu | .Nav | .Ol | .P | .Search | .Section | .Summary | .Ul => {
+            t.close_p()
+            let _ = t.insert_token(mut doc, mut token)
+        }
+        .H1 | .H2 | .H3 | .H4 | .H5 | .H6 => {
+            t.close_p()
+            if t.current().space == .Html && t.current().tag.is_heading() { t.pop() }
+            let _ = t.insert_token(mut doc, mut token)
+        }
+        .Pre | .Listing => {
+            t.close_p()
+            let _ = t.insert_token(mut doc, mut token)
+            t.skips_newline = true
+            t.frameset_ok = false
+        }
+        .Form => {
+            let in_template = t.is_in_template()
+            if !t.form.is_none() && !in_template { return true }
+            t.close_p()
+            let id = t.insert_token(mut doc, mut token)
+            if !in_template { t.form = id }
+        }
+        .Li | .Dd | .Dt => {
+            t.frameset_ok = false
+            t.close_item(tag)
+            t.close_p()
+            let _ = t.insert_token(mut doc, mut token)
+        }
+        .Plaintext => {
+            t.close_p()
+            let _ = t.insert_token(mut doc, mut token)
+            token.state = .Plaintext
+        }
+        .Button => {
+            if t.in_scope(.Button) { t.imply_ends(); t.pop_through(.Button) }
+            t.reconstruct(mut doc)
+            let _ = t.insert_token(mut doc, mut token)
+            t.frameset_ok = false
+        }
+        .A => {
+            if t.last_formatting(token.atom) is .Some(i) {
+                let old = t.formatting[i].id
+                t.adopt(mut doc, token.atom, tag)
+                t.drop_everywhere(old)
+            }
+            t.reconstruct(mut doc)
+            t.insert_formatting(mut doc, mut token)
+        }
+        .B | .Big | .Code | .Em | .Font | .I | .S | .Small | .Strike | .Strong | .Tt | .U => {
+            t.reconstruct(mut doc)
+            t.insert_formatting(mut doc, mut token)
+        }
+        .Nobr => {
+            t.reconstruct(mut doc)
+            if t.in_scope(.Nobr) { t.adopt(mut doc, token.atom, tag); t.reconstruct(mut doc) }
+            t.insert_formatting(mut doc, mut token)
+        }
+        .Applet | .Marquee | .Object => {
+            t.reconstruct(mut doc)
+            let _ = t.insert_token(mut doc, mut token)
+            t.add_marker()
+            t.frameset_ok = false
+        }
+        .Table => {
+            if doc.quirks != .Yes { t.close_p() }
+            let _ = t.insert_token(mut doc, mut token)
+            t.frameset_ok = false
+            t.mode = .InTable
+        }
+        .Area | .Br | .Embed | .Img | .Keygen | .Wbr => {
+            t.reconstruct(mut doc)
+            let _ = t.insert_void(mut doc, mut token)
+            t.frameset_ok = false
+        }
+        .Input => {
+            if t.is_select_fragment() { return true }
+            if t.in_scope(.Select) { t.pop_through(.Select) }
+            t.reconstruct(mut doc)
+            let hidden = token.is_hidden(doc.names)
+            let _ = t.insert_void(mut doc, mut token)
+            if !hidden { t.frameset_ok = false }
+        }
+        .Param | .Source | .Track => { let _ = t.insert_void(mut doc, mut token) }
+        .Hr => {
+            t.close_p()
+            if t.in_scope(.Select) { t.imply_ends() }
+            let _ = t.insert_void(mut doc, mut token)
+            t.frameset_ok = false
+        }
+        .Image => {
+            token.tag = .Img
+            token.atom = doc.names.intern("img")
+            return false
+        }
+        .Textarea => {
+            t.start_text(mut doc, mut token, .Rcdata)
+            t.skips_newline = true
+            t.frameset_ok = false
+        }
+        .Xmp => {
+            t.close_p()
+            t.reconstruct(mut doc)
+            t.frameset_ok = false
+            t.start_text(mut doc, mut token, .Rawtext)
+        }
+        .Iframe => { t.frameset_ok = false; t.start_text(mut doc, mut token, .Rawtext) }
+        .Noembed => t.start_text(mut doc, mut token, .Rawtext),
+        .Noscript if t.scripting => t.start_text(mut doc, mut token, .Rawtext),
+        .Select => {
+            if t.is_select_fragment() { return true }
+            if t.in_scope(.Select) { t.pop_through(.Select); return true }
+            t.reconstruct(mut doc)
+            let _ = t.insert_token(mut doc, mut token)
+            t.frameset_ok = false
+        }
+        .Option => {
+            if t.in_scope(.Select) { t.imply_ends(.Optgroup) } else if t.current().is(.Option) { t.pop() }
+            t.reconstruct(mut doc)
+            let _ = t.insert_token(mut doc, mut token)
+        }
+        .Optgroup => {
+            if t.in_scope(.Select) { t.imply_ends() } else if t.current().is(.Option) { t.pop() }
+            t.reconstruct(mut doc)
+            let _ = t.insert_token(mut doc, mut token)
+        }
+        .Rb | .Rtc => {
+            if t.in_scope(.Ruby) { t.imply_ends() }
+            let _ = t.insert_token(mut doc, mut token)
+        }
+        .Rp | .Rt => {
+            if t.in_scope(.Ruby) { t.imply_ends(.Rtc) }
+            let _ = t.insert_token(mut doc, mut token)
+        }
+        .Math => { t.reconstruct(mut doc); t.insert_foreign(mut doc, mut token, .MathMl) }
+        .Svg => { t.reconstruct(mut doc); t.insert_foreign(mut doc, mut token, .Svg) }
+        .Caption | .Col | .Colgroup | .Frame | .Head | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr => {}
+        _ => { t.reconstruct(mut doc); let _ = t.insert_token(mut doc, mut token) }
+    }
+    true
+}
+
+priv fn Tree.is_select_fragment(t: Tree) -> bool { t.context is .Some(c) && c.is(.Select) }
+
+/// A second `<html>` or `<body>` only adds the attributes that the first doesn't have.
+priv fn Tree.add_missing_attrs(t: Tree, mut doc: dom.Document, id: dom.NodeId, token: Tokenizer) {
+    if doc.node(id).kind != .Element { return }
+    for a in token.attrs {
+        let known = doc.node(id).attrs.len() >= MAX_ATTRS
+        for b in doc.node(id).attrs { if a.name == b.name { known = true; break } }
+        if known { continue }
+        doc.nodes[id.at()].attrs.push(a.clone())
+        doc.revision += 1
+    }
+}
+
+/// The loop for `<li>`, `<dd>` and `<dt>`: closes the item that is open in the same list.
+priv fn Tree.close_item(mut t: Tree, tag: Tag) {
+    let i = t.open.len()
+    while i > 1 {
+        i -= 1
+        let e = t.open[i]
+        if if tag == .Li { e.is(.Li) } else { e.is(.Dd) || e.is(.Dt) } {
+            t.imply_ends(e.tag)
+            t.pop_through(e.tag)
+            return
+        }
+        if e.is_special() && !e.is(.Address) && !e.is(.Div) && !e.is(.P) { return }
+    }
+}
+
+/// Takes an element from both the list of formatting elements and the stack, if it's still there.
+priv fn Tree.drop_everywhere(mut t: Tree, id: dom.NodeId) {
+    if t.formatting_of(id) is .Some(i) { t.forget(i) }
+    if t.index_of(id) is .Some(i) && i > 0 { t.remove_open(i) }
+}
+
+fn Tree.end_in_body(mut t: Tree, mut doc: dom.Document, mut token: Tokenizer) -> bool {
+    let tag = token.tag
+    match tag {
+        .Template => t.end_template(),
+        .Body | .Html => {
+            if !t.in_scope(.Body) { return true }
+            t.mode = .AfterBody
+            return tag == .Body
+        }
+        .Address | .Article | .Aside | .Blockquote | .Button | .Center | .Details | .Dialog | .Dir | .Div | .Dl | .Fieldset | .Figcaption
+        | .Figure | .Footer | .Header | .Hgroup | .Listing | .Main | .Menu | .Nav | .Ol | .Pre | .Search | .Section | .Select | .Summary | .Ul => {
+            if !t.in_scope(tag) { return true }
+            t.imply_ends()
+            t.pop_through(tag)
+        }
+        .Form => {
+            if t.is_in_template() {
+                if !t.in_scope(.Form) { return true }
+                t.imply_ends()
+                t.pop_through(.Form)
+                return true
+            }
+            let form = t.form
+            t.form = dom.NONE
+            if form.is_none() { return true }
+            let Option.Some(i) = t.index_of(form) else { return true }
+            if i == 0 || !t.is_in_scope(i) { return true }
+            t.imply_ends()
+            // What is open inside the form stays open.
+            if t.index_of(form) is .Some(at) { t.remove_open(at) }
+        }
+        .P => {
+            if !t.in_scope(.P, .Button) { let _ = t.insert_tag(mut doc, .P) }
+            t.close_p()
+        }
+        .Li => {
+            if !t.in_scope(.Li, .ListItem) { return true }
+            t.imply_ends(.Li)
+            t.pop_through(.Li)
+        }
+        .Dd | .Dt => {
+            if !t.in_scope(tag) { return true }
+            t.imply_ends(tag)
+            t.pop_through(tag)
+        }
+        .H1 | .H2 | .H3 | .H4 | .H5 | .H6 => {
+            if !t.heading_in_scope() { return true }
+            t.imply_ends()
+            while t.open.len() > 1 {
+                let e = t.current()
+                t.pop()
+                if e.space == .Html && e.tag.is_heading() { break }
+            }
+        }
+        .A | .B | .Big | .Code | .Em | .Font | .I | .Nobr | .S | .Small | .Strike | .Strong | .Tt | .U => t.adopt(mut doc, token.atom, tag),
+        .Applet | .Marquee | .Object => {
+            if !t.in_scope(tag) { return true }
+            t.imply_ends()
+            t.pop_through(tag)
+            t.clear_to_marker()
+        }
+        .Br => {
+            token.attrs.clear()
+            return t.start_in_body(mut doc, mut token)
+        }
+        _ => t.end_ordinary(token.atom, tag),
+    }
+    true
+}
+
+priv fn Tree.heading_in_scope(t: Tree) -> bool {
+    t.in_scope(.H1) || t.in_scope(.H2) || t.in_scope(.H3) || t.in_scope(.H4) || t.in_scope(.H5) || t.in_scope(.H6)
+}

@@ -1,0 +1,461 @@
+/// The state of tree construction (HTML, section 13.2.4) and the operations its rules are made of. The rules themselves are in `modes.blood`, `body.blood` and `foreign.blood`.
+namespace markup
+
+/// Nothing is put deeper than this many elements. What would go deeper becomes a child of the element at the limit, so that nobody who walks the tree runs out of stack.
+pub const MAX_DEPTH: u64 = 512
+/// Elements that can be open at once. The one opened last makes room for the next.
+pub const MAX_OPEN: u64 = 4096
+/// Formatting elements that are remembered for reopening. The oldest is forgotten first.
+pub const MAX_FORMATTING: u64 = 512
+/// Parsing stops when the document has this many nodes.
+pub const MAX_NODES: u64 = 2097152
+
+@derive(Copy, Eq, Show)
+enum Mode {
+    Initial, BeforeHtml, BeforeHead, InHead, InHeadNoscript, AfterHead, InBody, Text, InTable, InTableText, InCaption, InColumnGroup
+    InTableBody, InRow, InCell, InTemplate, AfterBody, InFrameset, AfterFrameset, AfterAfterBody, AfterAfterFrameset
+}
+
+/// An entry of the stack of open elements.
+@derive(Copy)
+struct Open {
+    id: dom.NodeId
+    name: base.Atom
+    tag: Tag
+    space: dom.Space = dom.Space.Html
+    /// An `annotation-xml` whose content is HTML.
+    is_html_point: bool = false
+}
+
+/// An entry of the list of active formatting elements, with the attributes of the tag that made it: a script may have changed the element's own since. A marker has no node.
+struct Formatting { id: dom.NodeId, name: base.Atom, tag: Tag, attrs: Vec<dom.Attr> }
+
+/// An "insertion location".
+@derive(Copy, Eq)
+struct Place { parent: dom.NodeId, before: dom.NodeId = dom.NONE }
+
+struct Tree {
+    open: Vec<Open> = []
+    /// How many HTML elements of each tag are open: most questions about scope end here.
+    counts: Vec<u32>
+    formatting: Vec<Formatting> = []
+    mode: Mode = Mode.Initial
+    /// Where "text" and "in table text" return to.
+    original: Mode = Mode.Initial
+    templates: Vec<Mode> = []
+    /// "Fragment context element". The root of the stack is then the fragment itself.
+    context: Option<Open> = Option.None
+    head: dom.NodeId = dom.NONE
+    form: dom.NodeId = dom.NONE
+    scripting: bool = false
+    frameset_ok: bool = true
+    foster_parenting: bool = false
+    /// The last tag was `<pre>`, `<listing>` or `<textarea>`: a newline right after it isn't content.
+    skips_newline: bool = false
+    /// "Pending text" and where it goes.
+    text: std.bytes.Bytes
+    text_at: Place = Place { parent: dom.NONE }
+    table_text: std.bytes.Bytes
+    /// A script whose end tag has just been read.
+    script: dom.NodeId = dom.NONE
+    /// What a `<meta>` said about the encoding, if one just did.
+    charset: Option<str> = Option.None
+    /// Nothing more is taken in.
+    is_done: bool = false
+}
+
+fn Tree.new(scripting: bool) -> Tree {
+    Tree { counts: Vec.filled<u32>(TAGS, 0), scripting, text: std.bytes.Bytes.new(), table_text: std.bytes.Bytes.new() }
+}
+
+// The stack of open elements
+
+fn Tree.push(mut t: Tree, e: Open) {
+    if t.open.len() >= MAX_OPEN { t.pop() }
+    if e.space == .Html { t.counts[std.arena.Ordinal.index(e.tag)] += 1 }
+    t.open.push(e)
+}
+
+/// The root always stays.
+fn Tree.pop(mut t: Tree) { if t.open.len() > 1 { t.remove_open(t.open.len() - 1) } }
+
+fn Tree.remove_open(mut t: Tree, at: u64) {
+    let e = t.open[at]
+    if e.space == .Html { t.counts[std.arena.Ordinal.index(e.tag)] -= 1 }
+    let _ = t.open.try_remove(at)
+}
+
+/// Leaves `n` elements open.
+fn Tree.close_to(mut t: Tree, n: u64) { while t.open.len() > n && t.open.len() > 1 { t.pop() } }
+
+fn Tree.current(t: Tree) -> Open { t.open[t.open.len() - 1] }
+
+/// "Adjusted current node".
+fn Tree.adjusted(t: Tree) -> Open {
+    if t.open.len() == 1 && t.context is .Some(c) { return c }
+    t.current()
+}
+
+fn Open.is(e: Open, tag: Tag) -> bool { e.tag == tag && e.space == .Html }
+
+/// The "special" category, in all three namespaces.
+fn Open.is_special(e: Open) -> bool { if e.space == .Html { e.tag.is_special() } else { e.bounds_scope() } }
+
+/// The foreign elements that end every scope but a table's: the integration points.
+fn Open.bounds_scope(e: Open) -> bool {
+    match e.space {
+        .MathMl => match e.tag { .Mi | .Mo | .Mn | .Ms | .Mtext | .AnnotationXml => true, _ => false },
+        .Svg => match e.tag { .ForeignObject | .Desc | .Title => true, _ => false },
+        _ => false,
+    }
+}
+
+@derive(Copy, Eq)
+enum Scope { Default, ListItem, Button, Table }
+
+fn Scope.ends_at(s: Scope, e: Open) -> bool {
+    if e.space != .Html { return s != .Table && e.bounds_scope() }
+    match e.tag {
+        .Html | .Table | .Template => true,
+        .Applet | .Caption | .Td | .Th | .Marquee | .Object | .Select => s != .Table,
+        .Ol | .Ul => s == .ListItem,
+        .Button => s == .Button,
+        _ => false,
+    }
+}
+
+fn Tree.has(t: Tree, tag: Tag) -> bool { t.counts[std.arena.Ordinal.index(tag)] > 0 }
+
+/// "Has an element in the specific scope".
+fn Tree.in_scope(t: Tree, tag: Tag, scope: Scope = Scope.Default) -> bool {
+    if !t.has(tag) { return false }
+    let i = t.open.len()
+    while i > 0 {
+        i -= 1
+        let e = t.open[i]
+        if e.is(tag) { return true }
+        if scope.ends_at(e) { return false }
+    }
+    false
+}
+
+/// Whether the open element at `at` is in scope.
+fn Tree.is_in_scope(t: Tree, at: u64) -> bool {
+    let i = t.open.len() - 1
+    while i > at { if Scope.Default.ends_at(t.open[i]) { return false }; i -= 1 }
+    true
+}
+
+fn Tree.index_of(t: Tree, id: dom.NodeId) -> Option<u64> {
+    let i = t.open.len()
+    while i > 0 { i -= 1; if t.open[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// "Pop elements from the stack until a `tag` element has been popped". The caller knows that there is one.
+fn Tree.pop_through(mut t: Tree, tag: Tag) {
+    while t.open.len() > 1 {
+        let hit = t.current().is(tag)
+        t.pop()
+        if hit { return }
+    }
+}
+
+/// "Generate implied end tags", except for `except`.
+fn Tree.imply_ends(mut t: Tree, except: Tag = Tag.Other) {
+    while t.open.len() > 1 {
+        let e = t.current()
+        if e.space != .Html || e.tag == except || !e.tag.end_is_implied() { return }
+        t.pop()
+    }
+}
+
+fn Tree.imply_ends_thoroughly(mut t: Tree) {
+    while t.open.len() > 1 && t.current().space == .Html && t.current().tag.end_is_implied_thoroughly() { t.pop() }
+}
+
+/// "Close a p element", when there is one in button scope.
+fn Tree.close_p(mut t: Tree) {
+    if !t.in_scope(.P, .Button) { return }
+    t.imply_ends(.P)
+    t.pop_through(.P)
+}
+
+/// "Reset the insertion mode appropriately".
+fn Tree.reset_mode(mut t: Tree) {
+    let i = t.open.len()
+    while i > 0 {
+        i -= 1
+        let last = i == 0
+        let e = if last && t.context is .Some(c) { c } else { t.open[i] }
+        if e.space == .Html {
+            let mode: Option<Mode> = match e.tag {
+                .Td | .Th => if last { .None } else { .Some(.InCell) },
+                .Tr => .Some(.InRow),
+                .Tbody | .Thead | .Tfoot => .Some(.InTableBody),
+                .Caption => .Some(.InCaption),
+                .Colgroup => .Some(.InColumnGroup),
+                .Table => .Some(.InTable),
+                .Template => .Some(if t.templates.is_empty() { .InBody } else { t.templates[t.templates.len() - 1] }),
+                .Head => if last { .None } else { .Some(.InHead) },
+                .Body => .Some(.InBody),
+                .Frameset => .Some(.InFrameset),
+                .Html => .Some(if t.head.is_none() { .BeforeHead } else { .AfterHead }),
+                _ => .None,
+            }
+            if mode is .Some(m) { t.mode = m; return }
+        }
+    }
+    t.mode = .InBody
+}
+
+// Inserting
+
+/// "The appropriate place for inserting a node", with `target` in place of the current node.
+fn Tree.place_in(t: Tree, doc: dom.Document, target: Open) -> Place {
+    if t.foster_parenting && target.space == .Html && target.tag.is_table_part() {
+        let i = t.open.len()
+        while i > 0 {
+            i -= 1
+            let e = t.open[i]
+            if e.is(.Template) { return Place { parent: doc.node(e.id).content } }
+            if e.is(.Table) {
+                let parent = doc.node(e.id).parent
+                if !parent.is_none() { return Place { parent, before: e.id } }
+                return Place { parent: t.open[if i == 0 { 0 } else { i - 1 }].id }
+            }
+        }
+        return Place { parent: t.open[0].id }
+    }
+    if target.is(.Template) && !doc.node(target.id).content.is_none() { return Place { parent: doc.node(target.id).content } }
+    Place { parent: target.id }
+}
+
+fn Tree.place(t: Tree, doc: dom.Document) -> Place { t.place_in(doc, t.open[std.num.min(t.open.len(), MAX_DEPTH) - 1]) }
+
+/// "Insert a foreign element": makes the element, puts it in its place and opens it.
+fn Tree.insert(mut t: Tree, mut doc: dom.Document, e: Open, move attrs: Vec<dom.Attr>) -> dom.NodeId {
+    let at = t.place(doc)
+    let id = doc.create_element_of(e.name, e.space, move attrs)
+    if e.is(.Template) {
+        let content = doc.create_fragment()
+        doc.nodes[id.at()].content = content
+    }
+    doc.insert(at.parent, id, at.before)
+    t.push(Open { id, ..e })
+    id
+}
+
+/// "Insert an HTML element for the token".
+fn Tree.insert_token(mut t: Tree, mut doc: dom.Document, mut token: Tokenizer) -> dom.NodeId {
+    t.insert(mut doc, Open { id: dom.NONE, name: token.atom, tag: token.tag }, std.mem.take(mut token.attrs))
+}
+
+/// "Insert an HTML element for a `tag` start tag token with no attributes".
+fn Tree.insert_tag(mut t: Tree, mut doc: dom.Document, tag: Tag) -> dom.NodeId {
+    let name = doc.names.intern(TAG_NAMES[std.arena.Ordinal.index(tag) - 1])
+    t.insert(mut doc, Open { id: dom.NONE, name, tag }, [])
+}
+
+/// Inserts an element that can't have content.
+fn Tree.insert_void(mut t: Tree, mut doc: dom.Document, mut token: Tokenizer) -> dom.NodeId {
+    let id = t.insert_token(mut doc, mut token)
+    t.pop()
+    id
+}
+
+/// "Insert a character". The text is added to the tree by `flush_text`.
+fn Tree.add_text(mut t: Tree, mut doc: dom.Document, text: [u8]) {
+    if text.is_empty() { return }
+    let at = t.place(doc)
+    if !t.text.is_empty() && at != t.text_at { t.flush_text(mut doc) }
+    if at.parent == dom.DOCUMENT { return }
+    t.text_at = at
+    t.text.push_bytes(text)
+}
+
+/// "Flush pending text".
+fn Tree.flush_text(mut t: Tree, mut doc: dom.Document) {
+    if t.text.is_empty() { return }
+    let at = t.text_at
+    let prev = if at.before.is_none() { doc.node(at.parent).last } else { doc.node(at.before).prev }
+    let text = std.text.from_utf8_lossy(t.text)
+    t.text.clear()
+    if !prev.is_none() && doc.node(prev).kind == .Text {
+        doc.nodes[prev.at()].text.push(text)
+        doc.revision += 1
+        return
+    }
+    let id = doc.create_text(text)
+    doc.insert(at.parent, id, at.before)
+}
+
+// The list of active formatting elements
+
+priv fn Formatting.is_marker(f: Formatting) -> bool { f.id.is_none() }
+
+fn Tree.add_marker(mut t: Tree) { t.formatting.push(Formatting { id: dom.NONE, name: base.Atom { ix: 0 }, tag: .Other, attrs: [] }) }
+
+fn Tree.clear_to_marker(mut t: Tree) {
+    while !t.formatting.is_empty() {
+        let last = t.formatting.len() - 1
+        let done = t.formatting[last].is_marker()
+        t.formatting.truncate(last)
+        if done { return }
+    }
+}
+
+/// The place of an element in the list.
+fn Tree.formatting_of(t: Tree, id: dom.NodeId) -> Option<u64> {
+    let i = t.formatting.len()
+    while i > 0 { i -= 1; if t.formatting[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The last entry after the last marker with this name.
+fn Tree.last_formatting(t: Tree, name: base.Atom) -> Option<u64> {
+    let i = t.formatting.len()
+    while i > 0 {
+        i -= 1
+        if t.formatting[i].is_marker() { return .None }
+        if t.formatting[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Drops the entry at `i`.
+fn Tree.forget(mut t: Tree, i: u64) {
+    let _ = t.formatting.try_remove(i)
+}
+
+priv fn same_attrs(a: Vec<dom.Attr>, b: Vec<dom.Attr>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a {
+        let found = for y in b { if x == y { break true } } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+/// Inserts the token's element and "pushes it onto the list of active formatting elements".
+fn Tree.insert_formatting(mut t: Tree, mut doc: dom.Document, mut token: Tokenizer) {
+    let attrs = token.attrs.clone()
+    // "Noah's Ark": three of the same are enough.
+    let same: u64 = 0
+    let earliest: u64 = 0
+    let i = t.formatting.len()
+    while i > 0 {
+        i -= 1
+        if t.formatting[i].is_marker() { break }
+        if t.formatting[i].name == token.atom && same_attrs(t.formatting[i].attrs, attrs) { same += 1; earliest = i }
+    }
+    if same >= 3 { t.forget(earliest) }
+    if t.formatting.len() >= MAX_FORMATTING { t.forget(0) }
+    let (name, tag) = (token.atom, token.tag)
+    let id = t.insert_token(mut doc, mut token)
+    t.formatting.push(Formatting { id, name, tag, attrs: move attrs })
+}
+
+/// "Reconstruct the active formatting elements".
+fn Tree.reconstruct(mut t: Tree, mut doc: dom.Document) {
+    let i = t.formatting.len()
+    while i > 0 && !t.formatting[i - 1].is_marker() && t.index_of(t.formatting[i - 1].id).is_none() { i -= 1 }
+    while i < t.formatting.len() {
+        let id = t.insert(mut doc, Open { id: dom.NONE, name: t.formatting[i].name, tag: t.formatting[i].tag }, t.formatting[i].attrs.clone())
+        t.formatting[i].id = id
+        i += 1
+    }
+}
+
+/// "Any other end tag" of the rules for "in body".
+fn Tree.end_ordinary(mut t: Tree, name: base.Atom, tag: Tag) {
+    let i = t.open.len()
+    while i > 1 {
+        i -= 1
+        let e = t.open[i]
+        if e.space == .Html && e.name == name {
+            // `Other` never has an implied end, so it can stand for "no exception".
+            t.imply_ends(tag)
+            t.close_to(i)
+            return
+        }
+        if e.is_special() { return }
+    }
+}
+
+/// The "adoption agency algorithm", for formatting elements that are closed in the wrong order.
+fn Tree.adopt(mut t: Tree, mut doc: dom.Document, name: base.Atom, tag: Tag) {
+    let top = t.current()
+    if top.space == .Html && top.name == name && t.formatting_of(top.id).is_none() { t.pop(); return }
+    // Elements past the depth limit aren't where the stack says, so there is nothing to repair.
+    if t.open.len() > MAX_DEPTH { t.end_ordinary(name, tag); return }
+    for _ in 0..8 {
+        let Option.Some(entry) = t.last_formatting(name) else { t.end_ordinary(name, tag); return }
+        let element = t.formatting[entry].id
+        let Option.Some(at) = t.index_of(element) else { t.forget(entry); return }
+        if at == 0 || !t.is_in_scope(at) { return }
+        let block = at + 1
+        while block < t.open.len() && !t.open[block].is_special() { block += 1 }
+        if block == t.open.len() {
+            t.close_to(at)
+            t.forget(entry)
+            return
+        }
+        let furthest = t.open[block].id
+        let bookmark = entry
+        let last = furthest
+        let node = block
+        let rounds: u64 = 0
+        while true {
+            rounds += 1
+            node -= 1
+            if node == at { break }
+            let found = t.formatting_of(t.open[node].id)
+            if found is .Some(f) && rounds > 3 {
+                t.forget(f)
+                if f < bookmark { bookmark -= 1 }
+                found = .None
+            }
+            let Option.Some(f) = found else {
+                t.remove_open(node)
+                block -= 1
+                continue
+            }
+            let copy = doc.create_element_of(t.formatting[f].name, .Html, t.formatting[f].attrs.clone())
+            t.formatting[f].id = copy
+            t.open[node].id = copy
+            if last == furthest { bookmark = f + 1 }
+            doc.insert(copy, last)
+            last = copy
+        }
+        let to = t.place_in(doc, t.open[at - 1])
+        // A script can have moved the common ancestor into what is to become its child.
+        if !contains(doc, last, to.parent) { doc.insert(to.parent, last, to.before) }
+        let Option.Some(from) = t.formatting_of(element) else { return }
+        let adopted = doc.create_element_of(t.formatting[from].name, .Html, t.formatting[from].attrs.clone())
+        while true {
+            let child = doc.node(furthest).first
+            if child.is_none() { break }
+            doc.insert(adopted, child)
+        }
+        doc.insert(furthest, adopted)
+        let Option.Some(moved) = t.formatting.try_remove(from) else { return }
+        if from < bookmark { bookmark -= 1 }
+        t.formatting.insert(bookmark, Formatting { id: adopted, ..moved }) catch { std.NotFound { .. } => return }
+        let e = t.open[at]
+        t.remove_open(at)
+        // `block` is now one lower, so this is right after the furthest block.
+        t.counts[std.arena.Ordinal.index(e.tag)] += 1
+        t.open.insert(block, Open { id: adopted, ..e }) catch { std.NotFound { .. } => return }
+    }
+}
+
+/// Whether `inner` is `outer` or inside it.
+priv fn contains(doc: dom.Document, outer: dom.NodeId, inner: dom.NodeId) -> bool {
+    let at = inner
+    while !at.is_none() {
+        if at == outer { return true }
+        at = doc.node(at).parent
+    }
+    false
+}

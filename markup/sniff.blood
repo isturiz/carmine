@@ -1,0 +1,166 @@
+/// How a page says what encoding it's in (section 13.2.3).
+namespace markup
+
+/// The prescan looks at this many bytes, and the parser waits for them.
+pub const PRESCAN: u64 = 1024
+
+/// "Encoding sniffing algorithm", without the byte order mark and the header, which come first: what the page's first bytes declare.
+fn sniff(bytes: [u8]) -> Option<base.Encoding> {
+    let d = bytes[..std.num.min(bytes.len(), PRESCAN)]
+    if d.len() >= 6 && std.bytes.eq(d[0..6], b"<\0?\0x\0") { return .Some(.Utf16le) }
+    if d.len() >= 6 && std.bytes.eq(d[0..6], b"\0<\0?\0x") { return .Some(.Utf16be) }
+    let found = prescan(d)
+    if found.is_some() { return found }
+    xml_encoding(d)
+}
+
+/// What a page can't be in if its declaration could be read at all.
+priv fn plausible(e: base.Encoding) -> base.Encoding {
+    match e { .Utf16be | .Utf16le => .Utf8, .XUserDefined => .Windows1252, _ => e }
+}
+
+/// The encoding for a label found in the page.
+fn declared(label: str) -> Option<base.Encoding> {
+    if base.Encoding.from_label(label) is .Some(e) { .Some(plausible(e)) } else { .None }
+}
+
+priv fn starts(d: [u8], at: u64, word: str) -> bool { at + word.len() <= d.len() && std.bytes.eq_ignore_ascii_case(d, at, at + word.len(), word) }
+
+/// "Prescan a byte stream to determine its encoding". `None` too when the bytes run out in the middle of something.
+priv fn prescan(d: [u8]) -> Option<base.Encoding> {
+    let at: u64 = 0
+    while at < d.len() {
+        at = std.bytes.find_byte(d, at, d.len(), '<')
+        if starts(d, at, "<!--") {
+            // `<!-->` is a whole comment.
+            let end = std.bytes.find(d, at + 2, d.len(), b"-->")
+            if end == d.len() { return .None }
+            at = end + 3
+        } else if starts(d, at, "<meta") && at + 5 < d.len() && (is_space(d[at + 5]) || d[at + 5] == '/') {
+            at += 5
+            if meta_encoding(d, mut at) is .Some(e) { return .Some(e) }
+            at += 1
+        } else if is_tag_start(d, at) {
+            at += 1
+            while at < d.len() && !is_space(d[at]) && d[at] != '>' { at += 1 }
+            while prescan_attr(d, mut at) is .Some(_) {}
+            at += 1
+        } else if starts(d, at, "<!") || starts(d, at, "</") || starts(d, at, "<?") {
+            at = std.bytes.find_byte(d, at, d.len(), '>') + 1
+        } else { at += 1 }
+    }
+    .None
+}
+
+priv fn is_tag_start(d: [u8], at: u64) -> bool {
+    let i = if at + 1 < d.len() && d[at + 1] == '/' { at + 2 } else { at + 1 }
+    i < d.len() && std.text.is_ascii_alpha(d[i])
+}
+
+/// The attributes of a `<meta>` that the prescan has met.
+priv fn meta_encoding(d: [u8], mut at: u64) -> Option<base.Encoding> {
+    let seen: Vec<str> = []
+    let got_pragma = false
+    let need_pragma: Option<bool> = .None
+    let label = ""
+    while prescan_attr(d, mut at) is .Some((name, value)) {
+        if seen.contains(name) { continue }
+        match name {
+            "http-equiv" => if value == "content-type" { got_pragma = true },
+            "content" => if need_pragma.is_none() && charset_in(value) is .Some(l) && base.Encoding.from_label(l).is_some() { label = l.clone(); need_pragma = .Some(true) },
+            "charset" => { label = value.clone(); need_pragma = .Some(false) }
+            _ => {}
+        }
+        seen.push(name.clone())
+    }
+    // The tag wasn't complete.
+    if at >= d.len() { return .None }
+    let Option.Some(needed) = need_pragma else { return .None }
+    if needed && !got_pragma { return .None }
+    declared(label)
+}
+
+/// "Get an attribute": its name and value in lower case. Past the end of the bytes there is none.
+priv fn prescan_attr(d: [u8], mut at: u64) -> Option<(str, str)> {
+    while at < d.len() && (is_space(d[at]) || d[at] == '/') { at += 1 }
+    if at >= d.len() || d[at] == '>' { return .None }
+    let from = at
+    while at < d.len() && !is_space(d[at]) && d[at] != '/' && d[at] != '>' && (d[at] != '=' || at == from) { at += 1 }
+    let name = lowered(d[from..at])
+    while at < d.len() && is_space(d[at]) { at += 1 }
+    if at >= d.len() { return .None }
+    if d[at] != '=' { return .Some((name, "")) }
+    at += 1
+    while at < d.len() && is_space(d[at]) { at += 1 }
+    if at >= d.len() { return .None }
+    let quote = d[at]
+    if quote == '"' || quote == '\'' {
+        let end = std.bytes.find_byte(d, at + 1, d.len(), quote)
+        if end == d.len() { at = end; return .None }
+        let value = lowered(d[at + 1..end])
+        at = end + 1
+        return .Some((name, value))
+    }
+    let start = at
+    while at < d.len() && !is_space(d[at]) && d[at] != '>' { at += 1 }
+    if at >= d.len() { return .None }
+    .Some((name, lowered(d[start..at])))
+}
+
+priv fn lowered(d: [u8]) -> str from {} { std.text.ascii_lower_str(std.text.from_utf8_lossy(d)) }
+
+/// "Get an XML encoding" from `<?xml encoding="label"`, which pages have although HTML doesn't.
+priv fn xml_encoding(d: [u8]) -> Option<base.Encoding> {
+    if d.len() < 5 || !std.bytes.eq(d[0..5], b"<?xml") { return .None }
+    let end = std.bytes.find_byte(d, 0, d.len(), '>')
+    if end == d.len() { return .None }
+    let at = std.bytes.find(d, 0, end, b"encoding")
+    if at == end { return .None }
+    at += 8
+    while at < end && d[at] <= ' ' { at += 1 }
+    if at == end || d[at] != '=' { return .None }
+    at += 1
+    while at < end && d[at] <= ' ' { at += 1 }
+    if at == end || (d[at] != '"' && d[at] != '\'') { return .None }
+    let close = std.bytes.find_byte(d, at + 1, end, d[at])
+    if close == end { return .None }
+    for b in d[at + 1..close] { if b <= ' ' { return .None } }
+    if base.Encoding.from_label(std.text.from_utf8_lossy(d[at + 1..close])) is .Some(e) {
+        return .Some(match e { .Utf16be | .Utf16le => .Utf8, _ => e })
+    }
+    .None
+}
+
+/// "Extracting a character encoding from a `meta` element": the label in `text/html; charset=label`.
+fn charset_in(content: str) -> Option<str> {
+    let s: [u8] = content
+    let at: u64 = 0
+    while true {
+        while at + 7 <= s.len() && !std.bytes.eq_ignore_ascii_case(s, at, at + 7, "charset") { at += 1 }
+        if at + 7 > s.len() { return .None }
+        at += 7
+        while at < s.len() && is_space(s[at]) { at += 1 }
+        if at < s.len() && s[at] == '=' { break }
+    }
+    at += 1
+    while at < s.len() && is_space(s[at]) { at += 1 }
+    if at == s.len() { return .None }
+    let quote = s[at]
+    if quote == '"' || quote == '\'' {
+        let end = std.bytes.find_byte(s, at + 1, s.len(), quote)
+        if end == s.len() { return .None }
+        return .Some(std.text.from_utf8_lossy(s[at + 1..end]))
+    }
+    let end = at
+    while end < s.len() && !is_space(s[end]) && s[end] != ';' { end += 1 }
+    .Some(std.text.from_utf8_lossy(s[at..end]))
+}
+
+/// The label that a `<meta>` element declares.
+fn meta_charset(doc: dom.Document, id: dom.NodeId) -> Option<str> {
+    if doc.attr(id, "charset") is .Some(c) && base.Encoding.from_label(c).is_some() { return .Some(c.to_owned()) }
+    let Option.Some(equiv) = doc.attr(id, "http-equiv") else { return .None }
+    if !std.text.eq_ignore_ascii_case(equiv, "content-type") { return .None }
+    let Option.Some(content) = doc.attr(id, "content") else { return .None }
+    charset_in(content)
+}

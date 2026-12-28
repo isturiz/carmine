@@ -1,0 +1,126 @@
+/// Hostile input: the tree stays sound, the limits hold, and pieces give the same tree as the whole.
+namespace markup
+
+/// Checks every link below `root`, and returns how deep the tree is.
+priv fn depth_of(doc: dom.Document, root: dom.NodeId) -> u64 {
+    let deepest: u64 = 0
+    let seen: u64 = 0
+    let todo: Vec<(dom.NodeId, u64)> = [(root, 0)]
+    while todo.try_pop() is .Some((id, depth)) {
+        seen += 1
+        assert seen <= doc.nodes.len()
+        deepest = std.num.max(deepest, depth)
+        let prev = dom.NONE
+        let at = doc.node(id).first
+        while !at.is_none() {
+            let n = doc.node(at)
+            assert n.parent == id && n.prev == prev
+            assert n.kind != .Text || !n.text.is_empty()
+            todo.push((at, depth + 1))
+            prev = at
+            at = n.next
+        }
+        assert doc.node(id).last == prev
+        let content = doc.node(id).content
+        if !content.is_none() { assert doc.node(content).parent.is_none(); todo.push((content, depth + 1)) }
+    }
+    deepest
+}
+
+/// The most an element can be moved down by repairs after it was closed. The parser itself puts nothing deeper than `MAX_DEPTH`.
+priv const DEEPEST: u64 = 2 * MAX_DEPTH
+
+priv const PIECES: [str; 96] = [
+    "<a href=x>", "</a>", "<b>", "</b>", "<i class='q'>", "</i>", "<p>", "</p>", "<div>", "</div>", "<table>", "</table>", "<tr>", "</tr>", "<td>", "</td>",
+    "<th>", "<tbody>", "</tbody>", "<caption>", "</caption>", "<col>", "<colgroup>", "</colgroup>", "<select>", "</select>", "<option>", "<optgroup>", "<hr>", "<input type=hidden>", "<input>", "<button>",
+    "</button>", "<svg>", "</svg>", "<math>", "</math>", "<mi>", "<annotation-xml encoding=text/html>", "<foreignObject>", "<desc>", "<title>", "</title>", "<template>", "</template>", "<script>", "</script>", "<!--",
+    "-->", "<style>", "</style>", "<textarea>", "</textarea>", "<form>", "</form>", "<li>", "<ul>", "</ul>", "<dd>", "<dt>", "<h1>", "</h2>", "<nobr>", "<font size=1>",
+    "<frameset>", "</frameset>", "<frame>", "<html a=b>", "<body c=d>", "</body>", "</html>", "<head>", "</head>", "<noscript>", "</noscript>", "<applet>", "</applet>", "<![CDATA[", "]]>", "<?x y?>",
+    "<!doctype html>", " ", "\n", "x", "&amp;", "&notin", "&#x41;", "&", "<", "\u{0}", "é", "</", "<plaintext>", "<br/>", "</br>", "<image>",
+]
+
+priv fn soup(mut r: std.rand.Rng, n: u64) -> str {
+    let s = ""
+    // A few pieces at a time come up often, so that they meet each other.
+    let few = [r.below(PIECES.len()) for _ in 0..12]
+    for _ in 0..n { s.push(PIECES[if r.below(3) == 0 { r.below(PIECES.len()) } else { few[r.below(12)] }]) }
+    s
+}
+
+test "any soup of tags gives a sound tree, in one piece or many" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..150 {
+        let html = soup(mut r, 1 + r.below(120))
+        let scripting = r.below(2) == 0
+        let whole = parse(html, Options { charset: .Some("utf-8"), scripting }, base.fixed_key())
+        assert depth_of(whole, dom.DOCUMENT) <= DEEPEST
+        let doc = dom.Document.new(base.fixed_key())
+        let p = Parser.new(Options { charset: .Some("utf-8"), scripting })
+        let d: [u8] = html
+        let at: u64 = 0
+        while at < d.len() {
+            let end = std.num.min(at + 1 + r.below(9), d.len())
+            p.feed(d[at..end])
+            while p.step(mut doc) != .Input {}
+            at = end
+        }
+        p.finish()
+        while p.step(mut doc) != .Done {}
+        assert inner_html(doc, dom.DOCUMENT, scripting) == inner_html(whole, dom.DOCUMENT, scripting)
+    }
+}
+
+test "any soup in any element gives a sound fragment" (seed: u64) {
+    let around = ["div", "table", "tr", "td", "select", "template", "title", "script", "frameset", "html", "body", "head", "colgroup", "caption", "form", "noscript"]
+    let r = std.rand.seeded(seed + 100)
+    let doc = dom.Document.new(base.fixed_key())
+    for _ in 0..150 {
+        let context = doc.create_element(around[r.below(around.len())], if r.below(8) == 0 { .Svg } else { .Html })
+        let f = parse_fragment(mut doc, context, soup(mut r, 1 + r.below(60)), r.below(2) == 0)
+        assert depth_of(doc, f) <= DEEPEST
+        assert doc.node(context).first.is_none()
+    }
+}
+
+test "bytes that mean nothing" (seed: u64) {
+    let r = std.rand.seeded(seed + 200)
+    for _ in 0..200 {
+        let bytes = std.rand.stream_bytes(r.next(), 1 + r.below(400))
+        // Markup is rare among all bytes, so make some.
+        for b in mut bytes { if b < 40 { b = PIECES[r.below(8)].byte(0) } }
+        let doc = parse(bytes, Options {}, base.fixed_key())
+        let _ = depth_of(doc, dom.DOCUMENT)
+    }
+}
+
+priv fn repeated(piece: str, n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push(piece) }
+    s
+}
+
+test "nesting has a limit" {
+    for piece in ["<div>", "<b>", "<i><p>", "<table><tr><td>", "<svg>", "<template>", "<font a=1>x<div>", "<a><div>", "<ul><li>", "<select>", "<math><mi>", "<applet>", "<button><p>"] {
+        let doc = parse("${repeated(piece, 20000)}end${repeated("</div></b></i></a>", 200)}", Options {}, base.fixed_key())
+        let deepest = depth_of(doc, dom.DOCUMENT)
+        assert deepest <= DEEPEST
+        assert inner_html(doc, dom.DOCUMENT).contains("end")
+    }
+}
+
+test "attributes have a limit" {
+    let html = "<p"
+    for i in 0..5000 { html.push(" a$i=$i") }
+    let doc = parse("$html>x", Options {}, base.fixed_key())
+    let p = doc.nodes.find_index({ n => n.attrs.len() > 0 }) ?? 0
+    assert doc.nodes[p].attrs.len() == MAX_ATTRS
+    assert doc.attr(dom.NodeId { ix: p.to_u32() }, "a1023") is .Some(v) && v == "1023"
+    assert doc.attr(dom.NodeId { ix: p.to_u32() }, "a1024").is_none()
+}
+
+test "formatting elements that are reopened again and again stop at the limit of nodes" {
+    let html = ""
+    for i in 0..600 { html.push("<font size=$i>") }
+    let doc = parse("<div>$html</div>${repeated("<p>x</p>", 10000)}", Options {}, base.fixed_key())
+    assert doc.nodes.len() >= MAX_NODES && doc.nodes.len() < MAX_NODES + 2 * MAX_FORMATTING
+}

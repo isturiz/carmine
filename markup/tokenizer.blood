@@ -1,0 +1,706 @@
+/// The tokenizer (HTML, section 13.2.5). It works on UTF-8 whose newlines are LF only, and can stop after any byte and go on when more arrive. States that differ only in the parse errors they report are left out, because nothing here reports errors.
+namespace markup
+
+/// An element keeps this many attributes. The rest are read and dropped.
+pub const MAX_ATTRS: u64 = 1024
+
+@derive(Copy, Eq, Show)
+enum State {
+    Data, Rcdata, Rawtext, Script, Plaintext, TagOpen, EndTagOpen, TagName
+    /// `<`, `</` and `</name` in the four states that only their own end tag leaves. `Tokenizer.raw` says which.
+    RawLess, RawEndOpen, RawEndName
+    EscapeStart, EscapeStartDash, Escaped, EscapedDash, EscapedDashDash, EscapedLess
+    DoubleEscapeStart, DoubleEscaped, DoubleEscapedDash, DoubleEscapedDashDash, DoubleEscapedLess, DoubleEscapeEnd
+    BeforeAttrName, AttrName, AfterAttrName, BeforeAttrValue, ValueDouble, ValueSingle, ValueUnquoted, AfterValue, SelfClosing
+    BogusComment, MarkupDeclaration, CommentStart, CommentStartDash, Comment, CommentEndDash, CommentEnd, CommentEndBang
+    Doctype, BeforeDoctypeName, DoctypeName, AfterDoctypeName, AfterPublicKeyword, BeforePublicId, PublicIdDouble, PublicIdSingle
+    AfterPublicId, BetweenIds, AfterSystemKeyword, BeforeSystemId, SystemIdDouble, SystemIdSingle, AfterSystemId, BogusDoctype
+    Cdata, CdataBracket, CdataEnd
+    InstructionOpen, InstructionTarget, AfterInstructionTarget, InstructionData, InstructionQuestion
+    /// After `&`. `Tokenizer.back` is the "return state".
+    Reference, Numeric, HexStart, Hex, Decimal
+}
+
+/// What `next` found. The details are in the tokenizer until the next call.
+@derive(Copy, Eq, Show)
+enum Token {
+    /// Nothing yet, but there is more to read. `next` never returns it.
+    Going
+    /// The input is used up, or too short to decide.
+    Input
+    /// `text_view`, without U+0000.
+    Text
+    /// One U+0000 from a state that leaves it to tree construction.
+    Null
+    Start, End
+    /// The data is in `out`.
+    Comment
+    /// The target is in `name`, the data in `out`.
+    Instruction
+    Doctype
+    Eof
+}
+
+/// Bytes that somebody put in at one place: the page itself, or what one script wrote.
+struct Input {
+    bytes: std.bytes.Bytes
+    pos: u64 = 0
+    /// The last byte was a CR, which became an LF, so an LF right after it is dropped.
+    after_cr: bool = false
+}
+
+struct Tokenizer {
+    /// The innermost input, the one being read.
+    input: Input
+    /// Those it was put into, outermost first.
+    outer: Vec<Input> = []
+    /// No more bytes will come for the outermost input.
+    ended: bool = false
+
+    state: State = State.Data
+    raw: State = State.Rcdata
+    back: State = State.Data
+    /// Set by tree construction: `<![CDATA[` opens a section instead of a comment.
+    foreign: bool = false
+
+    /// Text is `input.bytes[from..to]`, or `out` when it had to be made.
+    from: u64 = 0
+    to: u64 = 0
+    is_made: bool = false
+    out: std.bytes.Bytes
+
+    /// The name being read, in lower case.
+    name: std.bytes.Bytes
+    /// The standard's "temporary buffer".
+    temp: std.bytes.Bytes
+    /// An attribute's value or a doctype's identifier, as far as it was read.
+    value: std.bytes.Bytes
+
+    tag: Tag = Tag.Other
+    atom: base.Atom = base.Atom { ix: 0 }
+    is_end: bool = false
+    self_closing: bool = false
+    attrs: Vec<dom.Attr> = []
+    /// Whether the value being read belongs to the last of `attrs`, and not to one that was dropped.
+    keeps_value: bool = false
+    /// The name of the last start tag: only its end tag leaves RCDATA, RAWTEXT and scripts.
+    last_start: base.Atom = base.Atom { ix: 0 }
+
+    public_id: Option<str> = Option.None
+    system_id: Option<str> = Option.None
+    has_name: bool = false
+    force_quirks: bool = false
+
+    /// The value of a numeric reference, no more than 0x110000.
+    code: u32 = 0
+    cache: NameCache
+}
+
+// Functions without `priv` or `pub` are for the other files of this package.
+
+fn Tokenizer.new() -> Tokenizer {
+    Tokenizer {
+        input: Input { bytes: std.bytes.Bytes.new() }, out: std.bytes.Bytes.new(), name: std.bytes.Bytes.new(), temp: std.bytes.Bytes.new(),
+        value: std.bytes.Bytes.new(), cache: NameCache.new(),
+    }
+}
+
+// Names
+
+struct NameCache { slots: Vec<(base.Atom, Tag)> }
+
+/// Finds the atom of a name without the keyed hash of `Names` when it has seen the name a moment ago. A slot forgets when another name takes it.
+priv fn NameCache.new() -> NameCache { NameCache { slots: Vec.filled<(base.Atom, Tag)>(512, (base.Atom { ix: 0 }, Tag.Other)) } }
+
+priv fn NameCache.find(mut c: NameCache, mut names: base.Names, name: [u8]) -> (base.Atom, Tag) {
+    let at = name_hash(name) & 511
+    let (atom, tag) = c.slots[at]
+    if std.bytes.eq(names.text(atom), name) { return (atom, tag) }
+    let found = (names.intern(std.text.from_utf8_lossy(name)), Tag.from_name(name))
+    c.slots[at] = found
+    found
+}
+
+// Input
+
+/// Adds decoded text at the end of the innermost input, with its newlines made LF.
+fn Input.push(mut i: Input, text: [u8]) {
+    if text.is_empty() { return }
+    let at: u64 = if i.after_cr && text[0] == '\n' { 1 } else { 0 }
+    while true {
+        let cr = std.bytes.find_byte(text, at, text.len(), '\r')
+        i.bytes.push_bytes(text[at..cr])
+        i.after_cr = cr + 1 == text.len()
+        if cr == text.len() { return }
+        i.bytes.push_byte('\n')
+        at = cr + 1
+        if at < text.len() && text[at] == '\n' { at += 1 }
+        if at == text.len() { return }
+    }
+}
+
+/// Drops what has been read. `next`'s text isn't valid after it.
+fn Input.compact(mut i: Input) {
+    if i.pos == 0 { return }
+    i.bytes.consume(i.pos)
+    i.pos = 0
+}
+
+/// Puts what `inner` has left in front of what is unread here.
+fn Input.take_back(mut i: Input, inner: Input) {
+    let rest = inner.bytes.view_of()[inner.pos..]
+    if rest.is_empty() { return }
+    if rest.len() <= i.pos {
+        i.pos -= rest.len()
+        i.bytes.copy_from_slice(i.pos, rest, 0, rest.len())
+        return
+    }
+    let all = std.bytes.Bytes.with_capacity(rest.len() + i.bytes.len() - i.pos)
+    all.push_bytes(rest)
+    all.push_bytes(i.bytes.view_of()[i.pos..])
+    i.bytes = move all
+    i.pos = 0
+}
+
+/// From here on, input goes in front of what is still unread, until `close_input`.
+fn Tokenizer.open_input(mut t: Tokenizer) {
+    let inner = Input { bytes: std.bytes.Bytes.new() }
+    t.outer.push(std.mem.replace(mut t.input, move inner))
+}
+
+fn Tokenizer.close_input(mut t: Tokenizer) {
+    let Option.Some(outer) = t.outer.try_pop() else { return }
+    outer.take_back(t.input)
+    t.input = move outer
+}
+
+/// The page itself, whatever scripts have opened inside it.
+fn Tokenizer.push_page(mut t: Tokenizer, text: [u8]) {
+    if t.outer.is_empty() {
+        t.input.compact()
+        t.input.push(text)
+    } else {
+        t.outer[0].push(text)
+    }
+}
+
+// Reading
+
+/// The characters of a `Text` token.
+fn Tokenizer.text_view(t: Tokenizer) -> [u8] {
+    if t.is_made { t.out.view_of() } else { t.input.bytes.view_of()[t.from..t.to] }
+}
+
+priv const REPLACEMENT: [u8; 3] = b"\xef\xbf\xbd"
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\x0c' || b == '\r' }
+
+/// Bytes that end or change a tag name (1), and those that do so for an attribute's name (2).
+priv const NAME_STOPS: [u8; 256] = build_name_stops()
+
+priv fn build_name_stops() -> [u8; 256] {
+    let stops: [u8; 256] = [0; 256]
+    for b in b"\t\n\x0c />\0" { stops[b.to_u64()] = 3 }
+    stops[61] = 2 // =
+    for i in 0..26 { stops[65 + i] = 3 } // A to Z
+    stops
+}
+
+/// Reads up to the next token.
+fn Tokenizer.next(mut t: Tokenizer, mut names: base.Names) -> Token {
+    loop {
+        let token = if t.input.pos < t.input.bytes.len() {
+            t.step(mut names)
+        } else if t.ended && t.outer.is_empty() {
+            t.at_end()
+        } else {
+            Token.Input
+        }
+        if token != .Going { break token }
+    }
+}
+
+/// Makes text that isn't in the input as it stands.
+fn Tokenizer.say(mut t: Tokenizer, text: [u8]) -> Token {
+    t.out.clear()
+    t.out.push_bytes(text)
+    t.is_made = true
+    .Text
+}
+
+/// Passes on the next `n` bytes.
+priv fn Tokenizer.pass(mut t: Tokenizer, n: u64) -> Token {
+    t.from = t.input.pos
+    t.to = t.input.pos + n
+    t.input.pos = t.to
+    t.is_made = false
+    .Text
+}
+
+/// Leaves the next byte to `state`.
+fn Tokenizer.leave_to(mut t: Tokenizer, state: State) -> Token { t.state = state; .Going }
+
+/// Skips the next byte and goes on in `state`.
+fn Tokenizer.skip_to(mut t: Tokenizer, state: State) -> Token { t.input.pos += 1; t.state = state; .Going }
+
+/// Skips the next byte, leaves the token for the caller, and goes on with ordinary text.
+fn Tokenizer.finish(mut t: Tokenizer, token: Token) -> Token { t.input.pos += 1; t.state = .Data; token }
+
+priv fn Tokenizer.step(mut t: Tokenizer, mut names: base.Names) -> Token {
+    let b = t.input.bytes.byte(t.input.pos)
+    match t.state {
+        .Data => t.text_run('&'),
+        .Rcdata => t.raw_run(b, '&'),
+        .Rawtext | .Script => t.raw_run(b, '<'),
+        .Plaintext => t.raw_run(b, 0),
+        .TagOpen => match b {
+            '!' => t.skip_to(.MarkupDeclaration),
+            '/' => t.skip_to(.EndTagOpen),
+            '?' => { t.name.clear(); t.skip_to(.InstructionOpen) }
+            _ => if std.text.is_ascii_alpha(b) { t.begin_tag(false) } else { t.state = .Data; t.say(b"<") },
+        },
+        .EndTagOpen => {
+            if std.text.is_ascii_alpha(b) { return t.begin_tag(true) }
+            if b == '>' { return t.skip_to(.Data) }
+            t.out.clear()
+            t.leave_to(.BogusComment)
+        }
+        .TagName => t.tag_name(mut names),
+        .RawLess | .RawEndOpen | .RawEndName => t.raw_end(b, names),
+        .EscapeStart | .EscapeStartDash | .Escaped | .EscapedDash | .EscapedDashDash | .EscapedLess | .DoubleEscapeStart | .DoubleEscaped
+        | .DoubleEscapedDash | .DoubleEscapedDashDash | .DoubleEscapedLess | .DoubleEscapeEnd => t.escaped_script(b),
+        .BeforeAttrName => {
+            if is_space(b) { return t.skip_to(.BeforeAttrName) }
+            if b == '/' || b == '>' { return t.leave_to(.AfterAttrName) }
+            t.name.clear()
+            if b == '=' { t.name.push_byte(b); t.input.pos += 1 }
+            t.leave_to(.AttrName)
+        }
+        .AttrName => t.attr_name(mut names),
+        .AfterAttrName => match b {
+            '/' => t.skip_to(.SelfClosing),
+            '=' => t.skip_to(.BeforeAttrValue),
+            '>' => t.finish_tag(),
+            _ => if is_space(b) { t.skip_to(.AfterAttrName) } else { t.name.clear(); t.leave_to(.AttrName) },
+        },
+        .BeforeAttrValue => {
+            t.value.clear()
+            match b {
+                '"' => t.skip_to(.ValueDouble),
+                '\'' => t.skip_to(.ValueSingle),
+                '>' => t.finish_tag(),
+                _ => if is_space(b) { t.skip_to(.BeforeAttrValue) } else { t.leave_to(.ValueUnquoted) },
+            }
+        }
+        .ValueDouble => t.quoted_value('"'),
+        .ValueSingle => t.quoted_value('\''),
+        .ValueUnquoted => t.unquoted_value(),
+        .AfterValue => match b {
+            '/' => t.skip_to(.SelfClosing),
+            '>' => t.finish_tag(),
+            _ => t.leave_to(.BeforeAttrName),
+        },
+        .SelfClosing => if b == '>' { t.self_closing = true; t.finish_tag() } else { t.leave_to(.BeforeAttrName) },
+        .MarkupDeclaration => t.markup_declaration(),
+        .BogusComment | .CommentStart | .CommentStartDash | .Comment | .CommentEndDash | .CommentEnd | .CommentEndBang => t.comment(b),
+        .Cdata | .CdataBracket | .CdataEnd => t.cdata(b),
+        .InstructionOpen | .InstructionTarget | .AfterInstructionTarget | .InstructionData | .InstructionQuestion => t.instruction(b),
+        .Reference => t.named_reference(b),
+        .Numeric | .HexStart | .Hex | .Decimal => t.numeric_reference(b),
+        _ => t.doctype(b),
+    }
+}
+
+/// What the end of the page means in each state. It's called again until it returns `Eof`.
+priv fn Tokenizer.at_end(mut t: Tokenizer) -> Token {
+    let state = t.state
+    t.state = .Data
+    match state {
+        .TagOpen | .RawLess | .EscapedLess => t.say(b"<"),
+        .EndTagOpen | .RawEndOpen => t.say(b"</"),
+        .RawEndName => t.say_end_name(),
+        .MarkupDeclaration | .BogusComment | .CommentStart | .CommentStartDash | .Comment | .CommentEndDash | .CommentEnd | .CommentEndBang => {
+            if state == .MarkupDeclaration { t.out.clear() }
+            .Comment
+        }
+        .Doctype | .BeforeDoctypeName => { t.begin_doctype(); t.has_name = false; t.force_quirks = true; .Doctype }
+        .PublicIdDouble | .PublicIdSingle => { t.public_id = .Some(t.take_value()); t.force_quirks = true; .Doctype }
+        .SystemIdDouble | .SystemIdSingle => { t.system_id = .Some(t.take_value()); t.force_quirks = true; .Doctype }
+        .DoctypeName | .AfterDoctypeName | .AfterPublicKeyword | .BeforePublicId | .AfterPublicId | .BetweenIds | .AfterSystemKeyword
+        | .BeforeSystemId | .AfterSystemId => { t.force_quirks = true; .Doctype }
+        .BogusDoctype => .Doctype,
+        .CdataBracket => t.say(b"]"),
+        .CdataEnd => t.say(b"]]"),
+        .Reference => t.end_reference(b"&"),
+        .Numeric => t.end_reference(b"&#"),
+        .HexStart => { let mark: [u8; 3] = ['&', '#', t.temp.byte(0)]; t.end_reference(mark) }
+        .Hex | .Decimal => t.end_number(),
+        _ => .Eof,
+    }
+}
+
+/// The run of text up to the next `<` or `&`.
+priv fn Tokenizer.text_run(mut t: Tokenizer, amp: u8) -> Token {
+    let d = t.input.bytes.view_of()
+    let at = t.input.pos
+    let end = std.bytes.find_byte3(d, at, d.len(), '<', amp, 0)
+    if end > at { return t.pass(end - at) }
+    match d[at] {
+        '<' => t.skip_to(.TagOpen),
+        0 => { t.input.pos += 1; .Null }
+        _ => { t.back = .Data; t.skip_to(.Reference) }
+    }
+}
+
+/// The same for RCDATA, RAWTEXT, scripts and PLAINTEXT. Only a `<` that may begin something ends the run. `other` is a second byte to stop at.
+priv fn Tokenizer.raw_run(mut t: Tokenizer, b: u8, other: u8) -> Token {
+    let state = t.state
+    if b == 0 { t.input.pos += 1; return t.say(REPLACEMENT) }
+    if b == '&' && state == .Rcdata { t.back = state; return t.skip_to(.Reference) }
+    let d = t.input.bytes.view_of()
+    let at = t.input.pos
+    if state == .Plaintext { return t.pass(std.bytes.find_byte(d, at, d.len(), 0) - at) }
+    let end = at
+    while true {
+        end = std.bytes.find_byte3(d, end, d.len(), '<', other, 0)
+        if end + 1 >= d.len() || d[end] != '<' || d[end + 1] == '/' || (d[end + 1] == '!' && state == .Script) { break }
+        end += 1
+    }
+    if end > at { return t.pass(end - at) }
+    t.raw = state
+    t.skip_to(.RawLess)
+}
+
+/// After `<` where only one end tag counts.
+priv fn Tokenizer.raw_end(mut t: Tokenizer, b: u8, names: base.Names) -> Token {
+    match t.state {
+        .RawLess => {
+            if b == '/' { return t.skip_to(.RawEndOpen) }
+            if b == '!' && t.raw == .Script { t.input.pos += 1; t.state = .EscapeStart; return t.say(b"<!") }
+            t.state = t.raw
+            t.say(b"<")
+        }
+        .RawEndOpen => {
+            if !std.text.is_ascii_alpha(b) { t.state = t.raw; return t.say(b"</") }
+            t.name.clear()
+            t.temp.clear()
+            t.leave_to(.RawEndName)
+        }
+        _ => {
+            if std.text.is_ascii_alpha(b) {
+                t.name.push_byte(b | 32)
+                t.temp.push_byte(b)
+                return t.skip_to(.RawEndName)
+            }
+            if (is_space(b) || b == '/' || b == '>') && t.last_start.ix != 0 && std.bytes.eq(names.text(t.last_start), t.name) {
+                t.is_end = true
+                t.self_closing = false
+                t.attrs.clear()
+                t.atom = t.last_start
+                t.tag = Tag.from_name(t.name)
+                return if b == '>' { t.finish_tag() } else { t.skip_to(if b == '/' { .SelfClosing } else { .BeforeAttrName }) }
+            }
+            t.state = t.raw
+            t.say_end_name()
+        }
+    }
+}
+
+/// `</` and the letters after it were only text.
+priv fn Tokenizer.say_end_name(mut t: Tokenizer) -> Token {
+    t.out.clear()
+    t.out.push_str("</")
+    t.out.push_bytes(t.temp)
+    t.is_made = true
+    .Text
+}
+
+/// Scripts that contain `<!--`, in which `<script>` hides the next `</script>` (sections 13.2.5.18 to 31).
+priv fn Tokenizer.escaped_script(mut t: Tokenizer, b: u8) -> Token {
+    let state = t.state
+    match state {
+        .EscapeStart | .EscapeStartDash => {
+            if b != '-' { return t.leave_to(.Script) }
+            t.state = if state == .EscapeStart { .EscapeStartDash } else { .EscapedDashDash }
+            t.pass(1)
+        }
+        .Escaped | .EscapedDash | .EscapedDashDash | .DoubleEscaped | .DoubleEscapedDash | .DoubleEscapedDashDash => {
+            let double = state == .DoubleEscaped || state == .DoubleEscapedDash || state == .DoubleEscapedDashDash
+            let plain: State = if double { .DoubleEscaped } else { .Escaped }
+            match b {
+                '-' => {
+                    t.state = match state {
+                        .Escaped => .EscapedDash,
+                        .DoubleEscaped => .DoubleEscapedDash,
+                        _ => if double { .DoubleEscapedDashDash } else { .EscapedDashDash },
+                    }
+                    t.pass(1)
+                }
+                '<' => {
+                    if double { t.state = .DoubleEscapedLess; return t.pass(1) }
+                    t.raw = .Escaped
+                    t.skip_to(.EscapedLess)
+                }
+                0 => { t.input.pos += 1; t.state = plain; t.say(REPLACEMENT) }
+                _ => {
+                    if b == '>' && (state == .EscapedDashDash || state == .DoubleEscapedDashDash) { t.state = .Script; return t.pass(1) }
+                    t.state = plain
+                    let d = t.input.bytes.view_of()
+                    let at = t.input.pos
+                    let end = std.bytes.find_byte3(d, at, d.len(), '-', '<', 0)
+                    t.pass(end - at)
+                }
+            }
+        }
+        .EscapedLess => {
+            if b == '/' { return t.skip_to(.RawEndOpen) }
+            t.temp.clear()
+            t.state = if std.text.is_ascii_alpha(b) { .DoubleEscapeStart } else { .Escaped }
+            t.say(b"<")
+        }
+        .DoubleEscapedLess => {
+            t.temp.clear()
+            if b != '/' { return t.leave_to(.DoubleEscaped) }
+            t.state = .DoubleEscapeEnd
+            t.pass(1)
+        }
+        _ => {
+            // DoubleEscapeStart and DoubleEscapeEnd: whether the word is "script" decides.
+            let (hit, miss): (State, State) = if state == .DoubleEscapeStart { (.DoubleEscaped, .Escaped) } else { (.Escaped, .DoubleEscaped) }
+            if std.text.is_ascii_alpha(b) {
+                // Longer words can't be "script" any more.
+                if t.temp.len() < 7 { t.temp.push_byte(b | 32) }
+                return t.pass(1)
+            }
+            if !is_space(b) && b != '/' && b != '>' { return t.leave_to(miss) }
+            t.state = if std.bytes.eq(t.temp, b"script") { hit } else { miss }
+            t.pass(1)
+        }
+    }
+}
+
+// Tags
+
+priv fn Tokenizer.begin_tag(mut t: Tokenizer, is_end: bool) -> Token {
+    t.is_end = is_end
+    t.self_closing = false
+    t.attrs.clear()
+    t.name.clear()
+    t.leave_to(.TagName)
+}
+
+priv fn Tokenizer.finish_tag(mut t: Tokenizer) -> Token {
+    if t.is_end { return t.finish(.End) }
+    t.last_start = t.atom
+    t.finish(.Start)
+}
+
+/// Moves the name up to its next stop into `t.name`, unless all of it is in the input. Returns the place of the byte that ended it, or `None` when the name goes on.
+priv fn Tokenizer.scan_name(mut t: Tokenizer, stop: u8) -> Option<u64> {
+    let d = t.input.bytes.view_of()
+    let from = t.input.pos
+    let at = from
+    while at < d.len() && NAME_STOPS[d[at].to_u64()] & stop == 0 { at += 1 }
+    if at < d.len() && d[at] != 0 && !std.text.is_ascii_upper(d[at]) {
+        if !t.name.is_empty() { t.name.push_bytes(d[from..at]) }
+        return .Some(at)
+    }
+    t.name.push_bytes(d[from..at])
+    if at < d.len() {
+        if d[at] == 0 { t.name.push_bytes(REPLACEMENT) } else { t.name.push_byte(d[at] | 32) }
+        at += 1
+    }
+    t.input.pos = at
+    .None
+}
+
+priv fn Tokenizer.tag_name(mut t: Tokenizer, mut names: base.Names) -> Token {
+    let Option.Some(end) = t.scan_name(1) else { return .Going }
+    let d = t.input.bytes.view_of()
+    let (atom, tag) = if t.name.is_empty() { t.cache.find(mut names, d[t.input.pos..end]) } else { t.cache.find(mut names, t.name) }
+    let b = d[end]
+    t.atom = atom
+    t.tag = tag
+    t.input.pos = end
+    match b { '>' => t.finish_tag(), '/' => t.skip_to(.SelfClosing), _ => t.skip_to(.BeforeAttrName) }
+}
+
+priv fn Tokenizer.attr_name(mut t: Tokenizer, mut names: base.Names) -> Token {
+    let Option.Some(end) = t.scan_name(2) else { return .Going }
+    let d = t.input.bytes.view_of()
+    let (atom, _) = if t.name.is_empty() { t.cache.find(mut names, d[t.input.pos..end]) } else { t.cache.find(mut names, t.name) }
+    let b = d[end]
+    t.input.pos = end
+    t.keeps_value = t.attrs.len() < MAX_ATTRS
+    for a in t.attrs { if a.name == atom { t.keeps_value = false; break } }
+    if t.keeps_value { t.attrs.push(dom.Attr { name: atom, value: "" }) }
+    if b == '=' { t.skip_to(.BeforeAttrValue) } else { t.leave_to(.AfterAttrName) }
+}
+
+/// Everything before `end` belongs to the value, which is over there.
+priv fn Tokenizer.finish_value(mut t: Tokenizer, end: u64) {
+    let d = t.input.bytes.view_of()
+    let from = t.input.pos
+    if t.keeps_value {
+        let last = t.attrs.len() - 1
+        if t.value.is_empty() {
+            t.attrs[last].value = std.text.from_utf8_lossy(d[from..end])
+        } else {
+            t.value.push_bytes(d[from..end])
+            t.attrs[last].value = std.text.from_utf8_lossy(t.value)
+        }
+    }
+    t.input.pos = end
+}
+
+fn Tokenizer.take_value(mut t: Tokenizer) -> str {
+    let s = std.text.from_utf8_lossy(t.value)
+    t.value.clear()
+    s
+}
+
+/// Adds the value as far as `end` and handles the byte there, which is `&` or U+0000 or the end of the input.
+priv fn Tokenizer.interrupt_value(mut t: Tokenizer, end: u64) -> Token {
+    let d = t.input.bytes.view_of()
+    t.value.push_bytes(d[t.input.pos..end])
+    if end == d.len() { t.input.pos = end; return .Going }
+    let b = d[end]
+    t.input.pos = end + 1
+    if b == 0 { t.value.push_bytes(REPLACEMENT); return .Going }
+    t.back = t.state
+    t.leave_to(.Reference)
+}
+
+priv fn Tokenizer.quoted_value(mut t: Tokenizer, quote: u8) -> Token {
+    let d = t.input.bytes.view_of()
+    let end = std.bytes.find_byte3(d, t.input.pos, d.len(), quote, '&', 0)
+    if end == d.len() || d[end] != quote { return t.interrupt_value(end) }
+    t.finish_value(end)
+    t.skip_to(.AfterValue)
+}
+
+priv fn Tokenizer.unquoted_value(mut t: Tokenizer) -> Token {
+    let d = t.input.bytes.view_of()
+    let end = t.input.pos
+    while end < d.len() && !is_space(d[end]) && d[end] != '>' && d[end] != '&' && d[end] != 0 { end += 1 }
+    if end == d.len() || d[end] == '&' || d[end] == 0 { return t.interrupt_value(end) }
+    let b = d[end]
+    t.finish_value(end)
+    if b == '>' { t.finish_tag() } else { t.skip_to(.BeforeAttrName) }
+}
+
+// Comments and other markup declarations
+
+/// Whether the input goes on with `word`; `None` when it's too short to say.
+fn Tokenizer.is_ahead(t: Tokenizer, word: str) -> Option<bool> {
+    let d = t.input.bytes.view_of()[t.input.pos..]
+    let n = std.num.min(d.len(), word.len())
+    if !std.bytes.eq_ignore_ascii_case(d, 0, n, word[0..n]) { return .Some(false) }
+    if n == word.len() { return .Some(true) }
+    if t.ended && t.outer.is_empty() { .Some(false) } else { .None }
+}
+
+priv fn Tokenizer.markup_declaration(mut t: Tokenizer) -> Token {
+    t.out.clear()
+    let Option.Some(is_comment) = t.is_ahead("--") else { return .Input }
+    if is_comment { t.input.pos += 2; return t.leave_to(.CommentStart) }
+    let Option.Some(is_doctype) = t.is_ahead("doctype") else { return .Input }
+    if is_doctype { t.input.pos += 7; return t.leave_to(.Doctype) }
+    let Option.Some(is_cdata) = t.is_ahead("[cdata[") else { return .Input }
+    // The only one of the three that has to be in upper case.
+    if is_cdata && std.bytes.eq(t.input.bytes.view_of()[t.input.pos..t.input.pos + 7], b"[CDATA[") {
+        t.input.pos += 7
+        if t.foreign { return t.leave_to(.Cdata) }
+        t.out.push_str("[CDATA[")
+    }
+    t.leave_to(.BogusComment)
+}
+
+/// Adds the run up to `stop` to `t.out`, and U+FFFD for each U+0000 at its start.
+priv fn Tokenizer.collect(mut t: Tokenizer, stop: u8) -> Token {
+    let d = t.input.bytes.view_of()
+    let at = t.input.pos
+    if d[at] == 0 { t.out.push_bytes(REPLACEMENT); t.input.pos += 1; return .Going }
+    let end = std.bytes.find_byte2(d, at, d.len(), stop, 0)
+    t.out.push_bytes(d[at..end])
+    t.input.pos = end
+    .Going
+}
+
+priv fn Tokenizer.comment(mut t: Tokenizer, b: u8) -> Token {
+    match t.state {
+        .BogusComment => if b == '>' { t.finish(.Comment) } else { t.collect('>') },
+        .CommentStart => match b { '-' => t.skip_to(.CommentStartDash), '>' => t.finish(.Comment), _ => t.leave_to(.Comment) },
+        .CommentStartDash => match b {
+            '-' => t.skip_to(.CommentEnd),
+            '>' => t.finish(.Comment),
+            _ => { t.out.push_str("-"); t.leave_to(.Comment) }
+        },
+        .CommentEndDash => if b == '-' { t.skip_to(.CommentEnd) } else { t.out.push_str("-"); t.leave_to(.Comment) },
+        .CommentEnd => match b {
+            '>' => t.finish(.Comment),
+            '!' => t.skip_to(.CommentEndBang),
+            '-' => { t.out.push_str("-"); t.skip_to(.CommentEnd) }
+            _ => { t.out.push_str("--"); t.leave_to(.Comment) }
+        },
+        .CommentEndBang => match b {
+            '>' => t.finish(.Comment),
+            '-' => { t.out.push_str("--!"); t.skip_to(.CommentEndDash) }
+            _ => { t.out.push_str("--!"); t.leave_to(.Comment) }
+        },
+        _ => if b == '-' { t.skip_to(.CommentEndDash) } else { t.collect('-') },
+    }
+}
+
+/// U+0000 is left to tree construction, as in ordinary text.
+priv fn Tokenizer.cdata(mut t: Tokenizer, b: u8) -> Token {
+    match t.state {
+        .CdataBracket => if b == ']' { t.skip_to(.CdataEnd) } else { t.state = .Cdata; t.say(b"]") },
+        .CdataEnd => match b {
+            '>' => t.skip_to(.Data),
+            ']' => { t.input.pos += 1; t.say(b"]") }
+            _ => { t.state = .Cdata; t.say(b"]]") }
+        },
+        _ => {
+            if b == ']' { return t.skip_to(.CdataBracket) }
+            if b == 0 { t.input.pos += 1; return .Null }
+            let d = t.input.bytes.view_of()
+            t.pass(std.bytes.find_byte2(d, t.input.pos, d.len(), ']', 0) - t.input.pos)
+        }
+    }
+}
+
+/// `<?target data>`. A target that isn't allowed makes it a comment.
+priv fn Tokenizer.instruction(mut t: Tokenizer, b: u8) -> Token {
+    match t.state {
+        .InstructionOpen => if std.text.is_ascii_alpha(b) || b == '_' { t.leave_to(.InstructionTarget) } else { t.spoil_instruction() },
+        .InstructionTarget => {
+            if std.text.is_ascii_alnum(b) || b == '-' || b == '_' { t.name.push_byte(b); return t.skip_to(.InstructionTarget) }
+            let name = t.name.view_of()
+            let is_xml = std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "xml") || std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "xml-stylesheet")
+            if is_xml || !(is_space(b) || b == '?' || b == '>') { return t.spoil_instruction() }
+            t.out.clear()
+            t.leave_to(.AfterInstructionTarget)
+        }
+        .AfterInstructionTarget => if is_space(b) { t.skip_to(.AfterInstructionTarget) } else { t.leave_to(.InstructionData) },
+        .InstructionQuestion => if b == '>' { t.finish(.Instruction) } else { t.out.push_str("?"); t.leave_to(.InstructionData) },
+        _ => match b {
+            '?' => t.skip_to(.InstructionQuestion),
+            '>' => t.finish(.Instruction),
+            _ => {
+                let d = t.input.bytes.view_of()
+                let end = std.bytes.find_byte2(d, t.input.pos, d.len(), '?', '>')
+                t.out.push_bytes(d[t.input.pos..end])
+                t.input.pos = end
+                .Going
+            }
+        },
+    }
+}
+
+priv fn Tokenizer.spoil_instruction(mut t: Tokenizer) -> Token {
+    t.out.clear()
+    t.out.push_str("?")
+    t.out.push_bytes(t.name)
+    t.leave_to(.BogusComment)
+}

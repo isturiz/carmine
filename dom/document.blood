@@ -16,26 +16,34 @@ pub fn NodeId.at(id: NodeId) -> u64 { id.ix.to_u64() }
 pub enum Space { Html, Svg, MathMl, Other }
 
 @derive(Copy, Eq, Hash, Show)
-pub enum Kind { Document, Doctype, Element, Text, Comment, Fragment }
+pub enum Kind { Document, Doctype, Element, Text, Comment, Fragment, Instruction }
 
 @derive(Copy, Eq, Show)
 pub enum Quirks { No, Limited, Yes }
 
-pub struct Attr { pub name: base.Atom, pub value: str }
+/// The namespace of an attribute. Only the parser of foreign content and `setAttributeNS` make others than `None`.
+@derive(Copy, Eq, Hash, Show)
+pub enum AttrSpace { None, XLink, Xml, XmlNs }
+
+/// `name` is the qualified name: `href` in no namespace, but `xlink:href` with its prefix.
+@derive(Eq)
+pub struct Attr { pub name: base.Atom, pub value: str, pub space: AttrSpace = AttrSpace.None }
 
 pub struct Node {
     pub kind: Kind
     pub space: Space = Space.Html
-    /// The tag of an element, the name of a doctype.
+    /// The tag of an element, the name of a doctype, the target of a processing instruction.
     pub name: base.Atom = base.Atom { ix: 0 }
     pub attrs: Vec<Attr> = []
-    /// The characters of a text or comment node.
+    /// The characters of a text or comment node, the data of a processing instruction.
     pub text: str = ""
     pub parent: NodeId = NONE
     pub first: NodeId = NONE
     pub last: NodeId = NONE
     pub prev: NodeId = NONE
     pub next: NodeId = NONE
+    /// What a `<template>` holds: a `Fragment` that is no child of it, or of anything else.
+    pub content: NodeId = NONE
 }
 
 pub struct Document {
@@ -65,6 +73,28 @@ pub fn Document.create_element(mut d: Document, tag: str, space: Space = Space.H
 
 pub fn Document.create_text(mut d: Document, text: str) -> NodeId { d.add(Node { kind: .Text, text: text.clone() }) }
 pub fn Document.create_comment(mut d: Document, text: str) -> NodeId { d.add(Node { kind: .Comment, text: text.clone() }) }
+
+pub fn Document.create_fragment(mut d: Document) -> NodeId { d.add(Node { kind: .Fragment }) }
+
+/// `<?target data?>`
+pub fn Document.create_instruction(mut d: Document, target: str, data: str) -> NodeId {
+    let name = d.names.intern(target)
+    d.add(Node { kind: .Instruction, name, text: data.clone() })
+}
+
+/// The public and the system identifier are kept as the attributes `public` and `system`, and only when they aren't empty: they are too rare for fields of their own.
+pub fn Document.create_doctype(mut d: Document, name: str, public_id: str = "", system_id: str = "") -> NodeId {
+    let atom = d.names.intern(name)
+    let id = d.add(Node { kind: .Doctype, name: atom })
+    if !public_id.is_empty() { d.set_attr(id, "public", public_id) }
+    if !system_id.is_empty() { d.set_attr(id, "system", system_id) }
+    id
+}
+
+/// An element with a name and attributes that are atoms of this document already.
+pub fn Document.create_element_of(mut d: Document, name: base.Atom, space: Space, move attrs: Vec<Attr>) -> NodeId {
+    d.add(Node { kind: .Element, space, name, attrs: move attrs })
+}
 
 /// Takes `child` out of its parent. Its own children stay with it.
 pub fn Document.detach(mut d: Document, child: NodeId) {
