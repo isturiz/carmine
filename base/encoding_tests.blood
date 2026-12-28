@@ -1,0 +1,68 @@
+namespace base
+
+priv fn in_pieces(bytes: [u8], e: Encoding, mut r: std.rand.Rng) -> str {
+    let d = Decoder.new(e)
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + 1 + r.below(4), bytes.len())
+        d.push(bytes[at..end], mut out)
+        at = end
+    }
+    d.finish(mut out)
+    assert std.bytes.is_valid_utf8(out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "labels" {
+    assert Encoding.from_label(" Latin1\n") == .Some(Encoding.Windows1252)
+    assert Encoding.from_label("utf8") == .Some(Encoding.Utf8)
+    assert Encoding.from_label("x-sjis") == .Some(Encoding.ShiftJis)
+    assert Encoding.from_label("utf-7").is_none() && Encoding.from_label("").is_none()
+    assert Encoding.Iso8859_8I.name() == "ISO-8859-8-I"
+}
+
+test "a byte order mark counts more than the label" {
+    assert decode(b"\xef\xbb\xbf\xc3\xa9", .Windows1252) == "é"
+    assert decode(b"\xff\xfeh\0i\0", .Utf8) == "hi"
+    assert decode(b"\xfe\xff\0h\0i", .Utf8) == "hi"
+    assert decode(b"\xe9", .Windows1252) == "é"
+}
+
+test "characters of each encoding" {
+    assert decode(b"\x82\xa0\xb1", .ShiftJis) == "あｱ"
+    assert decode(b"\xa4\xa2\x8f\xb0\xa1", .EucJp) == "あ丂"
+    assert decode(b"\xc4\xe3\x81\x30\x81\x30\x94\x39\xda\x33", .Gb18030) == "你\u{80}\u{1F4A9}"
+    assert decode(b"\xa7\x41\x88\x62", .Big5) == "你\u{CA}\u{304}"
+    assert decode(b"\xb0\xa1", .EucKr) == "가"
+    assert decode(b"\x1b$B$\"\x1b(B!", .Iso2022Jp) == "あ!"
+    assert decode(b"\xcf\xf0", .Koi8R) == "оП"
+    assert decode(b"<script>", .Replacement) == "\u{FFFD}"
+    assert decode(b"\xc8\xff", .XUserDefined) == "\u{F7C8}\u{F7FF}"
+}
+
+test "broken characters don't swallow what follows" {
+    // Or a page could hide a quote or a `<` from whoever has checked it.
+    assert decode(b"\x81\"<", .Gbk) == "\u{FFFD}\"<"
+    assert decode(b"\x81\"<", .ShiftJis) == "\u{FFFD}\"<"
+    assert decode(b"\xe2\x82<\xf0\x9f", .Utf8) == "\u{FFFD}<\u{FFFD}"
+    assert decode(b"\xd8\x00\0<", .Utf16be) == "\u{FFFD}<"
+}
+
+/// Whatever the bytes, the result is text, and pieces give the same as the whole.
+test "any bytes decode in any pieces" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for i in 0..ENCODING_NAMES.len() {
+        let e: Encoding = std.arena.Ordinal.of(i)
+        for _ in 0..60 {
+            let bytes = std.rand.stream_bytes(r.next(), 1 + r.below(80))
+            // Escapes and ASCII come up too rarely by themselves.
+            for b in mut bytes { match r.below(8) { 0 => { b = 0x1B }, 1 => { b = '$' }, 2 => { b = 'B' }, 3 => { b = '(' }, 4 => { b = b & 0x7F }, _ => {} } }
+            let d = Decoder.new(e)
+            let out = std.bytes.Bytes.new()
+            d.push(bytes, mut out)
+            d.finish(mut out)
+            assert in_pieces(bytes, e, mut r) == std.text.from_utf8_lossy(out)
+        }
+    }
+}
