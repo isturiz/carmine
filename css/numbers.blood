@@ -35,7 +35,7 @@ priv fn quantity(v: f64, unit: str) -> Option<Quantity> {
         "dpi" => (.Dppx, 1.0 / 96.0), "dpcm" => (.Dppx, 2.54 / 96.0), "dppx" | "x" => (.Dppx, 1.0)
         _ => return .None
     }
-    .Some(Quantity { v: (v * by).to_f32(), unit: u })
+    .Some(Quantity { v: tidy((v * by).to_f32()), unit: u })
 }
 
 /// What the units of an element are worth in pixels.
@@ -66,6 +66,9 @@ pub fn Metrics.px(m: Metrics, q: Quantity) -> f32 {
 priv const MOST: f32 = 33554400.0
 
 priv fn tidy(v: f32) -> f32 { if std.f32.is_nan(v) { 0.0 } else if v > MOST { MOST } else if v < -MOST { -MOST } else { v } }
+
+/// A number from the text, which holds more than an `f32` does.
+priv fn finite(v: f64) -> f32 { std.f64.clamp(v, -3.0e38, 3.0e38).to_f32() }
 
 /// Whether `a` is at most `b` for every base from 0 up. `None` when that depends on the base.
 priv fn at_most(a: Bound, b: Bound) -> Option<bool> {

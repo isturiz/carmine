@@ -80,8 +80,8 @@ pub fn Store.product(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
 pub fn Store.factor(mut s: Store, mut i: In, depth: u32) -> Option<Term> {
     let t = i.token()
     match t.kind {
-        .Number => { i.bump(); .Some(s.leaf(t.value.to_f32(), .Number)) }
-        .Percent => { i.bump(); .Some(s.leaf(t.value.to_f32(), .Percent)) }
+        .Number => { i.bump(); .Some(s.leaf(finite(t.value), .Number)) }
+        .Percent => { i.bump(); .Some(s.leaf(finite(t.value), .Percent)) }
         .Dimension => { let q = quantity(t.value, i.text(t))?; i.bump(); .Some(s.leaf(q.v, q.unit)) }
         .Ident => {
             if s.letter(i) is .Some(v) { i.bump(); return .Some(s.leaf(v, .Number)) }
@@ -197,8 +197,8 @@ pub fn Store.math(mut s: Store, name: str, mut i: In, depth: u32) -> Option<Term
 pub fn Store.numeric(mut s: Store, mut i: In) -> Option<Numeric> {
     let t = i.token()
     match t.kind {
-        .Number => { i.bump(); .Some(Numeric { dim: .Of { v: t.value.to_f32(), unit: .Number }, measure: .Number }) }
-        .Percent => { i.bump(); .Some(Numeric { dim: .Of { v: t.value.to_f32(), unit: .Percent }, measure: .Percent }) }
+        .Number => { i.bump(); .Some(Numeric { dim: .Of { v: finite(t.value), unit: .Number }, measure: .Number }) }
+        .Percent => { i.bump(); .Some(Numeric { dim: .Of { v: finite(t.value), unit: .Percent }, measure: .Percent }) }
         .Dimension => { let q = quantity(t.value, i.text(t))?; i.bump(); .Some(Numeric { dim: .Of { v: q.v, unit: q.unit }, measure: q.unit.measure() }) }
         .Function => {
             let mark = s.calcs.len()
