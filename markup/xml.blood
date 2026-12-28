@@ -19,7 +19,7 @@ priv const WITH_ENTITIES: [str; 11] = [
 priv struct XmlLevel { id: dom.NodeId, tag: str, prefixes: u64 }
 
 priv struct Builder {
-    doc: dom.Document
+    root: dom.NodeId = dom.DOCUMENT
     open: Vec<XmlLevel> = []
     /// Prefixes and their namespaces, the innermost last. The empty prefix is the default namespace.
     prefixes: Vec<(str, str)> = []
@@ -30,49 +30,73 @@ priv struct Builder {
 /// Parses a whole XML file. Of `options`, only the charset counts. The document is never in quirks mode.
 pub fn parse_xml(bytes: [u8], options: Options, key: std.crypto.SipKey) -> XmlResult {
     let named = if options.charset is .Some(label) { base.Encoding.from_label(label) } else { xml_encoding(bytes[..std.num.min(bytes.len(), PRESCAN)]) }
+    let doc = dom.Document.new(key)
+    doc.is_xml = true
+    let error = build_xml(mut doc, dom.DOCUMENT, base.decode(bytes, named ?? .Utf8))
+    XmlResult { document: move doc, error }
+}
+
+/// Parses XML into a new document of the same arena (`DOMParser`). When it's wrong, the document holds only a `<parsererror>` that says where, as in other browsers.
+pub fn parse_xml_document(mut doc: dom.Document, text: str) -> dom.NodeId {
+    let root = doc.create_document(false)
+    let Option.Some(at) = build_xml(mut doc, root, text) else { return root }
+    while true {
+        let first = doc.node(root).first
+        if first.is_none() { break }
+        doc.detach(first)
+    }
+    let e = doc.create_element_ns("http://www.mozilla.org/newlayout/xml/parsererror.xml", "parsererror")
+    let line = std.bytes.count_byte(std.bytes.of_str(text)[0..std.num.min(at, text.len())], '\n') + 1
+    let why = doc.create_text("This is no XML from line $line on.")
+    doc.insert(e, why)
+    doc.insert(root, e)
+    root
+}
+
+/// Puts the nodes of an XML text into the document `root`. Returns the byte at which it stops being XML.
+priv fn build_xml(mut doc: dom.Document, root: dom.NodeId, text: str) -> Option<u64> {
+    let before = doc.nodes.len()
     let input = Input { bytes: std.bytes.Bytes.new() }
-    input.push(base.decode(bytes, named ?? .Utf8))
+    input.push(text)
     let s = xml.Scanner.with_options(xml.Options { max_token_bytes: std.num.max(input.bytes.len(), 1) })
     s.push(input.bytes)
     s.finish()
-    let b = Builder { doc: dom.Document.new(key) }
-    let error: Option<u64> = .None
+    let b = Builder { root }
     while true {
         let step = try s.next()
         let at = s.offset()
         match step {
-            .Ok(.Token { token }) => if !b.take(token, s.buffer()) { error = .Some(token.start); break },
-            .Ok(_) => { if !b.open.is_empty() || !b.has_root { error = .Some(at) }; break }
-            .Err(_) => { error = .Some(at); break }
+            .Ok(.Token { token }) => if !b.take(mut doc, token, s.buffer()) { return .Some(token.start) },
+            .Ok(_) => return if !b.open.is_empty() || !b.has_root { .Some(at) } else { .None },
+            .Err(_) => return .Some(at),
         }
-        if b.doc.nodes.len() >= MAX_NODES { break }
+        if doc.nodes.len() - before >= MAX_NODES { break }
     }
-    let Builder { doc, .. } = move b
-    XmlResult { document: move doc, error }
+    .None
 }
 
 /// `false` when the token can't be where it is.
-priv fn Builder.take(mut b: Builder, t: xml.Token, buf: [u8]) -> bool {
+priv fn Builder.take(mut b: Builder, mut doc: dom.Document, t: xml.Token, buf: [u8]) -> bool {
     match t.kind {
         .Text => {
             let content = t.content(buf)
             if b.open.is_empty() { return all_space(content) }
             let Option.Some(text) = b.expanded(content) else { return false }
-            b.add_text(text)
+            b.add_text(mut doc, text)
         }
-        .Cdata => { if b.open.is_empty() { return false }; b.add_text(std.text.from_utf8_lossy(t.content(buf))) }
-        .Comment => { let id = b.doc.create_comment(std.text.from_utf8_lossy(t.content(buf))); b.add(id) }
+        .Cdata => { if b.open.is_empty() { return false }; b.add_text(mut doc, std.text.from_utf8_lossy(t.content(buf))) }
+        .Comment => { let id = doc.create_comment(std.text.from_utf8_lossy(t.content(buf))); b.add(mut doc, id) }
         .Pi => {
             let target = std.text.from_utf8_lossy(t.qualified(buf))
             // The XML declaration, which has to be at the very start.
             if std.text.eq_ignore_ascii_case(target, "xml") { return t.start == 0 }
-            let id = b.doc.create_instruction(target, std.text.from_utf8_lossy(t.content(buf)).trim_start())
-            b.add(id)
+            let id = doc.create_instruction(target, std.text.from_utf8_lossy(t.content(buf)).trim_start())
+            b.add(mut doc, id)
         }
-        .Declaration => return !b.has_root && b.doctype(std.text.from_utf8_lossy(t.content(buf))),
+        .Declaration => return !b.has_root && b.doctype(mut doc, std.text.from_utf8_lossy(t.content(buf))),
         .StartTag | .EmptyTag => {
             if b.open.is_empty() && b.has_root { return false }
-            if b.open.len() >= MAX_OPEN || !b.start(t, buf) { return false }
+            if b.open.len() >= MAX_OPEN || !b.start(mut doc, t, buf) { return false }
             if t.kind == .EmptyTag { b.close() }
         }
         .EndTag => {
@@ -86,21 +110,21 @@ priv fn Builder.take(mut b: Builder, t: xml.Token, buf: [u8]) -> bool {
 priv fn Builder.close(mut b: Builder) { if b.open.try_pop() is .Some(level) { b.prefixes.truncate(level.prefixes) } }
 
 /// Where the next node goes. As in HTML, nothing is put deeper than `MAX_DEPTH`.
-priv fn Builder.parent(b: Builder) -> dom.NodeId {
-    if b.open.is_empty() { return dom.DOCUMENT }
+priv fn Builder.parent(b: Builder, doc: dom.Document) -> dom.NodeId {
+    if b.open.is_empty() { return b.root }
     let id = b.open[std.num.min(b.open.len(), MAX_DEPTH) - 1].id
-    let n = b.doc.node(id)
+    let n = doc.node(id)
     if n.role == .Plain && !n.content.is_none() { n.content } else { id }
 }
 
-priv fn Builder.add(mut b: Builder, id: dom.NodeId) { let to = b.parent(); b.doc.insert(to, id) }
+priv fn Builder.add(mut b: Builder, mut doc: dom.Document, id: dom.NodeId) { let to = b.parent(doc); doc.insert(to, id) }
 
-priv fn Builder.add_text(mut b: Builder, text: str) {
+priv fn Builder.add_text(mut b: Builder, mut doc: dom.Document, text: str) {
     if text.is_empty() { return }
-    let last = b.doc.node(b.parent()).last
-    if !last.is_none() && b.doc.node(last).kind == .Text { b.doc.nodes[last.at()].text.push(text); return }
-    let id = b.doc.create_text(text)
-    b.add(id)
+    let last = doc.node(b.parent(doc)).last
+    if !last.is_none() && doc.node(last).kind == .Text { doc.nodes[last.at()].text.push(text); return }
+    let id = doc.create_text(text)
+    b.add(mut doc, id)
 }
 
 priv fn Builder.space_of(b: Builder, prefix: str) -> Option<view str> {
@@ -109,9 +133,11 @@ priv fn Builder.space_of(b: Builder, prefix: str) -> Option<view str> {
     if prefix.is_empty() { .Some("") } else { .None }
 }
 
-priv fn Builder.start(mut b: Builder, t: xml.Token, buf: [u8]) -> bool {
+priv fn Builder.start(mut b: Builder, mut doc: dom.Document, t: xml.Token, buf: [u8]) -> bool {
     let before = b.prefixes.len()
     let attrs: Vec<dom.Attr> = []
+    // The namespaces that `AttrSpace` has no name for.
+    let others: Vec<(base.Atom, str)> = []
     let it = t.attrs(buf)
     // Namespaces first: an attribute can use a prefix that a later one declares.
     while it.next(buf) is .Some(a) {
@@ -126,27 +152,34 @@ priv fn Builder.start(mut b: Builder, t: xml.Token, buf: [u8]) -> bool {
         let Option.Some(value) = b.expanded(a.raw_value(buf)) else { return false }
         let name = std.text.from_utf8_lossy(a.qualified(buf))
         let space: dom.AttrSpace = .None
+        let uri = ""
         let prefix = std.text.from_utf8_lossy(a.prefix(buf))
         if name == "xmlns" || prefix == "xmlns" { space = .XmlNs } else if prefix == "xml" { space = .Xml } else if !prefix.is_empty() {
             let Option.Some(of) = b.space_of(prefix) else { return false }
-            if of == "http://www.w3.org/1999/xlink" { space = .XLink; name = "xlink:${std.text.from_utf8_lossy(a.local(buf))}" }
+            if of == dom.XLINK_URI { space = .XLink; name = "xlink:${std.text.from_utf8_lossy(a.local(buf))}" } else { uri = of.to_owned() }
         }
         // In XML, a tab or a newline in a value is a space.
-        attrs.push(dom.Attr { name: b.doc.names.intern(name), value: value.replace("\n", " ").replace("\t", " "), space })
+        let atom = doc.names.intern(name)
+        if !uri.is_empty() { others.push((atom, uri)); space = .Other }
+        attrs.push(dom.Attr { name: atom, value: value.replace("\n", " ").replace("\t", " "), space })
     }
-    let Option.Some(space) = b.space_of(std.text.from_utf8_lossy(t.prefix(buf))) else { return false }
+    let prefix = std.text.from_utf8_lossy(t.prefix(buf))
+    let Option.Some(found) = b.space_of(prefix) else { return false }
+    let space = found.to_owned()
     let kind: dom.Space = match space { "http://www.w3.org/1999/xhtml" => .Html, "http://www.w3.org/2000/svg" => .Svg, "http://www.w3.org/1998/Math/MathML" => .MathMl, _ => .Other }
     let local = std.text.from_utf8_lossy(t.local(buf))
-    let id = b.doc.create_element_of(b.doc.names.intern(local), kind, move attrs)
-    if kind == .Html && local == "template" { let _ = b.doc.create_contents(id) }
-    b.add(id)
+    let id = doc.create_element_of(doc.names.intern(local), kind, move attrs)
+    doc.spell(id, space, prefix)
+    for (name, uri) in others { doc.spell_attr(id, name, uri) }
+    if kind == .Html && local == "template" { let _ = doc.create_contents(id) }
+    b.add(mut doc, id)
     b.has_root = true
     b.open.push(XmlLevel { id, tag: std.text.from_utf8_lossy(t.qualified(buf)), prefixes: before })
     true
 }
 
 /// `DOCTYPE name PUBLIC "id" "id"`. Declarations inside its brackets are skipped.
-priv fn Builder.doctype(mut b: Builder, content: str) -> bool {
+priv fn Builder.doctype(mut b: Builder, mut doc: dom.Document, content: str) -> bool {
     let d: [u8] = content
     if d.len() < 8 || !std.bytes.eq(d[0..7], b"DOCTYPE") || !is_space(d[7]) { return false }
     let at: u64 = 8
@@ -171,8 +204,8 @@ priv fn Builder.doctype(mut b: Builder, content: str) -> bool {
     let public_id = if is_public && !ids.is_empty() { ids[0].clone() } else { "" }
     let system_id = if ids.len() == 2 { ids[1].clone() } else if !is_public && !ids.is_empty() { ids[0].clone() } else { "" }
     for known in WITH_ENTITIES { if known == public_id { b.has_entities = true } }
-    let id = b.doc.create_doctype(name, public_id, system_id)
-    b.doc.insert(dom.DOCUMENT, id)
+    let id = doc.create_doctype(name, public_id, system_id)
+    doc.insert(b.root, id)
     true
 }
 

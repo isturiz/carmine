@@ -1,0 +1,175 @@
+/// Writing nodes as XML: what `XMLSerializer` gives (DOM Parsing and Serialization, section 3.2). Namespaces that a tree has but doesn't declare get their declarations, so that reading the text again gives the same names.
+///
+/// The standard's steps can declare a prefix twice on one element, or use one that an element further in has given to another namespace. Here such an element or attribute gets a new prefix.
+namespace markup
+
+/// An element whose inside is being written: what comes next, its end tag, how many namespaces were known around it, and which one is the default inside.
+priv struct XmlFrame { next: dom.NodeId, end: str, known: u64, inherited: str }
+
+priv struct XmlWriter {
+    out: std.bytes.Bytes
+    /// "Namespace prefix map": addresses and prefixes for them, the innermost last.
+    known: Vec<(str, str)>
+    /// "Prefix index"
+    count: u64 = 1
+}
+
+/// `id` with everything in it.
+pub fn xml_text(doc: dom.Document, id: dom.NodeId) -> str {
+    let w = XmlWriter { out: std.bytes.Bytes.new(), known: [(dom.XML_URI, "xml")] }
+    let frames: Vec<XmlFrame> = []
+    if w.node(doc, id, "") is .Some(f) { frames.push(f) }
+    while !frames.is_empty() {
+        let top = frames.len() - 1
+        let at = frames[top].next
+        if at.is_none() {
+            if frames.try_pop() is .Some(f) { w.out.push_str(f.end); w.known.truncate(f.known) }
+            continue
+        }
+        frames[top].next = doc.node(at).next
+        if w.node(doc, at, frames[top].inherited) is .Some(f) { frames.push(f) }
+    }
+    std.text.from_utf8_lossy(w.out)
+}
+
+/// Writes a node up to its children; gives back a frame if there are some to write.
+priv fn XmlWriter.node(mut w: XmlWriter, doc: dom.Document, id: dom.NodeId, inherited: str) -> Option<XmlFrame> {
+    let n = doc.node(id)
+    match n.kind {
+        .Element => return w.element(doc, id, inherited),
+        .Document | .Fragment => return .Some(XmlFrame { next: n.first, end: "", known: w.known.len(), inherited: inherited.clone() }),
+        .Text => push_xml(mut w.out, n.text, false),
+        .Comment => { w.out.push_str("<!--"); w.out.push_str(n.text); w.out.push_str("-->") }
+        .Instruction => { w.out.push_str("<?"); w.out.push_str(doc.names.text(n.name)); w.out.push_str(" "); w.out.push_str(n.text); w.out.push_str("?>") }
+        .Doctype => {
+            w.out.push_str("<!DOCTYPE ")
+            w.out.push_str(doc.names.text(n.name))
+            let system = if doc.attr(id, "system") is .Some(s) { s.to_owned() } else { "" }
+            if doc.attr(id, "public") is .Some(p) { w.out.push_str(" PUBLIC \"$p\"") } else if !system.is_empty() { w.out.push_str(" SYSTEM") }
+            if !system.is_empty() { w.out.push_str(" \"$system\"") }
+            w.out.push_str(">")
+        }
+    }
+    .None
+}
+
+/// "XML serializing an Element node"
+priv fn XmlWriter.element(mut w: XmlWriter, doc: dom.Document, id: dom.NodeId, inherited: str) -> Option<XmlFrame> {
+    let n = doc.node(id)
+    let before = w.known.len()
+    let uri = doc.uri(id)
+    let local = doc.names.text(n.name).to_owned()
+    // "Record the namespace information": what this element declares itself.
+    let own: Vec<(str, str)> = []
+    let default: Option<str> = .None
+    for a in n.attrs {
+        if a.space != .XmlNs { continue }
+        let name = doc.names.text(a.name)
+        if name == "xmlns" { default = .Some(a.value.clone()); continue }
+        let prefix = doc.attr_local(a)
+        if a.value == dom.XML_URI { continue }
+        own.push((prefix.clone(), a.value.clone()))
+        w.known.push((a.value.clone(), prefix))
+    }
+    // Prefixes with a meaning on this element, which it can't declare another way.
+    let taken = [o.0.clone() for o in own]
+    let inside = uri.clone()
+    let tag = local.clone()
+    let declared = ""
+    let skips_default = false
+    if inherited == uri {
+        skips_default = default.is_some()
+        if uri == dom.XML_URI { tag = "xml:$local" }
+    } else {
+        let prefix = doc.prefix(id)
+        if w.prefix_for(uri, prefix) is .Some(p) {
+            tag = "$p:$local"
+            taken.push(p.clone())
+            inside = if default is .Some(d) && d != dom.XML_URI { d.clone() } else { inherited.clone() }
+        } else if !prefix.is_empty() {
+            if taken.contains(prefix) { prefix = w.new_prefix(uri) } else { w.known.push((uri.clone(), prefix.clone())) }
+            taken.push(prefix.clone())
+            tag = "$prefix:$local"
+            declared = " xmlns:$prefix=\""
+            inside = if default is .Some(d) { d.clone() } else { inherited.clone() }
+        } else if default is .Some(d) && d == uri {} else {
+            skips_default = true
+            declared = " xmlns=\""
+        }
+    }
+    w.out.push_str("<")
+    w.out.push_str(tag)
+    if !declared.is_empty() { w.out.push_str(declared); push_xml(mut w.out, uri, true); w.out.push_str("\"") }
+    for i in 0..n.attrs.len() {
+        let a = n.attrs[i]
+        let of = doc.attr_uri(id, i)
+        let name = doc.attr_local(a)
+        if a.space == .XmlNs {
+            let is_default = doc.names.text(a.name) == "xmlns"
+            if a.value == dom.XML_URI || (is_default && skips_default) { continue }
+            if !is_default && own.find_index({ o => o.0 == name && o.1 == a.value }).is_none() { continue }
+            if !is_default { name = "xmlns:$name" }
+        } else if !of.is_empty() {
+            let full = doc.names.text(a.name)
+            let colon = full.find(":") ?? 0
+            let prefix = full[..colon].clone()
+            if w.prefix_for(of, prefix) is .Some(p) { prefix = p.clone() } else {
+                if prefix.is_empty() || taken.contains(prefix) { prefix = w.new_prefix(of) } else { w.known.push((of.clone(), prefix.clone())) }
+                w.out.push_str(" xmlns:$prefix=\"")
+                push_xml(mut w.out, of, true)
+                w.out.push_str("\"")
+            }
+            taken.push(prefix.clone())
+            name = "$prefix:$name"
+        }
+        w.out.push_str(" $name=\"")
+        push_xml(mut w.out, a.value, true)
+        w.out.push_str("\"")
+    }
+    let first = first_inside(doc, id)
+    if first.is_none() && (n.space != .Html || Tag.from_name(local).is_void()) {
+        w.out.push_str(if n.space == .Html { " />" } else { "/>" })
+        w.known.truncate(before)
+        return .None
+    }
+    w.out.push_str(">")
+    .Some(XmlFrame { next: first, end: "</$tag>", known: before, inherited: inside })
+}
+
+/// "Retrieve a preferred prefix string": the wanted one if it stands for the namespace here, or else the last that does. One that means something else further in doesn't count.
+priv fn XmlWriter.prefix_for(w: XmlWriter, uri: str, wanted: str) -> Option<str> {
+    if uri.is_empty() { return .None }
+    let last: Option<str> = .None
+    for i in 0..w.known.len() {
+        let (of, prefix) = w.known[i]
+        if of != uri || w.known[i + 1..].any({ k => k.1 == prefix && k.0 != uri }) { continue }
+        if prefix == wanted { return .Some(prefix.clone()) }
+        last = .Some(prefix.clone())
+    }
+    last
+}
+
+/// "Generate a prefix"
+priv fn XmlWriter.new_prefix(mut w: XmlWriter, uri: str) -> str {
+    let prefix = "ns${w.count}"
+    w.count += 1
+    while w.known.any({ k => k.1 == prefix }) { prefix = "ns${w.count}"; w.count += 1 }
+    w.known.push((uri.clone(), prefix.clone()))
+    prefix
+}
+
+priv fn push_xml(mut out: std.bytes.Bytes, text: str, in_attr: bool) {
+    let d: [u8] = text
+    let from: u64 = 0
+    for i in 0..d.len() {
+        let mark = match d[i] {
+            '&' => "&amp;", '<' => "&lt;", '>' => "&gt;"
+            '"' if in_attr => "&quot;", '\t' if in_attr => "&#x9;", '\n' if in_attr => "&#xA;", '\r' if in_attr => "&#xD;"
+            _ => continue
+        }
+        out.push_bytes(d[from..i])
+        out.push_str(mark)
+        from = i + 1
+    }
+    out.push_bytes(d[from..])
+}

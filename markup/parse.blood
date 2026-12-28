@@ -187,6 +187,18 @@ pub fn parse(bytes: [u8], options: Options, key: std.crypto.SipKey) -> dom.Docum
     doc
 }
 
+/// Parses a page into a new document of the same arena, as `DOMParser` does: from text, so its encoding is no question. Its scripts are never to run.
+pub fn parse_document(mut doc: dom.Document, text: str, options: Options) -> dom.NodeId {
+    let root = doc.create_document(true)
+    let p = Parser.new(Options { charset: .Some("utf-8"), scripting: options.scripting, shadow_roots: options.shadow_roots, srcdoc: options.srcdoc })
+    p.tree.root = root
+    p.nodes_before = doc.nodes.len()
+    p.feed(text)
+    p.finish()
+    while p.step(mut doc) != .Done {}
+    root
+}
+
 /// Parses `text` as `context.innerHTML = text` does (section 13.4) and returns a `Fragment` with the result, which is in the document's arena but not in its tree. The scripts in it are never to run. `context` can be a shadow root, whose host then counts.
 pub fn parse_fragment(mut doc: dom.Document, context: dom.NodeId, text: str, scripting: bool = false) -> dom.NodeId {
     parse_fragment_with(mut doc, context, text, Options { scripting, shadow_roots: false })
@@ -199,6 +211,8 @@ pub fn parse_fragment_with(mut doc: dom.Document, context: dom.NodeId, text: str
     let root = doc.create_fragment()
     let p = Parser.new(options)
     p.nodes_before = doc.nodes.len()
+    let around = doc.outer_root(context)
+    if doc.node(around).kind == .Document { p.tree.root = around }
     let (name, space) = (doc.node(context).name, doc.node(context).space)
     let tag = Tag.from_name(std.text.ascii_lower_str(doc.names.text(name).to_owned()))
     // Nothing asks for the lower-case name of an element that the parser didn't open.

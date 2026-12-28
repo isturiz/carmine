@@ -47,6 +47,8 @@ struct Tree {
     templates: Vec<Mode> = []
     /// "Fragment context element". The root of the stack is then the fragment itself.
     context: Option<Open> = Option.None
+    /// The document that is built.
+    root: dom.NodeId = dom.DOCUMENT
     head: dom.NodeId = dom.NONE
     form: dom.NodeId = dom.NONE
     scripting: bool = false
@@ -274,7 +276,7 @@ fn Tree.add_text(mut t: Tree, mut doc: dom.Document, text: [u8]) {
     if text.is_empty() { return }
     let at = t.place(doc)
     if !t.text.is_empty() && at != t.text_at { t.flush_text(mut doc) }
-    if at.parent == dom.DOCUMENT { return }
+    if at.parent == t.root { return }
     t.text_at = at
     t.text.push_bytes(text)
 }

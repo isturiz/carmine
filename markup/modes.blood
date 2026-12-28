@@ -12,7 +12,7 @@ fn space_prefix(s: [u8]) -> u64 {
 /// "Anything else" in the modes before the body, for a token of whatever kind.
 fn Tree.move_on(mut t: Tree, mut doc: dom.Document) {
     match t.mode {
-        .Initial => { if !t.srcdoc { doc.quirks = .Yes }; t.mode = .BeforeHtml }
+        .Initial => { if !t.srcdoc { doc.set_quirks(t.root, .Yes) }; t.mode = .BeforeHtml }
         .BeforeHtml => {
             let name = doc.names.intern("html")
             t.insert_root(mut doc, Open { id: dom.NONE, name, lower: name, tag: .Html }, [])
@@ -28,9 +28,9 @@ fn Tree.move_on(mut t: Tree, mut doc: dom.Document) {
 priv fn Tree.insert_root(mut t: Tree, mut doc: dom.Document, e: Open, move attrs: Vec<dom.Attr>) {
     let id = doc.create_element_of(e.name, .Html, move attrs)
     // A script can only have put an element here through `document.open`, but a document never has two.
-    let child = doc.node(dom.DOCUMENT).first
+    let child = doc.node(t.root).first
     while !child.is_none() && doc.node(child).kind != .Element { child = doc.node(child).next }
-    if child.is_none() { doc.insert(dom.DOCUMENT, id) }
+    if child.is_none() { doc.insert(t.root, id) }
     t.push(Open { id, ..e })
 }
 
@@ -149,12 +149,12 @@ fn Tree.before_leaf(mut t: Tree, mut doc: dom.Document) {
 /// Inserts a node that has no content of its own: a comment or a processing instruction.
 fn Tree.insert_leaf(mut t: Tree, mut doc: dom.Document, id: dom.NodeId) {
     let at = match t.mode {
-        .Initial | .BeforeHtml | .AfterAfterBody | .AfterAfterFrameset => Place { parent: dom.DOCUMENT },
+        .Initial | .BeforeHtml | .AfterAfterBody | .AfterAfterFrameset => Place { parent: t.root },
         .AfterBody => Place { parent: t.open[0].id },
         _ => t.place(doc),
     }
     // A fragment has no document around it to put this into.
-    if at.parent == dom.DOCUMENT && t.context.is_some() { return }
+    if at.parent == t.root && t.context.is_some() { return }
     doc.insert(at.parent, id, at.before)
 }
 
@@ -164,8 +164,8 @@ fn Tree.doctype(mut t: Tree, mut doc: dom.Document, token: Tokenizer) {
     let public_id = if token.public_id is .Some(p) { p.clone() } else { "" }
     let system_id = if token.system_id is .Some(s) { s.clone() } else { "" }
     let id = doc.create_doctype(name, public_id, system_id)
-    doc.insert(dom.DOCUMENT, id)
-    if !t.srcdoc { doc.quirks = if token.force_quirks { .Yes } else { quirks_of(name, public_id, token.system_id) } }
+    doc.insert(t.root, id)
+    if !t.srcdoc { doc.set_quirks(t.root, if token.force_quirks { .Yes } else { quirks_of(name, public_id, token.system_id) }) }
     t.mode = .BeforeHtml
 }
 
