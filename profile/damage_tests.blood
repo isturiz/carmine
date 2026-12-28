@@ -1,0 +1,118 @@
+/// Whatever is in the folder, the browser starts.
+namespace profile
+
+/// A profile with something in it, and its file's bytes.
+priv fn sample(folder: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } fails { NotKept, std.sys.IoError } {
+    {
+        let p = Profile.open(folder, test_key())
+        defer p.close()
+        for i in 0..200 { p.visit("https://example.com/$i", "Page $i", .Link)? }
+        let _ = p.add_bookmark(BAR, "https://a.com/", "A")?
+    }
+    std.sys.Fs.read("$folder/profile.sqlite")?
+}
+
+/// Opens a folder whose file has these bytes, and uses it.
+priv fn starts_with(folder: str, bytes: Vec<u8>) -> Health needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(folder)?
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write("$folder/profile.sqlite", bytes)?
+    let p = Profile.open(folder, test_key())
+    defer p.close()
+    p.visit("https://new.com/", "New", .Link) ?? ()
+    let _ = p.suggest("example", 5)
+    let _ = p.last_session()
+    p.health()
+}
+
+test "a damaged file is put aside" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-damage")?
+        defer dir.close_quiet()
+        let folder = dir.join("p")?
+        let good = sample(folder)?
+        assert starts_with(folder, good)? == .Good
+        for bad in [std.bytes.of_str("this is no database, but it is long enough to look at.".repeat(20)), good[0..good.len() / 2].to_vec(), good[0..100].to_vec(), Vec.filled(8192, 0u8)] {
+            let .Replaced { old } = starts_with(folder, bad)? else { assert false; return }
+            // Nothing is thrown away: someone may still save something from it.
+            assert std.sys.Fs.read(old)? == bad
+            let again = Profile.open(folder, test_key())
+            defer again.close()
+            assert again.health() == .Good && again.suggest("new", 1).len() == 1
+        }
+        // An empty file is an empty database.
+        assert starts_with(folder, [])? == .Good
+    }
+}
+
+test "a damaged log costs only what is in it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-damage")?
+        defer dir.close_quiet()
+        let folder = dir.join("p")?
+        let good = sample(folder)?
+        std.sys.Fs.write("$folder/profile.sqlite-wal", std.bytes.of_str("rubbish ".repeat(900)))?
+        let p = Profile.open(folder, test_key())
+        defer p.close()
+        assert p.health() is .Good | .Repaired
+        assert p.suggest("page 150", 1).len() == 1 && good.len() > 0
+    }
+}
+
+test "any change to the file still lets the browser start" (seed: u64) {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-damage")?
+        defer dir.close_quiet()
+        let folder = dir.join("p")?
+        let good = sample(folder)?
+        let random = std.rand.seeded(seed)
+        for _ in 0..12 {
+            let bad = good.clone()
+            for _ in 0..1 + random.below(20) { bad[random.below(if random.below(3) == 0 { 200 } else { bad.len() })] = random.below(256).to_u8() }
+            let health = starts_with(folder, bad)?
+            assert health is .Good | .Replaced
+        }
+    }
+}
+
+test "a folder that can't be used, and a file that is" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-damage")?
+        defer dir.close_quiet()
+        std.sys.Fs.write(dir.join("file")?, [])?
+        let p = Profile.open(dir.join("file/below")?, test_key())
+        defer p.close()
+        assert p.health() == .InMemory { why: .NoAccess }
+        p.visit("https://a.com/", "", .Link)?
+        assert p.suggest("a", 1).len() == 1
+        let folder = dir.join("p")?
+        {
+            let first = Profile.open(folder, test_key())
+            defer first.close()
+            assert first.health() == .Good
+            // Cookies are in there.
+            assert std.sys.Fs.stat(folder)?.mode & 0o077 == 0
+            let second = Profile.open(folder, test_key())
+            defer second.close()
+            assert second.health() == .InMemory { why: .InUse }
+            let _ = first.db.exec("PRAGMA user_version=99; UPDATE about SET version = 99")?
+        }
+        // A version from the future is left alone.
+        let third = Profile.open(folder, test_key())
+        defer third.close()
+        assert third.health() == .InMemory { why: .TooNew }
+        assert std.sys.Fs.list(folder)?.all { e => !e.name.starts_with("damaged") }
+    }
+}
+
+test "every step from an empty file leads to the same tables" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw_with_key(test_key())?
+        defer db.close()
+        prepare(mut db)?
+        assert cell_int(db.query("PRAGMA user_version")?, 0, 0).to_u64() == MIGRATIONS.len()
+        // Again, with nothing left to do.
+        prepare(mut db)?
+        assert cell_int(db.query("SELECT count(*) FROM bookmarks")?, 0, 0) == 2
+    }
+}

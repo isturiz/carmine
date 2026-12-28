@@ -1,5 +1,239 @@
-/// What is kept between runs: history, bookmarks, settings, the last session.
+/// What is kept between runs, in one SQLite file in a folder that the caller names.
+///
+/// Opening never fails, because a browser has to start: a damaged file is put aside and replaced, and when no file can be had at all, everything goes on in memory. `health` says which. A private window has the same interface over a database that never leaves the memory.
+///
+/// Writing fails with `NotKept` when the disk does. The browser can carry on after that.
 namespace profile
 
-/// Marks the package until it has code of its own.
-pub const EMPTY: bool = true
+/// How the profile was opened.
+@derive(Eq, Show)
+pub enum Health {
+    Good
+    /// The latest changes were damaged and are lost. All else is there.
+    Repaired
+    /// The file was damaged. It's kept under another name, and everything begins anew.
+    Replaced { old: str }
+    /// Nothing outlives this run: no file could be opened, or another program has it.
+    InMemory { why: Trouble }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    /// A private window.
+    Private
+    /// Another Carmine uses the same profile.
+    InUse
+    /// The folder or the file can't be written to.
+    NoAccess
+    /// A later version of Carmine wrote it.
+    TooNew
+}
+
+/// Something couldn't be stored.
+@derive(Copy, Eq, Show)
+pub struct NotKept { pub error: bsqlite.Error }
+
+pub linear struct Profile {
+    priv db: bsqlite.Database
+    /// Says to other processes that the folder is taken. None in memory.
+    priv lock: Option<std.sys.Fs.Lock>
+    priv path: str
+    priv key: std.crypto.SipKey
+    priv health: Health
+    /// The addresses worth suggesting, the best first when the profile was opened. See `suggest`.
+    priv known: Vec<Known>
+}
+
+/// The steps from an empty file to today's tables. A step that was ever released never changes: a new one goes to the end.
+priv const MIGRATIONS: [str; 1] = [
+    r#"
+    CREATE TABLE about(version INTEGER NOT NULL);
+    INSERT INTO about VALUES(0);
+    CREATE TABLE places(id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL, visits INTEGER NOT NULL, last INTEGER NOT NULL, score REAL NOT NULL);
+    CREATE INDEX places_by_score ON places(score);
+    CREATE TABLE visits(id INTEGER PRIMARY KEY, place INTEGER NOT NULL, at INTEGER NOT NULL, how INTEGER NOT NULL);
+    CREATE INDEX visits_by_time ON visits(at);
+    CREATE INDEX visits_by_place ON visits(place);
+    CREATE TABLE bookmarks(id INTEGER PRIMARY KEY, parent INTEGER NOT NULL, position INTEGER NOT NULL, folder INTEGER NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL, added INTEGER NOT NULL);
+    CREATE INDEX bookmarks_by_parent ON bookmarks(parent, position);
+    INSERT INTO bookmarks VALUES(1, 0, 0, 1, '', '', 0), (2, 0, 1, 1, '', '', 0);
+    CREATE TABLE settings(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE cookies(domain TEXT NOT NULL, host_only INTEGER NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, secure INTEGER NOT NULL, http_only INTEGER NOT NULL, same_site INTEGER NOT NULL, created INTEGER NOT NULL, used INTEGER NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(domain, host_only, path, name));
+    CREATE TABLE secure_hosts(host TEXT PRIMARY KEY, subdomains INTEGER NOT NULL, expires INTEGER NOT NULL);
+    CREATE TABLE session(id INTEGER PRIMARY KEY, saved INTEGER NOT NULL, windows TEXT NOT NULL);
+    "#,
+]
+
+/// Opens the profile in `folder`, which is made if it isn't there. `key` protects the hash tables of queries: draw a new one for each run.
+pub fn Profile.open(folder: str, key: std.crypto.SipKey) -> Profile needs { std.sys.Fs, std.sys.Clock } {
+    let path = "$folder/profile.sqlite"
+    if !(std.sys.Fs.exists(folder) ?? false) {
+        if std.path.parent_view(folder) is .Some(above) { std.sys.Fs.make_dir_all(above.to_owned()) ?? () }
+        // Cookies are as good as passwords. Nobody else on this computer may read them.
+        std.sys.Fs.create_dir_mode(folder, 0o700) ?? ()
+    }
+    // A lock of its own, because a damaged file can look to SQLite like one that is in use.
+    let locked = try std.sys.Fs.try_lock_path("$folder/lock")
+    let lock = match move locked { .Ok(.Some(l)) => l, .Ok(.None) => return in_memory(key, .InUse), .Err(_) => return in_memory(key, .NoAccess) }
+    let first = try open_file(path, key)
+    let refused = match move first {
+        .Ok(db) => return over(move db, .Some(lock), path, key, .Good)
+        .Err(r) => r
+    }
+    if refused is .TooNew { lock.release(); return in_memory(key, .TooNew) }
+    // Changes go to a log first, and only that may be damaged.
+    if std.sys.Fs.exists("$path-wal") ?? false {
+        std.sys.Fs.rename("$path-wal", "${free_name(folder)}-wal") ?? ()
+        std.sys.Fs.remove("$path-shm") ?? ()
+        let without = try open_file(path, key)
+        if move without is .Ok(db) { return over(move db, .Some(lock), path, key, .Repaired) }
+    }
+    // Either the content is bad or the disk is. A new file tells which.
+    let aside = free_name(folder)
+    if (try std.sys.Fs.rename(path, aside)) is .Err { lock.release(); return in_memory(key, .NoAccess) }
+    for end in ["-wal", "-shm", "-journal"] { std.sys.Fs.remove("$path$end") ?? () }
+    let second = try open_file(path, key)
+    match move second {
+        .Ok(db) => over(move db, .Some(lock), path, key, .Replaced { old: aside })
+        .Err(_) => { lock.release(); in_memory(key, .NoAccess) }
+    }
+}
+
+/// A name for a damaged file that no earlier one has.
+priv fn free_name(folder: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let n = now()
+    while std.sys.Fs.exists("$folder/damaged-$n.sqlite") ?? false { n += 1 }
+    "$folder/damaged-$n.sqlite"
+}
+
+/// A profile for private windows. Nothing of it is ever written.
+pub fn Profile.private(key: std.crypto.SipKey) -> Profile needs { std.sys.Fs } { in_memory(key, .Private) }
+
+pub fn Profile.health(p: Profile) -> Health { p.health.clone() }
+
+/// Moves the latest changes from the log into the file, which waits for the disk: some 20 ms. Call it every few minutes when nothing moves on the screen. `close` does the same.
+pub fn Profile.settle(mut p: Profile) needs { std.sys.Fs } fails { NotKept } {
+    let _ = ask(mut p, "PRAGMA wal_checkpoint(TRUNCATE)", [])?
+    warm_up(mut p)
+}
+
+pub fn Profile.close(move p: Profile) needs { std.sys.Fs } {
+    let Profile { db, lock, .. } = p
+    db.close()
+    if move lock is .Some(l) { l.release() }
+}
+
+/// Why a file can't be used.
+@derive(Copy, Eq)
+priv enum Refusal { TooNew, Bad }
+
+/// Opens the file or makes it, and brings its tables up to date.
+priv fn open_file(path: str, key: std.crypto.SipKey) -> bsqlite.Database needs { std.sys.Fs } fails { Refusal } {
+    let db = bsqlite.Database.open_rw_with_key(path, key) catch { _ => fail Refusal.Bad }
+    let ready: Result<(), Refusal> = try { prepare(mut db)?; .Ok(()) } catch { r => .Err(r) }
+    if ready is .Err(r) {
+        db.close()
+        fail r
+    }
+    db
+}
+
+priv fn prepare(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Refusal } {
+    try {
+        // With a log, a commit doesn't wait for the disk. After a power cut the last few may be missing, but nothing is damaged. Moving the log into the file does wait, so it happens when `settle` is called and not in the middle of a visit.
+        let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0")?
+        let rows = db.query("PRAGMA user_version")?
+        let version = cell_int(rows, 0, 0).to_u64()
+        // The version is in two places, so that a damaged number doesn't look like a later Carmine.
+        if version > MIGRATIONS.len() {
+            if cell_int(db.query("SELECT version FROM about")?, 0, 0).to_u64() == version { fail Refusal.TooNew } else { fail Refusal.Bad }
+        }
+        for v in version..MIGRATIONS.len() {
+            db.transaction_immediate { mut d =>
+                let _ = d.exec(MIGRATIONS[v])?
+                let _ = d.exec("UPDATE about SET version = ${v + 1}; PRAGMA user_version=${v + 1}")?
+            }?
+        }
+        // A file that is damaged further down shows it here, at the start, and not in the middle of the day.
+        let check = db.query("PRAGMA integrity_check")?
+        if cell_text(check, 0, 0) != "ok" { fail Refusal.Bad }
+    } catch {
+        Refusal.TooNew => fail Refusal.TooNew
+        _ => fail Refusal.Bad
+    }
+}
+
+priv fn over(move db: bsqlite.Database, move lock: Option<std.sys.Fs.Lock>, path: str, key: std.crypto.SipKey, health: Health) -> Profile needs { std.sys.Fs } {
+    let p = Profile { db, lock, path: path.clone(), key, health: health.clone(), known: [] }
+    p.known = read_known(mut p) ?? []
+    warm_up(mut p)
+    p
+}
+
+/// The first visit after opening or settling reads much of the tables and begins a new log, 20 ms with 20000 places. This one takes that upon itself, and leaves nothing behind.
+priv fn warm_up(mut p: Profile) needs { std.sys.Fs } {
+    if p.path.is_empty() { return }
+    let done: Option<()> = try together(mut p) { mut q =>
+        insert_visit(mut q, "carmine:nowhere", "", 0, NO_SCORE, .Redirect)?
+        run(mut q, "DELETE FROM visits WHERE at = 0", [])?
+        run(mut q, "DELETE FROM places WHERE url = 'carmine:nowhere'", [])?
+    }
+    let _ = done
+}
+
+priv fn in_memory(key: std.crypto.SipKey, why: Trouble) -> Profile needs { std.sys.Fs } {
+    let db = memory_database(key)
+    prepare(mut db) ?? ()
+    over(move db, .None, "", key, .InMemory { why })
+}
+
+/// It touches no file, so nothing can go wrong short of running out of memory, which ends the program anyway.
+priv fn memory_database(key: std.crypto.SipKey) -> bsqlite.Database needs { std.sys.Fs } {
+    let opened = try bsqlite.Database.open_memory_rw_with_key(key)
+    match move opened { .Ok(db) => db, .Err(_) => { assert false; memory_database(key) } }
+}
+
+/// Runs one statement that changes something.
+priv fn run(mut p: Profile, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { NotKept } {
+    let done = try p.db.exec_params(sql, params)
+    if done is .Err(error) { p.mend(); fail NotKept { error } }
+}
+
+priv fn ask(mut p: Profile, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { NotKept } {
+    p.db.query_params(sql, params) catch { error => { p.mend(); fail NotKept { error } } }
+}
+
+/// Runs several statements that belong together: all of them hold, or none.
+priv fn together(mut p: Profile, body: |mut Profile| -> () from { body } fails E) needs { std.sys.Fs } fails { NotKept, E } {
+    let begun = try p.db.exec("BEGIN IMMEDIATE")
+    if begun is .Err(error) { p.mend(); fail NotKept { error } }
+    let committed = false
+    defer { if !committed { undo(mut p) } }
+    body(mut p)?
+    let ended = try p.db.exec("COMMIT")
+    if ended is .Err(error) { fail NotKept { error } }
+    committed = true
+}
+
+priv fn undo(mut p: Profile) needs { std.sys.Fs } {
+    let done: Option<bsqlite.Outcome> = try p.db.exec("ROLLBACK")
+    let _ = done
+    p.mend()
+}
+
+/// After a failed write, a connection may refuse everything. A new one to the same file sees what was stored last.
+priv fn Profile.mend(mut p: Profile) needs { std.sys.Fs } {
+    if !p.db.is_poisoned() || p.path.is_empty() { return }
+    if (try open_file(p.path, p.key)) is .Ok(fresh) { std.mem.replace(mut p.db, fresh).close() }
+}
+
+priv fn int(n: i64) -> bsqlite.OwnedVal { .Int(n) }
+priv fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+priv fn flag(b: bool) -> bsqlite.OwnedVal { bsqlite.OwnedVal.bool(b) }
+
+priv fn cell_int(r: bsqlite.RowSet, row: u64, column: u64) -> i64 { if r.cell(row, column) is .Some(v) { v.as_i64() ?? 0 } else { 0 } }
+priv fn cell_text(r: bsqlite.RowSet, row: u64, column: u64) -> str { if r.cell(row, column) is .Some(v) { v.as_str() ?? "" } else { "" } }
+priv fn cell_real(r: bsqlite.RowSet, row: u64, column: u64) -> f64 { if r.cell(row, column) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 } }
+
+/// Seconds since 1970.
+priv fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }

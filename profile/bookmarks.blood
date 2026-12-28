@@ -1,0 +1,125 @@
+/// Bookmarks and their folders.
+namespace profile
+
+/// The number of a bookmark or a folder. It stays the same when the thing moves.
+@derive(Copy, Eq, Hash, Show)
+pub struct BookmarkId { pub n: i64 }
+
+/// The folder that the bookmarks bar shows.
+pub const BAR: BookmarkId = BookmarkId { n: 1 }
+/// The folder for everything else.
+pub const OTHERS: BookmarkId = BookmarkId { n: 2 }
+
+@derive(Eq, Show)
+pub struct Bookmark {
+    pub id: BookmarkId
+    pub parent: BookmarkId
+    pub is_folder: bool
+    pub title: str
+    /// Empty for a folder.
+    pub url: str
+    pub added: i64
+}
+
+/// How deep folders may lie in folders.
+priv const MAX_DEPTH: u64 = 50
+
+/// What is in a folder, in its order.
+pub fn Profile.bookmarks(mut p: Profile, folder: BookmarkId) -> Vec<Bookmark> needs { std.sys.Fs } fails { NotKept } {
+    bookmarks_of(ask(mut p, "$SELECT_BOOKMARKS WHERE parent = ? ORDER BY position, id", [int(folder.n)])?)
+}
+
+/// The bookmarks of an address. The star in the address bar is filled when there is one.
+pub fn Profile.bookmarks_at(mut p: Profile, url: str) -> Vec<Bookmark> needs { std.sys.Fs } fails { NotKept } {
+    bookmarks_of(ask(mut p, "$SELECT_BOOKMARKS WHERE url = ? AND folder = 0 ORDER BY id", [text(url)])?)
+}
+
+/// Bookmarks that contain every word in the title or the address.
+pub fn Profile.search_bookmarks(mut p: Profile, words: str, limit: u64) -> Vec<Bookmark> needs { std.sys.Fs } fails { NotKept } {
+    let wanted = [w.clone() for w in fold(words).split(" ") if !w.is_empty()]
+    let all = bookmarks_of(ask(mut p, "$SELECT_BOOKMARKS WHERE folder = 0 ORDER BY id", [])?)
+    let out: Vec<Bookmark> = []
+    for b in all {
+        let place = search_words(b.url, b.title)
+        if out.len() < limit && wanted.all({ w => place.contains(w) }) { out.push(b.clone()) }
+    }
+    out
+}
+
+/// Puts a bookmark at the end of a folder.
+pub fn Profile.add_bookmark(mut p: Profile, folder: BookmarkId, url: str, title: str) -> BookmarkId needs { std.sys.Fs, std.sys.Clock } fails { NotKept } { p.add(folder, url, title, false)? }
+
+pub fn Profile.add_folder(mut p: Profile, folder: BookmarkId, title: str) -> BookmarkId needs { std.sys.Fs, std.sys.Clock } fails { NotKept } { p.add(folder, "", title, true)? }
+
+priv fn Profile.add(mut p: Profile, folder: BookmarkId, url: str, title: str, is_folder: bool) -> BookmarkId needs { std.sys.Fs, std.sys.Clock } fails { NotKept } {
+    let parent = if p.is_folder(folder)? { folder } else { OTHERS }
+    let last = ask(mut p, "SELECT max(position) FROM bookmarks WHERE parent = ?", [int(parent.n)])?
+    run(mut p, "INSERT INTO bookmarks(parent, position, folder, title, url, added) VALUES(?, ?, ?, ?, ?, ?)", [int(parent.n), int(cell_int(last, 0, 0) + 1), flag(is_folder), text(title), text(url), int(now())])?
+    BookmarkId { n: p.db.last_insert_rowid() }
+}
+
+/// Changes the title and the address. A folder's address stays empty.
+pub fn Profile.edit_bookmark(mut p: Profile, id: BookmarkId, title: str, url: str) needs { std.sys.Fs } fails { NotKept } {
+    if is_root(id) { return }
+    run(mut p, "UPDATE bookmarks SET title = ?, url = CASE folder WHEN 1 THEN '' ELSE ? END WHERE id = ?", [text(title), text(url), int(id.n)])?
+}
+
+/// Moves a bookmark or a folder in front of what is at `position` in `folder`. A folder can't go into itself or anything below it: then nothing happens, and the answer is `false`.
+pub fn Profile.move_bookmark(mut p: Profile, id: BookmarkId, folder: BookmarkId, position: u64) -> bool needs { std.sys.Fs } fails { NotKept } {
+    if is_root(id) || !p.is_folder(folder)? { return false }
+    let above = folder
+    let depth: u64 = 0
+    while !is_root(above) {
+        depth += 1
+        if above == id || depth > MAX_DEPTH { return false }
+        above = BookmarkId { n: cell_int(ask(mut p, "SELECT parent FROM bookmarks WHERE id = ?", [int(above.n)])?, 0, 0) }
+    }
+    let order = [b.id for b in p.bookmarks(folder)? if b.id != id]
+    order.insert(std.num.min(position, order.len()), id) ?? ()
+    together(mut p) { mut q =>
+        run(mut q, "UPDATE bookmarks SET parent = ? WHERE id = ?", [int(folder.n), int(id.n)])?
+        for i in 0..order.len() { run(mut q, "UPDATE bookmarks SET position = ? WHERE id = ?", [int(i.to_i64()), int(order[i].n)])? }
+    }?
+    true
+}
+
+/// Deletes a bookmark, or a folder with everything in it. The two folders that are always there stay.
+pub fn Profile.remove_bookmark(mut p: Profile, id: BookmarkId) needs { std.sys.Fs } fails { NotKept } {
+    if is_root(id) { return }
+    let all: Vec<BookmarkId> = [id]
+    let at: u64 = 0
+    while at < all.len() {
+        let rows = ask(mut p, "SELECT id FROM bookmarks WHERE parent = ?", [int(all[at].n)])?
+        for i in 0..rows.len() {
+            let child = BookmarkId { n: cell_int(rows, i, 0) }
+            // A damaged file could hold a circle.
+            if !all.contains(child) { all.push(child) }
+        }
+        at += 1
+    }
+    together(mut p) { mut q => for b in all { run(mut q, "DELETE FROM bookmarks WHERE id = ?", [int(b.n)])? } }?
+}
+
+/// Makes a folder hold exactly these bookmarks, in this order, each an address and a title. For a window that keeps a plain list. Folders in it stay.
+pub fn Profile.set_bookmarks(mut p: Profile, folder: BookmarkId, list: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Clock } fails { NotKept } {
+    let at = now()
+    let old = p.bookmarks(folder)?
+    together(mut p) { mut q =>
+        run(mut q, "DELETE FROM bookmarks WHERE parent = ? AND folder = 0", [int(folder.n)])?
+        for i in 0..list.len() {
+            let added = at
+            for b in old { if b.url == list[i].0 { added = b.added } }
+            run(mut q, "INSERT INTO bookmarks(parent, position, folder, title, url, added) VALUES(?, ?, 0, ?, ?, ?)", [int(folder.n), int(i.to_i64()), text(list[i].1), text(list[i].0), int(added)])?
+        }
+    }?
+}
+
+priv const SELECT_BOOKMARKS: str = "SELECT id, parent, folder, title, url, added FROM bookmarks"
+
+priv fn bookmarks_of(rows: bsqlite.RowSet) -> Vec<Bookmark> {
+    [Bookmark { id: BookmarkId { n: cell_int(rows, i, 0) }, parent: BookmarkId { n: cell_int(rows, i, 1) }, is_folder: cell_int(rows, i, 2) != 0, title: cell_text(rows, i, 3), url: cell_text(rows, i, 4), added: cell_int(rows, i, 5) } for i in 0..rows.len()]
+}
+
+priv fn is_root(id: BookmarkId) -> bool { id.n <= 2 }
+
+priv fn Profile.is_folder(mut p: Profile, id: BookmarkId) -> bool needs { std.sys.Fs } fails { NotKept } { cell_int(ask(mut p, "SELECT folder FROM bookmarks WHERE id = ?", [int(id.n)])?, 0, 0) != 0 }

@@ -1,2 +1,11 @@
-/// What is kept between runs: history, bookmarks, settings, the last session.
-Package { name: "profile", caps: [] }
+/// What is kept between runs: history, bookmarks, settings, cookies, the last session.
+Package {
+    name: "profile"
+    // `bsqlite` asks for `Stdio` because it can also write query results out. Nothing here uses it.
+    caps: [.Clock, .Fs, .Stdio]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "net.kept" }
+    ]
+}

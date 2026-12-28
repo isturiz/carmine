@@ -1,0 +1,317 @@
+/// Visits, and finding them again.
+///
+/// Each address has a score that puts often and lately into one number: a visit counts for one point, and every point halves in 30 days. The score is the logarithm of the sum, moved by the age, so it stays right as time goes by and can be sorted by without knowing the time.
+namespace profile
+
+/// How somebody came to an address.
+@derive(Copy, Eq, Show)
+pub enum Arrival {
+    /// Written in the address bar, or chosen from its list. Counts double.
+    Typed
+    Link
+    /// Sent on from another address. It's in the history but not worth a suggestion.
+    Redirect
+}
+
+/// An address that was visited.
+@derive(Eq, Show)
+pub struct Place { pub url: str, pub title: str, pub visits: u64, pub last: i64 }
+
+@derive(Eq, Show)
+pub struct Visit { pub id: i64, pub url: str, pub title: str, pub at: i64 }
+
+/// A place in memory. Suggestions come while someone types, too fast for a query over the whole table.
+priv struct Known {
+    priv place: Place
+    priv score: f64
+    /// The address without its scheme and `www.`, a line break, and the title, all in lower case and without accents.
+    priv words: str
+}
+
+/// How many places are at hand for suggestions. The full history is searched with `search_history`.
+priv const MAX_KNOWN: u64 = 20000
+/// Longer addresses aren't kept. They carry data, not places.
+priv const MAX_URL: u64 = 4096
+priv const HALF_LIFE: f64 = 2592000.0
+/// The score of an address that has none: less than any visit since 1970 gives.
+priv const NO_SCORE: f64 = -1000.0
+
+/// Counts a visit, now.
+pub fn Profile.visit(mut p: Profile, url: str, title: str, how: Arrival) needs { std.sys.Fs, std.sys.Clock } fails { NotKept } {
+    if !is_place(url) { return }
+    let at = now()
+    let rows = ask(mut p, "SELECT id, visits, score, title FROM places WHERE url = ?", [text(url)])?
+    let score = add_points(if rows.is_empty() { NO_SCORE } else { cell_real(rows, 0, 2) }, points(how), at)
+    let visits = cell_int(rows, 0, 1) + 1
+    let name = if title.is_empty() { cell_text(rows, 0, 3) } else { title.clone() }
+    together(mut p) { mut q =>
+        if rows.is_empty() { return insert_visit(mut q, url, name, at, score, how)? }
+        let id = cell_int(rows, 0, 0)
+        run(mut q, "UPDATE places SET title = ?, visits = ?, last = ?, score = ? WHERE id = ?", [text(name), int(visits), int(at), .Real(score), int(id)])?
+        run(mut q, INSERT_VISIT, [int(id), int(at), int(arrival_number(how))])?
+    }?
+    p.learn(Place { url: url.clone(), title: name, visits: visits.to_u64(), last: at }, score)
+}
+
+priv const INSERT_VISIT: str = "INSERT INTO visits(place, at, how) VALUES(?, ?, ?)"
+
+/// The first visit to an address.
+priv fn insert_visit(mut p: Profile, url: str, title: str, at: i64, score: f64, how: Arrival) needs { std.sys.Fs } fails { NotKept } {
+    run(mut p, "INSERT INTO places(url, title, visits, last, score) VALUES(?, ?, 1, ?, ?)", [text(url), text(title), int(at), .Real(score)])?
+    let id = p.db.last_insert_rowid()
+    run(mut p, INSERT_VISIT, [int(id), int(at), int(arrival_number(how))])?
+}
+
+/// Gives a place its title, which arrives after the visit.
+pub fn Profile.set_title(mut p: Profile, url: str, title: str) needs { std.sys.Fs } fails { NotKept } {
+    run(mut p, "UPDATE places SET title = ? WHERE url = ?", [text(title), text(url)])?
+    for k in mut p.known { if k.place.url == url { k.place.title = title.clone(); k.words = search_words(url, title) } }
+}
+
+/// The places that fit everything typed, best first: how well it fits, how often and how lately they were visited.
+pub fn Profile.suggest(p: Profile, typed: str, limit: u64) -> Vec<Place> {
+    let words = [w.clone() for w in fold(typed).split(" ") if !w.is_empty()]
+    if words.is_empty() || limit == 0 { return [] }
+    // The best so far, best first. Few enough to insert by hand.
+    let best: Vec<(f64, u64)> = []
+    for i in 0..p.known.len() {
+        let fit: f64 = 0.0
+        for w in words {
+            let one = fit_of(p.known[i].words, w)
+            if one < 0.0 { fit = -1.0; break }
+            fit += one
+        }
+        if fit < 0.0 { continue }
+        let rank = p.known[i].score + fit
+        if best.len() == limit && best[limit - 1].0 >= rank { continue }
+        let at = best.len()
+        while at > 0 && best[at - 1].0 < rank { at -= 1 }
+        best.insert(at, (rank, i)) ?? ()
+        best.truncate(limit)
+    }
+    [p.known[b.1].place.clone() for b in best]
+}
+
+/// How well a word fits, in halvings of a score, or less than zero when it doesn't.
+priv fn fit_of(words: str, word: str) -> f64 {
+    let bytes: [u8] = words
+    let site_end = std.num.min(std.bytes.find_byte(bytes, 0, bytes.len(), '/'), std.bytes.find_byte(bytes, 0, bytes.len(), '\n'))
+    let best: f64 = -1.0
+    let at: u64 = 0
+    while at < bytes.len() {
+        at = std.bytes.find(bytes, at, bytes.len(), word)
+        if at == bytes.len() { break }
+        // The start of the site is what people type first, then the start of any word.
+        let starts = at == 0 || !is_word(bytes[at - 1])
+        let one = if at == 0 { 8.0 } else if starts && at < site_end { 5.0 } else if starts { 2.0 } else { 0.0 }
+        if one > best { best = one }
+        if best >= 2.0 && at >= site_end { break }
+        at += 1
+    }
+    best
+}
+
+priv fn is_word(b: u8) -> bool { b >= 128 || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') }
+
+/// Visits from the newest on, before the one with number `before` if there is one: a page of the history at a time.
+pub fn Profile.visits(mut p: Profile, before: Option<i64>, limit: u64) -> Vec<Visit> needs { std.sys.Fs } fails { NotKept } {
+    let rows = ask(mut p, "SELECT v.id, p.url, p.title, v.at FROM visits v JOIN places p ON p.id = v.place WHERE v.id < ? ORDER BY v.id DESC LIMIT ?", [int(before ?? std.i64.MAX), int(limit.to_i64())])?
+    [Visit { id: cell_int(rows, i, 0), url: cell_text(rows, i, 1), title: cell_text(rows, i, 2), at: cell_int(rows, i, 3) } for i in 0..rows.len()]
+}
+
+/// All places that contain every word, the latest first. Slower than `suggest`, and it leaves nothing out.
+pub fn Profile.search_history(mut p: Profile, words: str, limit: u64) -> Vec<Place> needs { std.sys.Fs } fails { NotKept } {
+    let sql = "SELECT url, title, visits, last FROM places WHERE 1"
+    let params: Vec<bsqlite.OwnedVal> = []
+    for w in words.split(" ") {
+        if w.is_empty() || params.len() >= 40 { continue }
+        let pattern = "%${w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%"
+        sql.push(" AND (url LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\')")
+        params.push(text(pattern))
+        params.push(text(pattern))
+    }
+    sql.push(" ORDER BY last DESC, id DESC LIMIT ?")
+    params.push(int(limit.to_i64()))
+    places_of(ask(mut p, sql, params)?)
+}
+
+/// The places visited most and latest, for the new tab page.
+pub fn Profile.top_places(mut p: Profile, limit: u64) -> Vec<Place> needs { std.sys.Fs } fails { NotKept } {
+    places_of(ask(mut p, "SELECT url, title, visits, last FROM places ORDER BY score DESC LIMIT ?", [int(limit.to_i64())])?)
+}
+
+priv fn places_of(rows: bsqlite.RowSet) -> Vec<Place> {
+    [Place { url: cell_text(rows, i, 0), title: cell_text(rows, i, 1), visits: cell_int(rows, i, 2).to_u64(), last: cell_int(rows, i, 3) } for i in 0..rows.len()]
+}
+
+/// Makes the history say what this list says, for a window that keeps one of its own and hands all of it over after every change. Only the differences are written: a place with more visits than before gets one visit, at its last time, and places that aren't in the list are forgotten.
+pub fn Profile.set_places(mut p: Profile, list: Vec<Place>) needs { std.sys.Fs } fails { NotKept } {
+    let old = std.SecureMap.with_key<str, u64>(p.key)
+    for i in 0..p.known.len() { old.insert(p.known[i].place.url.clone(), i) }
+    let changed: Vec<(Place, f64, bool)> = []
+    for place in list {
+        if !is_place(place.url) { continue }
+        match old.remove(place.url) {
+            .Some(at) => {
+                let before = p.known[at].place
+                if before == place { continue }
+                let more = if place.visits > before.visits { (place.visits - before.visits).to_f64() } else { 0.0 }
+                changed.push((place.clone(), add_points(p.known[at].score, more, place.last), false))
+            }
+            .None => changed.push((place.clone(), add_points(NO_SCORE, place.visits.to_f64(), place.last), true))
+        }
+    }
+    let gone = old.keys()
+    if changed.is_empty() && gone.is_empty() { return }
+    together(mut p) { mut q =>
+        for (place, score, is_new) in changed {
+            if is_new { insert_visit(mut q, place.url, place.title, place.last, score, .Link)? }
+            run(mut q, "UPDATE places SET title = ?, visits = ?, last = ?, score = ? WHERE url = ?", [text(place.title), int(place.visits.to_i64()), int(place.last), .Real(score), text(place.url)])?
+            if !is_new { run(mut q, "INSERT INTO visits(place, at, how) SELECT id, ?, 1 FROM places WHERE url = ?", [int(place.last), text(place.url)])? }
+        }
+        for url in gone {
+            run(mut q, "DELETE FROM visits WHERE place IN (SELECT id FROM places WHERE url = ?)", [text(url)])?
+            run(mut q, "DELETE FROM places WHERE url = ?", [text(url)])?
+        }
+    }?
+    for (place, score, _) in changed { p.learn(place, score) }
+    if !gone.is_empty() { p.known.retain({ k => !gone.contains(k.place.url) }) }
+}
+
+/// Forgets one address.
+pub fn Profile.forget_place(mut p: Profile, url: str) needs { std.sys.Fs } fails { NotKept } { p.forget_where("url = ?", [text(url)])? }
+
+/// Forgets a site with everything below its name.
+pub fn Profile.forget_site(mut p: Profile, host: str) needs { std.sys.Fs } fails { NotKept } {
+    let rows = ask(mut p, "SELECT id, url FROM places WHERE url LIKE ? ESCAPE '\\'", [text("%${host.replace("_", "\\_")}%")])?
+    together(mut p) { mut q =>
+        for i in 0..rows.len() {
+            let site = host_of(cell_text(rows, i, 1))
+            if site != host && !site.ends_with(".$host") { continue }
+            run(mut q, "DELETE FROM visits WHERE place = ?", [int(cell_int(rows, i, 0))])?
+            run(mut q, "DELETE FROM places WHERE id = ?", [int(cell_int(rows, i, 0))])?
+        }
+    }?
+    p.known = read_known(mut p)?
+}
+
+/// Forgets every visit from `time` on: the last hour, or all of them with 0.
+pub fn Profile.forget_since(mut p: Profile, time: i64) needs { std.sys.Fs } fails { NotKept } {
+    let touched = ask(mut p, "SELECT DISTINCT place FROM visits WHERE at >= ?", [int(time)])?
+    together(mut p) { mut q =>
+        run(mut q, "DELETE FROM visits WHERE at >= ?", [int(time)])?
+        for i in 0..touched.len() { recount(mut q, cell_int(touched, i, 0))? }
+    }?
+    p.known = read_known(mut p)?
+}
+
+/// Forgets visits before `time`, so that the file doesn't grow forever. What was visited since then keeps its count.
+pub fn Profile.tidy(mut p: Profile, time: i64) needs { std.sys.Fs } fails { NotKept } {
+    together(mut p) { mut q =>
+        run(mut q, "DELETE FROM visits WHERE at < ?", [int(time)])?
+        run(mut q, "DELETE FROM places WHERE last < ?", [int(time)])?
+    }?
+    p.known = read_known(mut p)?
+}
+
+priv fn Profile.forget_where(mut p: Profile, which: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { NotKept } {
+    together(mut p) { mut q =>
+        run(mut q, "DELETE FROM visits WHERE place IN (SELECT id FROM places WHERE $which)", params)?
+        run(mut q, "DELETE FROM places WHERE $which", params)?
+    }?
+    p.known = read_known(mut p)?
+}
+
+/// Works a place out again from the visits that are left, or drops it.
+priv fn recount(mut p: Profile, id: i64) needs { std.sys.Fs } fails { NotKept } {
+    let rows = ask(mut p, "SELECT at, how FROM visits WHERE place = ? ORDER BY at", [int(id)])?
+    if rows.is_empty() { return run(mut p, "DELETE FROM places WHERE id = ?", [int(id)])? }
+    let score = NO_SCORE
+    for i in 0..rows.len() { score = add_points(score, points(arrival_of(cell_int(rows, i, 1))), cell_int(rows, i, 0)) }
+    run(mut p, "UPDATE places SET visits = ?, last = ?, score = ? WHERE id = ?", [int(rows.len().to_i64()), int(cell_int(rows, rows.len() - 1, 0)), .Real(score), int(id)])?
+}
+
+priv fn read_known(mut p: Profile) -> Vec<Known> needs { std.sys.Fs } fails { NotKept } {
+    let rows = ask(mut p, "SELECT url, title, visits, last, score FROM places ORDER BY score DESC LIMIT ?", [int(MAX_KNOWN.to_i64())])?
+    [known(Place { url: cell_text(rows, i, 0), title: cell_text(rows, i, 1), visits: cell_int(rows, i, 2).to_u64(), last: cell_int(rows, i, 3) }, cell_real(rows, i, 4)) for i in 0..rows.len()]
+}
+
+priv fn known(place: Place, score: f64) -> Known { Known { words: search_words(place.url, place.title), place: place.clone(), score } }
+
+/// Takes a visit into the list for suggestions.
+priv fn Profile.learn(mut p: Profile, place: Place, score: f64) {
+    if p.known.find_index({ k => k.place.url == place.url }) is .Some(at) { p.known[at] = known(place, score); return }
+    if p.known.len() >= MAX_KNOWN {
+        let worst: u64 = 0
+        for i in 1..p.known.len() { if p.known[i].score < p.known[worst].score { worst = i } }
+        let _ = p.known.try_remove(worst)
+    }
+    p.known.push(known(place, score))
+}
+
+/// Pages that are somewhere, not those that carry themselves in their address.
+priv fn is_place(url: str) -> bool { url.len() <= MAX_URL && (url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://")) }
+
+priv fn points(how: Arrival) -> f64 { match how { .Typed => 2.0, .Link => 1.0, .Redirect => 0.0 } }
+
+priv fn arrival_number(a: Arrival) -> i64 { match a { .Typed => 0, .Link => 1, .Redirect => 2 } }
+
+priv fn arrival_of(n: i64) -> Arrival { match n { 0 => .Typed, 1 => .Link, _ => .Redirect } }
+
+/// The score after `more` points at the time `at`.
+priv fn add_points(score: f64, more: f64, at: i64) -> f64 {
+    if more <= 0.0 { return score }
+    let age = at.to_f64() / HALF_LIFE
+    std.f64.log2(std.f64.exp2(std.num.max(score - age, -100.0)) + more) + age
+}
+
+priv fn search_words(url: str, title: str) -> str {
+    let start = after_scheme(url)
+    let rest = url[start..url.len()].clone()
+    if rest.starts_with("www.") { rest = rest[4..rest.len()].clone() }
+    fold("$rest\n$title")
+}
+
+priv fn after_scheme(url: str) -> u64 {
+    let at = std.bytes.find(url, 0, url.len(), "://")
+    if at < url.len() { at + 3 } else { 0 }
+}
+
+priv fn host_of(url: str) -> str {
+    let start = after_scheme(url)
+    let end = std.bytes.find_byte(url, start, url.len(), '/')
+    let host = url[start..end].clone()
+    let port = std.bytes.find_byte(host, 0, host.len(), ':')
+    if host.starts_with("[") { host } else { host[0..port].clone() }
+}
+
+/// Lower case without the accents of Latin letters, so that `bogota` finds Bogotá.
+priv fn fold(s: str) -> str {
+    let out = ""
+    for c in std.text.lower(s).chars() {
+        let plain: str = match c {
+            0xe0 | 0xe1 | 0xe2 | 0xe3 | 0xe4 | 0xe5 | 0x101 | 0x103 | 0x105 => "a"
+            0xe7 | 0x107 | 0x10d => "c"
+            0x10f | 0x111 => "d"
+            0xe8 | 0xe9 | 0xea | 0xeb | 0x113 | 0x117 | 0x119 | 0x11b => "e"
+            0x11f => "g"
+            0xec | 0xed | 0xee | 0xef | 0x12b | 0x12f | 0x131 => "i"
+            0x142 => "l"
+            0xf1 | 0x144 | 0x148 => "n"
+            0xf2 | 0xf3 | 0xf4 | 0xf5 | 0xf6 | 0xf8 | 0x14d | 0x151 => "o"
+            0x159 => "r"
+            0xdf => "ss"
+            0x15b | 0x15f | 0x161 | 0x219 => "s"
+            0x163 | 0x165 | 0x21b => "t"
+            0xf9 | 0xfa | 0xfb | 0xfc | 0x16b | 0x16f | 0x171 => "u"
+            0xfd | 0xff => "y"
+            0x17a | 0x17c | 0x17e => "z"
+            0xe6 => "ae"
+            0x153 => "oe"
+            // Accents that stand by themselves.
+            _ => if c >= 0x300 && c < 0x370 { "" } else { std.text.push_scalar(mut out, c); "" }
+        }
+        out.push(plain)
+    }
+    out
+}

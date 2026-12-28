@@ -1,0 +1,45 @@
+/// The windows and tabs that were open, to open them again.
+namespace profile
+
+@derive(Eq, Show, std.Json)
+pub struct SavedWindow {
+    pub tabs: Vec<SavedTab>
+    /// The tab in front, counted from 0.
+    pub front: u64 = 0
+    /// Where it was on the screen and how large, in points. All 0 when unknown.
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedTab {
+    /// The pages that back and forward go through.
+    pub stops: Vec<SavedStop>
+    /// Which of them is shown, counted from 0.
+    pub at: u64 = 0
+    pub pinned: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SavedStop { pub url: str, pub title: str, pub scroll: f64 = 0.0 }
+
+/// More than this isn't a session but an accident.
+priv const MAX_SESSION: u64 = 33554432
+
+/// Replaces the session. Cheap enough for every few seconds, which is what survives a crash.
+pub fn Profile.save_session(mut p: Profile, windows: Vec<SavedWindow>) needs { std.sys.Fs, std.sys.Clock } fails { NotKept } {
+    let written = std.json.encode(windows)
+    if written.len() > MAX_SESSION { return }
+    run(mut p, "INSERT OR REPLACE INTO session(id, saved, windows) VALUES(1, ?, ?)", [int(now()), text(written)])?
+}
+
+/// The last session, or nothing when there is none or it can't be read.
+pub fn Profile.last_session(mut p: Profile) -> Vec<SavedWindow> needs { std.sys.Fs } {
+    let stored: Option<bsqlite.RowSet> = try ask(mut p, "SELECT windows FROM session WHERE id = 1", [])
+    let .Some(rows) = stored else { return [] }
+    let windows: Vec<SavedWindow> = try { std.json.decode<Vec<SavedWindow>>(cell_text(rows, 0, 0))? } catch { std.json.Bad { .. } => [] }
+    // Numbers that point nowhere would trip whoever uses them.
+    [w.clone() for w in windows if !w.tabs.is_empty() && w.front < w.tabs.len() && w.tabs.all({ t => t.at < t.stops.len() })]
+}

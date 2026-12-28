@@ -1,0 +1,50 @@
+/// Settings. Who uses one says its name, its type and its default in one place, as a constant:
+///
+///     pub const BOOKMARKS_BAR: profile.Setting<bool> = profile.Setting { name: "bookmarks-bar", default: false }
+///
+///     let shown = p.get(BOOKMARKS_BAR)
+///     p.set(BOOKMARKS_BAR, true)?
+///
+/// What can't be read gives the default. Only what differs from it is stored, so that a better default reaches everyone who never chose.
+namespace profile
+
+pub struct Setting<T> { pub name: str, pub default: T }
+
+/// A type that a setting can have. For an `enum` of choices, `read` matches the names that `write` gives.
+pub trait Kept {
+    fn write(x: Self) -> str
+    fn read(text: str) -> Option<Self>
+}
+
+impl Kept for bool {
+    fn write(x: Self) -> str { if x { "yes" } else { "no" } }
+    fn read(text: str) -> Option<Self> { match text { "yes" => .Some(true), "no" => .Some(false), _ => .None } }
+}
+
+impl Kept for i64 {
+    fn write(x: Self) -> str { "$x" }
+    fn read(text: str) -> Option<Self> { try { .Some(std.num.parse_i64(text)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None } }
+}
+
+impl Kept for f64 {
+    fn write(x: Self) -> str { "$x" }
+    fn read(text: str) -> Option<Self> { try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None } }
+}
+
+impl Kept for str {
+    fn write(x: Self) -> str { x.clone() }
+    fn read(text: str) -> Option<Self> { .Some(text.clone()) }
+}
+
+pub fn Profile.get<T: Kept + Clone>(mut p: Profile, s: Setting<T>) -> T needs { std.sys.Fs } {
+    let none: Option<bsqlite.RowSet> = try ask(mut p, "SELECT value FROM settings WHERE name = ?", [text(s.name)])
+    let .Some(rows) = none else { return s.default.clone() }
+    if rows.is_empty() { return s.default.clone() }
+    Kept.read<T>(cell_text(rows, 0, 0)) ?? s.default.clone()
+}
+
+pub fn Profile.set<T: Kept + Clone>(mut p: Profile, s: Setting<T>, value: T) needs { std.sys.Fs } fails { NotKept } {
+    let written = Kept.write<T>(value)
+    if written == Kept.write<T>(s.default) { return run(mut p, "DELETE FROM settings WHERE name = ?", [text(s.name)])? }
+    run(mut p, "INSERT OR REPLACE INTO settings(name, value) VALUES(?, ?)", [text(s.name), text(written)])?
+}

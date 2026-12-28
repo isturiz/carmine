@@ -1,0 +1,184 @@
+namespace profile
+
+priv fn test_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([5; 16]) }
+
+test "a visit is counted, dated and found after a restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-profile")?
+        defer dir.close_quiet()
+        let folder = dir.join("profile")?
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.seconds(1800000000))
+            {
+                let p = Profile.open(folder, test_key())
+                defer p.close()
+                assert p.health() == .Good
+                p.visit("https://example.com/", "Example", .Typed)?
+                std.sys.Clock.Test.advance(std.time.seconds(100))
+                p.visit("https://example.com/", "", .Link)?
+                p.visit("https://example.org/", "", .Link)?
+                p.set_title("https://example.org/", "Other")?
+                for no in ["data:text/html,x", "about:blank", "https://a.com/${"x".repeat(5000)}"] { p.visit(no, "", .Link)? }
+            }
+            let again = Profile.open(folder, test_key())
+            defer again.close()
+            assert again.search_history("", 10)? == [Place { url: "https://example.org/", title: "Other", visits: 1, last: 1800000100 }, Place { url: "https://example.com/", title: "Example", visits: 2, last: 1800000100 }]
+            let all = again.visits(.None, 10)?
+            assert [v.url.clone() for v in all] == ["https://example.org/", "https://example.com/", "https://example.com/"] && all[2].at == 1800000000
+            assert again.visits(.Some(all[0].id), 1)?[0].id == all[1].id
+            assert again.suggest("exam", 5)[0].url == "https://example.com/"
+        }
+    }
+}
+
+test "suggestions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1700000000))
+        let p = Profile.private(test_key())
+        defer p.close()
+        let day = 86400
+        // Often, but long ago.
+        for _ in 0..20 { p.visit("https://www.bogota.gov.co/", "Alcaldía de Bogotá", .Link)? }
+        std.sys.Clock.Test.advance(std.time.seconds(100 * day))
+        for _ in 0..3 { p.visit("https://boston.com/news", "News", .Link)? }
+        p.visit("https://example.com/boxes/", "Boats", .Link)?
+        p.visit("https://sent.com/", "Boat on", .Redirect)?
+        assert named(p, "bo") == "boston.com/news www.bogota.gov.co/ example.com/boxes/ sent.com/"
+        assert named(p, "bogotá") == "www.bogota.gov.co/" && named(p, "BOGOTA alcaldia") == "www.bogota.gov.co/" && named(p, "gov") == "www.bogota.gov.co/"
+        assert named(p, "news boston") == "boston.com/news" && named(p, "oston") == "boston.com/news" && named(p, "boston nothing") == "" && named(p, "  ") == ""
+        assert p.suggest("bo", 2).len() == 2 && p.suggest("bo", 0).is_empty()
+        // Typed addresses gain faster.
+        p.visit("https://boring.com/", "", .Typed)?
+        p.visit("https://bonus.com/", "", .Link)?
+        assert named(p, "bon") == "bonus.com/" && p.top_places(1)?[0].url == "https://boston.com/news"
+    }
+}
+
+priv fn named(p: Profile, typed: str) -> str { std.text.join([s.url.replace("https://", "") for s in p.suggest(typed, 9)], " ") }
+
+test "forgetting" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1700000000))
+        let p = Profile.private(test_key())
+        defer p.close()
+        for url in ["https://a.com/1", "https://www.a.com/2", "https://ba.com/", "https://b.com/?a.com", "https://a.com/1"] { p.visit(url, "", .Link)? }
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        p.visit("https://a.com/1", "", .Link)?
+        p.visit("https://new.com/", "", .Link)?
+        p.forget_since(1700000500)?
+        assert p.search_history("a.com/1", 9)? == [Place { url: "https://a.com/1", title: "", visits: 2, last: 1700000000 }] && p.search_history("new", 9)?.is_empty() && p.visits(.None, 99)?.len() == 5
+        p.forget_site("a.com")?
+        assert [x.url.clone() for x in p.search_history("", 9)?].len() == 2 && named(p, "a.com") == "b.com/?a.com ba.com/"
+        p.forget_place("https://ba.com/")?
+        assert p.search_history("", 9)?.len() == 1
+        p.tidy(1700000001)?
+        assert p.search_history("", 9)?.is_empty() && p.visits(.None, 9)?.is_empty() && p.suggest("b", 9).is_empty()
+        // The signs that LIKE knows mean themselves.
+        p.visit("https://x.com/100%_a", "", .Link)?
+        assert p.search_history("100%_", 9)?.len() == 1 && p.search_history("%", 9)?.len() == 1 && p.search_history("1_0", 9)?.is_empty()
+    }
+}
+
+test "a window's own list" {
+    provide { std.sys.Host } {
+        let p = Profile.private(test_key())
+        defer p.close()
+        let a = Place { url: "https://a.com/", title: "A", visits: 3, last: 1700000000 }
+        let b = Place { url: "https://b.com/", title: "B", visits: 1, last: 1700000100 }
+        p.set_places([a.clone(), b.clone()])?
+        assert p.search_history("", 9)? == [b.clone(), a.clone()] && p.visits(.None, 9)?.len() == 2
+        let more = Place { title: "A!", visits: 4, last: 1700000200, ..a.clone() }
+        p.set_places([more.clone(), b.clone()])?
+        assert p.search_history("", 9)? == [more.clone(), b.clone()] && p.visits(.None, 9)?.len() == 3 && p.suggest("a!", 9) == [more.clone()]
+        p.set_places([more.clone()])?
+        p.set_places([more.clone()])?
+        assert p.search_history("", 9)? == [more] && p.visits(.None, 9)?.len() == 2 && p.suggest("b", 9).is_empty()
+    }
+}
+
+test "bookmarks and folders" {
+    provide { std.sys.Host } {
+        let p = Profile.private(test_key())
+        defer p.close()
+        let a = p.add_bookmark(BAR, "https://a.com/", "A")?
+        let folder = p.add_folder(BAR, "Recipes")?
+        let b = p.add_bookmark(folder, "https://b.com/", "Café con leche")?
+        let inner = p.add_folder(folder, "Inner")?
+        let c = p.add_bookmark(BAR, "https://a.com/", "Again")?
+        assert titles(mut p, BAR)? == "A Recipes Again" && titles(mut p, folder)? == "Café con leche Inner"
+        assert p.move_bookmark(c, BAR, 0)? && titles(mut p, BAR)? == "Again A Recipes"
+        assert p.move_bookmark(a, inner, 99)? && titles(mut p, inner)? == "A"
+        // A folder can't end up inside itself.
+        assert !p.move_bookmark(folder, inner, 0)? && !p.move_bookmark(folder, folder, 0)? && !p.move_bookmark(BAR, OTHERS, 0)? && !p.move_bookmark(a, b, 0)?
+        assert p.bookmarks_at("https://a.com/")?.len() == 2 && p.search_bookmarks("cafe B.COM", 9)?[0].id == b
+        p.edit_bookmark(folder, "Food", "https://no/")?
+        p.edit_bookmark(b, "B", "https://bb.com/")?
+        let bar = p.bookmarks(BAR)?
+        assert bar[1].title == "Food" && bar[1].is_folder && bar[1].url == "" && p.bookmarks(folder)?[0].url == "https://bb.com/"
+        p.remove_bookmark(folder)?
+        p.remove_bookmark(BAR)?
+        assert titles(mut p, BAR)? == "Again" && p.bookmarks_at("https://bb.com/")?.is_empty() && p.bookmarks(inner)?.is_empty()
+        // Into a folder that is gone: they go to the others.
+        let lost = p.add_bookmark(folder, "https://l.com/", "Lost")?
+        assert p.bookmarks(OTHERS)?[0].id == lost
+        p.set_bookmarks(BAR, [("https://1.com/", "One"), ("https://2.com/", "Two")])?
+        assert titles(mut p, BAR)? == "One Two"
+    }
+}
+
+priv fn titles(mut p: Profile, folder: BookmarkId) -> str needs { std.sys.Fs } fails { NotKept } { std.text.join([b.title.clone() for b in p.bookmarks(folder)?], " ") }
+
+priv const BAR_SHOWN: Setting<bool> = Setting { name: "bar", default: true }
+priv const ZOOM: Setting<f64> = Setting { name: "zoom", default: 1.0 }
+priv const PAGES: Setting<i64> = Setting { name: "pages", default: 7 }
+priv const HOME: Setting<str> = Setting { name: "home", default: "about:blank" }
+
+test "settings" {
+    provide { std.sys.Host } {
+        let p = Profile.private(test_key())
+        defer p.close()
+        assert p.get(BAR_SHOWN) && p.get(ZOOM) == 1.0 && p.get(PAGES) == 7 && p.get(HOME) == "about:blank"
+        p.set(BAR_SHOWN, false)?
+        p.set(ZOOM, 1.25)?
+        p.set(PAGES, -3)?
+        p.set(HOME, "https://é.com/'\"")?
+        assert !p.get(BAR_SHOWN) && p.get(ZOOM) == 1.25 && p.get(PAGES) == -3 && p.get(HOME) == "https://é.com/'\""
+        // Another type under the same name, or rubbish in the file, gives the default.
+        assert p.get(Setting<bool> { name: "pages", default: true }) && p.get(Setting<i64> { name: "home", default: 4 }) == 4
+        p.set(PAGES, 7)?
+        assert cell_int(ask(mut p, "SELECT count(*) FROM settings", [])?, 0, 0) == 3
+    }
+}
+
+test "cookies, secure hosts and the session come back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-profile")?
+        defer dir.close_quiet()
+        let far = now() + 100000
+        let cookie = net.kept.Cookie { name: "a", value: "1", domain: "example.com", host_only: false, path: "/x", secure: true, http_only: true, same_site: .Strict, created: 5, used: 6, expires: .Some(far) }
+        let host = net.kept.SecureHost { host: "example.com", subdomains: true, expires: far }
+        let windows: Vec<SavedWindow> = [SavedWindow { tabs: [SavedTab { stops: [SavedStop { url: "https://a.com/", title: "Á \"x\"" }, SavedStop { url: "https://b.com/", title: "", scroll: 10.5 }], at: 1, pinned: true }], front: 0, x: 1.0, y: 2.0, width: 800.0, height: 600.0 }]
+        {
+            let p = Profile.open(dir.path(), test_key())
+            defer p.close()
+            assert p.last_session().is_empty()
+            p.keep_cookies([
+                .Set { cookie: cookie.clone() }, .Set { cookie: net.kept.Cookie { name: "session", expires: .None, ..cookie.clone() } }, .Set { cookie: net.kept.Cookie { name: "old", expires: .Some(5), ..cookie.clone() } },
+                .Set { cookie: net.kept.Cookie { name: "gone", ..cookie.clone() } }, .Removed { name: "gone", domain: "example.com", host_only: false, path: "/x" },
+            ])?
+            p.keep_secure_hosts([.Set { host: host.clone() }, .Set { host: net.kept.SecureHost { host: "b.com", ..host.clone() } }, .Removed { host: "b.com" }])?
+            p.save_session([SavedWindow { tabs: [], front: 0 }])?
+            assert p.last_session().is_empty()
+            p.save_session(windows)?
+            p.drop_expired()?
+        }
+        let q = Profile.open(dir.path(), test_key())
+        defer q.close()
+        assert q.cookies()? == [cookie] && q.secure_hosts()? == [host] && q.last_session() == windows
+        // Numbers that point nowhere.
+        run(mut q, "UPDATE session SET windows = replace(windows, '\"at\":1', '\"at\":2')", [])?
+        assert q.last_session().is_empty()
+        run(mut q, "UPDATE session SET windows = 'rubbish'", [])?
+        assert q.last_session().is_empty()
+    }
+}

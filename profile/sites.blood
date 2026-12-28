@@ -1,0 +1,62 @@
+/// Cookies, and hosts that want encryption: what the loader has learned from sites. It holds them itself while the browser runs, and hands over what changes.
+namespace profile
+
+/// What to give to a new loader.
+pub fn Profile.cookies(mut p: Profile) -> Vec<net.kept.Cookie> needs { std.sys.Fs, std.sys.Clock } fails { NotKept } {
+    let rows = ask(mut p, "SELECT name, value, domain, host_only, path, secure, http_only, same_site, created, used, expires FROM cookies WHERE expires > ? ORDER BY created", [int(now())])?
+    [net.kept.Cookie {
+        name: cell_text(rows, i, 0), value: cell_text(rows, i, 1), domain: cell_text(rows, i, 2), host_only: cell_int(rows, i, 3) != 0, path: cell_text(rows, i, 4), secure: cell_int(rows, i, 5) != 0, http_only: cell_int(rows, i, 6) != 0
+        same_site: same_site_of(cell_int(rows, i, 7)), created: cell_int(rows, i, 8), used: cell_int(rows, i, 9), expires: .Some(cell_int(rows, i, 10))
+    } for i in 0..rows.len()]
+}
+
+/// Stores what `net.Loader.take_cookie_changes` gives. Cookies that end with the session aren't written anywhere.
+pub fn Profile.keep_cookies(mut p: Profile, changes: Vec<net.kept.CookieChange>) needs { std.sys.Fs } fails { NotKept } {
+    if changes.is_empty() { return }
+    together(mut p) { mut q =>
+        for change in changes {
+            match change {
+                .Set { cookie: c } => {
+                    if c.expires is .Some(end) {
+                        run(mut q, "INSERT OR REPLACE INTO cookies(domain, host_only, path, name, value, secure, http_only, same_site, created, used, expires) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [text(c.domain), flag(c.host_only), text(c.path), text(c.name), text(c.value), flag(c.secure), flag(c.http_only), int(same_site_number(c.same_site)), int(c.created), int(c.used), int(end)])?
+                    } else { drop_cookie(mut q, c.domain, c.host_only, c.path, c.name)? }
+                }
+                .Removed { name, domain, host_only, path } => drop_cookie(mut q, domain, host_only, path, name)?
+            }
+        }
+    }?
+}
+
+priv fn drop_cookie(mut p: Profile, domain: str, host_only: bool, path: str, name: str) needs { std.sys.Fs } fails { NotKept } {
+    run(mut p, "DELETE FROM cookies WHERE domain = ? AND host_only = ? AND path = ? AND name = ?", [text(domain), flag(host_only), text(path), text(name)])?
+}
+
+priv fn same_site_number(s: net.kept.SameSite) -> i64 { match s { .Unset => 0, .None => 1, .Lax => 2, .Strict => 3 } }
+
+/// A number that nobody wrote counts as the strictest, not as the loosest.
+priv fn same_site_of(n: i64) -> net.kept.SameSite { match n { 0 => .Unset, 1 => .None, 2 => .Lax, _ => .Strict } }
+
+pub fn Profile.secure_hosts(mut p: Profile) -> Vec<net.kept.SecureHost> needs { std.sys.Fs, std.sys.Clock } fails { NotKept } {
+    let rows = ask(mut p, "SELECT host, subdomains, expires FROM secure_hosts WHERE expires > ?", [int(now())])?
+    [net.kept.SecureHost { host: cell_text(rows, i, 0), subdomains: cell_int(rows, i, 1) != 0, expires: cell_int(rows, i, 2) } for i in 0..rows.len()]
+}
+
+/// Stores what `net.Loader.take_host_changes` gives.
+pub fn Profile.keep_secure_hosts(mut p: Profile, changes: Vec<net.kept.HostChange>) needs { std.sys.Fs } fails { NotKept } {
+    if changes.is_empty() { return }
+    together(mut p) { mut q =>
+        for change in changes {
+            match change {
+                .Set { host: h } => run(mut q, "INSERT OR REPLACE INTO secure_hosts(host, subdomains, expires) VALUES(?, ?, ?)", [text(h.host), flag(h.subdomains), int(h.expires)])?
+                .Removed { host } => run(mut q, "DELETE FROM secure_hosts WHERE host = ?", [text(host)])?
+            }
+        }
+    }?
+}
+
+/// Deletes cookies and hosts whose time is over. Once in a while is enough.
+pub fn Profile.drop_expired(mut p: Profile) needs { std.sys.Fs, std.sys.Clock } fails { NotKept } {
+    let t = now()
+    run(mut p, "DELETE FROM cookies WHERE expires <= ?", [int(t)])?
+    run(mut p, "DELETE FROM secure_hosts WHERE expires <= ?", [int(t)])?
+}
