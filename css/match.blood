@@ -11,6 +11,8 @@ struct Matcher {
     pub active: view Vec<u32>
     pub within: view Vec<u32>
     pub at: Interaction
+    /// What `:scope` is, when it isn't the root.
+    pub scope: u32 = NOWHERE
 }
 
 /// Answers that are worked out for the whole document at once, the first time that a selector asks.
@@ -81,9 +83,9 @@ pub fn Matcher.compound(m: Matcher, mut memo: Memo, k: u32, node: u32) -> bool {
 pub fn Matcher.part(m: Matcher, mut memo: Memo, p: Part, node: u32) -> bool {
     let at = node.to_u64()
     match p {
-        .Class { name } => m.facts.has_class(node, name)
+        .Class { name } => if m.facts.class_from.is_empty() { has_name(m.doc, node, name, "class") } else { m.facts.has_class(node, name) }
         .Tag { name, low } => m.doc.nodes[at].name.ix == (if m.doc.nodes[at].space == .Html { low } else { name })
-        .Id { name } => m.facts.ids[at] == name && name != NOWHERE
+        .Id { name } => if m.facts.ids.is_empty() { has_name(m.doc, node, name, "id") } else { m.facts.ids[at] == name && name != NOWHERE }
         .Attr { at: a } => m.attribute(a, node)
         .State { s } => m.state(mut memo, s, node)
         .Is { list } => m.any(mut memo, list, node)

@@ -40,7 +40,7 @@ struct GridNames { pub columns: Vec<(str, u32)>, pub rows: Vec<(str, u32)>, pub 
 struct Counts { pub reset: Vec<(str, i32)> = [], pub set: Vec<(str, i32)> = [], pub increment: Vec<(str, i32)> = [] }
 
 /// What doesn't change while a document is styled.
-struct Env {
+@derive(Copy) struct Env {
     pub doc: view dom.Document
     pub units: view Vec<Loaded>
     pub program: view Program
@@ -92,6 +92,10 @@ struct Run {
     pub grids: Vec<GridNames> = []
     pub counts: Vec<Counts> = []
     pub contents: Vec<Got> = []
+    /// The styles of the boxes before (twice the node) and after (one more) each element, without the text that depends on the place.
+    pub made: Map<u64, u32> = Map.new<u64, u32>()
+    /// The nodes that got another style than they had.
+    pub dirty: Vec<dom.NodeId> = []
     /// For each block, the last round that saw it.
     pub stamps: Vec<u32> = []
     pub round: u32 = 0

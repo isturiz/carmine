@@ -163,8 +163,7 @@ pub fn Sheet.declaration(mut s: Sheet, mut i: In) -> bool {
     j.bump()
     let from = j.at
     let custom = i.text(name).starts_with("--")
-    let curly = false
-    while !j.done() && j.kind() != .Semicolon { if j.kind() == .OpenCurly { curly = true; if !custom { return false } }; j.skip() }
+    while !j.done() && j.kind() != .Semicolon { if j.kind() == .OpenCurly && !custom { return false }; j.skip() }
     let end = j.at
     let next = if j.done() { end } else { end + 1 }
     s.store.one_declaration(i.text(name), In { list: i.list, src: i.src, extra: i.extra, at: from, end })
@@ -291,7 +290,7 @@ pub fn Sheet.at_rule(mut s: Sheet, name: str, mut i: In, at: Place) {
                 if head.done() { s.group(mut body, inner) }
             }
             "font-face" => { if s.font_face(mut body) is .Some(f) { s.fonts.push(move f) } }
-            "keyframes" | "-webkit-keyframes" => { let name = if head.kind() is .Ident | .Str { owned(head.text(head.token())) } else { "" }; s.keyframes(name, mut body, at.cond) }
+            "keyframes" | "-webkit-keyframes" => { let of = if head.kind() is .Ident | .Str { owned(head.text(head.token())) } else { "" }; s.keyframes(of, mut body, at.cond) }
             "property" => s.property(head, mut body)
             // `@container` never holds: sizes of containers are only known in layout. The rest have nothing to say to this engine yet.
             _ => ()

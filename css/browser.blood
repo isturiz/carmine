@@ -142,12 +142,12 @@ img[align=right i] { margin-left: 3px }
 :is(ul, ol, dir, menu, dl) li { list-style-position: outside }
 "#
 
-/// The browser's sheet for a document. Names that the document doesn't have are bound to nothing, so the document stays as it is.
-priv fn browser_sheet(names: base.Names, quirks: bool, scripts: bool) -> Sheet {
+/// The browser's sheet for a document. Names that the document doesn't have are bound to nothing and listed in `missing`.
+priv fn browser_sheet(names: base.Names, quirks: bool, scripts: bool, mut missing: Vec<str>) -> Sheet {
     let text = owned(BROWSER_SHEET)
     if quirks { text.push(QUIRKS_SHEET) }
     if !scripts { text.push("noscript { display: inline }") }
     let (s, t) = read_sheet(text, .Browser, false)
-    s.bind(text, t) { n => names.find(n) ?? base.Atom { ix: NOWHERE } }
+    s.bind(text, t) { n => if names.find(n) is .Some(a) { a } else { if !missing.contains(n) { missing.push(owned(n)) }; base.Atom { ix: NOWHERE } } }
     s
 }

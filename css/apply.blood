@@ -2,7 +2,7 @@
 namespace css
 
 /// What a value is worked out with, once the font and the colour of the element are known.
-struct Worth {
+@derive(Copy) struct Worth {
     pub store: view Store
     pub m: Metrics
     pub palette: Palette
@@ -218,7 +218,11 @@ pub fn Worth.set_inherited(x: Worth, mut t: Inherited, p: Prop, v: Val) {
         .TabSize => { t.tab_size = match v { .Num { v: n } => .Spaces { count: n }, .Dim { d } => .Px { to: std.f32.max(x.px(d), 0.0) }, _ => .Spaces { count: 8.0 } } }
         .Direction => { t.direction = if w == .Rtl { .Rtl } else { .Ltr } }, .WritingMode => { t.writing_mode = writing_mode_of(w) ?? .Horizontal }
         .Visibility => { t.visibility = visibility_of(w) ?? .Visible }, .Cursor => { t.cursor = cursor_of(w) ?? .Auto }
-        .ListStyleType => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Text { of } { t.marker_text = .Some(of.clone()) } else { t.marker_text = .None; t.marker = marker_of(w) ?? .Disc } }
+        .ListStyleType => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Text { of } { t.marker_text = .Some(of.clone()) } else {
+            t.marker = marker_of(w) ?? .Disc
+            // The triangle of `<summary>` is no number and none of the contract's shapes.
+            t.marker_text = match w { .DisclosureOpen => .Some("▾ "), .DisclosureClosed => .Some("▸ "), _ => .None }
+        } }
         .ListStylePosition => { t.marker_inside = w == .Inside }
         .ListStyleImage => { t.marker_image = .None; if v is .Rich { at } && x.store.rich[at.to_u64()] is .Images { of } && of.len() > 0 && of[0] is .Url { href } { t.marker_image = .Some(href.clone()) } }
         .BorderSpacing => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Pair { a, b } { t.border_spacing = base.Size { w: x.px(a), h: x.px(b) } } }

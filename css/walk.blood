@@ -5,7 +5,7 @@ namespace css
 priv const HIDDEN: u32 = 1
 
 /// An element whose children are being styled.
-@derive(Copy) struct Frame { pub node: u32, pub style: u32, pub after: u32 = NOWHERE }
+@derive(Copy) struct Frame { pub node: u32, pub style: u32 }
 
 /// Finds a style that was made from the same hits under the same parent, or makes one.
 pub fn Run.styled(mut r: Run, e: Env, node: u32, parent: u32, kind: Pseudo) -> u32 {
@@ -74,10 +74,9 @@ pub fn Run.pseudo(mut r: Run, e: Env, node: u32, style: u32, kind: Pseudo) -> u3
 /// Gives a generated box its text. A text that depends on the place gets a style of its own.
 pub fn Run.fill(mut r: Run, e: Env, node: u32, style: u32, mut t: Tally) -> u32 {
     let x = r.extra[style.to_u64()]
-    if x.content == 0 { return NOWHERE }
     let g = r.contents[x.content.to_u64() - 1]
     let quotes: Option<view Vec<str>> = if x.quotes == 0 { .None } else { .Some(r.quotes[x.quotes.to_u64() - 1]) }
-    let (text, picture, steady) = if r.rich(e, g) is .Some(.Content { of }) { t.write(of, quotes, e.doc, node) } else { return NOWHERE }
+    let (text, picture, steady) = if r.rich(e, g) is .Some(.Content { of }) { t.write(of, quotes, e.doc, node) } else { return style }
     let at = style.to_u64()
     if !steady {
         let c = r.out.list[at].clone()
@@ -131,58 +130,64 @@ pub fn Run.count_items(mut r: Run, e: Env, node: u32, style: u32, mut t: Tally, 
     if t.find("list-item") is .Some(i) { r.out.numbers.insert(node, t.all[i].value) }
 }
 
-/// Styles everything below the last of `frames`. `filters` has the names of the ancestors, one stretch for each frame.
+/// Styles the elements from `first` on, below the last of `frames`; with `one`, only `first` and what is in it. `filters` has the names of the
+/// ancestors, one stretch for each frame. Text that counters make comes later, in `number`.
 pub fn Run.walk(mut r: Run, e: Env, first: dom.NodeId, mut frames: Vec<Frame>, mut filters: Vec<u64>, one: bool) {
-    let t = Tally {}
     let base = frames.len()
     let at = first
     while true {
         while at.is_none() || (one && frames.len() == base && at != first) {
             if frames.len() <= base { return }
-            let f = frames[frames.len() - 1]
+            at = e.doc.nodes[frames[frames.len() - 1].node.to_u64()].next
             frames.truncate(frames.len() - 1)
             filters.truncate(filters.len() - FILTER)
-            r.leave(e, f, mut t, frames.len().to_u32())
-            at = e.doc.nodes[f.node.to_u64()].next
         }
         let node = at.ix
         let n = e.doc.nodes[at.at()]
         let parent = frames[frames.len() - 1].style
-        let depth = frames.len().to_u32()
         if n.kind != .Element {
-            r.out.of[at.at()] = if n.kind == .Text { r.text_style(parent) } else { HIDDEN }
+            let style = if n.kind == .Text { r.text_style(parent) } else { HIDDEN }
+            r.assign(node, style)
             at = n.next
             continue
         }
-        t.leave(depth)
         let style = r.element(e, node, parent, filters.view_of()[filters.len() - FILTER..filters.len()])
-        r.out.of[at.at()] = style
+        r.assign(node, style)
+        r.forget_boxes(node)
         if r.out.list[style.to_u64()].display == .None { r.hide_below(e, at); at = n.next; continue }
-        r.count(style, mut t, depth)
-        r.count_items(e, node, style, mut t, depth)
-        let after = NOWHERE
-        if !r.others.is_empty() {
-            let mine = r.pseudo(e, node, style, .Before)
-            // The style for after is made now, while its hits are at hand; its text waits until the children are done.
-            after = r.pseudo(e, node, style, .After)
-            if r.out.list[style.to_u64()].display == .ListItem { let m = r.pseudo(e, node, style, .Marker); if m != NOWHERE { r.out.marker.insert(node, m) } }
-            if e.doc.is(at, "input") || e.doc.is(at, "textarea") { let m = r.pseudo(e, node, style, .Placeholder); if m != NOWHERE { r.out.placeholder.insert(node, m) } }
-            let m = r.pseudo(e, node, style, .Selection)
-            if m != NOWHERE { r.out.selection.insert(node, m) }
-            if mine != NOWHERE && r.out.list[mine.to_u64()].display != .None {
-                r.count(mine, mut t, depth + 1)
-                let m = r.fill(e, node, mine, mut t)
-                if m != NOWHERE { r.out.before.insert(node, m) }
-            }
-        }
-        let f = Frame { node, style, after }
-        if n.first.is_none() { r.leave(e, f, mut t, depth); at = n.next; continue }
-        frames.push(f)
+        if !r.others.is_empty() { r.boxes(e, node, style) }
+        if n.first.is_none() { at = n.next; continue }
+        frames.push(Frame { node, style })
         let from = filters.len() - FILTER
         for w in 0..FILTER { filters.push(filters[from + w]) }
         add_names(mut filters, e.matcher.facts, node, n.name.ix)
         at = n.first
     }
+}
+
+/// Gives a node its style and notes whether that is another one than before.
+pub fn Run.assign(mut r: Run, node: u32, style: u32) {
+    if r.out.of[node.to_u64()] != style { r.out.of[node.to_u64()] = style; r.dirty.push(dom.NodeId { ix: node }) }
+}
+
+/// Styles the boxes that an element makes, from the hits in `r.others`.
+pub fn Run.boxes(mut r: Run, e: Env, node: u32, style: u32) {
+    let a = r.pseudo(e, node, style, .Before)
+    if a != NOWHERE && r.out.list[a.to_u64()].display != .None && r.extra[a.to_u64()].content != 0 { r.made.insert(node.to_u64() * 2, a) }
+    let b = r.pseudo(e, node, style, .After)
+    if b != NOWHERE && r.out.list[b.to_u64()].display != .None && r.extra[b.to_u64()].content != 0 { r.made.insert(node.to_u64() * 2 + 1, b) }
+    if r.out.list[style.to_u64()].display == .ListItem { let m = r.pseudo(e, node, style, .Marker); if m != NOWHERE { r.out.marker.insert(node, m) } }
+    let id = dom.NodeId { ix: node }
+    if e.doc.is(id, "input") || e.doc.is(id, "textarea") { let m = r.pseudo(e, node, style, .Placeholder); if m != NOWHERE { r.out.placeholder.insert(node, m) } }
+    let m = r.pseudo(e, node, style, .Selection)
+    if m != NOWHERE { r.out.selection.insert(node, m) }
+}
+
+pub fn Run.forget_boxes(mut r: Run, node: u32) {
+    if !r.made.is_empty() { let _ = r.made.remove(node.to_u64() * 2); let _ = r.made.remove(node.to_u64() * 2 + 1) }
+    if !r.out.marker.is_empty() { let _ = r.out.marker.remove(node) }
+    if !r.out.placeholder.is_empty() { let _ = r.out.placeholder.remove(node) }
+    if !r.out.selection.is_empty() { let _ = r.out.selection.remove(node) }
 }
 
 /// Marks the names of an element in the last stretch of the filters.
@@ -195,29 +200,73 @@ priv fn add_names(mut filters: Vec<u64>, f: Facts, node: u32, tag: u32) {
     for i in f.class_from[n]..f.class_from[n + 1] { put = filter_bit(f.classes[i.to_u64()]); filters[base + (put >> 6).to_u64()] |= 1u64 << (put & 63).to_u64() }
 }
 
-/// The end of an element: what comes after its children.
-pub fn Run.leave(mut r: Run, e: Env, f: Frame, mut t: Tally, depth: u32) {
-    if f.after == NOWHERE || r.out.list[f.after.to_u64()].display == .None { return }
-    t.leave(depth + 1)
-    r.count(f.after, mut t, depth + 1)
-    let m = r.fill(e, f.node, f.after, mut t)
-    if m != NOWHERE { r.out.after.insert(f.node, m) }
-}
-
 /// Nothing below an element without a box is styled.
 pub fn Run.hide_below(mut r: Run, e: Env, root: dom.NodeId) {
     let at = e.doc.nodes[root.at()].first
-    while !at.is_none() && at != root { r.out.of[at.at()] = HIDDEN; at = e.doc.following(at, root) }
+    while !at.is_none() && at != root {
+        if r.out.of[at.at()] != HIDDEN { r.assign(at.ix, HIDDEN); r.forget_boxes(at.ix) }
+        at = e.doc.following(at, root)
+    }
+}
+
+/// Goes through the whole document once more, for what depends on the elements before: numbers of list items, counters and quotes.
+pub fn Run.number(mut r: Run, e: Env) {
+    r.out.numbers.clear()
+    r.out.before.clear()
+    r.out.after.clear()
+    let t = Tally {}
+    let at = e.doc.nodes[0].first
+    // The depth of `at`; a child of the document has 1.
+    let depth: u32 = 1
+    while !at.is_none() {
+        let n = e.doc.nodes[at.at()]
+        let style = r.out.of[at.at()]
+        let inside = false
+        if n.kind == .Element && r.out.list[style.to_u64()].display != .None {
+            t.leave(depth)
+            r.count(style, mut t, depth)
+            r.count_items(e, at.ix, style, mut t, depth)
+            if !r.made.is_empty() && r.made.lookup(at.at() * 2) is .Some(b) { r.count(b, mut t, depth + 1); r.out.before.insert(at.ix, r.fill(e, at.ix, b, mut t)) }
+            if !r.out.marker.is_empty() && r.out.marker.lookup(at.ix) is .Some(b) && r.extra[b.to_u64()].content != 0 { r.out.marker.insert(at.ix, r.fill(e, at.ix, b, mut t)) }
+            inside = !n.first.is_none()
+            if !inside { r.after_box(e, at.ix, mut t, depth) }
+        }
+        if inside { at = n.first; depth += 1; continue }
+        while !at.is_none() && e.doc.nodes[at.at()].next.is_none() {
+            at = e.doc.nodes[at.at()].parent
+            depth -= 1
+            if depth == 0 || at.is_none() { return }
+            r.after_box(e, at.ix, mut t, depth)
+        }
+        if !at.is_none() { at = e.doc.nodes[at.at()].next }
+    }
+}
+
+/// The box after an element's children.
+pub fn Run.after_box(mut r: Run, e: Env, node: u32, mut t: Tally, depth: u32) {
+    if r.made.is_empty() { return }
+    let .Some(b) = r.made.lookup(node.to_u64() * 2 + 1) else { return }
+    t.leave(depth + 1)
+    r.count(b, mut t, depth + 1)
+    r.out.after.insert(node, r.fill(e, node, b, mut t))
 }
 
 /// Everything that lasts from one styling of a document to the next. `sheets` have to be the same ones each time; for others make a new one.
 pub struct Styler {
     own: Sheet
     program: Program
-    layers: Vec<Layer>
     media: Media
     /// The classes and ids that selectors name.
     used: Vec<u32>
+    /// Names in the browser's sheet that the document didn't have.
+    missing: Vec<str>
+    /// Where the user was, with the elements that were around it then: a change may have taken them apart since.
+    at: Interaction = Interaction {}
+    hover: Vec<u32> = []
+    active: Vec<u32> = []
+    within: Vec<u32> = []
+    /// How many styles there were after the last time that everything was styled.
+    fresh: u64 = 0
     run: Run
 }
 
@@ -233,14 +282,15 @@ priv fn new_run(nodes: u64, units: Vec<Loaded>, p: Program) -> Run {
 
 /// Reads the browser's sheet and sorts all rules by what they need. This is the part of the work that only new sheets or another window ask for.
 pub fn Styler.new(doc: dom.Document, sheets: Vec<Sheet>, media: Media) -> Styler {
-    let own = browser_sheet(doc.names, doc.quirks == .Yes, media.scripts)
+    let missing: Vec<str> = []
+    let own = browser_sheet(doc.names, doc.quirks == .Yes, media.scripts, mut missing)
     let layers: Vec<Layer> = [Layer { up: NOWHERE, name: "" }]
     let units = units_of(own, sheets, media, mut layers)
     let used: Vec<u32> = []
     for u in units { for p in u.sheet.selectors.parts { if p is .Class { name } | .Id { name } && name != NOWHERE { used.push(name) } } }
     let program = build(units, layers, doc.names, if doc.quirks == .Yes { folded_names(doc.names, used) } else { [] })
     let run = new_run(doc.nodes.len(), units, program)
-    Styler { own, program, layers, media, used, run }
+    Styler { own, program, media, used, missing, run }
 }
 
 priv fn units_of(own: view Sheet, sheets: Vec<Sheet>, media: Media, mut layers: Vec<Layer>) -> Vec<Loaded> {
@@ -250,11 +300,58 @@ priv fn units_of(own: view Sheet, sheets: Vec<Sheet>, media: Media, mut layers: 
 }
 
 /// Styles the whole document.
-pub fn Styler.style(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, at: Interaction) {
+pub fn Styler.style(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, at: Interaction) { let _ = s.run_over(doc, sheets, at, .None) }
+
+/// Styles again what a change reaches. `changed` are the nodes whose attributes, text or list of children are others now.
+/// Returns the nodes that have another style than before, for layout to start from.
+pub fn Styler.restyle(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, at: Interaction, changed: Vec<dom.NodeId>) -> Vec<dom.NodeId> { s.run_over(doc, sheets, at, .Some(changed)) }
+
+/// Where styling has to start again. `None` is at the root: something could have changed that lies above or before.
+pub fn Styler.roots(s: Styler, doc: dom.Document, at: Interaction, changed: Vec<dom.NodeId>) -> Option<Vec<dom.NodeId>> {
+    let t = s.program.traits
+    // `:has()` reaches upwards. Long use also leaves styles behind that nobody has any more.
+    if t.has || s.run.out.list.len() > s.fresh * 4 + 4000 { return .None }
+    let from: Vec<dom.NodeId> = [c for c in changed]
+    if t.hover { moved(s.hover, chain(doc, at.hover), mut from) }
+    if t.active { moved(s.active, chain(doc, at.active), mut from) }
+    if t.focus { moved(s.within, chain(doc, at.focus), mut from) }
+    if s.at.target != at.target { from.push(s.at.target); from.push(at.target) }
+    let out: Vec<dom.NodeId> = []
+    for f in from {
+        let n = f
+        if n.is_none() || n.at() >= doc.nodes.len() { continue }
+        // Siblings after it may look at it, and those before it count from the end.
+        if t.siblings || doc.node(n).kind != .Element { n = doc.node(n).parent }
+        if n.is_none() { continue }
+        if n == dom.DOCUMENT { return .None }
+        if !out.contains(n) { out.push(n) }
+    }
+    // What lies in another root is done with that one.
+    let all = [o for o in out]
+    out.retain { o => let p = doc.node(o).parent; let alone = true; while !p.is_none() { if all.contains(p) { alone = false; break }; p = doc.node(p).parent }; alone }
+    .Some(out)
+}
+
+/// Adds the topmost elements that a state was taken from or given to. Both lists go from an element up to the root.
+priv fn moved(a: Vec<u32>, b: Vec<u32>, mut out: Vec<dom.NodeId>) {
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a[a.len() - 1 - same] == b[b.len() - 1 - same] { same += 1 }
+    if same < a.len() { out.push(dom.NodeId { ix: a[a.len() - 1 - same] }) }
+    if same < b.len() { out.push(dom.NodeId { ix: b[b.len() - 1 - same] }) }
+}
+
+pub fn Styler.run_over(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, at: Interaction, changed: Option<view Vec<dom.NodeId>>) -> Vec<dom.NodeId> {
+    let part = changed
+    // A name that the document didn't have may be one that the browser's sheet speaks of.
+    if s.missing.any({ m => doc.names.find(m).is_some() }) { s = Styler.new(doc, sheets, s.media); part = .None }
+    let roots = if part is .Some(c) { s.roots(doc, at, c) } else { Option<Vec<dom.NodeId>>.None }
     let layers: Vec<Layer> = [Layer { up: NOWHERE, name: "" }]
     let units = units_of(s.own, sheets, s.media, mut layers)
     let facts = gather(doc, s.used)
-    s.run = new_run(doc.nodes.len(), units, s.program)
+    s.at = at
+    if roots.is_none() { let r = new_run(doc.nodes.len(), units, s.program); s.run = move r }
+    else { s.run.memo = new_memo(s.program.sel); while s.run.out.of.len() < doc.nodes.len() { s.run.out.of.push(HIDDEN) } }
+    s.run.dirty = []
     let (hover, active, within) = (chain(doc, at.hover), chain(doc, at.active), chain(doc, at.focus))
     let hinting: Vec<bool> = []
     for h in HINTS { if doc.names.find(h) is .Some(a) { while hinting.len() <= a.ix.to_u64() { hinting.push(false) }; hinting[a.ix.to_u64()] = true } }
@@ -263,10 +360,35 @@ pub fn Styler.style(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, at: In
     let c = doc.node(dom.DOCUMENT).first
     while !c.is_none() { if doc.node(c).kind == .Element { root = c.ix; break }; c = doc.node(c).next }
     let e = Env { doc, units, program: s.program, matcher, media: s.media, root, hinting, style: if doc.names.find("style") is .Some(a) { a.ix } else { NOWHERE } }
-    let frames: Vec<Frame> = [Frame { node: 0, style: 0 }]
-    let filters: Vec<u64> = Vec.filled<u64>(FILTER, 0)
-    s.run.out.of[0] = 0
-    s.run.walk(e, doc.node(dom.DOCUMENT).first, mut frames, mut filters, false)
+    if roots is .Some(of) {
+        for x in of {
+            let up = chain(doc, doc.node(x).parent)
+            let frames: Vec<Frame> = [Frame { node: 0, style: 0 }]
+            let filters: Vec<u64> = Vec.filled<u64>(FILTER, 0)
+            let shown = true
+            for n in 0..up.len() {
+                let node = up[up.len() - 1 - n]
+                let style = s.run.out.of[node.to_u64()]
+                if s.run.out.list[style.to_u64()].display == .None { shown = false; break }
+                frames.push(Frame { node, style })
+                let from = filters.len() - FILTER
+                for w in 0..FILTER { filters.push(filters[from + w]) }
+                add_names(mut filters, facts, node, doc.nodes[node.to_u64()].name.ix)
+            }
+            if shown { s.run.walk(e, x, mut frames, mut filters, true) }
+        }
+    } else {
+        let frames: Vec<Frame> = [Frame { node: 0, style: 0 }]
+        let filters: Vec<u64> = Vec.filled<u64>(FILTER, 0)
+        s.run.out.of[0] = 0
+        s.run.walk(e, doc.node(dom.DOCUMENT).first, mut frames, mut filters, false)
+        s.fresh = s.run.out.list.len()
+    }
+    s.run.number(e)
+    s.hover = hover.clone()
+    s.active = active.clone()
+    s.within = within.clone()
+    std.mem.take(mut s.run.dirty)
 }
 
 pub fn Styler.styles(s: Styler) -> view Styles { s.run.out }

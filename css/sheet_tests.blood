@@ -1,0 +1,39 @@
+namespace css
+
+test "imports stand where their rule stands" {
+    let doc = page_of("<html><body><p id=x class=a></p></body></html>")
+    let s = parse_sheet("@charset 'utf-8'; @layer low; @import 'one.css'; @import url(two.css) layer(low) screen; @import 'three.css' print; @import 'four.css' supports(display: foo); p { height: 1px } @import 'late.css';", .Page, mut doc.names)
+    assert s.imports == ["one.css", "two.css", "three.css", "four.css"]
+    for n in [2u64, 0, 3] { s.attach(n, parse_sheet("p { width: ${n + 1}px; height: ${n + 1}px; margin-top: ${n + 1}px }", .Page, mut doc.names)) }
+    s.attach(1, parse_sheet("p { width: 9px; left: 5px }", .Page, mut doc.names))
+    s.attach(99, parse_sheet("p { width: 8px }", .Page, mut doc.names))
+    let r = compute(doc, [move s], Media { width: 500.0, height: 400.0 }, Interaction {})
+    let c = r.get(by_id(doc, "x"))
+    // The first import is in no layer, so it wins over the second; the sheet's own rules come after both.
+    assert c.width == .Set { to: Length { px: 1.0 } } && c.height == .Set { to: Length { px: 1.0 } } && c.inset[3] == .Some(Length { px: 5.0 }) && c.margin[0] == .Some(Length { px: 1.0 })
+}
+
+test "fonts for a loader" {
+    let s = parse_sheet("@font-face { font-family: 'My Font'; src: local(Foo Bar), url(a.woff2) format('woff2'), url('b.ttf'); font-weight: 100 900; font-style: italic; unicode-range: U+0-7F, U+4??, u+0025; font-display: swap } @font-face { font-family: x } @font-face { src: url(a) }", .Page, mut base.Names.new(base.fixed_key()))
+    assert s.fonts == [FontFace {
+        family: "My Font", sources: [.Local { name: "Foo Bar" }, .Url { href: "a.woff2", format: "woff2" }, .Url { href: "b.ttf", format: "" }], weight: [100.0, 900.0], italic: true
+        ranges: [CharRange { first: 0, last: 127 }, CharRange { first: 0x400, last: 0x4ff }, CharRange { first: 0x25, last: 0x25 }], display: .Swap
+    }]
+}
+
+priv fn asked(text: str, mut d: dom.Document) -> Query { let q = parse_query(text, mut d.names); assert q.is_some(); q ?? Query { sel: Selectors {}, list: 0 } }
+
+test "questions of scripts" {
+    let d = page_of("<html><body><div id=a class='x y'><p id=b class=x><i id=c></i></p><p id=d></p></div></body></html>")
+    let ids = [by_id(d, "a"), by_id(d, "b"), by_id(d, "c"), by_id(d, "d")]
+    let q = asked(".x", mut d)
+    assert q.all(d, dom.DOCUMENT) == [ids[0], ids[1]] && q.first(d, ids[0]) == ids[1] && q.closest(d, ids[2]) == ids[1] && q.matches(d, ids[0]) && !q.matches(d, ids[3]) && q.first(d, ids[3]).is_none()
+    assert asked(":scope > p", mut d).all(d, ids[0]) == [ids[1], ids[3]] && asked("#c, p:last-child", mut d).all(d, dom.DOCUMENT) == [ids[2], ids[3]]
+    assert asked("div:has(#c)", mut d).first(d, dom.DOCUMENT) == ids[0] && asked("body .x.y p", mut d).all(d, ids[0]).len() == 2
+    // A name that comes into the document later is found too.
+    let late = asked(".late", mut d)
+    d.set_attr(ids[3], "class", "late")
+    assert late.first(d, dom.DOCUMENT) == ids[3]
+    for bad in ["", "p >", "p,,q", ":foo", "..", "[", "p::"] { assert parse_query(bad, mut d.names).is_none() }
+    assert media_matches("(max-width: 600px)", Media { width: 500.0, height: 400.0 }) && !media_matches("print", Media { width: 500.0, height: 400.0 })
+}

@@ -5,7 +5,7 @@ namespace css
 
 /// A question about the window, as a tree in a flat list.
 @derive(Copy, Eq, Show)
-enum Query {
+enum Asked {
     Known { yes: bool }
     /// Something that this browser doesn't know. Neither it nor its opposite holds.
     Unknown
@@ -27,10 +27,10 @@ priv const MAX_QUERY_DEPTH: u32 = 24
 /// The most parts that commas, `and` or `or` join in one place.
 priv const MAX_QUERY_PARTS: u32 = 200
 
-priv fn add_query(mut out: Vec<Query>, q: Query) -> u32 { out.push(q); out.len().to_u32() - 1 }
+priv fn add_query(mut out: Vec<Asked>, q: Asked) -> u32 { out.push(q); out.len().to_u32() - 1 }
 
 /// Reads a list of media queries to the end of `i`. A wrong one is `not all`, and the others still count (mediaqueries-5, 3.2).
-priv fn media_list(mut i: In, mut out: Vec<Query>) -> u32 {
+priv fn media_list(mut i: In, mut out: Vec<Asked>) -> u32 {
     if i.done() { return add_query(mut out, .Known { yes: true }) }
     let all: Option<u32> = .None
     for _ in 0..MAX_QUERY_PARTS {
@@ -44,7 +44,7 @@ priv fn media_list(mut i: In, mut out: Vec<Query>) -> u32 {
     all ?? 0
 }
 
-priv fn media_query(mut i: In, mut out: Vec<Query>) -> Option<u32> {
+priv fn media_query(mut i: In, mut out: Vec<Asked>) -> Option<u32> {
     if i.kind() == .Ident && !(i.name().eq_ignore_ascii_case("not") && !(second_ident(i))) {
         let not = i.name().eq_ignore_ascii_case("not")
         if not || i.name().eq_ignore_ascii_case("only") { i.bump() }
@@ -67,7 +67,7 @@ priv fn media_query(mut i: In, mut out: Vec<Query>) -> Option<u32> {
 priv fn second_ident(i: In) -> bool { let j = i.from(i.at); j.bump(); j.kind() == .Ident }
 
 /// `not X`, or parts all joined by `and`, or all by `or`.
-priv fn condition(mut i: In, mut out: Vec<Query>, depth: u32, or: bool) -> Option<u32> {
+priv fn condition(mut i: In, mut out: Vec<Asked>, depth: u32, or: bool) -> Option<u32> {
     if depth > MAX_QUERY_DEPTH { return .None }
     if i.name().eq_ignore_ascii_case("not") { i.bump(); let a = in_parens(mut i, mut out, depth)?; return .Some(add_query(mut out, .Not { a })) }
     let q = in_parens(mut i, mut out, depth)?
@@ -84,7 +84,7 @@ priv fn condition(mut i: In, mut out: Vec<Query>, depth: u32, or: bool) -> Optio
     .Some(q)
 }
 
-priv fn in_parens(mut i: In, mut out: Vec<Query>, depth: u32) -> Option<u32> {
+priv fn in_parens(mut i: In, mut out: Vec<Asked>, depth: u32) -> Option<u32> {
     if i.kind() == .Function { i.skip(); return .Some(add_query(mut out, .Unknown)) }
     if i.kind() != .OpenRound { return .None }
     let sub = i.inside()
@@ -131,7 +131,7 @@ priv fn compare(mut i: In) -> Option<Compare> {
 priv fn turned(c: Compare) -> Compare { match c { .Less => .More, .LessEq => .MoreEq, .More => .Less, .MoreEq => .LessEq, .Same => .Same } }
 
 /// The range that `feature c v` allows, inside of `r`.
-priv fn narrow(r: Query, c: Compare, v: f32) -> Query {
+priv fn narrow(r: Asked, c: Compare, v: f32) -> Asked {
     let .Range { of, low, low_in, high, high_in } = r else { return r }
     match c {
         .Less => .Range { of, low, low_in, high: v, high_in: false }, .LessEq => .Range { of, low, low_in, high: v, high_in: true }
@@ -141,13 +141,13 @@ priv fn narrow(r: Query, c: Compare, v: f32) -> Query {
 }
 
 /// `name`, `name: value`, `name < value`, `value < name` or `value < name < value`.
-priv fn feature(mut i: In) -> Option<Query> {
+priv fn feature(mut i: In) -> Option<Asked> {
     if i.kind() != .Ident {
         // The feature stands after the value, so its name is looked up first to know what the value is.
         let j = i.from(i.at)
         while !j.done() && j.kind() != .Ident { j.skip() }
         let f = feature_named(j.low())?
-        let any = Query.Range { of: f, low: std.f32.NEG_INFINITY, low_in: true, high: std.f32.INFINITY, high_in: true }
+        let any = Asked.Range { of: f, low: std.f32.NEG_INFINITY, low_in: true, high: std.f32.INFINITY, high_in: true }
         let v = feature_value(mut i, f)?
         let c = compare(mut i)?
         i.bump()
@@ -163,7 +163,7 @@ priv fn feature(mut i: In) -> Option<Query> {
     if name.starts_with("-webkit-") { name = if name.starts_with("-webkit-m") { "${name[8..12]}${name[12..name.len()]}" } else { lower(name[8..name.len()]) } }
     let (stem, c): (str, Compare) = if name.starts_with("min-") { (lower(name[4..name.len()]), .MoreEq) } else if name.starts_with("max-") { (lower(name[4..name.len()]), .LessEq) } else { (name.clone(), .Same) }
     if feature_named(stem) is .Some(f) {
-        let any = Query.Range { of: f, low: std.f32.NEG_INFINITY, low_in: true, high: std.f32.INFINITY, high_in: true }
+        let any = Asked.Range { of: f, low: std.f32.NEG_INFINITY, low_in: true, high: std.f32.INFINITY, high_in: true }
         if i.done() { return if c == .Same { .Some(narrow(any, .More, 0.0)) } else { .None } }
         if c == .Same && i.kind() == .Delim { let d = compare(mut i)?; let v = feature_value(mut i, f)?; return .Some(narrow(any, d, v)) }
         if !i.eat_kind(.Colon) { return .None }
@@ -189,7 +189,7 @@ priv fn feature(mut i: In) -> Option<Query> {
 }
 
 /// Whether a query holds. `None` is neither yes nor no, and counts as no at the end (mediaqueries-5, 3.1).
-priv fn holds(all: Vec<Query>, at: u32, m: Media) -> Option<bool> {
+priv fn holds(all: Vec<Asked>, at: u32, m: Media) -> Option<bool> {
     match all[at.to_u64()] {
         .Known { yes } => .Some(yes)
         .Unknown => .None
@@ -211,7 +211,7 @@ priv fn holds(all: Vec<Query>, at: u32, m: Media) -> Option<bool> {
 pub fn media_matches(text: str, m: Media) -> bool {
     let t = tokenize(text)
     let i = read_all(t, text)
-    let out: Vec<Query> = []
+    let out: Vec<Asked> = []
     let q = media_list(mut i, mut out)
     holds(out, q, m) ?? false
 }

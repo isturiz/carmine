@@ -5,6 +5,7 @@ pub fn Matcher.state(m: Matcher, mut memo: Memo, s: State, node: u32) -> bool {
     let id = dom.NodeId { ix: node }
     let doc = m.doc
     match s {
+        .Scope if m.scope != NOWHERE => node == m.scope
         .Root | .Scope => doc.nodes[node.to_u64()].parent == dom.DOCUMENT
         .Empty => {
             let c = doc.nodes[node.to_u64()].first

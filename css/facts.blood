@@ -68,6 +68,16 @@ pub fn Facts.has_class(f: Facts, node: u32, class: u32) -> bool {
     false
 }
 
+/// The same as `Facts` answers, read from the attribute itself: for a question about a few elements, when gathering everything would cost more.
+priv fn has_name(doc: dom.Document, node: u32, name: u32, attr: str) -> bool {
+    if name == NOWHERE { return false }
+    let .Some(v) = doc.attr(dom.NodeId { ix: node }, attr) else { return false }
+    let fold = doc.quirks == .Yes
+    let want = doc.names.text(base.Atom { ix: name })
+    if attr == "id" { return same(v, want, fold) }
+    value_fits(v, want, .Word, fold)
+}
+
 priv fn is_element(doc: dom.Document, n: dom.NodeId) -> bool { !n.is_none() && doc.nodes[n.at()].kind == .Element }
 
 /// The parent, if it's an element.

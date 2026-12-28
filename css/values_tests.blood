@@ -88,6 +88,9 @@ test "generated content, counters and quotes" {
     assert before(s, "q") == "“" && after(s, "q") == "”" && before(s, "r") == "‘" && after(s, "r") == "’"
     assert s.styles.numbers.lookup(by_id(s.doc, "a").ix) == .Some(1) && s.styles.numbers.lookup(by_id(s.doc, "b").ix) == .Some(5) && s.styles.numbers.lookup(by_id(s.doc, "c").ix) == .Some(6)
     assert before(s, "h") == "-"
+    let m = styled("<ul><li id=a></li><li id=b class=n></li></ul><details id=d><summary id=e></summary><p id=f></p></details>", ".n::marker { content: '→' counter(list-item); color: red }")
+    assert !m.styles.marker.contains(by_id(m.doc, "a").ix) && m.styles.marker.lookup(by_id(m.doc, "b").ix) is .Some(n) && own_text(m.styles.list[n.to_u64()].content) == "→2"
+    assert m.at("e").text.marker_text == .Some("▸ ") && m.at("e").text.marker_inside && m.at("f").display == .None && m.at("e").display == .ListItem
 }
 
 fn before(s: Styled, id: str) -> str { if s.styles.before.lookup(by_id(s.doc, id).ix) is .Some(n) { own_text(s.styles.list[n.to_u64()].content) } else { "-" } }

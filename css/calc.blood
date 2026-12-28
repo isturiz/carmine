@@ -230,7 +230,7 @@ pub fn Store.work(s: Store, at: u32, m: Metrics) -> Length {
             match op {
                 .Neg => l.neg()
                 .Abs => if l.has_percent() { l.max(l.neg(), guess) } else { Length { px: v.abs() } }
-                .Sign => { let at = if l.has_percent() { l.resolve(guess) } else { v }; Length { px: if at > 0.0 { 1.0 } else if at < 0.0 { -1.0 } else { 0.0 } } }
+                .Sign => { let n = if l.has_percent() { l.resolve(guess) } else { v }; Length { px: if n > 0.0 { 1.0 } else if n < 0.0 { -1.0 } else { 0.0 } } }
                 .Sin => Length { px: std.f32.sin(v * std.f32.PI / 180.0) }, .Cos => Length { px: std.f32.cos(v * std.f32.PI / 180.0) }
                 .Tan => { let (sin, cos) = std.f32.sin_cos(v * std.f32.PI / 180.0); Length { px: sin / cos } }
                 .Asin => Length { px: std.f32.asin(v) * 180.0 / std.f32.PI }, .Acos => Length { px: std.f32.acos(v) * 180.0 / std.f32.PI }, .Atan => Length { px: std.f32.atan(v) * 180.0 / std.f32.PI }

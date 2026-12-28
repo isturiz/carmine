@@ -49,6 +49,21 @@ pub fn bench_style_without_sharing(mut b: std.perf.Bencher) -> u64 {
     n
 }
 
+/// One class changes on one card of the page, and only that card is styled again.
+pub fn bench_restyle_one_card(mut b: std.perf.Bencher) -> u64 {
+    let doc = page_of(large_page(5000))
+    let sheets: Vec<Sheet> = [parse_sheet(large_sheet(5000), .Page, mut doc.names)]
+    let s = Styler.new(doc, sheets, Media { width: 1200.0, height: 800.0 })
+    s.style(doc, sheets, Interaction {})
+    let card = by_id(doc, "card50")
+    let n: u64 = 0
+    while b.step() {
+        doc.set_attr(card, "class", if n % 2 == 0 { "card card-3 rounded" } else { "card rounded shadow" })
+        n += 1 + s.restyle(doc, sheets, Interaction {}, [card]).len() * 2
+    }
+    n
+}
+
 pub fn bench_parse_large_sheet(mut b: std.perf.Bencher) -> u64 {
     let text = large_sheet(5000)
     let names = base.Names.new(base.fixed_key())
