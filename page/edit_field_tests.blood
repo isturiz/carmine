@@ -1,0 +1,406 @@
+namespace page.edit
+
+test "the caret moves by characters as they are seen" {
+    assert after_keys("ab|c", "ArrowLeft") == "a|bc"
+    assert after_keys("ab|c", "ArrowRight ArrowRight ArrowRight") == "abc|"
+    assert after_keys("|abc", "ArrowLeft") == "|abc"
+    // A flag, a family and a letter with an accent are one step each.
+    assert after_keys("x🇪🇸|", "ArrowLeft") == "x|🇪🇸"
+    assert after_keys("👨‍👩‍👧‍👦|", "ArrowLeft") == "|👨‍👩‍👧‍👦"
+    assert after_keys("|e\u{301}a", "ArrowRight") == "e\u{301}|a"
+    // Over the end of a line and back.
+    assert after_keys("ab|\ncd", "ArrowRight") == "ab\n|cd"
+    assert after_keys("ab\n|cd", "ArrowLeft") == "ab|\ncd"
+    assert after_keys("ab|\n\ncd", "ArrowRight ArrowRight") == "ab\n\n|cd"
+}
+
+test "a selection is dropped at the side of the arrow, and grows with Shift" {
+    assert after_keys("a[bc|d", "ArrowLeft") == "a|bcd"
+    assert after_keys("a[bc|d", "ArrowRight") == "abc|d"
+    assert after_keys("a|bc[d", "ArrowRight") == "abc|d"
+    assert after_keys("ab|cd", "Shift+ArrowRight Shift+ArrowRight") == "ab[cd|"
+    assert after_keys("ab|cd", "Shift+ArrowRight Shift+ArrowLeft Shift+ArrowLeft") == "a|b[cd"
+    // Two ends at once: what is selected up to the end of the line stays when the start is asked for too.
+    assert after_keys("one tw|o three", "Shift+Cmd+ArrowRight Shift+Cmd+ArrowLeft") == "|one two three["
+    // A step by word stops where the selection began.
+    assert after_keys("one t|wo three", "Shift+Option+ArrowRight Shift+Option+ArrowLeft") == "one t|wo three"
+    assert after_keys("one t|wo three", "Shift+Option+ArrowRight Shift+Option+ArrowLeft Shift+Option+ArrowLeft") == "one |t[wo three"
+}
+
+test "words" {
+    assert after_keys("|one, two", "Option+ArrowRight") == "one|, two"
+    assert after_keys("|one, two", "Option+ArrowRight Option+ArrowRight") == "one, two|"
+    assert after_keys("one, two|", "Option+ArrowLeft") == "one, |two"
+    assert after_keys("one, |two", "Option+ArrowLeft") == "|one, two"
+    assert after_keys("it isn't|", "Option+ArrowLeft") == "it |isn't"
+    // Over line breaks and empty lines.
+    assert after_keys("one|\n\n two", "Option+ArrowRight") == "one\n\n two|"
+    assert after_keys("one\n\n |two", "Option+ArrowLeft") == "|one\n\n two"
+}
+
+test "ends of lines, paragraphs and the text" {
+    // Nine columns: `one two `, `three `, `four`.
+    let text = "one two three four\nfive"
+    assert after_keys("one two th|ree four\nfive", "Cmd+ArrowLeft", 9) == "one two |three four\nfive"
+    assert after_keys("one two th|ree four\nfive", "Cmd+ArrowRight", 9) == "one two three |four\nfive"
+    assert after_keys("one two th|ree four\nfive", "Ctrl+a", 9) == "|$text"
+    assert after_keys("one two th|ree four\nfive", "Ctrl+e", 9) == "one two three four|\nfive"
+    assert after_keys("one two th|ree four\nfive", "Cmd+ArrowUp", 9) == "|$text"
+    assert after_keys("one two th|ree four\nfive", "Cmd+ArrowDown", 9) == "$text|"
+    assert after_keys("one\ntw|o\nthree", "Option+ArrowUp") == "one\n|two\nthree"
+    assert after_keys("one\ntw|o\nthree", "Option+ArrowUp Option+ArrowUp") == "|one\ntwo\nthree"
+    assert after_keys("one\ntw|o\nthree", "Option+ArrowDown Option+ArrowDown") == "one\ntwo\nthree|"
+    // The end of a wrapped line stays on that line.
+    let d = desk("one tw|o three four", 10)
+    let _ = d.press("Cmd+ArrowRight")
+    assert d.lines().caret(d.field.cursor.caret) == base.Rect { x: 80.0, y: 0.0, w: 1.0, h: 20.0 }
+    let _ = d.press("ArrowRight")
+    assert d.lines().caret(d.field.cursor.caret) == base.Rect { x: 10.0, y: 20.0, w: 1.0, h: 20.0 }
+}
+
+test "up and down keep their column" {
+    assert after_keys("abcdef\nxy\nabcde|f", "ArrowUp") == "abcdef\nxy|\nabcdef"
+    assert after_keys("abcdef\nxy\nabcde|f", "ArrowUp ArrowUp") == "abcde|f\nxy\nabcdef"
+    assert after_keys("abcdef\n\nabcde|f", "ArrowUp ArrowUp") == "abcde|f\n\nabcdef"
+    assert after_keys("abc|def\nxy", "ArrowUp") == "|abcdef\nxy"
+    assert after_keys("abc\nx|y", "ArrowDown") == "abc\nxy|"
+    // Another key forgets the column.
+    assert after_keys("abcdef\nxy\nabcde|f", "ArrowUp ArrowLeft ArrowUp") == "a|bcdef\nxy\nabcdef"
+    // Wrapped lines count.
+    assert after_keys("one two three fo|ur", "ArrowUp", 10) == "one two |three four"
+    assert after_keys("abcdef\nxy\nabcde|f", "Shift+ArrowUp Shift+ArrowUp") == "abcde|f\nxy\nabcde[f"
+}
+
+test "text that runs both ways" {
+    // Seen: abc, then the Hebrew letters from right to left, then def.
+    let d = desk("ab|cשלוdef")
+    let seen: Vec<u64> = []
+    for _ in 0..8 {
+        let _ = d.press("ArrowRight")
+        seen.push(d.field.cursor.caret.at)
+    }
+    // Each step goes one character to the right on the screen, so the last Hebrew letter comes first.
+    assert seen == [3, 7, 5, 3, 10, 11, 12, 12]
+    let xs: Vec<f32> = []
+    d.field.select(0, 0)
+    for _ in 0..9 {
+        xs.push(d.lines().caret(d.field.cursor.caret).x)
+        let _ = d.press("ArrowRight")
+    }
+    assert xs == [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]
+    // And back the same way.
+    let back: Vec<f32> = []
+    for _ in 0..10 {
+        back.push(d.lines().caret(d.field.cursor.caret).x)
+        let _ = d.press("ArrowLeft")
+    }
+    assert back == [90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0, 0.0]
+}
+
+test "a field that runs from right to left" {
+    let d = desk("|שלום\nאב", 40, true)
+    // Left goes on in the text.
+    let _ = d.press("ArrowLeft")
+    assert d.field.cursor.caret.at == 2
+    let _ = d.press("Cmd+ArrowLeft")
+    assert d.field.cursor.caret.at == 8
+    let _ = d.press("ArrowLeft")
+    assert d.field.cursor.caret.at == 9
+    let _ = d.press("ArrowRight Cmd+ArrowRight")
+    assert d.field.cursor.caret.at == 0
+    let _ = d.press("Option+ArrowLeft")
+    assert d.field.cursor.caret.at == 8
+}
+
+test "deleting" {
+    assert after_keys("abc|", "Backspace") == "ab|"
+    assert after_keys("a[bc|d", "Backspace") == "a|d"
+    assert after_keys("|abc", "Backspace") == "|abc"
+    assert after_keys("a|bc", "Delete") == "a|c"
+    assert after_keys("one two|", "Option+Backspace") == "one |"
+    assert after_keys("one| two three", "Option+Delete") == "one| three"
+    assert after_keys("one two| three", "Cmd+Backspace") == "| three"
+    assert after_keys("one\n|two", "Cmd+Backspace") == "one|two"
+    assert after_keys("one t|wo\nx", "Ctrl+k") == "one t|\nx"
+    assert after_keys("one t|wo\nx", "Ctrl+k Ctrl+k Ctrl+y") == "one t\n|x"
+    assert after_keys("x👨‍👩‍👧‍👦|", "Backspace") == "x|"
+    assert after_keys("e\u{301}|", "Backspace") == "|"
+    // A Hebrew point and a Thai vowel are keys of their own.
+    assert after_keys("ש\u{5B8}|", "Backspace") == "ש|"
+    assert after_keys("กี|", "Backspace") == "ก|"
+    assert after_keys("ab|c", "Ctrl+t") == "acb|"
+    assert after_keys("abc|", "Ctrl+t") == "acb|"
+}
+
+test "undo goes back by steps that make sense" {
+    let d = desk("|")
+    for key in ["h", "e", "y"] { let _ = d.press(key) }
+    let _ = d.press("Enter")
+    for key in ["y", "o", "u"] { let _ = d.press(key) }
+    assert d.shown() == "hey\nyou|"
+    let _ = d.press("Cmd+z")
+    assert d.shown() == "hey\n|"
+    let _ = d.press("Cmd+z")
+    assert d.shown() == "|"
+    assert !d.press("Cmd+z").changed
+    let _ = d.press("Shift+Cmd+Z Shift+Cmd+Z")
+    assert d.shown() == "hey\nyou|"
+    // Correcting while typing is part of the typing.
+    d.write("|")
+    let _ = d.press("a b x Backspace c")
+    assert d.shown() == "abc|"
+    let _ = d.press("Cmd+z")
+    assert d.shown() == "|"
+    // Moving the caret begins a new step, and so does a pause.
+    d.write("|")
+    let _ = d.press("a b ArrowLeft c")
+    d.field.pause()
+    let _ = d.press("d Cmd+z")
+    assert d.shown() == "ac|b"
+    let _ = d.press("Cmd+z")
+    assert d.shown() == "a|b"
+    // A selection comes back with what was in it.
+    d.write("one [two| three")
+    let _ = d.press("x Cmd+z")
+    assert d.shown() == "one [two| three"
+    // Typing after undo forgets what was undone.
+    let _ = d.press("y Cmd+z z")
+    assert !d.field.can_redo()
+    // Several characters deleted one after the other are one step.
+    d.write("abcd|")
+    let _ = d.press("Backspace Backspace Backspace")
+    assert d.shown() == "a|"
+    let _ = d.press("Cmd+z")
+    assert d.shown() == "abcd|"
+}
+
+test "an input method marks its text until it has decided" {
+    let d = desk("a[bc|d")
+    let lines = d.lines()
+    let _ = d.field.apply(Command.Mark { text: "か", from: 3, to: 3 }, lines)
+    assert d.shown() == "aか|d" && d.field.marked == .Some((1, 4))
+    let _ = d.field.apply(Command.Mark { text: "かん", from: 6, to: 6 }, lines)
+    let _ = d.field.apply(Command.Mark { text: "漢字", from: 0, to: 3 }, lines)
+    assert d.shown() == "a[漢|字d"
+    let _ = d.field.apply(Command.Commit { text: "漢字" }, lines)
+    assert d.shown() == "a漢字|d" && d.field.marked is .None
+    // All of it is one step.
+    let _ = d.press("Cmd+z")
+    assert d.shown() == "a[bc|d"
+    // Giving up leaves nothing behind, not even a step.
+    d.write("ab|")
+    let _ = d.field.apply(Command.Mark { text: "´", from: 2, to: 2 }, lines)
+    let _ = d.field.apply(Command.Mark { text: "", from: 0, to: 0 }, lines)
+    assert d.shown() == "ab|" && !d.field.can_undo() && d.field.marked is .None
+    // Another key keeps the text as it is.
+    let _ = d.field.apply(Command.Mark { text: "x", from: 1, to: 1 }, lines)
+    let _ = d.press("ArrowLeft")
+    assert d.shown() == "ab|x" && d.field.marked is .None
+    // The accent menu replaces the letter that was typed.
+    d.write("cafe|")
+    let _ = d.field.apply(Command.Replace { from: 3, to: 4, text: "é" }, lines)
+    assert d.shown() == "café|"
+}
+
+test "a field with one line takes no line breaks, and Enter ends it" {
+    let f = Field.new("", Rules {})
+    let none = Lines.plain("")
+    assert f.apply(Command.Insert { text: "one\r\ntwo\nthree\u{7}\n\n" }, none).changed
+    assert f.text == "one two three"
+    let out = f.apply(.NewLine, none)
+    assert out.submits && !out.changed && f.text == "one two three"
+    let _ = f.apply(Command.Move { to: .Up, extends: false }, none)
+    assert f.cursor.caret.at == 0
+    let _ = f.apply(Command.Move { to: .Down, extends: true }, none)
+    assert f.selected() == "one two three"
+    let area = Field.new("", Rules { lines: true })
+    let _ = area.apply(Command.Insert { text: "\r\na\rb\r\n\n" }, none)
+    assert area.text == "\na\nb\n\n"
+}
+
+test "maxlength counts as scripts do, and never cuts a character" {
+    let none = Lines.plain("")
+    let f = Field.new("ab", Rules { max_units: .Some(5) })
+    assert f.apply(Command.Insert { text: "cdef" }, none).changed
+    assert f.text == "abcde"
+    assert !f.apply(Command.Insert { text: "x" }, none).changed
+    // What is selected makes room.
+    f.select(1, 4)
+    let _ = f.apply(Command.Insert { text: "👍🏽z" }, none)
+    // The thumb has four units, and three are free.
+    assert f.text == "abcde" && f.selected() == "bcd"
+    let _ = f.apply(Command.Insert { text: "👍z" }, none)
+    assert f.text == "a👍ze" && units(f.text) == 5
+    // A longer value from the page stays, and can only get shorter.
+    let long = Field.new("abcdefgh", Rules { max_units: .Some(5) })
+    assert !long.apply(Command.Insert { text: "x" }, none).changed
+    assert long.apply(Command.Delete { to: .Back }, none).changed
+    assert Field.new("", Rules { numeric: true }).text == ""
+    let n = Field.new("", Rules { numeric: true })
+    let _ = n.apply(Command.Insert { text: "12a.5€" }, none)
+    assert n.text == "12.5"
+}
+
+test "nobody copies a password or finds its words" {
+    let none = Lines.plain("open sesame")
+    let f = Field.new("open sesame", Rules { secret: true })
+    let _ = f.apply(.SelectAll, none)
+    assert f.apply(.Copy, none).copy is .None
+    let cut = f.apply(.Cut, none)
+    assert cut.copy is .None && !cut.changed && f.text == "open sesame"
+    assert f.selected() == ""
+    f.select(6, 6)
+    let _ = f.apply(Command.Move { to: .WordLeft, extends: false }, none)
+    assert f.cursor.caret.at == 0
+    f.press(Caret { at: 6 }, 2, false)
+    assert f.cursor.from() == 0 && f.cursor.to() == 11
+    let _ = f.apply(.Kill, none)
+    let _ = f.apply(.Yank, none)
+    assert f.text == ""
+}
+
+test "the clipboard is the caller's" {
+    let d = desk("one [two| three")
+    assert d.press("Cmd+c").copy == .Some("two")
+    let cut = d.press("Cmd+x")
+    assert cut.copy == .Some("two") && cut.changed && d.shown() == "one | three"
+    assert d.press("Cmd+v").wants_paste
+    // Nothing selected, nothing copied: the clipboard keeps what it has.
+    assert d.press("Cmd+c").copy is .None
+    let fixed = Field.new("fixed", Rules { read_only: true })
+    let none = Lines.plain("fixed")
+    let _ = fixed.apply(.SelectAll, none)
+    assert fixed.apply(.Cut, none).copy == .Some("fixed")
+    assert !fixed.apply(Command.Insert { text: "x" }, none).changed && !fixed.apply(Command.Delete { to: .Back }, none).changed && !fixed.apply(.Paste, none).wants_paste
+    assert fixed.text == "fixed" && fixed.apply(.NewLine, none).submits
+}
+
+test "the mouse takes characters, words and paragraphs" {
+    let d = desk("one two-three four\nnext")
+    let lines = d.lines()
+    // Right of the middle of a character is behind it.
+    assert lines.nearest(4.0, 5.0) == Caret { at: 0 }
+    assert lines.nearest(6.0, 5.0).at == 1
+    assert lines.nearest(900.0, 5.0).at == 18 && lines.nearest(-5.0, 900.0).at == 19
+    d.field.press(lines.nearest(52.0, 5.0), 2, false)
+    assert d.shown() == "one [two|-three four\nnext"
+    // The second word is taken as a whole on the way, the first one stays.
+    d.field.drag(lines.nearest(96.0, 5.0))
+    assert d.shown() == "one [two-three| four\nnext"
+    d.field.drag(lines.nearest(12.0, 5.0))
+    assert d.shown() == "|one two[-three four\nnext"
+    d.field.press(lines.nearest(52.0, 5.0), 3, false)
+    assert d.shown() == "[one two-three four|\nnext"
+    // The end that is nearer moves.
+    d.field.press(lines.nearest(41.0, 5.0), 1, false)
+    d.field.press(lines.nearest(100.0, 5.0), 1, true)
+    assert d.shown() == "one [two-th|ree four\nnext"
+    d.field.press(lines.nearest(52.0, 5.0), 2, false)
+    d.field.press(lines.nearest(11.0, 5.0), 1, true)
+    assert d.shown() == "o|ne two[-three four\nnext"
+}
+
+test "a ligature has a place for the caret inside" {
+    let d = desk("of|ice")
+    assert d.lines().caret(d.field.cursor.caret).x == 20.0
+    assert d.lines().nearest(27.0, 5.0).at == 3
+}
+
+test "passwords show dots, and their places are found all the same" {
+    let p = page_of("<input id=t type=password value='añb€' style='width:200px'>")
+    let node = p.named("t")
+    let lines = Lines.of(p.tree, p.parts(node), "añb€", true, p.first_line(node))
+    assert [lines.caret(Caret { at }).x for at in [0u64, 1, 3, 4, 7]] == [0.0, 10.0, 20.0, 30.0, 40.0]
+    assert lines.nearest(21.0, 5.0).at == 3
+}
+
+test "the caret of an empty field or line has a place" {
+    let p = page_of("<input id=t placeholder='Your name' style='width:200px'>")
+    let node = p.named("t")
+    assert Lines.of(p.tree, p.parts(node), "", false, p.first_line(node)).caret(Caret {}) == base.Rect { x: 0.0, y: 0.0, w: 1.0, h: 20.0 }
+    // Lines 1, 3, 4 and 6 are empty.
+    let d = desk("\na\n\n\nb\n")
+    let lines = d.lines()
+    assert [lines.caret(Caret { at }).y for at in [0u64, 1, 3, 4, 5, 7]] == [0.0, 20.0, 40.0, 60.0, 80.0, 100.0]
+    assert [r.y for r in lines.marked(0, 7)] == [0.0, 20.0, 20.0, 40.0, 60.0, 80.0, 80.0]
+}
+
+test "lines of an older text aren't taken for the present one" {
+    // The same length, but the Hebrew letter has two bytes where there were two letters.
+    let d = desk("abcd|")
+    let old = d.lines()
+    d.field.set_text("aשd")
+    d.field.select(4, 4)
+    for m in [Motion.Left, .Left, .Left, .Up, .Down, .LineLeft] {
+        let _ = d.field.apply(Command.Move { to: m, extends: false }, old)
+        assert d.field.text.is_char_boundary(d.field.cursor.caret.at)
+    }
+    assert old.fits("abcd") && !old.fits("abce")
+}
+
+test "keys that aren't for a text" {
+    assert command_for("Escape", "\u{1B}", Keys {}) is .None
+    assert command_for("F1", "\u{F704}", Keys {}) is .None
+    assert command_for("Tab", "\t", Keys {}) is .None
+    assert command_for("r", "r", Keys { command: true }) is .None
+    assert command_for("PageDown", "", Keys {}) is .None
+    // Option types other characters.
+    assert command_for("g", "©", Keys { option: true }) == .Some(Command.Insert { text: "©" })
+}
+
+@overflow(wrap)
+fn roll(mut state: u64, below: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15
+    let z = (state ^ (state >> 30)) * 0xBF58_476D_1CE4_E5B9
+    ((z ^ (z >> 27)) >> 8) % below
+}
+
+priv fn any_text(mut state: u64) -> str {
+    let pieces = ["a", "word ", "\n", " ", "é", "e\u{301}", "👩‍💻", "🇪🇸", "שלום", "سلام", "漢字", "fi", "\t", "x", "1.5", "กี"]
+    let out = ""
+    for _ in 0..roll(mut state, 6) { out.push(pieces[roll(mut state, pieces.len())]) }
+    out
+}
+
+test "any commands leave a sound field, and undo leads back to the start" (seed: u64) {
+    let state = seed * 7919 + 1
+    let motions: Vec<Motion> = [.Left, .Right, .Back, .Forward, .WordLeft, .WordRight, .WordBack, .WordForward, .LineLeft, .LineRight, .LineStart, .LineEnd, .Up, .Down, .ParagraphStart, .ParagraphEnd, .ParagraphBack, .ParagraphForward, .Start, .End]
+    for round in 0..6 {
+        let first = any_text(mut state)
+        let d = desk(first, 8, round % 3 == 2)
+        d.field.rules = Rules { lines: true, secret: round % 5 == 4 }
+        let lines = d.lines()
+        for _ in 0..60 {
+            // Mostly without a new layout, as when keys come fast.
+            if roll(mut state, 8) == 0 { lines = d.lines() }
+            let size = d.field.text.len()
+            let c: Command = match roll(mut state, 16) {
+                0 | 1 | 2 | 3 | 4 => Command.Move { to: motions[roll(mut state, motions.len())], extends: roll(mut state, 2) == 0 }
+                5 | 6 => Command.Delete { to: motions[roll(mut state, motions.len())] }
+                7 | 8 | 9 => Command.Insert { text: any_text(mut state) }
+                10 => Command.NewLine
+                11 => Command.Mark { text: any_text(mut state), from: roll(mut state, 9), to: roll(mut state, 9) }
+                12 => Command.Commit { text: any_text(mut state) }
+                13 => Command.Replace { from: roll(mut state, size + 3), to: roll(mut state, size + 3), text: any_text(mut state) }
+                14 => if roll(mut state, 2) == 0 { Command.Undo } else { Command.Redo }
+                _ => match roll(mut state, 5) { 0 => Command.SelectAll, 1 => Command.Cut, 2 => Command.Transpose, 3 => Command.Kill, _ => Command.Yank }
+            }
+            let old = d.field.text.clone()
+            let out = d.field.apply(move c, lines)
+            assert out.changed || d.field.text == old
+            if roll(mut state, 10) == 0 { d.field.press(lines.nearest(roll(mut state, 90).to_f32(), roll(mut state, 90).to_f32()), roll(mut state, 4).to_u32(), roll(mut state, 2) == 0); d.field.drag(lines.nearest(roll(mut state, 90).to_f32(), roll(mut state, 90).to_f32())) }
+            let (a, b) = (d.field.cursor.caret.at, d.field.cursor.anchor)
+            assert d.field.text.is_char_boundary(a) && d.field.text.is_char_boundary(b)
+            if d.field.marked is .Some((x, y)) { assert x < y && d.field.text.is_char_boundary(x) && d.field.text.is_char_boundary(y) }
+            let r = lines.caret(d.field.cursor.caret)
+            assert std.f32.is_finite(r.x) && std.f32.is_finite(r.y)
+        }
+        // A change of its own forgets what was undone last, so that redoing ends where undoing begins.
+        let _ = d.field.apply(Command.Insert { text: "end" }, lines)
+        let last = d.field.text.clone()
+        while d.field.can_undo() { let _ = d.field.apply(.Undo, lines) }
+        assert d.field.text == first
+        while d.field.can_redo() { let _ = d.field.apply(.Redo, lines) }
+        assert d.field.text == last
+    }
+}

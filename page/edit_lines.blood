@@ -1,0 +1,306 @@
+/// Lines of text as they are on the screen: where each character stands, for the caret, the mouse and the arrow keys.
+///
+/// The bytes are those of one text: the value of a field, or the text of a page in a `Reading`. Only this file looks at fragments.
+namespace page.edit
+
+/// Where the caret is: before the byte `at`. The end of a wrapped line and the start of the next one are the same byte, and so are the two sides of a place where the direction changes. `upstream` says that the caret belongs to the character before it.
+@derive(Copy, Eq, Show) pub struct Caret { pub at: u64 = 0, pub upstream: bool = false }
+
+/// One character, from `left` to `right`.
+@derive(Copy, Eq, Show) struct Cell { start: u64, end: u64, left: f32, right: f32, rtl: bool }
+
+/// `end` leaves out the line break that ends the line. `wraps` says that there is none, and that the text goes on in the next line. The cells go from left to right. `x` is where a caret stands when there are none.
+struct Line { start: u64, end: u64, wraps: bool, x: f32, y: f32, h: f32, cells: Vec<Cell> }
+
+/// The lines of a text from first to last. There is always one.
+pub struct Lines {
+    priv list: Vec<Line>
+    /// A hash of the text they are for. After a change they no longer fit, even when the length is the same.
+    priv stamp: u64
+    /// Whether the text as a whole runs from right to left.
+    priv rtl: bool
+}
+
+/// A piece of a line, before it is put into one.
+struct Strip { start: u64, x: f32, y: f32, h: f32, cells: Vec<Cell> }
+
+/// The characters of a piece of text that starts at `x`. `place` turns the bytes that the glyphs name into those of `all`.
+fn cells_of(all: str, runs: [text.Run], x: f32, place: |u32| -> u64) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let pen = x
+    for run in runs {
+        // The glyphs of one cluster go together. In the order of the text, which in a run from right to left is the other way around.
+        let groups: Vec<(u32, f32, f32)> = []
+        for g in run.glyphs {
+            let last = groups.len()
+            if last > 0 && groups[last - 1].0 == g.cluster { groups[last - 1].2 = pen + g.advance } else { groups.push((g.cluster, pen, pen + g.advance)) }
+            pen += g.advance
+        }
+        if run.rtl { groups.reverse() }
+        let first = out.len()
+        let i: u64 = 0
+        while i < groups.len() {
+            let start = all.floor_char_boundary(std.num.min(place(groups[i].0), all.len()))
+            let (left, right) = (groups[i].1, groups[i].2)
+            // A character of several clusters is one place for the caret.
+            let whole = if start < all.len() { std.text.next_grapheme(all, start) } else { start }
+            i += 1
+            while i < groups.len() && place(groups[i].0) < whole {
+                left = std.f32.min(left, groups[i].1)
+                right = std.f32.max(right, groups[i].2)
+                i += 1
+            }
+            let end = all.floor_char_boundary(std.num.min(if i < groups.len() { place(groups[i].0) } else { place(run.end) }, all.len()))
+            if end <= start { continue }
+            // A ligature has a place for the caret between each two of its letters.
+            let count: u64 = 0
+            let at = start
+            while at < end { at = std.text.next_grapheme(all, at); count += 1 }
+            at = start
+            for k in 0..count {
+                let next = std.num.min(std.text.next_grapheme(all, at), end)
+                let (a, b) = (k.to_f32() / count.to_f32(), (k + 1).to_f32() / count.to_f32())
+                let w = right - left
+                out.push(if run.rtl { Cell { start: at, end: next, left: right - w * b, right: right - w * a, rtl: true } } else { Cell { start: at, end: next, left: left + w * a, right: left + w * b, rtl: false } })
+                at = next
+            }
+        }
+        if run.rtl { turn(mut out, first) }
+    }
+    out
+}
+
+/// Turns the cells from `first` on around.
+priv fn turn(mut cells: Vec<Cell>, first: u64) {
+    let (a, b) = (first, cells.len())
+    while a + 1 < b {
+        b -= 1
+        cells.swap(a, b)
+        a += 1
+    }
+}
+
+/// The lines of a field. `parts` are the fragments that show its text, in any order. `first` is the content box of the first line, where the caret stands while there is no text: such a field may show a placeholder, whose fragments don't count.
+pub fn Lines.of(tree: layout.Tree, parts: [u32], value: str, secret: bool, first: base.Rect, rtl: bool = false) -> Lines {
+    // Where each character of a secret starts, since dots are shown for them.
+    let starts: Vec<u64> = []
+    if secret {
+        let at: u64 = 0
+        while at < value.len() {
+            starts.push(at)
+            at += std.text.decode_char(value, at).len
+        }
+    }
+    let strips: Vec<Strip> = []
+    if !value.is_empty() {
+        for p in parts {
+            if p.to_u64() >= tree.fragments.len() { continue }
+            let f = tree.fragments[p.to_u64()]
+            let content = f.content
+            // An ellipsis or a hyphen has no bytes of its own.
+            if content is .Text { runs, start, end, .. } && end > start {
+                let cells = cells_of(value, runs, f.rect.x) { byte => if !secret { byte.to_u64() } else if byte.to_u64() / 3 < starts.len() { starts[byte.to_u64() / 3] } else { value.len() } }
+                if !cells.is_empty() { strips.push(strip_of(move cells, f.rect)) }
+            }
+        }
+    }
+    strips.sort_by { a, b => a.start.cmp(b.start) }
+    Lines.build(value, move strips, first, rtl)
+}
+
+fn strip_of(move cells: Vec<Cell>, rect: base.Rect) -> Strip {
+    let start = cells[0].start
+    for c in cells { start = std.num.min(start, c.start) }
+    Strip { start, x: rect.x, y: rect.y, h: rect.h, cells: move cells }
+}
+
+/// Lines without places, for a text that isn't laid out: only its own line breaks count.
+pub fn Lines.plain(all: str) -> Lines { Lines.build(all, [], base.Rect {}, false) }
+
+/// Puts pieces, which are in the order of the text, into lines. A line break of the text always starts a new line, which may have no piece at all.
+fn Lines.build(all: str, move strips: Vec<Strip>, first: base.Rect, rtl: bool) -> Lines {
+    let list: Vec<Line> = []
+    // The lines that a fragment gave a place.
+    let known: Vec<bool> = []
+    let edge = if rtl { first.right() } else { first.x }
+    let b: [u8] = all
+    let next: u64 = 0
+    let start: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(b, start, b.len(), 10u8)
+        let begun = list.len()
+        while next < strips.len() && strips[next].start < std.num.max(end, start + 1) {
+            let last = list.len()
+            let (y, h) = (strips[next].y, strips[next].h)
+            let cells = std.mem.replace(mut strips[next].cells, [])
+            if last > begun && y + h / 2.0 >= list[last - 1].y && y + h / 2.0 <= list[last - 1].y + list[last - 1].h {
+                let line = list[last - 1].y
+                list[last - 1].cells.append_move(move cells)
+                // A smaller letter on the same line doesn't make it lower.
+                let bottom = std.f32.max(line + list[last - 1].h, y + h)
+                list[last - 1].y = std.f32.min(line, y)
+                list[last - 1].h = bottom - list[last - 1].y
+            } else {
+                let at = if last > begun { strips[next].start } else { start }
+                if last > begun {
+                    list[last - 1].end = at
+                    list[last - 1].wraps = true
+                }
+                list.push(Line { start: at, end, wraps: false, x: edge, y, h, cells: move cells })
+                known.push(true)
+            }
+            next += 1
+        }
+        if list.len() == begun {
+            list.push(Line { start, end, wraps: false, x: edge, y: first.y, h: first.h, cells: [] })
+            known.push(false)
+        }
+        if end >= b.len() { break }
+        start = end + 1
+    }
+    for i in 0..list.len() { if list[i].cells.len() > 1 { list[i].cells.sort_by { a, b => if a.left < b.left { std.Ordering.Less } else if a.left > b.left { std.Ordering.Greater } else { a.start.cmp(b.start) } } } }
+    place_empty(mut list, known, first.h)
+    Lines { list: move list, stamp: stamp_of(all), rtl }
+}
+
+/// Empty lines have no fragment. They stand at equal distances between the lines around them.
+priv fn place_empty(mut list: Vec<Line>, known: Vec<bool>, height: f32) {
+    let pitch = height
+    let least = std.f32.INFINITY
+    let before: Option<u64> = .None
+    for i in 0..list.len() {
+        if !known[i] { continue }
+        if before is .Some(p) {
+            let d = (list[i].y - list[p].y) / (i - p).to_f32()
+            if d > 0.0 { least = std.f32.min(least, d) }
+            for k in p + 1..i {
+                list[k].y = list[p].y + d * (k - p).to_f32()
+                list[k].h = list[p].h
+            }
+        }
+        before = .Some(i)
+    }
+    let .Some(last) = before else {
+        for i in 1..list.len() { list[i].y = list[0].y + height * i.to_f32() }
+        return
+    }
+    pitch = if least < std.f32.INFINITY { least } else { list[last].h }
+    for i in last + 1..list.len() {
+        list[i].y = list[last].y + pitch * (i - last).to_f32()
+        list[i].h = list[last].h
+    }
+    let first = known.find_index({ k => k }) ?? 0
+    for i in 0..first {
+        list[i].y = list[first].y - pitch * (first - i).to_f32()
+        list[i].h = list[first].h
+    }
+}
+
+priv fn stamp_of(all: str) -> u64 {
+    let h = std.hash.Xxh64.new(0)
+    h.update(all)
+    h.finish()
+}
+
+/// Whether the lines are those of this text.
+fn Lines.fits(l: Lines, all: str) -> bool { l.stamp == stamp_of(all) }
+
+/// The line that a caret is on.
+fn Lines.line_of(l: Lines, c: Caret) -> u64 {
+    let lo: u64 = 0
+    let hi = l.list.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if l.list[mid].start <= c.at { lo = mid } else { hi = mid }
+    }
+    if c.upstream && lo > 0 && l.list[lo].start == c.at && l.list[lo - 1].wraps { lo - 1 } else { lo }
+}
+
+/// The place between two cells, counted from the left, where a caret stands.
+fn Line.slot(t: Line, c: Caret) -> u64 {
+    let n = t.cells.len()
+    let other: Option<u64> = .None
+    for i in 0..n {
+        let k = t.cells[i]
+        if k.end == c.at {
+            let slot = if k.rtl { i } else { i + 1 }
+            if c.upstream { return slot }
+            other = .Some(slot)
+        }
+        if k.start == c.at {
+            let slot = if k.rtl { i + 1 } else { i }
+            if !c.upstream { return slot }
+            if other is .None { other = .Some(slot) }
+        }
+    }
+    if other is .Some(slot) { return slot }
+    // Behind the last character that has a place, such as after spaces at the end of a line.
+    let best: Option<u64> = .None
+    for i in 0..n { if t.cells[i].end <= c.at && (best is .None || t.cells[i].end > t.cells[best ?? 0].end) { best = .Some(i) } }
+    if best is .Some(i) { if t.cells[i].rtl { i } else { i + 1 } } else { 0 }
+}
+
+fn Line.x_of(t: Line, slot: u64) -> f32 { if t.cells.is_empty() { t.x } else if slot == 0 { t.cells[0].left } else { t.cells[slot - 1].right } }
+
+/// The caret after going over a cell to the right (`right`) or to the left.
+fn Cell.passed(c: Cell, right: bool) -> Caret { if right != c.rtl { Caret { at: c.end, upstream: true } } else { Caret { at: c.start } } }
+
+/// Where the caret is drawn, in the coordinates of the fragments. It is a pixel wide.
+pub fn Lines.caret(l: Lines, c: Caret) -> base.Rect {
+    let t = l.list[l.line_of(c)]
+    base.Rect { x: t.x_of(t.slot(c)), y: t.y, w: 1.0, h: t.h }
+}
+
+/// The place in the text that is nearest to a point.
+pub fn Lines.nearest(l: Lines, x: f32, y: f32) -> Caret {
+    let best: u64 = 0
+    let least = (std.f32.INFINITY, std.f32.INFINITY)
+    for i in 0..l.list.len() {
+        let t = l.list[i]
+        let down = std.f32.max(std.f32.max(t.y - y, y - (t.y + t.h)), 0.0)
+        let (left, right) = if t.cells.is_empty() { (t.x, t.x) } else { (t.cells[0].left, t.cells[t.cells.len() - 1].right) }
+        let side = std.f32.max(std.f32.max(left - x, x - right), 0.0)
+        if down < least.0 || down == least.0 && side < least.1 {
+            least = (down, side)
+            best = i
+        }
+    }
+    l.on_line(best, x)
+}
+
+/// The place on a line that is nearest to `x`.
+fn Lines.on_line(l: Lines, i: u64, x: f32) -> Caret {
+    let t = l.list[i]
+    let n = t.cells.len()
+    if n == 0 { return Caret { at: t.start } }
+    let lo: u64 = 0
+    let hi = n
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if t.cells[mid].left <= x { lo = mid } else { hi = mid }
+    }
+    let c = t.cells[lo]
+    c.passed(x >= (c.left + c.right) / 2.0)
+}
+
+/// The rectangles behind the text from `from` to `to`. A line break in it shows as a narrow piece at the end of its line.
+pub fn Lines.marked(l: Lines, from: u64, to: u64) -> Vec<base.Rect> {
+    let out: Vec<base.Rect> = []
+    if from >= to { return out }
+    for i in l.line_of(Caret { at: from })..l.list.len() {
+        let t = l.list[i]
+        if t.start >= to && i > 0 { break }
+        let first = out.len()
+        for c in t.cells {
+            if c.start < from || c.end > to { continue }
+            let last = out.len()
+            if last > first && std.f32.abs(out[last - 1].right() - c.left) < 0.5 { out[last - 1].w = c.right - out[last - 1].x } else { out.push(base.Rect { x: c.left, y: t.y, w: c.right - c.left, h: t.h }) }
+        }
+        if !t.wraps && t.end >= from && t.end < to && i + 1 < l.list.len() {
+            let w = t.h / 4.0
+            let x = t.x_of(t.slot(Caret { at: t.end, upstream: true }))
+            out.push(base.Rect { x: if l.rtl { x - w } else { x }, y: t.y, w, h: t.h })
+        }
+    }
+    out
+}
