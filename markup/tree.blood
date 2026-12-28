@@ -7,7 +7,7 @@ pub const MAX_DEPTH: u64 = 512
 pub const MAX_OPEN: u64 = 2048
 /// Formatting elements that are remembered for reopening. The oldest is forgotten first.
 pub const MAX_FORMATTING: u64 = 512
-/// Parsing stops when the document has this many nodes.
+/// Parsing stops when it has made this many nodes, those of scripts that ran meanwhile included.
 pub const MAX_NODES: u64 = 2097152
 
 @derive(Copy, Eq, Show)
@@ -237,6 +237,8 @@ fn Tree.place(t: Tree, doc: dom.Document) -> Place { t.place_in(doc, t.open[std.
 
 /// "Insert a foreign element": makes the element, puts it in its place and opens it.
 fn Tree.insert(mut t: Tree, mut doc: dom.Document, e: Open, move attrs: Vec<dom.Attr>) -> dom.NodeId {
+    // One run of characters can open an element in its middle: the body, or a formatting element again.
+    t.flush_text(mut doc)
     let at = t.place(doc)
     let id = doc.create_element_of(e.name, e.space, move attrs)
     if e.is(.Template) {

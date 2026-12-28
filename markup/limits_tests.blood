@@ -30,17 +30,23 @@ priv fn depth_of(doc: dom.Document, root: dom.NodeId) -> u64 {
 /// The most an element can be moved down by repairs after it was closed. The parser itself puts nothing deeper than `MAX_DEPTH`.
 priv const DEEPEST: u64 = 2 * MAX_DEPTH
 
-priv const PIECES: [str; 96] = [
+priv const PIECES: [str; 99] = [
     "<a href=x>", "</a>", "<b>", "</b>", "<i class='q'>", "</i>", "<p>", "</p>", "<div>", "</div>", "<table>", "</table>", "<tr>", "</tr>", "<td>", "</td>",
     "<th>", "<tbody>", "</tbody>", "<caption>", "</caption>", "<col>", "<colgroup>", "</colgroup>", "<select>", "</select>", "<option>", "<optgroup>", "<hr>", "<input type=hidden>", "<input>", "<button>",
     "</button>", "<svg>", "</svg>", "<math>", "</math>", "<mi>", "<annotation-xml encoding=text/html>", "<foreignObject>", "<desc>", "<title>", "</title>", "<template>", "</template>", "<script>", "</script>", "<!--",
     "-->", "<style>", "</style>", "<textarea>", "</textarea>", "<form>", "</form>", "<li>", "<ul>", "</ul>", "<dd>", "<dt>", "<h1>", "</h2>", "<nobr>", "<font size=1>",
     "<frameset>", "</frameset>", "<frame>", "<html a=b>", "<body c=d>", "</body>", "</html>", "<head>", "</head>", "<noscript>", "</noscript>", "<applet>", "</applet>", "<![CDATA[", "]]>", "<?x y?>",
     "<!doctype html>", " ", "\n", "x", "&amp;", "&notin", "&#x41;", "&", "<", "\u{0}", "é", "</", "<plaintext>", "<br/>", "</br>", "<image>",
+    "\ny", " z ", "&#10;w",
+]
+
+/// The beginnings of pages, to get into the modes that a soup rarely reaches by itself.
+priv const STARTS: [str; 10] = [
+    "", "<html>", "<head>", "<head></head>", "<body>", "</body>", "<table>", "<table><colgroup>", "<frameset></frameset>", "<!doctype html><head><noscript>",
 ]
 
 priv fn soup(mut r: std.rand.Rng, n: u64) -> str {
-    let s = ""
+    let s = STARTS[r.below(STARTS.len())].clone()
     // A few pieces at a time come up often, so that they meet each other.
     let few = [r.below(PIECES.len()) for _ in 0..12]
     for _ in 0..n { s.push(PIECES[if r.below(3) == 0 { r.below(PIECES.len()) } else { few[r.below(12)] }]) }
@@ -49,8 +55,8 @@ priv fn soup(mut r: std.rand.Rng, n: u64) -> str {
 
 test "any soup of tags gives a sound tree, in one piece or many" (seed: u64) {
     let r = std.rand.seeded(seed)
-    for _ in 0..150 {
-        let html = soup(mut r, 1 + r.below(120))
+    for _ in 0..400 {
+        let html = soup(mut r, 1 + r.below(if r.below(2) == 0 { 8 } else { 120 }))
         let scripting = r.below(2) == 0
         let whole = parse(html, Options { charset: .Some("utf-8"), scripting }, base.fixed_key())
         assert depth_of(whole, dom.DOCUMENT) <= DEEPEST
@@ -68,6 +74,42 @@ test "any soup of tags gives a sound tree, in one piece or many" (seed: u64) {
         while p.step(mut doc) != .Done {}
         assert inner_html(doc, dom.DOCUMENT, scripting) == inner_html(whole, dom.DOCUMENT, scripting)
     }
+}
+
+/// The first script to end writes `text`, in pieces, and parses some of them before it goes on.
+test "what a script writes counts as if it stood there" (seed: u64) {
+    let r = std.rand.seeded(seed + 300)
+    let written: u64 = 0
+    for _ in 0..300 {
+        let options = Options { charset: .Some("utf-8"), scripting: true }
+        let html = "${soup(mut r, r.below(20))}<script></script>${soup(mut r, r.below(20))}"
+        let text = soup(mut r, 1 + r.below(12))
+        let doc = dom.Document.new(base.fixed_key())
+        let p = Parser.new(options)
+        p.feed(html)
+        p.finish()
+        let expected = html.clone()
+        while true {
+            let step = p.step(mut doc)
+            if step == .Done { break }
+            if !(step is .Script { .. }) || expected != html { continue }
+            let d = p.tokenizer.input.bytes.view_of()
+            let at = p.tokenizer.input.pos
+            expected = "${std.text.from_utf8_lossy(d[..at])}$text${std.text.from_utf8_lossy(d[at..])}"
+            written += 1
+            p.begin_script()
+            let from: u64 = 0
+            while from < text.len() {
+                let to = text.floor_char_boundary(std.num.min(from + 3 + r.below(9), text.len()))
+                p.write(text[from..to].clone())
+                if r.below(2) == 0 { while p.step(mut doc) != .Input {} }
+                from = to
+            }
+            p.end_script()
+        }
+        assert inner_html(doc, dom.DOCUMENT, true) == inner_html(parse(expected, options, base.fixed_key()), dom.DOCUMENT, true)
+    }
+    assert written > 50
 }
 
 test "any soup in any element gives a sound fragment" (seed: u64) {
@@ -123,4 +165,12 @@ test "formatting elements that are reopened again and again stop at the limit of
     for i in 0..600 { html.push("<font size=$i>") }
     let doc = parse("<div>$html</div>${repeated("<p>x</p>", 10000)}", Options {}, base.fixed_key())
     assert doc.nodes.len() >= MAX_NODES && doc.nodes.len() < MAX_NODES + 2 * MAX_FORMATTING
+}
+
+test "a document full of old nodes still takes fragments" {
+    let doc = dom.Document.new(base.fixed_key())
+    let div = doc.create_element("div")
+    while doc.nodes.len() < MAX_NODES { let _ = doc.create_fragment() }
+    let f = parse_fragment(mut doc, div, "<p>x")
+    assert inner_html(doc, f) == "<p>x</p>"
 }

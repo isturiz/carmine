@@ -29,3 +29,14 @@ test "attributes" {
     d.set_attr(a, "href", "/y")
     assert d.attr(a, "href") is .Some(v) && v == "/y"
 }
+
+test "doctypes, instructions and fragments" {
+    let d = Document.new(base.fixed_key())
+    let t = d.create_doctype("html", "-//W3C//DTD HTML 4.01//EN")
+    assert d.names.text(d.node(t).name) == "html" && d.attr(t, "public") is .Some(p) && p == "-//W3C//DTD HTML 4.01//EN"
+    assert d.attr(t, "system").is_none()
+    let i = d.create_instruction("go", "on")
+    assert d.node(i).kind == Kind.Instruction && d.names.text(d.node(i).name) == "go" && d.node(i).text == "on"
+    let f = d.create_fragment()
+    assert d.node(f).parent.is_none() && d.node(f).first.is_none()
+}

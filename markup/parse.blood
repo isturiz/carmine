@@ -29,6 +29,8 @@ pub struct Parser {
     priv is_certain: bool = false
     /// Every byte so far means the same in all encodings that extend ASCII.
     priv is_plain: bool = true
+    /// Nodes that a fragment's document had already. Slots of the arena aren't used again, so a page that lives long can have more than `MAX_NODES` of them.
+    priv nodes_before: u64 = 0
 }
 
 /// Why `step` came back.
@@ -40,7 +42,7 @@ pub enum Step {
     Script { node: dom.NodeId }
     /// A `<meta>` came too late: the page isn't in the encoding it was read in so far. Start over with a new document and a new parser whose `Options.charset` is this encoding's name, and feed it the page from the beginning.
     Restart { encoding: base.Encoding }
-    /// The document is complete.
+    /// The document is complete, or has `MAX_NODES` nodes and takes no more.
     Done
 }
 
@@ -110,7 +112,7 @@ pub fn Parser.begin_script(mut p: Parser) { p.tokenizer.open_input() }
 /// Text that the script wrote and that is still unread is read before the rest of the page.
 pub fn Parser.end_script(mut p: Parser) { p.tokenizer.close_input() }
 
-/// `document.write`: adds `text` after whatever the running script has already written. Call `step` until it says `Input` to have it parsed before the script goes on. Outside of a script, the text goes to the end of the page, which is right for a document that a script has opened; `finish` is then `document.close`.
+/// `document.write`: adds `text` after whatever the running script has already written. Call `step` until it says `Input` to have it parsed before the script goes on (or `Done`, when the document has reached its limit of nodes). Outside of a script, the text goes to the end of the page, which is right for a document that a script has opened; `finish` is then `document.close`.
 pub fn Parser.write(mut p: Parser, text: str) {
     p.tokenizer.input.compact()
     p.tokenizer.input.push(text)
@@ -119,7 +121,7 @@ pub fn Parser.write(mut p: Parser, text: str) {
 /// Parses on. `doc` is always the same document; scripts may change it between two calls.
 pub fn Parser.step(mut p: Parser, mut doc: dom.Document) -> Step {
     loop {
-        if doc.nodes.len() >= MAX_NODES { p.tree.is_done = true }
+        if doc.nodes.len() - p.nodes_before >= MAX_NODES { p.tree.is_done = true }
         if p.tree.is_done { p.tree.flush_text(mut doc); break .Done }
         p.tokenizer.foreign = p.tree.allows_cdata()
         match p.tokenizer.next(mut doc.names) {
@@ -179,6 +181,7 @@ pub fn parse(bytes: [u8], options: Options, key: std.crypto.SipKey) -> dom.Docum
 pub fn parse_fragment(mut doc: dom.Document, context: dom.NodeId, text: str, scripting: bool = false) -> dom.NodeId {
     let root = doc.create_fragment()
     let p = Parser.new(Options { scripting })
+    p.nodes_before = doc.nodes.len()
     let (name, space) = (doc.node(context).name, doc.node(context).space)
     let tag = Tag.from_name(std.text.ascii_lower_str(doc.names.text(name).to_owned()))
     // Nothing asks for the lower-case name of an element that the parser didn't open.
