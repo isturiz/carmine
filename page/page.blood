@@ -76,11 +76,13 @@ pub struct Page {
 }
 
 pub fn Page.new(key: std.crypto.SipKey) -> Page {
+    let doc = dom.Document.new(key)
+    let styles = css.Styles { list: [css.Computed {}], of: [0], before: Map.new<u32, u32>(), after: Map.new<u32, u32>(), marker: Map.new<u32, u32>() }
+    let tree = layout.Tree { fragments: [], size: base.Size {} }
+    let list = paint.list(doc, styles, tree)
     Page {
-        key, window: Window {}, doc: dom.Document.new(key), fonts: text.Fonts.new(), loading: Loading.new(key)
-        styles: css.Styles { list: [css.Computed {}], of: [0], before: Map.new<u32, u32>(), after: Map.new<u32, u32>(), marker: Map.new<u32, u32>() }
-        tree: layout.Tree { fragments: [], size: base.Size {} }
-        list: paint.List { count: 0, background: base.WHITE }
+        key, window: Window {}, doc: move doc, fonts: text.Fonts.new(), loading: Loading.new(key)
+        styles: move styles, tree: move tree, list: move list
         index: Index {}, inner: Map.new<u32, base.Point>(), defaults: Map.new<u32, str>(), scrolls: paint.Scrolls { by_fragment: Map.new<u32, base.Point>() }
         find: Find {}, screen: Screen.new()
     }
