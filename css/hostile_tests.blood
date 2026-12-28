@@ -72,6 +72,45 @@ test "very deep and very long pages" {
     assert run_on(mut wide_page(100_000), "p { counter-increment: x 2147483647 } p::before { content: counter(x) }").before.len() == 100_000
 }
 
+test "shadow trees without measure" {
+    // Many hosts side by side, each with a sheet of its own that names the same things.
+    let d = wide_page(0)
+    let top = dom.NodeId { ix: 1 }
+    let sheets: Vec<Sheet> = []
+    for n in 0u64..3000 {
+        let h = d.create_element("div")
+        d.insert(top, h)
+        let root = d.attach_shadow(h, dom.ShadowOptions {}) ?? dom.NONE
+        for tag in ["p", "slot"] { let e = d.create_element(tag); d.set_attr(e, "class", "a"); d.insert(root, e) }
+        let light = d.create_element("p")
+        d.set_attr(light, "class", "a")
+        d.insert(h, light)
+        let s = parse_sheet(".a { width: ${n}px } :host { left: ${n}px } ::slotted(.a) { height: ${n}px } * { top: 1px } :host:has(.a) { right: 1px }", .Page, mut d.names)
+        s.tree = root
+        sheets.push(move s)
+    }
+    let _ = d.assign_slots()
+    let r = compute(d, sheets, Media { width: 1000.0, height: 800.0 }, Interaction {})
+    let last = d.shadows[2999]
+    assert r.get(last.host).inset[3] == .Some(Length { px: 2999.0 }) && r.get(d.node(last.root).first).width == .Set { to: Length { px: 2999.0 } } && r.get(d.node(last.host).first).height == .Set { to: Length { px: 2999.0 } }
+    // Hosts inside of hosts, with one element that goes through all of their slots.
+    let e = wide_page(0)
+    let one = parse_sheet("p { width: 1px }", .Page, mut e.names)
+    let at = dom.NodeId { ix: 1 }
+    let child = e.create_element("p")
+    for n in 0u64..2000 {
+        let h = e.create_element("div")
+        e.insert(at, h)
+        e.insert(h, child)
+        let root = e.attach_shadow(h, dom.ShadowOptions {}) ?? dom.NONE
+        child = e.create_element("slot")
+        at = root
+    }
+    let _ = e.assign_slots()
+    let q = compute(e, [move one], Media { width: 1000.0, height: 800.0 }, Interaction {})
+    assert q.of.len() == e.nodes.len()
+}
+
 test "numbers without measure" {
     let c = style_with("width: 1e999px; height: calc(1px / 0); margin-left: calc(-1e38px * 1e38); z-index: 99999999999999; font-size: 1e30px; line-height: 1e30; opacity: 1e30; flex-grow: 1e39; position: relative; padding: calc(0px * infinity)")
     assert c.width is .Set { to } && std.f32.is_finite(to.px) && c.height is .Set { to: h } && std.f32.is_finite(h.px) && c.margin[3] is .Some(m) && std.f32.is_finite(m.px)

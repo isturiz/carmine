@@ -1,4 +1,4 @@
-/// Styles a document from its root down, in the order of the tree.
+/// Styles a document from its root down, in the order of the flat tree: a shadow tree stands in the place of its host's children, and those stand in its slots.
 namespace css
 
 /// The style of what has no box: comments, and everything in an element with `display: none`.
@@ -138,7 +138,7 @@ pub fn Run.walk(mut r: Run, e: Env, first: dom.NodeId, mut frames: Vec<Frame>, m
     while true {
         while at.is_none() || (one && frames.len() == base && at != first) {
             if frames.len() <= base { return }
-            at = e.doc.nodes[frames[frames.len() - 1].node.to_u64()].next
+            at = e.doc.flat_next(dom.NodeId { ix: frames[frames.len() - 1].node })
             frames.truncate(frames.len() - 1)
             filters.truncate(filters.len() - FILTER)
         }
@@ -148,20 +148,22 @@ pub fn Run.walk(mut r: Run, e: Env, first: dom.NodeId, mut frames: Vec<Frame>, m
         if n.kind != .Element {
             let style = if n.kind == .Text { r.text_style(parent) } else { HIDDEN }
             r.assign(node, style)
-            at = n.next
+            at = e.doc.flat_next(at)
             continue
         }
         let style = r.element(e, node, parent, filters.view_of()[filters.len() - FILTER..filters.len()])
         r.assign(node, style)
         r.forget_boxes(node)
-        if r.out.list[style.to_u64()].display == .None { r.hide_below(e, at); at = n.next; continue }
+        if r.out.list[style.to_u64()].display == .None { r.hide(e, [at], false); at = e.doc.flat_next(at); continue }
+        if n.role is .Host | .Slot { r.hide(e, left_out(e.doc, at), true) }
         if !r.others.is_empty() { r.boxes(e, node, style) }
-        if n.first.is_none() { at = n.next; continue }
+        let inner = e.doc.flat_first(at)
+        if inner.is_none() { at = e.doc.flat_next(at); continue }
         frames.push(Frame { node, style })
         let from = filters.len() - FILTER
         for w in 0..FILTER { filters.push(filters[from + w]) }
         add_names(mut filters, e.matcher.facts, node, n.name.ix)
-        at = n.first
+        at = inner
     }
 }
 
@@ -200,12 +202,29 @@ priv fn add_names(mut filters: Vec<u64>, f: Facts, node: u32, tag: u32) {
     for i in f.class_from[n]..f.class_from[n + 1] { put = filter_bit(f.classes[i.to_u64()]); filters[base + (put >> 6).to_u64()] |= 1u64 << (put & 63).to_u64() }
 }
 
-/// Nothing below an element without a box is styled.
-pub fn Run.hide_below(mut r: Run, e: Env, root: dom.NodeId) {
-    let at = e.doc.nodes[root.at()].first
-    while !at.is_none() && at != root {
-        if r.out.of[at.at()] != HIDDEN { r.assign(at.ix, HIDDEN); r.forget_boxes(at.ix) }
-        at = e.doc.following(at, root)
+/// The children that a host or a slot doesn't show: those without a slot, and what a slot holds for the case that it gets nothing.
+priv fn left_out(doc: dom.Document, id: dom.NodeId) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    let c = doc.node(id).first
+    while !c.is_none() { if doc.flat_parent(c).is_none() { out.push(c) }; c = doc.node(c).next }
+    out
+}
+
+/// Takes the styles from everything below some nodes, and with `selves` from the nodes too: nothing that has no box is styled.
+pub fn Run.hide(mut r: Run, e: Env, move todo: Vec<dom.NodeId>, selves: bool) {
+    let count = todo.len()
+    let done: u64 = 0
+    while done < todo.len() {
+        let root = todo[done]
+        let at = if done < count && !selves { e.doc.flat_first(root) } else { root }
+        // What the flat tree leaves out below is found on the way and comes later.
+        if done < count && !selves && e.doc.node(root).role is .Host | .Slot { for c in left_out(e.doc, root) { todo.push(c) } }
+        while !at.is_none() {
+            if r.out.of[at.at()] != HIDDEN { r.assign(at.ix, HIDDEN); r.forget_boxes(at.ix) }
+            if e.doc.node(at).role is .Host | .Slot { for c in left_out(e.doc, at) { todo.push(c) } }
+            at = e.doc.flat_following(at, root)
+        }
+        done += 1
     }
 }
 
@@ -228,17 +247,17 @@ pub fn Run.number(mut r: Run, e: Env) {
             r.count_items(e, at.ix, style, mut t, depth)
             if !r.made.is_empty() && r.made.lookup(at.at() * 2) is .Some(b) { r.count(b, mut t, depth + 1); r.out.before.insert(at.ix, r.fill(e, at.ix, b, mut t)) }
             if !r.out.marker.is_empty() && r.out.marker.lookup(at.ix) is .Some(b) && r.extra[b.to_u64()].content != 0 { r.out.marker.insert(at.ix, r.fill(e, at.ix, b, mut t)) }
-            inside = !n.first.is_none()
+            inside = !e.doc.flat_first(at).is_none()
             if !inside { r.after_box(e, at.ix, mut t, depth) }
         }
-        if inside { at = n.first; depth += 1; continue }
-        while !at.is_none() && e.doc.nodes[at.at()].next.is_none() {
-            at = e.doc.nodes[at.at()].parent
+        if inside { at = e.doc.flat_first(at); depth += 1; continue }
+        while !at.is_none() && e.doc.flat_next(at).is_none() {
+            at = e.doc.flat_parent(at)
             depth -= 1
             if depth == 0 || at.is_none() { return }
             r.after_box(e, at.ix, mut t, depth)
         }
-        if !at.is_none() { at = e.doc.nodes[at.at()].next }
+        if !at.is_none() { at = e.doc.flat_next(at) }
     }
 }
 
@@ -265,6 +284,8 @@ pub struct Styler {
     hover: Vec<u32> = []
     active: Vec<u32> = []
     within: Vec<u32> = []
+    /// `Document.era` then: later, the places of nodes may belong to others.
+    era: u32 = 0
     /// How many styles there were after the last time that everything was styled.
     fresh: u64 = 0
     run: Run
@@ -284,7 +305,7 @@ priv fn new_run(nodes: u64, units: Vec<Loaded>, p: Program) -> Run {
 pub fn Styler.new(doc: dom.Document, sheets: Vec<Sheet>, media: Media) -> Styler from {} {
     let missing: Vec<str> = []
     let own = browser_sheet(doc.names, doc.quirks == .Yes, media.scripts, mut missing)
-    let layers: Vec<Layer> = [Layer { up: NOWHERE, name: "" }]
+    let layers: Vec<Layer> = []
     let units = units_of(own, sheets, media, mut layers)
     let used: Vec<u32> = []
     for u in units { for p in u.sheet.selectors.parts { if p is .Class { name } | .Id { name } && name != NOWHERE { used.push(name) } } }
@@ -302,7 +323,8 @@ priv fn units_of(own: view Sheet, sheets: Vec<Sheet>, media: Media, mut layers: 
 /// Styles the whole document.
 pub fn Styler.style(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, at: Interaction) { let _ = s.run_over(doc, sheets, at, .None) }
 
-/// Styles again what a change reaches. `changed` are the nodes whose attributes, text or list of children are others now.
+/// Styles again what a change reaches. `changed` are the nodes whose attributes, text or list of children are others now. In a document with
+/// shadow trees call `Document.assign_slots` first, and add the slots that it returns to `changed`.
 /// Returns the nodes that have another style than before, for layout to start from.
 pub fn Styler.restyle(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, at: Interaction, changed: Vec<dom.NodeId>) -> Vec<dom.NodeId> from {} { s.run_over(doc, sheets, at, .Some(changed)) }
 
@@ -322,13 +344,15 @@ pub fn Styler.roots(s: Styler, doc: dom.Document, at: Interaction, changed: Vec<
         if n.is_none() || n.at() >= doc.nodes.len() { continue }
         // Siblings after it may look at it, and those before it count from the end.
         if t.siblings || doc.node(n).kind != .Element { n = doc.node(n).parent }
+        // A shadow root has no style; its host stands for it.
+        if !n.is_none() && doc.node(n).role == .Shadow { n = doc.node(n).content }
         if n.is_none() { continue }
         if n == dom.DOCUMENT { return .None }
         if !out.contains(n) { out.push(n) }
     }
     // What lies in another root is done with that one.
     let all = [o for o in out]
-    out.retain { o => let p = doc.node(o).parent; let alone = true; while !p.is_none() { if all.contains(p) { alone = false; break }; p = doc.node(p).parent }; alone }
+    out.retain { o => let p = doc.flat_parent(o); let alone = true; while !p.is_none() { if all.contains(p) { alone = false; break }; p = doc.flat_parent(p) }; alone }
     .Some(out)
 }
 
@@ -344,8 +368,10 @@ pub fn Styler.run_over(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, at:
     let part = changed
     // A name that the document didn't have may be one that the browser's sheet speaks of.
     if s.missing.any({ m => doc.names.find(m).is_some() }) { s = Styler.new(doc, sheets, s.media); part = .None }
+    if s.era != doc.era { part = .None }
+    s.era = doc.era
     let roots = if part is .Some(c) { s.roots(doc, at, c) } else { Option<Vec<dom.NodeId>>.None }
-    let layers: Vec<Layer> = [Layer { up: NOWHERE, name: "" }]
+    let layers: Vec<Layer> = []
     let units = units_of(s.own, sheets, s.media, mut layers)
     let facts = gather(doc, s.used)
     s.at = at
@@ -362,7 +388,10 @@ pub fn Styler.run_over(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, at:
     let e = Env { doc, units, program: s.program, matcher, media: s.media, root, hinting, style: if doc.names.find("style") is .Some(a) { a.ix } else { NOWHERE } }
     if roots is .Some(of) {
         for x in of {
-            let up = chain(doc, doc.node(x).parent)
+            let above = doc.flat_parent(x)
+            let up = if above.is_none() { [] } else { chain(doc, above) }
+            // Not shown in any slot, or taken out of the document with what is around it.
+            if above.is_none() || (above != dom.DOCUMENT && (up.is_empty() || up[up.len() - 1] != root)) { s.run.hide(e, [x], true); continue }
             let frames: Vec<Frame> = [Frame { node: 0, style: 0 }]
             let filters: Vec<u64> = Vec.filled<u64>(FILTER, 0)
             let shown = true
@@ -377,6 +406,10 @@ pub fn Styler.run_over(mut s: Styler, doc: dom.Document, sheets: Vec<Sheet>, at:
             }
             if shown { s.run.walk(e, x, mut frames, mut filters, true) }
         }
+        // A slot that changed may have let go of a child of the host, which no walk comes to any more.
+        let lost: Vec<dom.NodeId> = []
+        for h in doc.shadows { for c in left_out(doc, h.host) { if s.run.out.of[c.at()] != HIDDEN { lost.push(c) } } }
+        if !lost.is_empty() { s.run.hide(e, move lost, true) }
     } else {
         let frames: Vec<Frame> = [Frame { node: 0, style: 0 }]
         let filters: Vec<u64> = Vec.filled<u64>(FILTER, 0)

@@ -1,0 +1,60 @@
+namespace css
+
+/// The widths of the elements with these ids, 0 where none is set.
+priv fn widths(s: Styled, ids: Vec<str>) -> Vec<f32> { [if s.at(i).width is .Set { to } { to.px } else { 0.0 } for i in ids] }
+
+test "rules stay in their tree" {
+    let s = styled_page("<style>p { width: 1px } #in { width: 2px } .c { width: 3px }</style><p id=out></p><div id=h class=c><template shadow><style>p { width: 4px } #out, #h, body p, div { width: 5px } .c > p { width: 6px }</style><p id=in class=c></p><i id=i><p id=deep></p></i></template></div>")
+    assert widths(s, ["out", "in", "h", "deep"]) == [1.0, 4.0, 3.0, 4.0]
+    // The browser's sheet speaks of every tree.
+    assert s.at("in").display == .Block && s.at("in").margin[0] == .Some(Length { px: 16.0 })
+}
+
+test "a host and what stands outside of it" {
+    for good in [":host { width: 5px }", ":host(.c) { width: 5px }", ":host(div#h) { width: 5px }", ":host-context(section) { width: 5px }", ":host-context(.c) { width: 5px }", ":is(:host) { width: 5px }", ":host:has(p) { width: 5px }", ":host { .no { left: 1px } & { width: 5px } }", ":is(:host, b) { width: 5px }"] {
+        assert (good.len(), widths(styled_page("<section><div id=h class=c><template shadow><style>$good</style><p></p></template></div></section>"), ["h"])) == (good.len(), [5.0f32])
+    }
+    for bad in [":host(.d) { width: 5px }", ":host(section div) { width: 5px }", ":host-context(b) { width: 5px }", "* { width: 5px }", ".c { width: 5px }", "section :host { width: 5px }", ":host.c { width: 5px }", ":host:has(b) { width: 5px }", ":root { width: 5px }", ":not(b) { width: 5px }"] {
+        assert (bad.len(), widths(styled_page("<section><div id=h class=c><template shadow><style>$bad</style><p></p></template></div></section>"), ["h"])) == (bad.len(), [0.0f32])
+    }
+    let s = styled_page("<style>:host { width: 9px }</style><div id=h class=c><template shadow><style>:host > .x { width: 1px } :host(.c) .y { width: 2px } :host(.d) .z { width: 3px } :host + .z { width: 4px } :host-context(body) i { width: 5px }</style><p id=x class=x><b id=y class=y></b></p><p id=z class=z></p><i id=i></i></template></div>")
+    assert widths(s, ["x", "y", "z", "i", "h"]) == [1.0, 2.0, 0.0, 5.0, 0.0]
+}
+
+test "slots show the children of the host, and rules inside reach them" {
+    let s = styled_page("<style>#h { color: red } .o { height: 7px }</style><div id=h><template shadow><style>section { color: blue } ::slotted(p) { width: 1px } ::slotted(.k) { width: 2px } .w ::slotted(i) { width: 3px } slot[name=b]::slotted(p) { left: 4px } ::slotted(p)::before { content: 'x' } ::slotted(section p) { width: 8px }</style><section class=w><slot id=s></slot></section><slot name=b id=t><u id=u></u></slot><slot name=c id=v><u id=f></u></slot></template><p id=a class=o></p><p id=k class=k slot=b></p><i id=i></i><p id=n slot=none></p></div>")
+    assert widths(s, ["a", "k", "i"]) == [1.0, 2.0, 3.0] && s.at("k").inset[3] == .Some(Length { px: 4.0 }) && s.at("a").inset[3] == .None && s.at("a").height == .Set { to: Length { px: 7.0 } }
+    // Colours come from the slot that shows an element, not from its parent.
+    assert s.at("a").text.color == base.Color { r: 0, g: 0, b: 255, a: 255 } && s.at("k").text.color == base.Color { r: 255, g: 0, b: 0, a: 255 }
+    assert s.at("s").display == .Contents && before(s, "a") == "x" && before(s, "i") == "-"
+    // Without a slot, or as the content of a slot that has something to show, an element isn't there.
+    assert s.at("n").display == .None && s.at("u").display == .None && s.at("f").display == .Inline
+}
+
+test "the outer tree wins, and the inner one when it is important" {
+    let s = styled_page("<style>div { width: 1px; height: 1px; left: 1px !important } p { width: 1px } p { height: 1px; top: 1px !important }</style><div id=h style='bottom: 1px; right: 1px !important'><template shadow><style>:host { width: 2px; height: 2px !important; left: 2px !important; margin-top: 2px; bottom: 2px !important; right: 2px !important } #q, ::slotted(#a) { width: 2px; height: 2px !important; margin-top: 2px; top: 2px }</style><slot></slot></template><p id=a></p></div>")
+    let h = s.at("h")
+    assert h.width == .Set { to: Length { px: 1.0 } } && h.height == .Set { to: Length { px: 2.0 } } && h.inset[3] == .Some(Length { px: 2.0 }) && h.margin[0] == .Some(Length { px: 2.0 }) && h.inset[2] == .Some(Length { px: 2.0 }) && h.inset[1] == .Some(Length { px: 2.0 })
+    let a = s.at("a")
+    assert a.width == .Set { to: Length { px: 1.0 } } && a.height == .Set { to: Length { px: 2.0 } } && a.margin[0] == .Some(Length { px: 2.0 }) && a.inset[0] == .Some(Length { px: 1.0 })
+}
+
+test "layers and variables of a tree" {
+    let s = styled_page("<style>@layer x, y; @layer y { p { width: 1px } } @layer x { p { width: 2px } } #h { --a: 3px }</style><p id=o></p><div id=h><template shadow><style>@layer y, x; @layer y { p { width: 4px } } @layer x { p { width: 5px } } :host { --a: 8px; --b: 6px } b { width: var(--a); height: var(--b) }</style><p id=i></p><b id=b></b></template></div>")
+    assert widths(s, ["o", "i", "b"]) == [1.0, 5.0, 3.0] && s.at("b").height == .Set { to: Length { px: 6.0 } }
+}
+
+test "parts are open to the tree outside" {
+    let inner = "<div id=n><template shadow><style>b { width: 1px }</style><b id=x part='one two'></b><b id=y part=three></b><b id=z></b></template></div>"
+    let s = styled_page("<style>#n::part(one) { width: 2px } div::part(one two) { height: 3px } #n::part(one three) { left: 9px } #n::part(three)::before { content: 'p' } b, #n b { width: 7px }</style>$inner")
+    assert widths(s, ["x", "y", "z"]) == [2.0, 1.0, 1.0] && s.at("x").height == .Set { to: Length { px: 3.0 } } && s.at("x").inset[3] == .None && before(s, "y") == "p"
+    let t = styled_page("<style>#o::part(far) { width: 5px } #o::part(one) { width: 6px } #n::part(two) { width: 7px }</style><div id=o><template shadow><style>#n::part(one) { width: 4px } #n::part(two) { height: 4px }</style>${inner.replace("id=n", "id=n exportparts='one: far'")}</template></div>")
+    assert widths(t, ["x"]) == [5.0] && t.at("x").height == .Set { to: Length { px: 4.0 } }
+}
+
+test "trees in trees" {
+    let s = styled_page("<div id=a><template shadow><style>::slotted(p) { width: 1px; color: red } :host { left: 1px }</style><div id=b><template shadow><style>::slotted(p) { width: 2px; height: 2px } ::slotted(slot) { top: 2px } :host { left: 2px }</style><slot id=s2></slot></template><slot id=s1></slot></div></template><p id=p></p></div>")
+    let p = s.at("p")
+    assert p.width == .Set { to: Length { px: 1.0 } } && p.height == .Set { to: Length { px: 2.0 } } && p.text.color == base.Color { r: 255, g: 0, b: 0, a: 255 }
+    assert s.at("s1").inset[0] == .Some(Length { px: 2.0 }) && s.at("a").inset[3] == .Some(Length { px: 1.0 }) && s.at("b").inset[3] == .Some(Length { px: 2.0 })
+}

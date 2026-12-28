@@ -10,6 +10,8 @@ struct Facts {
     /// In quirks mode, the names of classes and ids in lower case, in order, each with one atom for all its spellings (selectors-4, 6.6 and 6.7).
     pub folded: Vec<(str, u32)>
     pub quirks: bool
+    /// For each node the tree that it's in, as `tree_code` counts; empty without shadow trees.
+    pub trees: Vec<u32> = []
 }
 
 /// The atom that stands for a class or an id, in the document and in selectors alike.
@@ -37,7 +39,7 @@ priv fn folded_names(names: base.Names, used: Vec<u32>) -> Vec<(str, u32)> {
 priv fn gather(doc: dom.Document, used: Vec<u32>) -> Facts {
     let quirks = doc.quirks == .Yes
     let n = doc.nodes.len()
-    let f = Facts { class_from: Vec.with_capacity<u32>(n + 1), classes: Vec.with_capacity<u32>(n), ids: Vec.filled<u32>(n, NOWHERE), folded: if quirks { folded_names(doc.names, used) } else { [] }, quirks }
+    let f = Facts { class_from: Vec.with_capacity<u32>(n + 1), classes: Vec.with_capacity<u32>(n), ids: Vec.filled<u32>(n, NOWHERE), folded: if quirks { folded_names(doc.names, used) } else { [] }, quirks, trees: trees_of(doc) }
     let class = if doc.names.find("class") is .Some(a) { a.ix } else { NOWHERE }
     let id = if doc.names.find("id") is .Some(a) { a.ix } else { NOWHERE }
     for at in 0..n {
@@ -95,8 +97,16 @@ priv fn after_of(doc: dom.Document, node: u32) -> u32 {
     p.ix
 }
 
-/// A node and all elements around it.
+/// A node and all elements around it in the flat tree: whoever points at something in a shadow tree points at its host too.
 priv fn chain(doc: dom.Document, n: dom.NodeId) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = n
+    while !at.is_none() && at.at() < doc.nodes.len() { if doc.nodes[at.at()].kind == .Element { out.push(at.ix) }; at = doc.flat_parent(at) }
+    out
+}
+
+/// The same inside of one tree.
+priv fn tree_chain(doc: dom.Document, n: dom.NodeId) -> Vec<u32> {
     let out: Vec<u32> = []
     let at = n
     while !at.is_none() && at.at() < doc.nodes.len() { if doc.nodes[at.at()].kind == .Element { out.push(at.ix) }; at = doc.nodes[at.at()].parent }

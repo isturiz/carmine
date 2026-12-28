@@ -109,15 +109,25 @@ priv fn has_bit(set: [u64; 4], p: Prop) -> bool { let i = p.index(); set[i / 64]
 
 priv fn may_have(filter: [u64], need: u16) -> bool { need == NO_NEED || filter[(need >> 6).to_u64()] >> (need & 63).to_u64() & 1 != 0 }
 
-/// Tries the entries of a bucket on an element.
-pub fn Run.take(mut r: Run, e: Env, of: Vec<Entry>, span: Span, node: u32, filter: [u64]) {
+/// Tries the entries of a bucket on an element. `context` is put into their keys, for those that don't have one.
+pub fn Run.take(mut r: Run, e: Env, of: Vec<Entry>, span: Span, node: u32, filter: [u64], context: u64 = 0) {
+    let bits = context << CONTEXT_AT
     for n in span.from..span.to {
         let x = of[n.to_u64()]
         if !may_have(filter, x.need[0]) || !may_have(filter, x.need[1]) || !may_have(filter, x.need[2]) { continue }
         let sel = e.program.sel.all[x.sel.to_u64()]
         if !x.simple && !e.matcher.matches(mut r.memo, sel, node) { continue }
-        if sel.pseudo == .None { r.hits.push(Hit { key: x.key, block: x.block }) } else { r.others.push((sel.pseudo, Hit { key: x.key, block: x.block })) }
+        if sel.pseudo == .None { r.hits.push(Hit { key: x.key | bits, block: x.block }) } else { r.others.push((sel.pseudo, Hit { key: x.key | bits, block: x.block })) }
     }
+}
+
+/// Tries the part of a bucket that is for every tree or for the element's own.
+pub fn Run.take_own(mut r: Run, e: Env, of: Vec<Entry>, span: Span, node: u32, filter: [u64]) {
+    if span.from >= span.to { return }
+    if !e.program.split && r.memo.tree == MAIN_TREE { r.take(e, of, span, node, filter); return }
+    if r.memo.tree == MAIN_TREE { r.take(e, of, of_tree(of, span, EVERY_TREE, MAIN_TREE), node, filter); return }
+    r.take(e, of, of_tree(of, span, EVERY_TREE, EVERY_TREE), node, filter)
+    r.take(e, of, of_tree(of, span, r.memo.tree, r.memo.tree), node, filter)
 }
 
 /// Finds every rule that matches an element.
@@ -126,11 +136,47 @@ pub fn Run.collect(mut r: Run, e: Env, node: u32, filter: [u64]) {
     r.others.clear()
     let at = node.to_u64()
     let f = e.matcher.facts
-    if f.ids[at] != NOWHERE { r.take(e, e.program.ids.items, e.program.ids.range(f.ids[at]), node, filter) }
-    for c in f.class_from[at]..f.class_from[at + 1] { r.take(e, e.program.classes.items, e.program.classes.range(f.classes[c.to_u64()]), node, filter) }
-    r.take(e, e.program.tags.items, e.program.tags.range(e.doc.nodes[at].name.ix), node, filter)
-    if !e.program.attrs.items.is_empty() { for a in e.doc.nodes[at].attrs { r.take(e, e.program.attrs.items, e.program.attrs.range(a.name.ix), node, filter) } }
-    r.take(e, e.program.rest, Span { from: 0, to: e.program.rest.len().to_u32() }, node, filter)
+    let own = f.tree(node)
+    r.memo.enter(e.doc, own)
+    if f.ids[at] != NOWHERE { r.take_own(e, e.program.ids.items, e.program.ids.range(f.ids[at]), node, filter) }
+    for c in f.class_from[at]..f.class_from[at + 1] { r.take_own(e, e.program.classes.items, e.program.classes.range(f.classes[c.to_u64()]), node, filter) }
+    r.take_own(e, e.program.tags.items, e.program.tags.range(e.doc.nodes[at].name.ix), node, filter)
+    if !e.program.attrs.items.is_empty() { for a in e.doc.nodes[at].attrs { r.take_own(e, e.program.attrs.items, e.program.attrs.range(a.name.ix), node, filter) } }
+    r.take_own(e, e.program.rest, whole_list(e.program.rest), node, filter)
+    if e.program.split || !e.program.parts.is_empty() { r.collect_beyond(e, node, filter); r.memo.enter(e.doc, own) }
+}
+
+/// Finds the rules of other trees that reach an element: of its own shadow tree, of the slots that show it, and of trees outside whose hosts it is a part of.
+pub fn Run.collect_beyond(mut r: Run, e: Env, node: u32, filter: [u64]) {
+    let f = e.matcher.facts
+    let n = e.doc.nodes[node.to_u64()]
+    if n.role == .Host && !e.program.hosts.is_empty() {
+        let tree = tree_code(n.content)
+        r.memo.enter(e.doc, tree)
+        r.take(e, e.program.hosts, of_tree(e.program.hosts, whole_list(e.program.hosts), tree, tree), node, filter)
+    }
+    if !e.program.slotted.is_empty() {
+        let s = e.doc.assigned_slot(dom.NodeId { ix: node })
+        let context = OWN - 1
+        while !s.is_none() {
+            let tree = f.tree(s.ix)
+            r.memo.enter(e.doc, tree)
+            r.take(e, e.program.slotted, of_tree(e.program.slotted, whole_list(e.program.slotted), tree, tree), node, filter, context)
+            // Deeper than three slots in slots the order of the trees is no longer told apart.
+            if context > 1 { context -= 1 }
+            s = e.doc.assigned_slot(s)
+        }
+    }
+    if !e.program.parts.is_empty() && e.doc.attr(dom.NodeId { ix: node }, "part").is_some() {
+        let tree = f.tree(node)
+        let context = OWN + 1
+        while tree > MAIN_TREE {
+            tree = f.tree(e.doc.nodes[tree.to_u64() - 1].content.ix)
+            r.memo.enter(e.doc, tree)
+            r.take(e, e.program.parts, of_tree(e.program.parts, whole_list(e.program.parts), tree, tree), node, filter, context)
+            if context < 7 { context += 1 }
+        }
+    }
 }
 
 /// Puts hits in the order of the cascade, the strongest last, and each block once.
@@ -252,10 +298,10 @@ priv fn same_hints(e: Env, a: u32, b: u32) -> bool {
     true
 }
 
-/// The keys of what stands outside of the rules: a style attribute is over every layer, hints are under every page rule.
-priv const INLINE_KEY: u64 = 0xbfff_ffff_ffff_ffff
-priv const HINT_KEY: u64 = 0x7fff_ffff_ffff_ffff
-priv const INLINE_IMPORTANT: u64 = 0x7fff_ffff_ffff_ffff
+/// The keys of what stands outside of the rules: a style attribute is over every layer of its tree, hints are under every page rule.
+priv const INLINE_KEY: u64 = (2u64 << LEVEL_AT) | (OWN << CONTEXT_AT) | ((1u64 << CONTEXT_AT) - 1)
+priv const HINT_KEY: u64 = (2u64 << LEVEL_AT) - 1
+priv const INLINE_IMPORTANT: u64 = (1u64 << LEVEL_AT) | ((7 - OWN) << CONTEXT_AT) | ((1u64 << CONTEXT_AT) - 1)
 
 /// Gives each property its winner, going from the strongest declaration down.
 pub fn Run.cascade(mut r: Run, e: Env, parent: u32) {
@@ -429,6 +475,8 @@ pub fn Run.finish_animations(mut r: Run, e: Env, parent: u32) {
             if !(modes[n % modes.len()] is .Forwards | .Both) || !ends[n % ends.len()] { continue }
             // Of two with the same name the last counts.
             for u in 0..e.units.len() {
+                // Steps of the rule's own tree, or of the document (css-scoping-1, 3.5).
+                if e.units[u].tree > MAIN_TREE && e.units[u].tree != (if a.unit == MINE { r.memo.tree } else { e.units[a.unit.to_u64()].tree }) { continue }
                 let s = e.units[u].sheet
                 for k in s.frames { if k.name == list[n] && e.units[u].on[k.cond.to_u64()] && k.frames.len() > 0 && k.frames[k.frames.len() - 1].at == 1.0 { let q = k.frames[k.frames.len() - 1]; todo.push((u.to_u32(), q.from, q.to)) } }
             }

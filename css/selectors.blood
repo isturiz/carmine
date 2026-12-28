@@ -1,13 +1,16 @@
 /// Selectors (selectors-4): their flat form and the parser. All parts of all selectors of a sheet lie in a few lists.
 namespace css
 
-/// How a compound stands to the one on its left.
-@derive(Copy, Eq, Show) enum Join { None, Descendant, Child, Next, Later }
+/// How a compound stands to the one on its left. `::slotted()` and `::part()` are joins too, because what they stand for are real elements:
+/// one that is shown in the slot on the left, and one in the shadow tree of the host on the left.
+@derive(Copy, Eq, Show) enum Join { None, Descendant, Child, Next, Later, Slot, Part }
 
 @derive(Copy, Eq, Show) enum Pseudo {
     None, Before, After, Marker, Placeholder, Selection
     /// One that is known but not drawn, such as `::backdrop`. It matches nothing.
     Other
+    /// Only while reading: `::slotted(` or `::part(` comes next.
+    Slotted, Part
 }
 
 /// Pseudo-classes without arguments. `Never` is every state that no element here is ever in, such as `:fullscreen`.
@@ -35,6 +38,11 @@ enum Part {
     Lang { at: u32 }
     Dir { rtl: bool }
     State { s: State }
+    /// `:host`, with a list of one selector or `NOWHERE`, and `:host-context()`.
+    Host { list: u32 }
+    HostContext { list: u32 }
+    /// What `::part()` asks for: a place in `langs`, which holds any lists of words.
+    Named { at: u32 }
     /// The namespace of a prefix.
     Space { space: dom.Space }
 }
@@ -137,6 +145,7 @@ pub fn Selectors.complex(mut s: Selectors, mut i: In, around: Around) -> Option<
         let c = s.compound(mut i, around, mut weight, mut pseudo)?
         // White space before the compound was skipped, so the join comes from what stood between.
         made.push(Compound { join: first, ..c })
+        if pseudo is .Slotted | .Part { made.push(s.bridge(mut i, around, mut weight, mut pseudo)?); break }
         if i.done() { break }
         if pseudo != .None || made.len() >= MAX_COMPOUNDS { return .None }
         first = combinator(mut i) ?? (if i.spaced() { .Descendant } else { return .None })
@@ -153,6 +162,50 @@ pub fn Selectors.complex(mut s: Selectors, mut i: In, around: Around) -> Option<
     // From right to left. `join` of each was the one before it, which is what the list wants.
     for n in 0..made.len() { s.compounds.push(made[made.len() - 1 - n]) }
     .Some(Selector { from, to: s.compounds.len().to_u32(), weight, pseudo })
+}
+
+/// `slotted(..)` or `part(..)` and what may follow it (css-scoping-1, 3.3; css-shadow-parts-1, 3). It has to end the selector.
+pub fn Selectors.bridge(mut s: Selectors, mut i: In, around: Around, mut weight: u32, mut pseudo: Pseudo) -> Option<Compound> {
+    if around.depth > 0 { return .None }
+    let slotted = pseudo == .Slotted
+    pseudo = .None
+    let sub = i.inside()
+    let c = if slotted { s.compound(mut sub, Around { depth: 1, ..around }, mut weight, mut pseudo)? } else { s.part_names(mut sub)? }
+    if !sub.done() { return .None }
+    weight = heavier(weight, TAG)
+    i.skip()
+    if i.done() { return .Some(Compound { join: if slotted { .Slot } else { .Part }, ..c }) }
+    if i.spaced() || i.kind() != .Colon { return .None }
+    let rest = s.compound(mut i, around, mut weight, mut pseudo)?
+    // A slotted element takes no more classes here, only `::before` and its like; a part takes states as well.
+    if !i.done() || pseudo is .Slotted | .Part || (slotted && rest.to > rest.from) { return .None }
+    let from = s.parts.len().to_u32()
+    for n in c.from..c.to { s.parts.push(s.parts[n.to_u64()]) }
+    for n in rest.from..rest.to { s.parts.push(s.parts[n.to_u64()]) }
+    .Some(Compound { from, to: s.parts.len().to_u32(), join: if slotted { .Slot } else { .Part } })
+}
+
+pub fn Selectors.part_names(mut s: Selectors, mut i: In) -> Option<Compound> {
+    let of: Vec<str> = []
+    while i.kind() == .Ident { of.push(owned(i.name())); i.bump() }
+    if of.is_empty() { return .None }
+    s.langs.push(of)
+    s.parts.push(.Named { at: s.langs.len().to_u32() - 1 })
+    let to = s.parts.len().to_u32()
+    .Some(Compound { from: to - 1, to })
+}
+
+/// A list of one compound, as the argument of `:host()`.
+pub fn Selectors.single(mut s: Selectors, mut i: In, around: Around, mut weight: u32) -> Option<u32> {
+    let pseudo: Pseudo = .None
+    let c = s.compound(mut i, around, mut weight, mut pseudo)?
+    if !i.done() { return .None }
+    let at = s.compounds.len().to_u32()
+    s.compounds.push(c)
+    s.all.push(Selector { from: at, to: at + 1 })
+    let n = s.all.len().to_u32()
+    s.lists.push(Span { from: n - 1, to: n })
+    .Some(s.lists.len().to_u32() - 1)
 }
 
 /// Whether `&` appears anywhere.
@@ -193,7 +246,13 @@ pub fn Selectors.compound(mut s: Selectors, mut i: In, around: Around, mut weigh
             .OpenSquare => { let sub = i.inside(); mine.push(s.attr_part(mut sub)?); weight = heavier(weight, CLASS); i.skip() }
             .Colon => {
                 i.at += 1
-                if i.kind() == .Colon { i.at += 1; pseudo = pseudo_element(i)?; i.skip(); break }
+                if i.kind() == .Colon {
+                    i.at += 1
+                    if i.calls("slotted") || i.calls("part") { pseudo = if i.calls("part") { .Part } else { .Slotted }; break }
+                    pseudo = pseudo_element(i)?
+                    i.skip()
+                    break
+                }
                 if i.name().eq_ignore_ascii_case("before") || i.name().eq_ignore_ascii_case("after") || i.name().eq_ignore_ascii_case("first-line") || i.name().eq_ignore_ascii_case("first-letter") { pseudo = pseudo_element(i)?; i.skip(); break }
                 mine.push(s.pseudo_class(i, around, mut weight)?)
                 i.skip()
@@ -203,7 +262,7 @@ pub fn Selectors.compound(mut s: Selectors, mut i: In, around: Around, mut weigh
     }
     // States of a pseudo-element, such as `::before:hover`, are read and never hold.
     while pseudo != .None && !i.done() && !i.spaced() && i.kind() == .Colon { i.at += 1; if !(i.kind() is .Ident | .Function) { return .None }; i.skip(); pseudo = .Other }
-    if i.at == start || (pseudo != .None && (around.depth > 0 || (!i.done()))) { return .None }
+    if i.at == start || (pseudo != .None && (around.depth > 0 || (!i.done() && !(pseudo is .Slotted | .Part)))) { return .None }
     let from = s.parts.len().to_u32()
     for m in mine { s.parts.push(m) }
     .Some(Compound { from, to: s.parts.len().to_u32() })
@@ -256,7 +315,7 @@ priv fn pseudo_element(i: In) -> Option<Pseudo> {
     if !(i.kind() is .Ident | .Function) { return .None }
     match i.low() {
         "before" => .Some(.Before), "after" => .Some(.After), "marker" => .Some(.Marker), "placeholder" | "-webkit-input-placeholder" => .Some(.Placeholder), "selection" => .Some(.Selection)
-        "first-line" | "first-letter" | "backdrop" | "file-selector-button" | "cue" | "slotted" | "part" | "highlight" | "target-text" | "spelling-error" | "grammar-error" | "details-content" | "view-transition" | "view-transition-group"
+        "first-line" | "first-letter" | "backdrop" | "file-selector-button" | "cue" | "highlight" | "target-text" | "spelling-error" | "grammar-error" | "details-content" | "view-transition" | "view-transition-group"
             | "view-transition-image-pair" | "view-transition-old" | "view-transition-new" | "scroll-marker" | "scroll-marker-group" | "scroll-button" | "column" | "checkmark" | "picker" | "picker-icon" => .Some(.Other)
         // Browsers take every name with this prefix (selectors-4, 3.6.4).
         name => if name.starts_with("-webkit-") { .Some(.Other) } else { .None }
@@ -267,13 +326,14 @@ priv fn pseudo_element(i: In) -> Option<Pseudo> {
 pub fn Selectors.pseudo_class(mut s: Selectors, i: In, around: Around, mut weight: u32) -> Option<Part> {
     let name = i.low()
     if i.kind() == .Ident {
+        if name == "host" { weight = heavier(weight, CLASS); return .Some(.Host { list: NOWHERE }) }
         let state: State = match name {
             "root" => .Root, "empty" => .Empty, "first-child" => .FirstChild, "last-child" => .LastChild, "only-child" => .OnlyChild, "first-of-type" => .FirstOfType, "last-of-type" => .LastOfType, "only-of-type" => .OnlyOfType
             "link" | "any-link" | "-webkit-any-link" | "-moz-any-link" => .Link, "hover" => .Hover, "active" => .Active, "focus" => .Focus, "focus-visible" | "-moz-focusring" => .FocusVisible, "focus-within" => .FocusWithin
             "target" => .Target, "target-within" => .TargetWithin, "checked" => .Checked, "indeterminate" => .Indeterminate, "disabled" => .Disabled, "enabled" => .Enabled, "required" => .Required, "optional" => .Optional, "read-only" | "-moz-read-only" => .ReadOnly
             "read-write" | "-moz-read-write" => .ReadWrite, "placeholder-shown" | "-moz-placeholder-shown" => .PlaceholderShown, "default" => .Default, "valid" => .Valid, "invalid" => .Invalid, "open" => .Open, "defined" => .Defined, "scope" => .Scope
             "visited" | "local-link" | "fullscreen" | "-webkit-full-screen" | "modal" | "popover-open" | "picture-in-picture" | "autofill" | "-webkit-autofill" | "user-valid" | "user-invalid" | "in-range" | "out-of-range" | "playing" | "paused" | "seeking" | "buffering"
-                | "stalled" | "muted" | "volume-locked" | "current" | "past" | "future" | "blank" | "host" | "active-view-transition" | "has-slotted" | "target-current" => .Never
+                | "stalled" | "muted" | "volume-locked" | "current" | "past" | "future" | "blank" | "active-view-transition" | "has-slotted" | "target-current" => .Never
             _ => return .None
         }
         weight = heavier(weight, CLASS)
@@ -324,7 +384,12 @@ pub fn Selectors.pseudo_class(mut s: Selectors, i: In, around: Around, mut weigh
             weight = heavier(weight, CLASS)
             .Some(.Dir { rtl: w == .Some(.Rtl) })
         }
-        "host" | "host-context" | "state" | "active-view-transition-type" => { weight = heavier(weight, CLASS); .Some(.State { s: .Never }) }
+        "host" | "host-context" => {
+            weight = heavier(weight, CLASS)
+            let list = s.single(mut sub, deeper, mut weight)?
+            .Some(if name == "host" { .Host { list } } else { .HostContext { list } })
+        }
+        "state" | "active-view-transition-type" => { weight = heavier(weight, CLASS); .Some(.State { s: .Never }) }
         _ => .None
     }
 }

@@ -25,6 +25,9 @@ struct Memo {
     pub among: Vec<Vec<u32>>
     /// Compounds that may still be compared. When it runs out nothing matches any more, so that no sheet can hold a page up.
     pub left: u64
+    /// The tree whose rules are compared, and its host when it's a shadow tree.
+    pub tree: u32 = EVERY_TREE
+    pub host: u32 = NOWHERE
 }
 
 priv const MATCH_STEPS: u64 = 60_000_000
@@ -42,18 +45,20 @@ pub fn Matcher.matches(m: Matcher, mut memo: Memo, s: Selector, node: u32) -> bo
 pub fn Matcher.run(m: Matcher, mut memo: Memo, k: u32, end: u32, node: u32) -> Outcome {
     if !m.compound(mut memo, k, node) { return .Here }
     if k + 1 >= end { return .Yes }
+    // Above the host the rules of its shadow tree see nothing.
+    if node == memo.host { return .Everywhere }
     match m.sel.compounds[k.to_u64()].join {
         .Descendant => {
-            let p = parent_of(m.doc, node)
+            let p = m.up(memo, node)
             while p != NOWHERE {
                 let r = m.run(mut memo, k + 1, end, p)
                 if r is .Yes | .Everywhere { return r }
-                p = parent_of(m.doc, p)
+                p = m.up(memo, p)
             }
             .Everywhere
         }
         .Child => {
-            let p = parent_of(m.doc, node)
+            let p = m.up(memo, node)
             if p == NOWHERE { return .Everywhere }
             let r = m.run(mut memo, k + 1, end, p)
             if r is .Yes | .Everywhere { r } else { .Siblings }
@@ -68,6 +73,13 @@ pub fn Matcher.run(m: Matcher, mut memo: Memo, k: u32, end: u32, node: u32) -> O
             }
             .Siblings
         }
+        .Slot => { let p = slot_in(m.doc, m.facts, memo.tree, node); if p == NOWHERE { .Everywhere } else { m.run(mut memo, k + 1, end, p) } }
+        .Part => {
+            // The names were compared with the compound; here only the way to the host counts.
+            let p = m.doc.nodes[m.facts.tree(node).to_u64() - 1].content.ix
+            while p != NOWHERE && m.facts.tree(p) != memo.tree { p = m.doc.nodes[m.facts.tree(p).to_u64() - 1].content.ix }
+            if p == NOWHERE { .Everywhere } else { m.run(mut memo, k + 1, end, p) }
+        }
         .None => .Yes
     }
 }
@@ -76,6 +88,7 @@ pub fn Matcher.compound(m: Matcher, mut memo: Memo, k: u32, node: u32) -> bool {
     if memo.left == 0 { return false }
     memo.left -= 1
     let c = m.sel.compounds[k.to_u64()]
+    if node == memo.host { return m.featureless(mut memo, c, node) }
     for n in c.from..c.to { if !m.part(mut memo, m.sel.parts[n.to_u64()], node) { return false } }
     true
 }
@@ -95,6 +108,9 @@ pub fn Matcher.part(m: Matcher, mut memo: Memo, p: Part, node: u32) -> bool {
         .Lang { at: l } => { let have = language(m.doc, node); m.sel.langs[l.to_u64()].any { x => speaks(have, x) } }
         .Dir { rtl } => is_rtl(m.doc, node) == rtl
         .Space { space } => m.doc.nodes[at].space == space
+        // An ordinary element is no host to the rules of its own tree.
+        .Host | .HostContext => false
+        .Named { at: l } => part_host(m.doc, m.facts, memo.tree, m.sel.langs[l.to_u64()], node) != NOWHERE
     }
 }
 
@@ -116,9 +132,9 @@ pub fn Matcher.find_anchors(m: Matcher, mut memo: Memo, list: u32) {
     for s in l.from..l.to {
         let sel = m.sel.all[s.to_u64()]
         let now: Vec<u64> = Vec.filled<u64>(n / 64 + 1, 0)
-        for x in 1..n { if m.doc.nodes[x].kind == .Element && m.compound(mut memo, sel.from, x.to_u32()) { now[x / 64] |= 1u64 << (x % 64) } }
+        for x in 1..n { if m.doc.nodes[x].kind == .Element && (memo.tree <= MAIN_TREE || m.facts.tree(x.to_u32()) == memo.tree) && m.compound(mut memo, sel.from, x.to_u32()) { now[x / 64] |= 1u64 << (x % 64) } }
         for k in sel.from..sel.to {
-            now = placed(m.doc, now, m.sel.compounds[k.to_u64()].join)
+            now = m.placed(memo, now, m.sel.compounds[k.to_u64()].join)
             if k + 1 < sel.to { for x in 1..n { if now[x / 64] >> (x % 64) & 1 != 0 && !m.compound(mut memo, k + 1, x.to_u32()) { now[x / 64] ^= 1u64 << (x % 64) } } }
         }
         for w in 0..now.len() { found[w] |= now[w] }
@@ -127,19 +143,20 @@ pub fn Matcher.find_anchors(m: Matcher, mut memo: Memo, list: u32) {
 }
 
 /// The elements that have one of `of` as a descendant, child, next sibling or later sibling.
-priv fn placed(doc: dom.Document, of: Vec<u64>, join: Join) -> Vec<u64> {
+pub fn Matcher.placed(m: Matcher, memo: Memo, of: Vec<u64>, join: Join) -> Vec<u64> {
+    let doc = m.doc
     let out: Vec<u64> = Vec.filled<u64>(of.len(), 0)
     for w in 0..of.len() {
         let bits = of[w]
         while bits != 0 {
             let x = (w * 64 + bits.trailing_zeros()).to_u32()
             bits &= bits - 1
-            let p = if join is .Next | .Later { before_of(doc, x) } else { parent_of(doc, x) }
+            let p = if join is .Next | .Later { before_of(doc, x) } else { m.up(memo, x) }
             // Past an element that is marked everything is marked already.
             while p != NOWHERE && out[p.to_u64() / 64] >> (p.to_u64() % 64) & 1 == 0 {
                 out[p.to_u64() / 64] |= 1u64 << (p.to_u64() % 64)
                 if join is .Next | .Child { break }
-                p = if join == .Later { before_of(doc, p) } else { parent_of(doc, p) }
+                p = if join == .Later { before_of(doc, p) } else { m.up(memo, p) }
             }
         }
     }
@@ -251,7 +268,7 @@ priv fn language(doc: dom.Document, node: u32) -> view str {
     while at != NOWHERE {
         if doc.attr(dom.NodeId { ix: at }, "lang") is .Some(v) { return v }
         if doc.attr(dom.NodeId { ix: at }, "xml:lang") is .Some(v) { return v }
-        at = parent_of(doc, at)
+        at = outer_of(doc, at)
     }
     ""
 }
@@ -268,7 +285,7 @@ priv fn is_rtl(doc: dom.Document, node: u32) -> bool {
     let at = node
     while at != NOWHERE {
         if doc.attr(dom.NodeId { ix: at }, "dir") is .Some(v) { if v.eq_ignore_ascii_case("rtl") { return true }; if v.eq_ignore_ascii_case("ltr") || v.eq_ignore_ascii_case("auto") { return false } }
-        at = parent_of(doc, at)
+        at = outer_of(doc, at)
     }
     false
 }

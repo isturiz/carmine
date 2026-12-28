@@ -7,19 +7,21 @@ namespace css
 /// One selector in a bucket.
 @derive(Copy)
 struct Entry {
-    /// Its place in the order of normal declarations: origin, layer, specificity, position. The larger wins.
+    /// Its place in the order of normal declarations: origin, context, layer, specificity, position. The larger wins.
     pub key: u64
     pub sel: u32
     pub block: u32
     /// Bits of names that some ancestor has to have.
     pub need: [u16; 3] = [NO_NEED, NO_NEED, NO_NEED]
+    /// The tree whose elements it's for.
+    pub tree: u32 = EVERY_TREE
     /// Nothing is left to compare once the element is in the bucket.
     pub simple: bool = false
 }
 
 priv const NO_NEED: u16 = 0xffff
 
-/// Entries sorted by an atom: those of atom `a` are `items[start[a]..start[a + 1]]`.
+/// Entries sorted by an atom, and under each by their tree: those of atom `a` are `items[start[a]..start[a + 1]]`.
 struct Bucket { pub start: Vec<u32> = [], pub items: Vec<Entry> = [] }
 
 @inline
@@ -53,6 +55,12 @@ struct Program {
     pub tags: Bucket = Bucket {}
     pub attrs: Bucket = Bucket {}
     pub rest: Vec<Entry> = []
+    /// Rules of shadow trees that speak of what isn't in the tree: its host, and what its slots show. And `::part()`, by the tree of the rule.
+    pub hosts: Vec<Entry> = []
+    pub slotted: Vec<Entry> = []
+    pub parts: Vec<Entry> = []
+    /// Whether some rules are for a shadow tree.
+    pub split: bool = false
     pub traits: Traits = Traits {}
 }
 
@@ -60,46 +68,60 @@ struct Program {
 struct Layer { pub up: u32, pub name: str, pub rank: u32 = 0 }
 
 /// A sheet with the conditions that its import adds, in the order of the document.
-struct Loaded { pub sheet: view Sheet, pub on: Vec<bool>, pub layers: Vec<u32> }
+struct Loaded { pub sheet: view Sheet, pub on: Vec<bool>, pub layers: Vec<u32>, pub tree: u32 }
 
 /// How deep sheets may import sheets.
 priv const MAX_IMPORTS: u32 = 16
-priv const MAX_UNITS: u64 = 4000
+priv const MAX_UNITS: u64 = 20_000
 
-/// Lists the sheets with those that they import before them, their conditions decided and their layers known.
+/// Lists the sheets with those that they import before them, their conditions decided and their layers known. The trees come one after the
+/// other, each with layers of its own (css-scoping-1, 3.4), and in each the sheets keep their order.
 priv fn collect_units(sheets: Vec<view Sheet>, media: Media, mut layers: Vec<Layer>) -> Vec<Loaded> {
     let out: Vec<Loaded> = []
-    for s in sheets { add_units(s, media, 0, 0, mut layers, mut out) }
-    rank_layers(mut layers)
+    let order = [(if s.origin == .Page { tree_code(s.tree) } else { EVERY_TREE }) for s in sheets]
+    let trees = order.clone()
+    trees.sort()
+    trees.dedup()
+    // Most documents have one tree of their own, and few have more than some dozen sheets in all.
+    let at: Vec<(u32, u32)> = [(order[n], n.to_u32()) for n in 0..order.len()]
+    at.sort()
+    let n: u64 = 0
+    for t in trees {
+        let root = layers.len().to_u32()
+        layers.push(Layer { up: NOWHERE, name: "" })
+        while n < at.len() && at[n].0 == t { add_units(sheets[at[n].1.to_u64()], media, root, root, 0, t, mut layers, mut out); n += 1 }
+        rank_layers(mut layers, root)
+    }
     out
 }
 
-priv fn add_units(s: view Sheet, media: Media, layer: u32, depth: u32, mut all: Vec<Layer>, mut out: Vec<Loaded>) {
+/// `root` is the place of the tree among the layers, and `layer` the one that the sheet is imported into.
+priv fn add_units(s: view Sheet, media: Media, root: u32, layer: u32, depth: u32, tree: u32, mut all: Vec<Layer>, mut out: Vec<Loaded>) {
     if out.len() >= MAX_UNITS || depth > MAX_IMPORTS { return }
     let on: Vec<bool> = [true]
     for n in 1..s.conds.len() { on.push(on[s.conds[n].up.to_u64()] && (holds(s.queries, s.conds[n].query, media) ?? false)) }
-    // Sheets of different origins may share a layer's name and rank: the origin comes first in the order.
     let layers: Vec<u32> = [layer]
-    for n in 1..s.layers.len() { layers.push(layer_in(mut all, layers[s.layers[n].up.to_u64()], s.layers[n].name)) }
+    for n in 1..s.layers.len() { layers.push(layer_in(mut all, root, layers[s.layers[n].up.to_u64()], s.layers[n].name)) }
     for n in 0..s.import_rules.len() {
         let r = s.import_rules[n]
         if !on[r.cond.to_u64()] { continue }
-        for c in 0..s.children.len() { if s.children[c].0 == n { add_units(s.children[c].1, media, layers[r.layer.to_u64()], depth + 1, mut all, mut out) } }
+        for c in 0..s.children.len() { if s.children[c].0 == n { add_units(s.children[c].1, media, root, layers[r.layer.to_u64()], depth + 1, tree, mut all, mut out) } }
     }
-    out.push(Loaded { sheet: s, on, layers })
+    out.push(Loaded { sheet: s, on, layers, tree })
 }
 
-priv fn layer_in(mut all: Vec<Layer>, up: u32, name: str) -> u32 {
-    if !name.is_empty() { for n in 1..all.len() { if all[n].up == up && all[n].name == name { return n.to_u32() } } }
-    if all.len() >= MAX_LAYERS { return up }
+priv fn layer_in(mut all: Vec<Layer>, root: u32, up: u32, name: str) -> u32 {
+    let from = root.to_u64() + 1
+    if !name.is_empty() { for n in from..all.len() { if all[n].up == up && all[n].name == name { return n.to_u32() } } }
+    if all.len() - from >= MAX_LAYERS { return up }
     all.push(Layer { up, name: owned(name) })
     all.len().to_u32() - 1
 }
 
-/// Layers in the order that they first came in, each after the layers inside it (css-cascade-5, 6.4.3). Place 0, no layer, comes last of all.
-priv fn rank_layers(mut all: Vec<Layer>) {
+/// The layers of the last tree in the order that they first came in, each after the layers inside it (css-cascade-5, 6.4.3). Its `root`, which is no layer, comes last of all.
+priv fn rank_layers(mut all: Vec<Layer>, root: u32) {
     let next: u32 = 0
-    let path: Vec<(u32, u32)> = [(0, 1)]
+    let path: Vec<(u32, u32)> = [(root, root + 1)]
     // A layer's children all come after it in the list, so one scan from the last child on finds the next.
     while path.len() > 0 {
         let top = path.len() - 1
@@ -113,17 +135,38 @@ priv fn rank_layers(mut all: Vec<Layer>) {
 
 priv fn origin_level(o: Origin) -> u64 { match o { .Browser => 0, .User => 1, .Page => 2 } }
 
-/// Where the parts of a key lie.
-priv const LAYER_AT: u64 = 48
+/// Where the parts of a key lie: 2 bits for the origin, 3 for the context, 12 for the layer, 24 for the specificity and 23 for the position.
 priv const LEVEL_AT: u64 = 62
-priv const WEIGHT_AT: u64 = 24
+priv const CONTEXT_AT: u64 = 59
+priv const LAYER_AT: u64 = 47
+priv const WEIGHT_AT: u64 = 23
+priv const LAST_ORDER: u64 = 0x7f_ffff
+priv const LAST_LAYER: u64 = 0xfff
 
-/// The order for `!important`: origins and layers the other way round, the rest the same (css-cascade-5, 6.1).
+/// The context of a rule as an element sees it (css-cascade-5, 6.1): the tree further out wins. Its own tree is 4, the trees of the slots that
+/// show it 3 to 1 going inwards, and its own shadow tree 0. Trees outside that reach it by `::part()` are 5 to 7.
+priv const OWN: u64 = 4
+
+/// The order for `!important`: origins, contexts and layers the other way round, the rest the same (css-cascade-5, 6.1).
 priv fn important_key(key: u64) -> u64 {
     let level = 3 - (key >> LEVEL_AT)
-    let layer = 0x3fff - ((key >> LAYER_AT) & 0x3fff)
-    (level << LEVEL_AT) | (layer << LAYER_AT) | (key & 0xffff_ffff_ffff)
+    let context = 7 - ((key >> CONTEXT_AT) & 7)
+    let layer = LAST_LAYER - ((key >> LAYER_AT) & LAST_LAYER)
+    (level << LEVEL_AT) | (context << CONTEXT_AT) | (layer << LAYER_AT) | (key & ((1u64 << LAYER_AT) - 1))
 }
+
+/// The entries for one tree in a stretch that is sorted by tree.
+priv fn of_tree(items: Vec<Entry>, span: Span, from_tree: u32, to_tree: u32) -> Span {
+    Span { from: first_of_tree(items, span, from_tree), to: first_of_tree(items, span, to_tree + 1) }
+}
+
+priv fn first_of_tree(items: Vec<Entry>, span: Span, tree: u32) -> u32 {
+    let (from, to) = (span.from, span.to)
+    while from < to { let mid = (from + to) / 2; if items[mid.to_u64()].tree < tree { from = mid + 1 } else { to = mid } }
+    from
+}
+
+priv fn whole_list(of: Vec<Entry>) -> Span { Span { from: 0, to: of.len().to_u32() } }
 
 /// The bit that a name has in an ancestor filter. Classes, ids and tags may share one; that only costs a comparison.
 @inline
@@ -137,8 +180,9 @@ priv fn append(mut all: Selectors, s: Selectors) {
     let (attrs, nths, langs) = (all.attrs.len().to_u32(), all.nths.len().to_u32(), all.langs.len().to_u32())
     for p in s.parts {
         all.parts.push(match p {
-            .Attr { at } => Part.Attr { at: at + attrs }, .Nth { at } => Part.Nth { at: at + nths }, .Lang { at } => Part.Lang { at: at + langs }
+            .Attr { at } => Part.Attr { at: at + attrs }, .Nth { at } => Part.Nth { at: at + nths }, .Lang { at } => Part.Lang { at: at + langs }, .Named { at } => Part.Named { at: at + langs }
             .Is { list } => Part.Is { list: list + lists }, .Not { list } => Part.Not { list: list + lists }, .Has { list } => Part.Has { list: list + lists }
+            .Host { list } => Part.Host { list: if list == NOWHERE { list } else { list + lists } }, .HostContext { list } => Part.HostContext { list: list + lists }
             _ => p
         })
     }
@@ -195,7 +239,8 @@ priv fn needs(s: Selectors, sel: Selector) -> [u16; 3] {
     let up = false
     for k in sel.from..sel.to {
         if up { compound_names(s, s.compounds[k.to_u64()], 0, mut found) }
-        up = s.compounds[k.to_u64()].join is .Descendant | .Child
+        // A slot, a host and all that is around them are ancestors in the flat tree, which the filter goes along.
+        up = s.compounds[k.to_u64()].join is .Descendant | .Child | .Slot | .Part
     }
     let out: [u16; 3] = [NO_NEED, NO_NEED, NO_NEED]
     let n: u64 = 0
@@ -225,6 +270,8 @@ priv fn build(units: Vec<Loaded>, layers: Vec<Layer>, names: base.Names, folded:
     for u in 0..units.len() {
         let s = units[u].sheet
         let level = origin_level(s.origin) << LEVEL_AT
+        let tree = units[u].tree
+        if tree > MAIN_TREE { p.split = true }
         let lists = p.sel.lists.len()
         let first_attr = p.sel.attrs.len()
         let first_part = p.sel.parts.len()
@@ -245,16 +292,22 @@ priv fn build(units: Vec<Loaded>, layers: Vec<Layer>, names: base.Names, folded:
         for r in s.rules {
             order += 1
             if !units[u].on[r.cond.to_u64()] { continue }
-            let layer = std.num.min(layers[units[u].layers[r.layer.to_u64()].to_u64()].rank.to_u64(), 0x3fff)
+            let layer = std.num.min(layers[units[u].layers[r.layer.to_u64()].to_u64()].rank.to_u64(), LAST_LAYER)
             let block = p.blocks.len().to_u32()
             p.blocks.push(Block { unit: u.to_u32(), from: r.from, to: r.to, flags: r.flags, origin: s.origin })
             let l = p.sel.lists[lists + r.list.to_u64()]
             for x in l.from..l.to {
                 let sel = p.sel.all[x.to_u64()]
                 if sel.pseudo == .Other { continue }
-                let key = level | (layer << LAYER_AT) | (sel.weight.to_u64() << WEIGHT_AT) | std.num.min(order, 0xffffff)
+                let key = level | (layer << LAYER_AT) | (sel.weight.to_u64() << WEIGHT_AT) | std.num.min(order, LAST_ORDER)
                 let c = p.sel.compounds[sel.from.to_u64()]
-                let e = Entry { key, sel: x, block, need: needs(p.sel, sel) }
+                let e = Entry { key, sel: x, block, need: needs(p.sel, sel), tree }
+                // The contexts of these depend on the element, so `Run.collect` puts them in.
+                if c.join == .Slot { p.slotted.push(e); continue }
+                if c.join == .Part { p.parts.push(e); continue }
+                let speaks = of_host(p.sel, sel, 0)
+                if speaks != .No { p.hosts.push(e); if speaks == .Only { continue } }
+                e.key = key | (OWN << CONTEXT_AT)
                 let into: Vec<(Home, u32)> = []
                 if !homes(p.sel, sel, 0, mut into) { p.rest.push(e); continue }
                 e.simple = sel.to - sel.from == 1 && c.to - c.from == 1 && !(p.sel.parts[c.from.to_u64()] is .Is | .Attr) && !(p.sel.parts[c.from.to_u64()] is .Tag { name, low } && name != low)

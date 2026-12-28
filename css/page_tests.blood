@@ -22,6 +22,13 @@ fn page_of(html: str, quirks: dom.Quirks = dom.Quirks.No) -> dom.Document {
         let from = i
         while b[i] != '>' && b[i] != ' ' { i += 1 }
         let tag = html[from..i].clone()
+        // `<template shadow>` makes a shadow tree of its element.
+        if tag == "template" && html[i..std.num.min(i + 7, html.len())] == " shadow" {
+            while b[i] != '>' { i += 1 }
+            i += 1
+            open.push(d.attach_shadow(open[open.len() - 1], dom.ShadowOptions {}) ?? dom.NONE)
+            continue
+        }
         let n = d.create_element(tag, if tag == "svg" { .Svg } else { .Html })
         while b[i] != '>' {
             while b[i] == ' ' { i += 1 }
@@ -42,6 +49,29 @@ fn page_of(html: str, quirks: dom.Quirks = dom.Quirks.No) -> dom.Document {
         if !(tag is "img" | "input" | "br" | "hr" | "meta" | "link" | "col" | "wbr") { open.push(n) }
     }
     d
+}
+
+/// The sheets in a page's `<style>` elements, each for the tree that it stands in.
+fn own_sheets(mut d: dom.Document) -> Vec<Sheet> {
+    let out: Vec<Sheet> = []
+    for n in 0..d.nodes.len() {
+        let id = dom.NodeId { ix: n.to_u32() }
+        if !d.is(id, "style") || !d.is_connected(id) { continue }
+        let text = if d.node(id).first.is_none() { "" } else { owned(d.node(d.node(id).first).text) }
+        let s = parse_sheet(text, .Page, mut d.names)
+        s.tree = d.tree_root(id)
+        out.push(move s)
+    }
+    out
+}
+
+/// A page with its sheets in `<style>` elements, which may have shadow trees.
+fn styled_page(body: str) -> Styled {
+    let doc = page_of("<html><body>$body</body></html>")
+    let sheets = own_sheets(mut doc)
+    let _ = doc.assign_slots()
+    let styles = compute(doc, sheets, Media { width: 1000.0, height: 800.0 }, Interaction {})
+    Styled { doc, styles }
 }
 
 /// A styled page: its body, and a sheet.

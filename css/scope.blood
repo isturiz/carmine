@@ -1,0 +1,144 @@
+/// Shadow trees (css-scoping-1). The rules of a tree speak of its own elements, and beyond them only of its host and of what its slots show.
+namespace css
+
+/// A tree as a number: 0 is every tree, for the sheets of the browser and the user; else the index of its root, plus one.
+priv const EVERY_TREE: u32 = 0
+priv const MAIN_TREE: u32 = 1
+
+priv fn tree_code(root: dom.NodeId) -> u32 { root.ix + 1 }
+
+/// The tree of each node, or nothing when there's only the document.
+priv fn trees_of(doc: dom.Document) -> Vec<u32> {
+    if doc.shadows.is_empty() { return [] }
+    let out: Vec<u32> = Vec.filled<u32>(doc.nodes.len(), MAIN_TREE)
+    for s in doc.shadows { let at = s.root; while !at.is_none() { out[at.at()] = tree_code(s.root); at = doc.following(at, s.root) } }
+    out
+}
+
+@inline
+pub fn Facts.tree(f: Facts, node: u32) -> u32 { if f.trees.is_empty() { MAIN_TREE } else { f.trees[node.to_u64()] } }
+
+/// The parent, or the host of a shadow tree whose top this is: what a language or a direction goes along.
+priv fn outer_of(doc: dom.Document, node: u32) -> u32 {
+    let p = doc.nodes[node.to_u64()].parent
+    if is_element(doc, p) { p.ix } else if !p.is_none() && doc.nodes[p.at()].role == .Shadow { doc.nodes[p.at()].content.ix } else { NOWHERE }
+}
+
+/// Turns to the rules of a tree.
+pub fn Memo.enter(mut memo: Memo, doc: dom.Document, tree: u32) {
+    memo.tree = tree
+    memo.host = if tree > MAIN_TREE { doc.nodes[tree.to_u64() - 1].content.ix } else { NOWHERE }
+}
+
+/// The parent as selectors see it: above the top of a shadow tree stands its host, and above that nothing (css-scoping-1, 3.2).
+@inline
+pub fn Matcher.up(m: Matcher, memo: Memo, node: u32) -> u32 {
+    if memo.host == NOWHERE { return parent_of(m.doc, node) }
+    if node == memo.host { NOWHERE } else { outer_of(m.doc, node) }
+}
+
+/// Compares a compound with the host as its own shadow tree sees it: without any features, so that only `:host` and its like speak of it.
+pub fn Matcher.featureless(m: Matcher, mut memo: Memo, c: Compound, node: u32) -> bool {
+    let spoken = false
+    for n in c.from..c.to {
+        let p = m.sel.parts[n.to_u64()]
+        let yes = match p {
+            .Host { list } => list == NOWHERE || m.outside(mut memo, list, node)
+            .HostContext { list } => {
+                let at = node
+                let found = false
+                while at != NOWHERE && !found { found = m.outside(mut memo, list, at); at = outer_of(m.doc, at) }
+                found
+            }
+            .Is { list } => m.any(mut memo, list, node)
+            .Has => m.part(mut memo, p, node)
+            .Not { list } => { if m.any(mut memo, list, node) { return false }; continue }
+            _ => false
+        }
+        if !yes { return false }
+        if !(p is .Has) { spoken = true }
+    }
+    spoken
+}
+
+/// Whether an element matches a list as an ordinary element of the tree that it stands in.
+pub fn Matcher.outside(m: Matcher, mut memo: Memo, list: u32, node: u32) -> bool {
+    let (tree, host) = (memo.tree, memo.host)
+    memo.tree = EVERY_TREE
+    memo.host = NOWHERE
+    let r = m.any(mut memo, list, node)
+    memo.tree = tree
+    memo.host = host
+    r
+}
+
+/// The slot of `tree` that shows a node, directly or through slots of the trees between.
+priv fn slot_in(doc: dom.Document, f: Facts, tree: u32, node: u32) -> u32 {
+    let s = doc.assigned_slot(dom.NodeId { ix: node })
+    while !s.is_none() && f.tree(s.ix) != tree { s = doc.assigned_slot(s) }
+    s.ix
+}
+
+/// The host in `tree` whose parts a node belongs to, if the node has all of these names there. On the way out, `exportparts` renames them
+/// (css-shadow-parts-1, 4).
+priv fn part_host(doc: dom.Document, f: Facts, tree: u32, names: Vec<str>, node: u32) -> u32 {
+    let have = words_of(doc, node, "part")
+    let at = node
+    while !have.is_empty() {
+        let own = f.tree(at)
+        if own <= MAIN_TREE { return NOWHERE }
+        at = doc.nodes[own.to_u64() - 1].content.ix
+        if f.tree(at) == tree { return if names.all({ n => have.contains(n) }) { at } else { NOWHERE } }
+        have = exported(doc, at, have)
+    }
+    NOWHERE
+}
+
+/// The words of an attribute.
+priv fn words_of(doc: dom.Document, node: u32, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = doc.attr(dom.NodeId { ix: node }, name) else { return out }
+    let b: [u8] = v
+    let i: u64 = 0
+    while i < b.len() && out.len() < MAX_LIST {
+        while i < b.len() && is_blank(b[i]) { i += 1 }
+        let from = i
+        while i < b.len() && !is_blank(b[i]) { i += 1 }
+        if i > from { out.push(owned(v[from..i])) }
+    }
+    out
+}
+
+/// What `exportparts="inner: outer, same"` of a host makes of these names.
+priv fn exported(doc: dom.Document, host: u32, have: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = doc.attr(dom.NodeId { ix: host }, "exportparts") else { return out }
+    let t = tokenize(v)
+    let i = read_all(t, v)
+    while !i.done() && out.len() < MAX_LIST {
+        let one = i.part()
+        if one.kind() != .Ident { continue }
+        let inner = owned(one.name())
+        one.bump()
+        let outer = owned(inner)
+        if one.eat_kind(.Colon) { if one.kind() != .Ident { continue }; outer = owned(one.name()); one.bump() }
+        if one.done() && have.contains(inner) && !out.contains(outer) { out.push(outer) }
+    }
+    out
+}
+
+/// Whether a selector speaks of a host: not at all, perhaps (inside `:is()`), or of nothing else.
+@derive(Copy, Eq) enum OfHost { No, Perhaps, Only }
+
+priv fn of_host(s: Selectors, sel: Selector, depth: u32) -> OfHost {
+    let c = s.compounds[sel.from.to_u64()]
+    let out: OfHost = .No
+    for n in c.from..c.to {
+        match s.parts[n.to_u64()] {
+            .Host | .HostContext => return .Only
+            .Is { list } if depth < 6 => { let l = s.lists[list.to_u64()]; for x in l.from..l.to { if of_host(s, s.all[x.to_u64()], depth + 1) != .No { out = .Perhaps } } }
+            _ => ()
+        }
+    }
+    out
+}
