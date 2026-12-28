@@ -12,28 +12,33 @@ priv fn range_with(e: Env, mut o: Out, b: u32, f: Frame) -> Range {
     let own = e.frame(b, 0.0).across()
     let (base_h, set_h) = (o.base_h, o.set_h)
     let st = e.style(b)
-    let known = if o.ranges[b.to_u64()] is .Some(m) && (!m.leans || (m.base_h == base_h && m.set_h == set_h)) { m } else {
+    // A replaced element looks at its own height, everything else hands it on to what's inside.
+    let replaced = e.box(b).kind == .Replaced
+    let looks = e.quirky() && looks_up(e, b)
+    let inner_h: Option<f32> = if looks { base_h } else { .None }
+    if first_of(set_h, set_height(st, f, base_h)) is .Some(v) { inner_h = .Some(at_least(clamp_height(st, f, v, base_h) - f.along(), 0.0)) }
+    let known = if !replaced && o.ranges[b.to_u64()] is .Some(m) && (!m.asks || m.inner_h == inner_h) { m } else {
         o.work += 1
         let asked = o.asked
         o.asked = false
-        // The height that the children's percentages count from.
-        let h = first_of(set_h, set_height(st, f, base_h))
-        o.base_h = if h is .Some(v) { .Some(at_least(clamp_height(st, f, v, base_h) - f.along(), 0.0)) } else if e.quirky() && looks_up(e, b) { base_h } else { .None }
-        o.set_h = .None
-        let shaped = e.box(b).kind == .Replaced
-        if shaped { o.base_h = base_h; o.set_h = set_h }
+        if !replaced {
+            o.base_h = inner_h
+            o.set_h = .None
+        }
         let inner = content_range(e, mut o, b, own)
         o.base_h = base_h
         o.set_h = set_h
-        let leans = (o.asked || shaped) && (set_h.is_some() || leans_on(st) || e.quirky())
-        let m = Measured { range: Range { min: inner.min + own, max: inner.max.max(inner.min) + own }, leans, base_h, set_h }
+        let m = Measured { range: Range { min: inner.min + own, max: inner.max.max(inner.min) + own }, asks: o.asked || replaced, inner_h }
         o.ranges[b.to_u64()] = .Some(m)
         o.asked = asked
         m
     }
-    if known.leans && (leans_on(st) || e.quirky()) { o.asked = true }
+    if known.asks && (leans_on(st) || looks) { o.asked = true }
     Range { min: known.range.min - own + f.across(), max: known.range.max - own + f.across() }
 }
+
+/// Whether another height would change the width of a box that has just been measured.
+fn Out.wants_height(o: Out, e: Env, b: u32) -> bool { e.style(b).aspect_ratio.is_some() || (o.ranges[b.to_u64()] is .Some(m) && m.asks) }
 
 /// The content box of a box, by its content. `own` is its border and padding.
 priv fn content_range(e: Env, mut o: Out, b: u32, own: f32) -> Range {

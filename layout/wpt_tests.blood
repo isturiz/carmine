@@ -109,3 +109,37 @@ test "a scroll container has its baseline inside its border" {
     assert p.at("a") == "0 0 10 20"
     assert p.at("b") == "10 16 100 80"
 }
+
+test "an item is as wide as its row's height makes it" {
+    // css-grid/grid-items/grid-item-inline-contribution-001.html, aspect-ratio-001.html
+    let p = page("<div id=a style='display:inline-grid;height:100px;grid-template-rows:50px'><div style='height:100%'><img src=p style='height:100%'></div></div><div id=b style='display:inline-grid;grid-template-rows:100px'><div style='aspect-ratio:1;height:100%'></div></div>", .{ images: [("p", 20.0, 10.0)] })
+    assert p.fragment("a").rect.w == 100.0
+    assert p.fragment("b").rect.w == 100.0
+}
+
+test "columns are sized again when the rows change what is in them" {
+    // css-grid/grid-items/grid-item-inline-contribution-002.html
+    let p = page("<div style='display:grid;width:0;grid-template-columns:auto auto'><div id=a><img src=p style='height:100%;display:block'></div><div><div style='height:100px'></div></div></div>", .{ images: [("p", 10.0, 10.0)] })
+    assert p.at("a") == "0 0 100 100"
+}
+
+test "flexible rows share the height that they made themselves" {
+    // css-grid/layout-algorithm/flex-sizing-rows-indefinite-height-002.html: 0.4 of 100 for each makes 80, and 0.4 of that is 32.
+    let p = page("<div id=g style='display:grid;width:100px;grid-template-rows:minmax(0,0.4fr) minmax(0,0.4fr)'><div id=a style='grid-row:2;height:100px'></div></div>")
+    assert p.at("g") == "0 0 100 80"
+    assert p.at("a") == "0 32 100 100"
+}
+
+test "a largest height doesn't squeeze rows, a least one fills them" {
+    // css-grid/layout-algorithm/grid-track-ignores-max-size-001.html
+    let p = page("<div id=g style='display:grid;max-height:10px'><div id=a style='min-height:0'>x</div></div><div style='display:grid;min-height:50px'><div id=b>x</div></div>")
+    assert p.at("g") == "0 0 800 10"
+    assert p.at("a") == "0 0 800 20"
+    assert p.at("b") == "0 10 800 50"
+}
+
+test "a box that was measured without a height is measured again with one" {
+    // The outer row asks for the width of the inner item twice: alone, and as high as the container.
+    let p = page("<div style='display:flex'><div id=a style='display:flex;height:60px'><div><img src=p style='height:100%;display:block'></div></div></div>", .{ images: [("p", 10.0, 10.0)] })
+    assert p.at("a") == "0 0 60 60"
+}

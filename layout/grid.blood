@@ -75,13 +75,17 @@ priv fn track_length(t: css.Track, base: Option<f32>) -> f32 {
     if s.min is .Fixed { px } { px } else { 0.0 }
 }
 
-/// The sizes of the columns in `room`. `base` is the width that percentages count from.
-priv fn grid_columns(e: Env, mut o: Out, b: u32, plan: GridPlan, explicit: Vec<css.Track>, room: Room, base: Option<f32>, gap: f32) -> Vec<TrackSize> {
+/// The sizes of the columns in `room`. `base` is the width that percentages count from, and `heights` are those of the items' areas, as far as they are known: an item with a shape or a percentage inside may be wider for them.
+priv fn grid_columns(e: Env, mut o: Out, b: u32, plan: GridPlan, explicit: Vec<css.Track>, heights: Vec<Option<f32>>, room: Room, base: Option<f32>, gap: f32) -> Vec<TrackSize> {
     let st = e.style(b)
     let tracks = make_tracks(explicit, st.auto_columns, plan.cols_before, plan.cols, base)
     let needs: Vec<Need> = []
-    for it in plan.items {
+    let (base_h, set_h) = (o.base_h, o.set_h)
+    for i in 0..plan.items.len() {
+        let it = plan.items[i]
         let c = e.style(it.box)
+        o.base_h = heights[i]
+        o.set_h = stretched_height(e, st, it, heights[i])
         let own = contribution(e, mut o, it.box)
         let sides = across(margins_of(c, 0.0))
         let frame = e.frame(it.box, 0.0).across()
@@ -91,9 +95,22 @@ priv fn grid_columns(e: Env, mut o: Out, b: u32, plan: GridPlan, explicit: Vec<c
         }
         needs.push(Need { from: it.col, to: it.col + it.cols, least, min: own.min, max: own.max })
     }
+    o.base_h = base_h
+    o.set_h = set_h
     size_tracks(mut tracks, mut needs, gap, room, st.justify_content is .Normal | .Stretch)
     tracks
 }
+
+/// The height of an item that fills its area, if that has a height.
+priv fn stretched_height(e: Env, container: css.Computed, it: GridItem, area: Option<f32>) -> Option<f32> {
+    let .Some(h) = area else { return .None }
+    let c = e.style(it.box)
+    let fills = c.height == .Auto && c.margin[0].is_some() && c.margin[2].is_some() && area_align(c.align_self, container.align_items, is_shaped(e, it.box), ROWS_AXIS) == .Stretch
+    if fills { .Some(clamp_height(c, e.frame(it.box, 0.0), at_least(h - along(margins_of(c, 0.0)), 0.0), area)) } else { .None }
+}
+
+/// The heights of the items' areas that are known before rows are sized.
+priv fn known_heights(plan: GridPlan, rows: Vec<TrackSize>, gap: f32) -> Vec<Option<f32>> { [known_span(rows, it.row, it.row + it.rows, gap) for it in plan.items] }
 
 /// The size of tracks that all have a fixed largest size.
 priv fn fixed_limit(t: Vec<TrackSize>, from: u32, to: u32, gap: f32) -> Option<f32> {
@@ -136,35 +153,30 @@ priv fn layout_grid(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     let plan = o.take_plan(e, b, own_rows.len(), own_cols.len())
     fit_tracks(st.column_repeat, mut plan, true, mut own_cols)
     fit_tracks(st.row_repeat, mut plan, false, mut own_rows)
-    let cols = grid_columns(e, mut o, b, plan, own_cols, Room.Definite { px: inner_w }, .Some(inner_w), col_gap)
-
-    // Every item in its columns, as high as it wants to be.
     let base_h = if set.is_some() && s.set_h.is_some() && !s.firm { Option<f32>.None } else { inner_h }
-    let first_rows = make_tracks(own_rows, st.auto_rows, plan.rows_before, plan.rows, inner_h)
-    let shared = Shared { up: Vec.filled<f32>(plan.rows.to_u64(), 0.0), down: Vec.filled<f32>(plan.rows.to_u64(), 0.0) }
-    let xs = track_starts(cols, col_gap, on_axis(st.justify_content, columns_axis(st)), inner_w)
-    // The width of every item's area, with what aligning the columns adds.
-    let widths = [track_span(cols, it.col, it.col + it.cols, col_gap) + spread_between(xs, cols, it.col, it.cols, col_gap) for it in plan.items]
-    let needs = row_needs(e, mut o, st, plan, widths, first_rows, row_gap, mut shared)
-    let fills = st.align_content is .Normal | .Stretch
-    let rows = first_rows.clone()
-    size_tracks(mut rows, mut needs, row_gap, if inner_h is .Some(px) { Room.Definite { px } } else { Room.Most }, fills)
-    let sum = sum_bases(rows, row_gap)
-    let held = inner_h ?? sum
-    if inner_h.is_none() {
-        // Limits of the container count like a height that breaks them.
-        held = at_least(clamp_height(st, fr, sum + fr.along(), s.base_h) - fr.along(), 0.0)
-        // Percentages of rows and gaps now have something to count from, but don't change the height (11.1).
-        let again = needs_height(st, own_rows)
-        if again {
-            row_gap = at_least(px(st.row_gap, held), 0.0)
-            first_rows = make_tracks(own_rows, st.auto_rows, plan.rows_before, plan.rows, .Some(held))
-        }
-        if held != sum || again {
-            rows = move first_rows
-            size_tracks(mut rows, mut needs, row_gap, Room.Definite { px: held }, fills)
+    let template = make_tracks(own_rows, st.auto_rows, plan.rows_before, plan.rows, inner_h)
+    let heights = known_heights(plan, template, row_gap)
+    let cols = grid_columns(e, mut o, b, plan, own_cols, heights, Room.Definite { px: inner_w }, .Some(inner_w), col_gap)
+    let justify = on_axis(st.justify_content, columns_axis(st))
+    let xs = track_starts(cols, col_gap, justify, inner_w)
+    let widths = area_widths(plan, cols, xs, col_gap)
+    let shared = Shared { up: [], down: [] }
+    let limits = (at_least(least_height(st, fr, s.base_h) - fr.along(), 0.0), at_least(limit - fr.along(), 0.0))
+    let sized = size_rows(e, mut o, st, plan, own_rows, widths, inner_h, limits, mut shared)
+    // The rows may have changed how wide items want to be: then once more (11.1, steps 3 and 4).
+    let now = [Option<f32>.Some(track_span(sized.rows, it.row, it.row + it.rows, sized.gap)) for it in plan.items]
+    let again = false
+    for i in 0..plan.items.len() { if now[i] != heights[i] && o.wants_height(e, plan.items[i].box) { again = true } }
+    if again {
+        let other = grid_columns(e, mut o, b, plan, own_cols, now, Room.Definite { px: inner_w }, .Some(inner_w), col_gap)
+        if other != cols {
+            cols = move other
+            xs = track_starts(cols, col_gap, justify, inner_w)
+            widths = area_widths(plan, cols, xs, col_gap)
+            sized = size_rows(e, mut o, st, plan, own_rows, widths, inner_h, limits, mut shared)
         }
     }
+    let SizedRows { rows, gap: row_gap, held } = move sized
     let used_h = sum_bases(rows, row_gap)
     let h = set ?? (held + fr.along())
 
@@ -199,6 +211,35 @@ priv fn layout_grid(e: Env, mut o: Out, b: u32, s: Space) -> u32 {
     }
     o.keep_plan(b, move plan)
     o.close(mark, 0.0, 0.0, Frag { box: b, w, h, border: fr.border, padding: fr.padding, natural: used_h + fr.along(), baseline: lines.first, last_baseline: lines.last, firm: base_h.is_some(), leans: true })
+}
+
+/// The width of every item's area, with what aligning the columns adds.
+priv fn area_widths(plan: GridPlan, cols: Vec<TrackSize>, xs: Vec<f32>, gap: f32) -> Vec<f32> { [track_span(cols, it.col, it.col + it.cols, gap) + spread_between(xs, cols, it.col, it.cols, gap) for it in plan.items] }
+
+/// Rows with their sizes, the gap between them, and the height of the content box that they are in.
+struct SizedRows { rows: Vec<TrackSize>, gap: f32, held: f32 }
+
+/// Sizes the rows for items in areas of these widths. `limits` are the least and the largest height of the content box.
+priv fn size_rows(e: Env, mut o: Out, st: css.Computed, plan: GridPlan, explicit: Vec<css.Track>, widths: Vec<f32>, inner_h: Option<f32>, limits: (f32, f32), mut shared: Shared) -> SizedRows {
+    let gap = at_least(px(st.row_gap, inner_h ?? 0.0), 0.0)
+    let rows = make_tracks(explicit, st.auto_rows, plan.rows_before, plan.rows, inner_h)
+    shared = Shared { up: Vec.filled<f32>(plan.rows.to_u64(), 0.0), down: Vec.filled<f32>(plan.rows.to_u64(), 0.0) }
+    let needs = row_needs(e, mut o, st, plan, widths, rows, gap, mut shared)
+    let fills = st.align_content is .Normal | .Stretch
+    let flexible = false
+    for r in rows { if r.is_flex() { flexible = true } }
+    size_tracks(mut rows, mut needs, gap, if inner_h is .Some(px) { Room.Definite { px } } else { Room.Most }, fills)
+    let sum = sum_bases(rows, gap)
+    if inner_h is .Some(h) { return SizedRows { rows: move rows, gap, held: h } }
+    let held = within(sum, limits.0, limits.1)
+    // Percentages of rows and gaps now have something to count from, but don't change the height (11.1). Flexible rows share the height that they made, or that a limit leaves them (11.7), and a least height is filled. A largest one squeezes nothing else.
+    let leans = needs_height(st, explicit)
+    if leans || flexible || held > sum {
+        gap = at_least(px(st.row_gap, held), 0.0)
+        rows = make_tracks(explicit, st.auto_rows, plan.rows_before, plan.rows, .Some(held))
+        size_tracks(mut rows, mut needs, gap, Room.Definite { px: held }, fills)
+    }
+    SizedRows { rows: move rows, gap, held }
 }
 
 /// The baselines that items of a row share: how far the first ones are below the row's top, and the last ones above its bottom.
@@ -329,8 +370,12 @@ priv fn grid_range(e: Env, mut o: Out, b: u32) -> Range {
     let hi = fixed(st, st.max_width, .None, 0.0)
     let own_cols = explicit_tracks(st, true, hi, fixed(st, st.min_width, .None, 0.0) ?? 0.0, gap)
     let plan = o.take_plan(e, b, st.rows.len(), own_cols.len())
-    let least = sum_bases(grid_columns(e, mut o, b, plan, own_cols, Room.Least, .None, gap), gap)
-    let most = sum_bases(grid_columns(e, mut o, b, plan, own_cols, Room.Most, .None, gap), gap)
+    // Rows of a definite size give their items a height already.
+    let template = make_tracks(st.rows, st.auto_rows, plan.rows_before, plan.rows, o.base_h)
+    let heights = known_heights(plan, template, at_least(px(st.row_gap, o.base_h ?? 0.0), 0.0))
+    let least = sum_bases(grid_columns(e, mut o, b, plan, own_cols, heights, Room.Least, .None, gap), gap)
+    let most = sum_bases(grid_columns(e, mut o, b, plan, own_cols, heights, Room.Most, .None, gap), gap)
+    if needs_height(st, st.rows) { o.asked = true }
     o.keep_plan(b, move plan)
     Range { min: snap_up(least), max: snap_up(most.max(least)) }
 }

@@ -582,7 +582,8 @@ priv fn flex_range(e: Env, mut o: Out, b: u32) -> Range {
             // A stretched item of a single line is as high as the container.
             if row && height is .Some(h) && st.flex_wrap == .NoWrap && stretches(own, item_align(own, st), true) { o.set_h = .Some(clamp_height(own, e.frame(at, 0.0), at_least(h - along(margins_of(own, 0.0)), 0.0), height)) }
             let c = if row { flex_contribution(e, mut o, at) } else { contribution(e, mut o, at) }
-            if o.set_h.is_some() { o.asked = true }
+            // Its height is this container's.
+            if row && o.wants_height(e, at) { o.asked = true }
             o.set_h = .None
             if row {
                 let more = if count > 0 { gap } else { 0.0 }
