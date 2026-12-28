@@ -1,0 +1,21 @@
+/// Fetches each URL given and prints its status, size and time.
+namespace spike_fetch
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        for url in std.os.args() {
+            let t0 = std.sys.Clock.now()
+            let line = try {
+                let req = http.ClientRequest.get(url)
+                    .with_timeout(http.ClientTimeout { total_ms: 15_000 })
+                    .with_max_response_bytes(16 * 1024 * 1024)
+                let resp = http.Client.execute(req)?
+                "${resp.status} ${resp.body.len()} bytes"
+            } catch {
+                e => "failed: ${e}"
+            }
+            let took = (std.sys.Clock.now() - t0) / 1000000u64
+            std.sys.Stdio.write_out("$url -> $line, $took ms\n")?
+        }
+    }
+}

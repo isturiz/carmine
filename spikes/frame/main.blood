@@ -1,0 +1,79 @@
+/// Uploads page-sized BGRA frames to an external texture slot and presents them offscreen.
+/// Prints milliseconds per frame, so the browser's frame budget rests on a measured number.
+namespace spike_frame
+
+const W_PT: u64 = 1440u64
+const H_PT: u64 = 900u64
+const SCALE: u64 = 2u64
+const FRAMES: u64 = 240u64
+/// Rows the picture moves by each frame, as a scroll does.
+const STEP: u64 = 6u64
+
+@derive(Eq, Show, Copy)
+pub enum Msg { None }
+
+@derive(Copy)
+pub struct Page { image: ui.ImageId, tick: u64 = 0u64 }
+
+priv fn draw(p: Page, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { h: .Fill }) { v =>
+        v.image("page", ui.Size { w: W_PT.to_f32(), h: H_PT.to_f32() }, p.image)
+    }
+}
+
+/// A tall picture: blue grows downwards, red to the right.
+priv fn tall_page(w: u64, rows: u64) -> buf<u8> {
+    let px: buf<u8> = std.buf.filled<u8>(w * rows * 4u64, 255u8)
+    for y in 0..rows {
+        for x in 0..w {
+            let at = (y * w + x) * 4u64
+            px.set(at, (y * 255u64 / rows).to_u8())
+            px.set(at + 1u64, 40u8)
+            px.set(at + 2u64, (x * 255u64 / w).to_u8())
+        }
+    }
+    px
+}
+
+priv fn ms(ns: u64) -> f64 { ns.to_f64() / 1000000.0 }
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, ui.WindowHost } { run()? }
+}
+
+priv fn run() -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let w = W_PT * SCALE
+    let h = H_PT * SCALE
+    let rows = h + FRAMES * STEP
+    let page = tall_page(w, rows)
+    let sh = ui.Window.open(W_PT.to_f32(), H_PT.to_f32(), "frame spike", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    if !sh.is_open() { return 2u8 }
+    let slot = ui.ExternalSlot { raw: 1u32 }
+    let scene = ui.Scene.open<Msg>(64, W_PT.to_f32(), H_PT.to_f32())
+    let text = ui.OutlineText { advance: 8.5 }
+    let state = Page { image: ui.ImageId.external(slot) }
+    let upload_ns: u64 = 0
+    let present_ns: u64 = 0
+    let worst_ns: u64 = 0
+    for i in 0..FRAMES {
+        let t0 = std.sys.Clock.now()
+        let from = i * STEP * w * 4u64
+        let view: [u8] = std.buf.slice(page, from, from + w * h * 4u64)
+        if !sh.upload_external(slot, view, w, h, ui.PixelOrder.Bgra8) { return 3u8 }
+        let t1 = std.sys.Clock.now()
+        state.tick = i
+        scene.invalidate()
+        let kind = scene.step_with(state, mut sh, text, draw)
+        let _ = sh.present_offscreen(mut scene, kind, true)
+        let t2 = std.sys.Clock.now()
+        upload_ns += t1 - t0
+        present_ns += t2 - t1
+        if t2 - t0 > worst_ns { worst_ns = t2 - t0 }
+    }
+    let px = sh.pixel_size()
+    let shot = sh.screenshot("spike-frame.png")
+    sh.close()
+    std.sys.Stdio.write_out("frame ${w}x${h}, target ${px.w}x${px.h}, frames ${FRAMES}, screenshot ${shot}\n")?
+    std.sys.Stdio.write_out("upload ${ms(upload_ns) / FRAMES.to_f64()} ms, draw and present ${ms(present_ns) / FRAMES.to_f64()} ms, worst ${ms(worst_ns)} ms\n")?
+    0u8
+}
