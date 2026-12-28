@@ -1,4 +1,4 @@
-/// A hand at the mouse and the keys of this process's own window, for programs that try it out. The events lie in the app's queue as those of the system do, need no permission and reach no other program.
+/// A hand at the mouse and the keys of this process's own window: for the lines of the Edit menu, which stand for a key, and for programs that try the window out. The events lie in the app's queue as those of the system do, need no permission and reach no other program.
 namespace mac
 
 /// From the left and the bottom edge of the window, as AppKit counts.
@@ -28,6 +28,11 @@ pub extern service Events {
     @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
     priv fn mouse_event(class: Object, kind: u64, move at: Spot, keys: u64, time: f64, window: i64, context: Option<Object>, number: i64, clicks: i64, pressure: f32) -> Object
     @objc("eventWithCGEvent:") priv fn event_with(class: Object, event: KeyEvent) -> Object
+    @objc("charactersIgnoringModifiers") priv fn plain_text(event: Object) -> Option<Object>
+    @objc_class("NSString") priv fn hand_strings() -> Object
+    @objc("stringWithUTF8String:") priv fn hand_text(class: Object, from: std.ffi.CStr) -> Object
+    @objc("isEqualToString:") priv fn is_text(text: Object, other: Object) -> bool
+    @objc("keyWindow") priv fn hand_key_window(app: Object) -> Option<Object>
     @objc("postEvent:atStart:") priv fn post(app: Object, event: Object, first: bool)
     priv fn new_key_event(source: Option<KeyEvent>, code: u16, down: bool) -> KeyEvent = "CGEventCreateKeyboardEvent"
     priv fn set_flags(event: KeyEvent, flags: u64) = "CGEventSetFlags"
@@ -47,6 +52,8 @@ pub service Hand {
     fn mouse(what: Button, x: f64, y: f64) -> bool
     /// Presses the key and lets it go.
     fn press(stroke: Stroke) -> bool
+    /// Presses a letter with Command, wherever it is on the keyboard that is chosen on this Mac.
+    fn command(letter: str, shift: bool) -> bool
     /// Lets the system's input methods work although the app isn't the active one.
     fn wake_input() -> bool
 }
@@ -66,16 +73,14 @@ pub layer Hand.Live: Hand needs { Events } {
 
     fn press(stroke: Stroke) -> bool {
         let .Some(window) = own_window() else { return false }
-        // The bits of CGEventFlags.
-        let keys = if stroke.shift { 1u64 << 17 } else { 0 } + if stroke.option { 1u64 << 19 } else { 0 } + if stroke.command { 1u64 << 20 } else { 0 }
-        for down in [true, false] {
-            // Only an event from below knows about an accent that waits for its letter.
-            let e = Events.new_key_event(.None, stroke.code, down)
-            Events.set_flags(e, keys)
-            Events.set_field(e, WINDOW_FIELD, Events.window_number(window))
-            Events.post(app(), Events.event_with(Events.events(), e), false)
-            Events.release(e)
-        }
+        press_in(window, stroke)
+        true
+    }
+
+    fn command(letter: str, shift: bool) -> bool {
+        let window = Events.hand_key_window(app()) ?? own_window() ?? { return false }
+        let .Some(code) = key_for(letter) else { return false }
+        press_in(window, Stroke { code, shift, command: true })
         true
     }
 
@@ -85,6 +90,34 @@ pub layer Hand.Live: Hand needs { Events } {
         Events.activate(context)
         true
     }
+}
+
+priv fn press_in(window: Object, stroke: Stroke) needs { Events } {
+    // The bits of CGEventFlags.
+    let keys = if stroke.shift { 1u64 << 17 } else { 0 } + if stroke.option { 1u64 << 19 } else { 0 } + if stroke.command { 1u64 << 20 } else { 0 }
+    for down in [true, false] {
+        // Only an event from below knows about an accent that waits for its letter.
+        let e = Events.new_key_event(.None, stroke.code, down)
+        Events.set_flags(e, keys)
+        Events.set_field(e, WINDOW_FIELD, Events.window_number(window))
+        Events.post(app(), Events.event_with(Events.events(), e), false)
+        Events.release(e)
+    }
+}
+
+/// The key that types this letter without modifiers. Its number is another one on a French keyboard than on a Spanish one.
+priv fn key_for(letter: str) -> Option<u16> needs { Events } {
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(letter) catch { std.Malformed { .. } => return .None }
+        let wanted = Events.hand_text(Events.hand_strings(), text)
+        for code in 0..=127u16 {
+            let e = Events.new_key_event(.None, code, true)
+            let types = Events.plain_text(Events.event_with(Events.events(), e))
+            Events.release(e)
+            if types is .Some(t) && Events.is_text(t, wanted) { return .Some(code) }
+        }
+    }
+    .None
 }
 
 priv fn app() -> Object needs { Events } { Events.hand_shared(Events.hand_app()) }

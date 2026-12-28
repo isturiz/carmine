@@ -1,11 +1,11 @@
 /// The real window over invented pages, to try mouse and keyboard with.
-/// `blood run app.live.main -- SECONDS [ADDRESS...]` says what reaches the state and the pages, and closes by itself.
+/// `blood run app.live.main -- SECONDS [ADDRESS...]` says what reaches the state and the pages, and closes by itself. With `unseen` as the first address the window is outside the screen.
 /// `blood run app.live.main -- keys` lets events of its own do what a hand does at the keyboard, and checks what came of it. The window is outside the screen, and nobody notices.
 /// `blood run app.live.main -- hand` does the same with the mouse as well. That takes three seconds, during which the window is in front and the real mouse should rest.
 namespace app.live
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, ui.WindowHost, mac.AppKit, mac.Events, mac.Windows.Live, mac.Hand.Live, app.Desk.Mac, app.Pages.Drawn, app.Loader.Drawn, app.Store.Memory(app.Kept {}) } {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, ui.WindowHost, mac.AppKit, mac.MenuKit, mac.Events, mac.Windows.Live, mac.Menus.Live, mac.Hand.Live, app.Desk.Mac, app.Pages.Drawn, app.Loader.Drawn, app.Store.Memory(app.Kept {}) } {
         let args = std.os.args()
         if args.len() == 1 && args[0] == "hand" { return try_all(ALL, false)? }
         if args.len() == 1 && args[0] == "keys" { return try_all(KEYS, true)? }
@@ -18,7 +18,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
 
 priv fn watch(seconds: u64, args: Vec<str>) needs { ui.WindowHost, app.Pages, app.Pages.Log, app.Loader, app.Store, app.Desk, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let b = app.Browser.start()
-    for i in 1..args.len() { app.open_first(mut b, args[i], i == 1) }
+    b.is_unseen = args.len() > 1 && args[1] == "unseen"
+    let first: u64 = if b.is_unseen { 2 } else { 1 }
+    for i in first..args.len() { app.open_first(mut b, args[i], i == first) }
     let r = ui.app.Runner.open<shell.WindowId, look.Msg>()
     defer r.close()
     let pixels: Vec<u8> = []

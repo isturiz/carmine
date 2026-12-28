@@ -1,0 +1,41 @@
+namespace app
+
+priv fn lines(b: mac.MenuBar) -> Vec<mac.MenuLine> {
+    let out = [b.settings.clone()]
+    for m in [b.file.clone(), b.edit.clone(), b.view.clone(), b.more[0].clone(), b.more[1].clone()] { for l in m.lines { if l.number != 0 { out.push(l.clone()) } } }
+    out
+}
+
+test "every line of the menus does something, and its shortcut does the same" {
+    let bar = menu_bar(.Es)
+    let numbers: Set<u32> = Set.new<u32>()
+    for l in lines(bar) {
+        assert !l.title.is_empty() && numbers.insert(l.number)
+        let .Some(choice) = choice_of(l.number) else { assert false; return }
+        match choice {
+            .Press { letter, shift } => { assert l.key == letter && l.shift == shift }
+            .Run { command } => {
+                if l.key.is_empty() { continue }
+                let ch = std.text.decode_char(l.key, 0).c
+                let keys = ipc.Keys { command: true, shift: l.shift, option: l.option, control: l.control }
+                assert shell.shortcut(shell.Chord { key: .Char { ch }, keys }) == .Some(command)
+            }
+        }
+    }
+    assert choice_of(0) is .None && choice_of(999) is .None
+    assert bar.file.title == "Archivo" && bar.file.lines[0] == mac.MenuLine { title: "Nueva pestaña", number: 1, key: "t" }
+    assert said(.En, .FocusAddress) == "Go to an Address" && said(.En, .Find) == "Find in Page" && said(.En, .ZoomIn) == "Zoom In" && said(.Es, .CloseTab) == "Cerrar pestaña"
+    assert menu_bar(.En).file.title == "File" && lines(menu_bar(.En)).len() == lines(bar).len()
+}
+
+test "no two lines have the same shortcut" {
+    let seen: Vec<(str, bool, bool, bool)> = []
+    for l in lines(menu_bar(.Es)) {
+        if l.key.is_empty() { continue }
+        let chord = (l.key.clone(), l.shift, l.option, l.control)
+        assert !seen.contains(chord)
+        seen.push(chord)
+    }
+    // The ones that macOS has by itself: hide, minimize, quit.
+    for taken in ["h", "m", "q"] { assert !seen.any({ c => c.0 == taken }) }
+}

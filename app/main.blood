@@ -7,7 +7,7 @@ pub fn main() -> u8 {
         if (std.sys.Env.arg(0) ?? "") == PAGE_ARGUMENT { return page_main() }
         let .Some(asked) = Asked.read(std.os.args()) else { std.sys.Stdio.eprintln("usage: carmine [--profile FOLDER] [ADDRESS...]"); return 2 }
         let place = Folders.of(asked, std.os.env("HOME") ?? "")
-        provide { ui.WindowHost, mac.AppKit, mac.Windows.Live, Desk.Mac, Store.InFolder(place.profile) } {
+        provide { ui.WindowHost, mac.AppKit, mac.MenuKit, mac.Events, mac.Windows.Live, mac.Menus.Live, mac.Hand.Live, Desk.Mac, Store.InFolder(place.profile) } {
             provide { Pages.Live, Loader.Net(network(place.cache.clone()), place.files()) } {
                 let code = run(asked.addresses)
                 // Everything is saved by now. Taking the services down in order would wait for name lookups that the system may

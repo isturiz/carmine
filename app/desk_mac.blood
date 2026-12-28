@@ -8,7 +8,7 @@ priv const EMOJI_PIXELS: u32 = 48
 
 priv struct Asking { child: Option<std.sys.IoChild>, dark: bool, asked_at: u64 }
 
-pub layer Desk.Mac: Desk needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, mac.Windows } {
+pub layer Desk.Mac: Desk needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, mac.Windows, mac.Menus, mac.Hand } {
     let state: std.sync.Mutex<Asking> = first_answer()
     defer drop_asking(move state)
 
@@ -17,6 +17,9 @@ pub layer Desk.Mac: Desk needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std
     fn ticks() -> u64 { std.sys.Clock.now() / 1_000_000 }
     fn is_dark() -> bool { state.with { mut a => a.follow(); a.dark } }
     fn language() -> str { first_language(ask("AppleLanguages")) }
+    fn show_menus(bar: mac.MenuBar) -> bool { mac.Menus.show(bar) }
+    fn chosen(mut into: Vec<u32>) { mac.Menus.chosen(mut into) }
+    fn press(letter: str, shift: bool) { let _ = mac.Hand.command(letter, shift) }
     fn hold_windows() { let _ = mac.Windows.hold() }
     fn move_window() { let _ = mac.Windows.move_with_mouse() }
     fn open(url: str) {

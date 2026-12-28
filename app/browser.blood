@@ -116,6 +116,8 @@ pub struct Browser {
     /// The newest window at the last round, and the newest one that has been kept from moving by itself. A window is there one round after the state has it.
     newest_window: u64 = 0
     still: u64 = 0
+    /// The menus are there. They can't be before there is a window.
+    has_menus: bool = false
     /// For programs that try the window without showing it to anyone.
     is_unseen: bool = false
     /// Something visible changed since `take_changed`.
@@ -179,11 +181,7 @@ pub fn Browser.on(mut b: Browser, move msg: look.Msg, mut cmds: ui.Cmds<look.Msg
     if msg is .Grab { .. } { b.grabbed = true }
     if msg is .Page { event, .. } { b.to_page(at, w, event) }
     let l = b.look(b.state.windows[w])
-    if b.views[at].shown.hear(l, b.state, b.state.windows[w], msg) is .Some(command) {
-        if command is .CloseWindow | .CloseThisTab | .CloseTab { .. } && b.closing is .None { b.closing = .Some(b.state.session()) }
-        b.state.run(id, command, mut b.effects)
-        b.match_views()
-    }
+    if b.views[at].shown.hear(l, b.state, b.state.windows[w], msg) is .Some(command) { b.run(id, command) }
     for e in b.effects {
         if e is .Quit { b.quitting = true }
         if e is .Fullscreen { .. } { cmds.fullscreen() }
@@ -230,6 +228,11 @@ pub fn Browser.work(mut b: Browser) -> Vec<Need> needs { Pages, Loader, Store, D
     if b.still != b.newest_window { b.still = b.newest_window; Desk.hold_windows() }
     b.newest_window = b.state.windows.fold(0, { n, w => std.num.max(n, w.id.n) })
 
+    if !b.has_menus && b.still != 0 { b.has_menus = Desk.show_menus(menu_bar(b.lang)) }
+    let chosen: Vec<u32> = []
+    Desk.chosen(mut chosen)
+    for number in chosen { if choice_of(number) is .Some(c) { b.choose(c) } }
+
     let said: Vec<(PageId, PageEvent)> = []
     Pages.poll(mut said)
     for (page, event) in move said { b.hear(page, move event) }
@@ -244,6 +247,27 @@ pub fn Browser.work(mut b: Browser) -> Vec<Need> needs { Pages, Loader, Store, D
     if !b.state.windows.is_empty() { b.closing = .None }
     if !b.started { b.started = true; b.changed = true }
     needs_list
+}
+
+/// Someone has chosen a line of the menus at the top of the screen. It's meant for the window in front.
+priv fn Browser.choose(mut b: Browser, choice: Choice) needs { Desk } {
+    match choice {
+        .Press { letter, shift } => Desk.press(letter, shift)
+        .Run { command } => {
+            if b.state.windows.is_empty() { return }
+            let at = b.views.find_index({ v => v.info.focused }) ?? b.views.len() - 1
+            b.run(b.views[at].id, command.clone())
+        }
+    }
+}
+
+/// Runs a command for a window, wherever it comes from.
+priv fn Browser.run(mut b: Browser, id: shell.WindowId, move command: shell.Command) {
+    b.changed = true
+    // All windows as they were before the first of them closed are the session to keep.
+    if command is .CloseWindow | .CloseThisTab | .CloseTab { .. } && b.closing is .None { b.closing = .Some(b.state.session()) }
+    b.state.run(id, command, mut b.effects)
+    b.match_views()
 }
 
 /// How long the window may sleep before it asks again, in milliseconds.

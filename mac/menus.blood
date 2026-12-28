@@ -1,0 +1,193 @@
+/// The menus at the top of the screen. `ui` makes them in English and offers no way in, so this changes what it has made.
+///
+/// A line needs an object that hears of a click. Ours is a plain list of AppKit's, and the click tells it to add the line: whatever is in the list has been chosen.
+namespace mac
+
+/// Something to choose.
+@derive(Eq, Show)
+pub struct MenuLine {
+    pub title: str
+    /// What `chosen` gives. 0 is a line between others.
+    pub number: u32 = 0
+    /// The letter of its shortcut, always with Command.
+    pub key: str = ""
+    pub shift: bool = false
+    pub option: bool = false
+    pub control: bool = false
+}
+
+@derive(Eq, Show)
+pub struct MenuList { pub title: str, pub lines: Vec<MenuLine> }
+
+/// All menus from left to right, and words for what macOS does by itself.
+@derive(Eq, Show)
+pub struct MenuBar {
+    pub about: str
+    pub settings: MenuLine
+    pub hide: str
+    pub hide_others: str
+    pub show_all: str
+    pub quit: str
+    pub file: MenuList
+    pub edit: MenuList
+    /// In front of the line for full screen.
+    pub view: MenuList
+    pub fullscreen: str
+    pub more: Vec<MenuList>
+    pub window: str
+    pub minimize: str
+    pub zoom: str
+}
+
+/// The name of a method, as the system knows it.
+@derive(Copy) @repr(transparent)
+struct Method { priv raw: u64 }
+
+@target(os: "macos")
+pub extern service MenuKit {
+    @objc_class("NSApplication") priv fn menu_app() -> Object
+    @objc("sharedApplication") priv fn menu_shared(class: Object) -> Object
+    @objc("mainMenu") priv fn main_menu(app: Object) -> Option<Object>
+    @objc_class("NSMenu") priv fn menus() -> Object
+    @objc_class("NSMenuItem") priv fn lines() -> Object
+    @objc_class("NSMutableArray") priv fn lists() -> Object
+    @objc_class("NSString") priv fn strings() -> Object
+    @objc("alloc") priv fn alloc(class: Object) -> Object
+    @objc("init") priv fn init(new: Object) -> Object
+    @objc("initWithTitle:") priv fn with_title(new: Object, title: Object) -> Object
+    @objc("initWithTitle:action:keyEquivalent:") priv fn line_with(new: Object, title: Object, action: Option<Method>, key: Object) -> Object
+    @objc("separatorItem") priv fn between(class: Object) -> Object
+    @objc("stringWithUTF8String:") priv fn text(class: Object, from: std.ffi.CStr) -> Object
+    @objc("numberOfItems") priv fn line_count(menu: Object) -> i64
+    @objc("itemAtIndex:") priv fn line_at(menu: Object, index: i64) -> Option<Object>
+    @objc("action") priv fn action_of(line: Object) -> Option<Method>
+    @objc("submenu") priv fn submenu(line: Object) -> Option<Object>
+    @objc("setSubmenu:") priv fn set_submenu(line: Object, menu: Object)
+    @objc("insertItem:atIndex:") priv fn insert(menu: Object, line: Object, index: i64)
+    @objc("removeItemAtIndex:") priv fn remove(menu: Object, index: i64)
+    @objc("setTitle:") priv fn set_title(thing: Object, title: Object)
+    @objc("setTarget:") priv fn set_target(line: Object, target: Object)
+    @objc("setTag:") priv fn set_tag(line: Object, tag: i64)
+    @objc("tag") priv fn tag(line: Object) -> i64
+    @objc("setKeyEquivalentModifierMask:") priv fn set_keys(line: Object, keys: u64)
+    @objc("count") priv fn chosen_count(list: Object) -> u64
+    @objc("objectAtIndex:") priv fn chosen_at(list: Object, index: u64) -> Object
+    @objc("removeAllObjects") priv fn forget_chosen(list: Object)
+    priv fn method(name: std.ffi.CStr) -> Method = "sel_registerName"
+}
+
+pub service Menus {
+    /// Puts these menus in the place of the ones that `ui` has made with its first window. Says `false` when there are none, or not the ones that are known here: then they stay as they are.
+    fn show(bar: MenuBar) -> bool
+    /// Moves the numbers of what was chosen to `into`.
+    fn chosen(mut into: Vec<u32>)
+}
+
+pub layer Menus.Live: Menus needs { MenuKit } {
+    let list: std.sync.Mutex<Option<Object>> = std.sync.Mutex.new<Option<Object>>(.None)
+
+    fn show(bar: MenuBar) -> bool {
+        let target = provide { std.mem.Arena } { put(bar) }
+        if target is .Some(_) { list.with { mut l => l = target } }
+        target is .Some(_)
+    }
+
+    fn chosen(mut into: Vec<u32>) {
+        let .Some(target) = list.with({ l => l }) else { return }
+        let n = MenuKit.chosen_count(target)
+        if n == 0 { return }
+        for i in 0..n { into.push(std.num.clamp(MenuKit.tag(MenuKit.chosen_at(target, i)), 0, 1_000_000).to_u32()) }
+        MenuKit.forget_chosen(target)
+    }
+}
+
+/// Returns the list that hears of clicks. `ui` looks at its own Edit menu and at some lines later on, so these objects stay, and so does what macOS has added to them. Lines are found by what they do.
+priv fn put(bar: MenuBar) -> Option<Object> needs { MenuKit, std.mem.Arena } {
+    let .Some(top) = MenuKit.main_menu(MenuKit.menu_shared(MenuKit.menu_app())) else { return .None }
+    let (.Some(app), .Some(edit), .Some(view), .Some(window)) = (menu_with(top, "hide:"), menu_with(top, "selectAll:"), menu_with(top, "toggleFullScreen:"), menu_with(top, "performMiniaturize:")) else { return .None }
+    // It belongs to the program for as long as it runs.
+    let target = MenuKit.init(MenuKit.alloc(MenuKit.lists()))
+
+    retitle(app, "hide:", bar.hide)
+    retitle(app, "hideOtherApplications:", bar.hide_others)
+    retitle(app, "unhideAllApplications:", bar.show_all)
+    retitle(app, "cmdQuit:", bar.quit)
+    MenuKit.insert(app, MenuKit.between(MenuKit.lines()), 0)
+    MenuKit.insert(app, line_for(bar.settings, target), 0)
+    MenuKit.insert(app, MenuKit.between(MenuKit.lines()), 0)
+    MenuKit.insert(app, MenuKit.line_with(MenuKit.alloc(MenuKit.lines()), string(bar.about), .Some(action("orderFrontStandardAboutPanel:")), string("")), 0)
+
+    // Ours take the place of everything down to the last of the usual ones.
+    if place_of(edit, "selectAll:") is .Some(last) { for _ in 0..=last { MenuKit.remove(edit, 0) } }
+    fill(edit, bar.edit, target)
+    retitle(view, "toggleFullScreen:", bar.fullscreen)
+    fill(view, bar.view, target)
+    retitle(window, "performMiniaturize:", bar.minimize)
+    retitle(window, "performZoom:", bar.zoom)
+    // Closing is in the first menu, as in other apps.
+    while place_of(window, "performClose:") is .Some(at) { MenuKit.remove(window, at) }
+    MenuKit.set_title(window, string(bar.window))
+
+    let between = index_of(top, window) ?? MenuKit.line_count(top)
+    // From right to left, so that the places before stay the same.
+    for i in 0..bar.more.len() { add(top, between, bar.more[bar.more.len() - 1 - i], target) }
+    add(top, 1, bar.file, target)
+    .Some(target)
+}
+
+/// Where the line is that does this.
+priv fn place_of(menu: Object, does: str) -> Option<i64> needs { MenuKit, std.mem.Arena } {
+    let wanted = action(does)
+    for i in 0..MenuKit.line_count(menu) {
+        if MenuKit.line_at(menu, i) is .Some(line) && MenuKit.action_of(line) is .Some(a) && a.raw == wanted.raw { return .Some(i) }
+    }
+    .None
+}
+
+/// The menu that has such a line.
+priv fn menu_with(top: Object, does: str) -> Option<Object> needs { MenuKit, std.mem.Arena } {
+    for i in 0..MenuKit.line_count(top) {
+        if MenuKit.line_at(top, i) is .Some(line) && MenuKit.submenu(line) is .Some(menu) && place_of(menu, does) is .Some(_) { return .Some(menu) }
+    }
+    .None
+}
+
+priv fn index_of(top: Object, menu: Object) -> Option<i64> needs { MenuKit } {
+    for i in 0..MenuKit.line_count(top) {
+        if MenuKit.line_at(top, i) is .Some(line) && MenuKit.submenu(line) is .Some(m) && m.raw == menu.raw { return .Some(i) }
+    }
+    .None
+}
+
+/// A new menu in the bar.
+priv fn add(top: Object, at: i64, list: MenuList, target: Object) needs { MenuKit, std.mem.Arena } {
+    let menu = MenuKit.with_title(MenuKit.alloc(MenuKit.menus()), string(list.title))
+    let line = MenuKit.init(MenuKit.alloc(MenuKit.lines()))
+    fill(menu, list, target)
+    MenuKit.set_submenu(line, menu)
+    MenuKit.insert(top, line, at)
+}
+
+/// Puts lines in front of those that are there.
+priv fn fill(menu: Object, list: MenuList, target: Object) needs { MenuKit, std.mem.Arena } {
+    MenuKit.set_title(menu, string(list.title))
+    for i in 0..list.lines.len() { MenuKit.insert(menu, line_for(list.lines[i], target), i.to_i64()) }
+}
+
+priv fn line_for(l: MenuLine, target: Object) -> Object needs { MenuKit, std.mem.Arena } {
+    if l.number == 0 { return MenuKit.between(MenuKit.lines()) }
+    let line = MenuKit.line_with(MenuKit.alloc(MenuKit.lines()), string(l.title), .Some(action("addObject:")), string(l.key))
+    MenuKit.set_target(line, target)
+    MenuKit.set_tag(line, l.number.to_i64())
+    // The bits of NSEventModifierFlags.
+    MenuKit.set_keys(line, (1u64 << 20) | if l.shift { 1u64 << 17 } else { 0 } | if l.option { 1u64 << 19 } else { 0 } | if l.control { 1u64 << 18 } else { 0 })
+    line
+}
+
+priv fn retitle(menu: Object, does: str, title: str) needs { MenuKit, std.mem.Arena } { if place_of(menu, does) is .Some(at) && MenuKit.line_at(menu, at) is .Some(line) { MenuKit.set_title(line, string(title)) } }
+
+priv fn string(s: str) -> Object needs { MenuKit, std.mem.Arena } { MenuKit.text(MenuKit.strings(), c_string(s)) }
+priv fn action(s: str) -> Method needs { MenuKit, std.mem.Arena } { MenuKit.method(c_string(s)) }
+
+/// Our own words have no NUL in them. One that had would be cut there.
+priv fn c_string(s: str) -> std.ffi.CStr needs { std.mem.Arena } { std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => std.ffi.CStr.from_str(s.split("\0")[0]) catch { std.Malformed { .. } => c_string("") } } }

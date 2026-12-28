@@ -311,3 +311,30 @@ test "a page that hangs is replaced by the next load, also from its own site" {
         assert page(b) == other && other != fine
     }
 }
+
+/// The number of the line in the menus that does this.
+priv fn line_for(wanted: Choice) -> u32 {
+    for n in 1..=1000u32 { if choice_of(n) is .Some(c) && c == wanted { return n } }
+    0
+}
+
+test "what is chosen in the menus goes to the window in front" {
+    provide { Pages.Drawn, Loader.Drawn, Store.Memory(Kept {}), Desk.Fixed } {
+        let b = Browser.start()
+        act(mut b, .NewWindow)
+        let _ = settle(mut b)
+        assert b.has_menus
+        for v in mut b.views { v.info.focused = false }
+        b.views[0].info.focused = true
+        Desk.Log.choose(line_for(.Run { command: .NewTab }))
+        let _ = settle(mut b)
+        assert b.state.windows[0].tabs.len() == 2 && b.state.windows[1].tabs.len() == 1
+        Desk.Log.choose(line_for(.Press { letter: "v", shift: false }))
+        Desk.Log.choose(77_777)
+        let _ = settle(mut b)
+        assert Desk.Log.pressed() == [("v", false)]
+        Desk.Log.choose(line_for(.Run { command: .CloseWindow }))
+        let _ = settle(mut b)
+        assert b.state.windows.len() == 1 && b.views.len() == 1
+    }
+}

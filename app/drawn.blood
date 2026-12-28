@@ -206,16 +206,31 @@ pub layer Store.Memory(move first: Kept): Store, Store.Log {
 priv fn keep(move first: Kept) -> std.sync.Mutex<Memory> { std.sync.Mutex.new<Memory>(Memory { kept: first, changes: [], settled: 0 }) }
 priv fn drop_kept(move all: std.sync.Mutex<Memory>) { let _ = std.sync.Mutex.into_inner<Memory>(move all) }
 
+/// What was asked of the Mac, for tests, and what a person chooses in its menus.
+pub service Desk.Log {
+    fn choose(number: u32)
+    fn pressed() -> Vec<(str, bool)>
+}
+
+priv struct Desktop { ticks: u64 = 0, chosen: Vec<u32> = [], pressed: Vec<(str, bool)> = [] }
+priv fn drop_desktop(move d: std.sync.Mutex<Desktop>) { let _ = std.sync.Mutex.into_inner<Desktop>(move d) }
+
 /// A Mac that is always the same: Sunday, 27 December 2026, 19:41, light, in Spanish. Its ticks go up by one each time.
-pub layer Desk.Fixed: Desk {
-    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+pub layer Desk.Fixed: Desk, Desk.Log {
+    let all: std.sync.Mutex<Desktop> = std.sync.Mutex.new<Desktop>(Desktop {})
+    defer drop_desktop(move all)
 
     fn now() -> u64 { 1_798_418_460 }
     fn zone() -> i64 { -18_000 }
-    fn ticks() -> u64 { count.fetch_add(1, .Relaxed) }
+    fn ticks() -> u64 { all.with { mut d => d.ticks += 1; d.ticks - 1 } }
     fn is_dark() -> bool { false }
     fn language() -> str { "es-CO" }
+    fn show_menus(bar: mac.MenuBar) -> bool { !bar.quit.is_empty() }
+    fn chosen(mut into: Vec<u32>) { all.with { mut d => into.append_move(std.mem.take(mut d.chosen)) } }
+    fn press(letter: str, shift: bool) { all.with { mut d => d.pressed.push((letter.clone(), shift)) } }
     fn hold_windows() {}
+    fn choose(number: u32) { all.with { mut d => d.chosen.push(number) } }
+    fn pressed() -> Vec<(str, bool)> { all.with { mut d => d.pressed.clone() } }
     fn move_window() {}
     fn open(url: str) { let _ = url }
     fn reveal(path: str) { let _ = path }
