@@ -130,6 +130,11 @@ pub struct Browser {
     /// The process that looks into the fonts of the system, while it does, and whether there has been one.
     reader: Option<PageId> = .None
     has_read: bool = false
+    /// What pages have written on their consoles, for tools. Nobody listens otherwise.
+    pub console: Vec<str> = []
+    pub listens: bool = false
+    /// What pages have answered to `evaluate`.
+    pub answers: Vec<str> = []
 }
 
 /// Starts with what was kept from the last run.
@@ -319,6 +324,8 @@ fn Browser.hear(mut b: Browser, page: PageId, move event: PageEvent) needs { Pag
         .Said { message: .Frame { slot, w, h } } => b.take_frame(at, page, slot, w, h)
         .Said { message: .IconPixels { pixels } } => if page == newest { b.take_icon(at, move pixels) }
         .Said { message: .ReadFont { id, path, head, tail } } => b.give_font(at, page, id, path, head, tail)
+        .Said { message: .Evaluated { value, .. } } => b.answers.push(value)
+        .Said { message: .Console { level, text } } => if b.listens && b.console.len() < 1000 { b.console.push("$level $text") }
         // Any page could have made this one up.
         .Said { message: .FontIndex { .. } } => ()
         .Said { message: .Cookies { id, set } } => if b.state.place(tab) is .Some((w, t)) && page == newest {
@@ -365,6 +372,14 @@ priv fn Browser.hear_reader(mut b: Browser, page: PageId, move event: PageEvent)
         .Said { .. } => ()
     }
 }
+
+/// Runs a script in the page in front, for tools and tests. The answer comes into `answers`.
+pub fn Browser.evaluate(mut b: Browser, source: str) needs { Pages } {
+    if b.held_by(b.state.windows[0].active) is .Some(at) && b.newest(at) is .Some(page) { Pages.send(page, .Evaluate { id: 1, source: source.clone() }) }
+}
+
+/// What scripts hear about the language. Like what servers hear, it says no more about a person than it has to.
+priv fn Browser.page_language(b: Browser) -> str { if b.lang is .Es { "es" } else { "en" } }
 
 /// Reads a font file for a page.
 priv fn Browser.give_font(mut b: Browser, at: u64, page: PageId, id: u64, path: str, head: u32, tail: u32) needs { Pages, Desk } {
@@ -483,7 +498,7 @@ priv fn Browser.open_page(mut b: Browser, tab: shell.TabId, move reply: ipc.Repl
     let screen = b.screen_of(w)
     let page = Pages.open(std.num.max(screen.w, pw), std.num.max(screen.h, ph)) catch { std.sys.IoError { .. } => { b.close_pages(tab); b.state.ended(tab); return } }
     let dark = b.look(b.state.windows[w]).dark
-    Pages.send(page, .Start { seed: Desk.seed(), width: pw, height: ph, scale, dark })
+    Pages.send(page, .Start { seed: Desk.seed(), width: pw, height: ph, scale, dark, language: b.page_language(), zone: Desk.zone_name(), rules: Desk.zone_rules() })
     Pages.send(page, b.fonts_for_page())
     Pages.send(page, load)
     let visible = b.state.windows[w].front() == t

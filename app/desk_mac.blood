@@ -43,6 +43,8 @@ pub layer Desk.Mac(font_index_file: str): Desk needs { std.sys.Clock, std.sys.Pr
         for i in 0..16 { out[i] = bytes[i] }
         out
     }
+    fn zone_name() -> str { zone_of(std.sys.Fs.read_link("/etc/localtime") ?? "") }
+    fn zone_rules() -> Vec<u8> { std.sys.Fs.read("/etc/localtime") ?? [] }
     fn font_files() -> Vec<ipc.FontFile> { fonts.with { mut f => { f.look(); f.shelf[0].files.clone() } } }
     fn read_font(path: str, head: u32, tail: u32) -> Vec<u8> { fonts.with { mut f => { f.look(); f.shelf[0].read(path, head, tail) } } }
     fn font_index() -> Vec<u8> {
@@ -101,6 +103,12 @@ priv fn Asking.follow(mut a: Asking) needs { std.sys.Clock, std.sys.Process } {
     let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true, detached: false }
     let started: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(reading("AppleInterfaceStyle"), how)?) } catch { std.sys.IoError { .. } => .None }
     a.hold(move started)
+}
+
+/// The name in the link that macOS sets to the file of the time zone.
+fn zone_of(link: str) -> str {
+    let parts = link.split("/zoneinfo/")
+    if parts.len() == 2 { parts[1].clone() } else { "" }
 }
 
 /// The first entry of a list as `defaults` writes it: `( "es-CO", "en-CO" )`.

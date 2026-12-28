@@ -22,7 +22,7 @@ fn State.can_draw(s: State) -> bool { s.has_page && s.view.visible && ipc.place(
 fn State.is_lively(s: State, p: web.Page) -> bool { s.view.visible && (!p.host.cssom.anims.is_empty() || s.has_canvas) }
 
 /// A number that changes when what the page shows may have changed.
-priv fn State.marks_now(mut s: State, mut p: web.Page) -> u64 {
+fn State.marks_now(mut s: State, mut p: web.Page) -> u64 {
     let version = p.host.doc.version
     if version != s.canvas_at { s.canvas_at = version; s.has_canvas = p.host.doc.find(p.host.doc.root, base.atom.CANVAS).is_some() }
     let b = std.bytes.Bytes.new()
@@ -33,11 +33,11 @@ priv fn State.marks_now(mut s: State, mut p: web.Page) -> u64 {
         b.push_u32_le(p.host.view.style_pass.to_u32())
         for v in [p.host.view.scroll.x, p.host.view.scroll.y, p.host.view.size.w, p.host.view.size.h] { b.push_u32_le(v.to_bits()) }
         b.push_u32_le(p.host.view.images.len().to_u32())
-        b.push_byte(if p.host.view.layout_dirty { 1 } else { 0 })
         if !p.host.cssom.anims.is_empty() || s.has_canvas { b.push_u64_le(std.perf.now_ns()) }
     }
     p.host.enter(p.top)
-    b.push_u64_le(s.turn)
+    // Fonts and pictures change what is seen without changing the document. The engine marks what they touch and then works it off, so only its counts still show it here.
+    for v in [p.host.work.layouts, p.host.work.styles, p.host.pictures.items.len(), p.host.active.to_u64(), s.turn] { b.push_u64_le(v) }
     std.bytes.load_u64_le(std.hash.blake3(b), 0)
 }
 

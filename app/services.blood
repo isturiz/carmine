@@ -56,6 +56,8 @@ pub service Loader {
     fn take_changes() -> SiteChanges
     /// Connections that broke at their start since the last call, for tools that look for the reason.
     fn take_broken_starts() -> Vec<net.BrokenStart>
+    /// Files of pages that didn't come since the last call, with the reason, for the same tools. Private windows are left out.
+    fn take_lost() -> Vec<str>
     /// Deletes what private windows have left behind. Called when the last of them has closed.
     fn forget_private()
     /// Deletes cookies, cache and what sites have stored.
@@ -115,6 +117,10 @@ pub service Desk {
     fn open(url: str)
     /// Shows a file in the Finder.
     fn reveal(path: str)
+    /// The time zone by its name, such as `America/Bogota`. Empty when the system doesn't say.
+    fn zone_name() -> str
+    /// The file of that zone, which says when its clocks change.
+    fn zone_rules() -> Vec<u8>
     /// The key for the hash tables of a new page process.
     fn seed() -> [u8; 16]
     /// The font files that pages may ask for.

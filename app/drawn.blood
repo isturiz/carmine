@@ -154,6 +154,7 @@ pub layer Loader.Drawn: Loader, Loader.Log {
     fn cookies(page: str, private: bool, set: str) -> str { let _ = (page.len(), private); set.clone() }
     fn take_changes() -> SiteChanges { all.with { mut l => std.mem.replace(mut l.changes, SiteChanges {}) } }
     fn take_broken_starts() -> Vec<net.BrokenStart> { [] }
+    fn take_lost() -> Vec<str> { [] }
     fn forget_private() { all.with { mut l => l.forgotten += 1 } }
     fn forget_all() {}
 
@@ -238,6 +239,8 @@ pub layer Desk.Fixed: Desk, Desk.Log {
     fn open(url: str) { let _ = url }
     fn reveal(path: str) { let _ = path }
     fn seed() -> [u8; 16] { [7; 16] }
+    fn zone_name() -> str { "" }
+    fn zone_rules() -> Vec<u8> { [] }
     fn font_files() -> Vec<ipc.FontFile> { [] }
     fn read_font(path: str, head: u32, tail: u32) -> Vec<u8> { let _ = (path.len(), head, tail); [] }
     fn font_index() -> Vec<u8> { [] }

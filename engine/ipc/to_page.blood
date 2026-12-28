@@ -4,14 +4,16 @@ namespace ipc
 /// The bytes of a message, or why it can't be sent. The body is moved, not copied.
 pub fn ToPage.into_frame(move m: ToPage) -> Frame fails { Bad } {
     match move m {
-        .Start { seed, width, height, scale, dark } => {
+        .Start { seed, width, height, scale, dark, language, zone, rules } => {
             let out = head(1)
             out.push_bytes(seed)
             out.push_u32_le(width)
             out.push_u32_le(height)
             put_f32(mut out, scale)?
             put_bool(mut out, dark)
-            finish(move out)?
+            put_text(mut out, language, MAX_NAME)?
+            put_text(mut out, zone, MAX_NAME)?
+            finish(move out, move rules)?
         }
         .Font { bytes } => finish(head(2), move bytes)?
         .Fonts { files, index } => {
@@ -125,14 +127,17 @@ pub fn ToPage.into_frame(move m: ToPage) -> Frame fails { Bad } {
 /// The message in a frame. Any bytes give a message or a failure.
 pub fn Frame.into_to_page(move f: Frame) -> ToPage fails { Bad } {
     let (tag, r) = fields(f)?
-    let with_body = tag == 2 || tag == 3 || tag == 4 || tag == 17 || tag == 18
+    let with_body = tag == 1 || tag == 2 || tag == 3 || tag == 4 || tag == 17 || tag == 18
     if !with_body { bodiless(f)? }
     let m = match tag {
         1 => {
             let .Some(bytes) = r.take(16) else { fail Bad.Cut }
             let seed: [u8; 16] = [0; 16]
             for at in 0..16u64 { seed[at] = bytes[at] }
-            ToPage.Start { seed, width: get_u32(mut r)?, height: get_u32(mut r)?, scale: get_f32(mut r)?, dark: get_bool(mut r)? }
+            let (width, height, scale, dark) = (get_u32(mut r)?, get_u32(mut r)?, get_f32(mut r)?, get_bool(mut r)?)
+            let (language, zone) = (get_text(mut r, MAX_NAME)?, get_text(mut r, MAX_NAME)?)
+            finished(r)?
+            return ToPage.Start { seed, width, height, scale, dark, language, zone, rules: std.mem.take(mut f.body) }
         }
         2 => {
             finished(r)?

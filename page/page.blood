@@ -147,7 +147,7 @@ fn Page.is_stale(p: Page) -> bool { p.needs_layout || p.restyles != .Nothing || 
 /// Takes a message. Nothing in it can make the page trap.
 pub fn Page.take(mut p: Page, move message: ipc.ToPage) needs { Wire, Engine, Scripts } {
     match move message {
-        .Start { seed, width, height, scale, dark } => {
+        .Start { seed, width, height, scale, dark, .. } => {
             if p.has_started { return }
             p = Page.new(std.crypto.SipKey.from_bytes(seed))
             p.has_started = true

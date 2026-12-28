@@ -33,3 +33,27 @@ test "the engine gets time while a page is held back" {
         d.leave()
     }
 }
+
+/// How many pixels of the picture are dark.
+priv fn dark_pixels() -> u64 needs { Heard } {
+    let (_, _, pixels) = Heard.picture()
+    let n = 0u64
+    for i in 0..pixels.len() / 4 { if pixels[i * 4] < 100 && pixels[i * 4 + 1] < 100 && pixels[i * 4 + 2] < 100 { n += 1 } }
+    n
+}
+
+test "what comes late is painted, though the document stays the same" {
+    provide { Wire.Kept } {
+        let d = sit_down("<p style='font: 40px sans-serif'>Letters</p>")?
+        let before = dark_pixels()
+        assert before > 100
+        // As when a font or a picture arrives: the engine lays out again and nothing in the document has changed.
+        d.p.host.view.layout_dirty = true
+        let _ = d.p.host.work.layouts
+        d.p.host.ensure_layout()
+        assert !d.p.host.view.layout_dirty
+        let marks = d.s.marks
+        assert d.s.marks_now(mut d.p) != marks
+        d.leave()
+    }
+}

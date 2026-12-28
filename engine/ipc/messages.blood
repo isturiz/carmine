@@ -1,6 +1,9 @@
 /// The messages. Neither side may assume that the other is honest; the browser process least of all.
 namespace ipc
 
+/// How Carmine introduces itself, to servers and to scripts. Every browser names those that came before it, because pages look for them: without Chrome in it some of them, such as forums made with Discourse, send what they send to crawlers. The last part is the one that says who is asking.
+pub const USER_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36 Carmine/0.1"
+
 /// The argument with which the browser process starts a page process.
 pub const PAGE_ARGUMENT: str = "--page-process"
 
@@ -37,7 +40,8 @@ pub struct FontFile { pub path: str, pub size: u64, pub changed: i64 }
 @derive(Eq, Show)
 pub enum ToPage {
     /// Always first. `seed` keys the hash tables. The shared memory for frames is already open.
-    Start { seed: [u8; 16], width: u32, height: u32, scale: f32, dark: bool }
+    /// `language` and `zone` are what scripts hear, such as `es` and `America/Bogota`, and `rules` is the file of that time zone.
+    Start { seed: [u8; 16], width: u32, height: u32, scale: f32, dark: bool, language: str = "", zone: str = "", rules: Vec<u8> = [] }
     /// A system font file with all faces in it: before the first `Load`, or as the answer to `FontWanted`.
     Font { bytes: Vec<u8> }
     /// The font files that there are, and what a process without any page has found in them (`FontIndex`), if one has. Before the first `Load`.

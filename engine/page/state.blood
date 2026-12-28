@@ -71,10 +71,14 @@ priv const PATIENCE_NS: u64 = 600_000_000
 /// Takes a message. Nothing in it can make the page trap.
 fn State.take(mut s: State, mut p: web.Page, move message: ipc.ToPage) needs { Wire } {
     match move message {
-        .Start { seed: _, width, height, scale, dark } => {
+        .Start { seed: _, width, height, scale, dark, language, zone, rules } => {
             if s.has_started { return }
             s.has_started = true
             s.view = View { w: width, h: height, scale: std.f32.clamp(scale, 0.25, 8.0), dark, ..s.view }
+            p.host.tools.agent = ipc.USER_AGENT
+            p.host.tools.platform = "MacIntel"
+            if !language.is_empty() { p.host.tools.language = language.clone() }
+            if js.date.Zone.parse(zone, rules) is .Some(z) { p.host.tools.zone_name = zone.clone(); p.host.tools.zone = .Some(z.clone()) }
             s.fit(mut p, false)
             Wire.send(.Ready)
         }
@@ -209,15 +213,34 @@ fn State.turn(mut s: State, mut p: web.Page) needs { Wire } {
     s.tell(mut p)
 }
 
-/// What a page wrote on its console, and other notes for tools that nobody here reads.
+/// The most that is said about one turn. A page that logs in a loop has nothing new to say.
+priv const MOST_NOTES: u64 = 100
+priv const MOST_TEXT: u64 = 4_000
+
+/// Says what a page wrote on its console, what nobody caught, and what a rule kept it from loading.
 priv fn State.drop_notes(mut s: State, mut p: web.Page) needs { Wire } {
     if p.host.tools.events.is_empty() { return }
+    let said = 0u64
     for e in std.mem.take(mut p.host.tools.events) {
-        if e is .Console { doc, kind, args, .. } {
-            for r in args { p.unroot(doc, r) }
-            Wire.send(.Console { level: if kind == "error" { 3 } else if kind == "warn" { 2 } else { 1 }, text: kind.clone() })
+        let (level, text) = match e {
+            .Console { doc, kind, args, .. } => {
+                let words: Vec<str> = []
+                if p.open_heap(doc) is .Some(heap) {
+                    for r in args { let v = p.runtimes[heap.ix].rooted(r); words.push(if v.is_string() { p.runtimes[heap.ix].to_utf8(v) } else { p.runtimes[heap.ix].describe(v) }) }
+                    p.close_heap(heap)
+                }
+                for r in args { p.unroot(doc, r) }
+                (if kind == "error" || kind == "assert" { 3u8 } else if kind == "warn" { 2u8 } else { 1u8 }, std.text.join(words, " "))
+            }
+            .Exception { doc, value, text, .. } => { p.unroot(doc, value); (3u8, text.clone()) }
+            .Refused { url, why, .. } => (2u8, "$url: $why")
+            .Log { text, url, .. } => (2u8, "$url: $text")
+            _ => continue
         }
+        said += 1
+        if said <= MOST_NOTES { Wire.send(.Console { level, text: clipped(text, MOST_TEXT) }) }
     }
+    p.host.enter(p.top)
     let _ = s.has_page
 }
 
