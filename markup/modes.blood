@@ -15,7 +15,7 @@ fn Tree.move_on(mut t: Tree, mut doc: dom.Document) {
         .Initial => { doc.quirks = .Yes; t.mode = .BeforeHtml }
         .BeforeHtml => {
             let name = doc.names.intern("html")
-            t.insert_root(mut doc, Open { id: dom.NONE, name, tag: .Html }, [])
+            t.insert_root(mut doc, Open { id: dom.NONE, name, lower: name, tag: .Html }, [])
             t.mode = .BeforeHead
         }
         .BeforeHead => { t.head = t.insert_tag(mut doc, .Head); t.mode = .InHead }
@@ -185,7 +185,7 @@ priv fn Tree.start_in_mode(mut t: Tree, mut doc: dom.Document, mut token: Tokeni
         .Initial => { t.move_on(mut doc); false }
         .BeforeHtml => {
             if tag != .Html { t.move_on(mut doc); return false }
-            t.insert_root(mut doc, Open { id: dom.NONE, name: token.atom, tag }, std.mem.take(mut token.attrs))
+            t.insert_root(mut doc, Open { id: dom.NONE, name: token.atom, lower: token.atom, tag }, std.mem.take(mut token.attrs))
             t.mode = .BeforeHead
             true
         }
@@ -207,7 +207,8 @@ priv fn Tree.start_in_mode(mut t: Tree, mut doc: dom.Document, mut token: Tokeni
             .Frameset => { let _ = t.insert_token(mut doc, mut token); t.mode = .InFrameset; true }
             .Base | .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Script | .Style | .Template | .Title => {
                 if t.head.is_none() { return true }
-                t.push(Open { id: t.head, name: doc.node(t.head).name, tag: .Head })
+                let name = doc.node(t.head).name
+                t.push(Open { id: t.head, name, lower: name, tag: .Head })
                 let done = t.start_in_head(mut doc, mut token)
                 if t.index_of(t.head) is .Some(i) { t.remove_open(i) }
                 done
@@ -409,7 +410,7 @@ priv fn Tree.close_cell(mut t: Tree) -> bool {
 
 fn Tree.end(mut t: Tree, mut doc: dom.Document, mut token: Tokenizer) {
     t.skips_newline = false
-    if t.allows_cdata() && t.end_foreign(doc, token) { return }
+    if t.allows_cdata() && t.end_foreign(token) { return }
     while !t.end_in_mode(mut doc, mut token) {}
 }
 

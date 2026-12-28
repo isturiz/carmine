@@ -4,7 +4,7 @@ namespace markup
 /// Nothing is put deeper than this many elements. What would go deeper becomes a child of the element at the limit, so that nobody who walks the tree runs out of stack.
 pub const MAX_DEPTH: u64 = 512
 /// Elements that can be open at once. The one opened last makes room for the next.
-pub const MAX_OPEN: u64 = 4096
+pub const MAX_OPEN: u64 = 2048
 /// Formatting elements that are remembered for reopening. The oldest is forgotten first.
 pub const MAX_FORMATTING: u64 = 512
 /// Parsing stops when the document has this many nodes.
@@ -21,6 +21,8 @@ enum Mode {
 struct Open {
     id: dom.NodeId
     name: base.Atom
+    /// The name as an end tag has it. Only the names of some SVG elements differ, `foreignObject` for example.
+    lower: base.Atom
     tag: Tag
     space: dom.Space = dom.Space.Html
     /// An `annotation-xml` whose content is HTML.
@@ -248,13 +250,13 @@ fn Tree.insert(mut t: Tree, mut doc: dom.Document, e: Open, move attrs: Vec<dom.
 
 /// "Insert an HTML element for the token".
 fn Tree.insert_token(mut t: Tree, mut doc: dom.Document, mut token: Tokenizer) -> dom.NodeId {
-    t.insert(mut doc, Open { id: dom.NONE, name: token.atom, tag: token.tag }, std.mem.take(mut token.attrs))
+    t.insert(mut doc, Open { id: dom.NONE, name: token.atom, lower: token.atom, tag: token.tag }, std.mem.take(mut token.attrs))
 }
 
 /// "Insert an HTML element for a `tag` start tag token with no attributes".
 fn Tree.insert_tag(mut t: Tree, mut doc: dom.Document, tag: Tag) -> dom.NodeId {
     let name = doc.names.intern(TAG_NAMES[std.arena.Ordinal.index(tag) - 1])
-    t.insert(mut doc, Open { id: dom.NONE, name, tag }, [])
+    t.insert(mut doc, Open { id: dom.NONE, name, lower: name, tag }, [])
 }
 
 /// Inserts an element that can't have content.
@@ -361,7 +363,8 @@ fn Tree.reconstruct(mut t: Tree, mut doc: dom.Document) {
     let i = t.formatting.len()
     while i > 0 && !t.formatting[i - 1].is_marker() && t.index_of(t.formatting[i - 1].id).is_none() { i -= 1 }
     while i < t.formatting.len() {
-        let id = t.insert(mut doc, Open { id: dom.NONE, name: t.formatting[i].name, tag: t.formatting[i].tag }, t.formatting[i].attrs.clone())
+        let (name, tag) = (t.formatting[i].name, t.formatting[i].tag)
+        let id = t.insert(mut doc, Open { id: dom.NONE, name, lower: name, tag }, t.formatting[i].attrs.clone())
         t.formatting[i].id = id
         i += 1
     }
@@ -369,6 +372,7 @@ fn Tree.reconstruct(mut t: Tree, mut doc: dom.Document) {
 
 /// "Any other end tag" of the rules for "in body".
 fn Tree.end_ordinary(mut t: Tree, name: base.Atom, tag: Tag) {
+    if !t.has(tag) { return }
     let i = t.open.len()
     while i > 1 {
         i -= 1

@@ -111,7 +111,10 @@ pub fn Parser.begin_script(mut p: Parser) { p.tokenizer.open_input() }
 pub fn Parser.end_script(mut p: Parser) { p.tokenizer.close_input() }
 
 /// `document.write`: adds `text` after whatever the running script has already written. Call `step` until it says `Input` to have it parsed before the script goes on. Outside of a script, the text goes to the end of the page, which is right for a document that a script has opened; `finish` is then `document.close`.
-pub fn Parser.write(mut p: Parser, text: str) { p.tokenizer.input.push(text) }
+pub fn Parser.write(mut p: Parser, text: str) {
+    p.tokenizer.input.compact()
+    p.tokenizer.input.push(text)
+}
 
 /// Parses on. `doc` is always the same document; scripts may change it between two calls.
 pub fn Parser.step(mut p: Parser, mut doc: dom.Document) -> Step {
@@ -178,12 +181,14 @@ pub fn parse_fragment(mut doc: dom.Document, context: dom.NodeId, text: str, scr
     let p = Parser.new(Options { scripting })
     let (name, space) = (doc.node(context).name, doc.node(context).space)
     let tag = Tag.from_name(std.text.ascii_lower_str(doc.names.text(name).to_owned()))
-    let e = Open { id: context, name, tag, space }
+    // Nothing asks for the lower-case name of an element that the parser didn't open.
+    let e = Open { id: context, name, lower: name, tag, space }
     if space == .MathMl && tag == .AnnotationXml && doc.attr(context, "encoding") is .Some(kind) { e.is_html_point = is_html_type(kind) }
     if space == .Html { p.tokenizer.state = state_in(tag, scripting) }
     if e.is(.Template) { p.tree.templates.push(.InTemplate) }
     p.tree.context = .Some(e)
-    p.tree.push(Open { id: root, name: doc.names.intern("html"), tag: .Html })
+    let html = doc.names.intern("html")
+    p.tree.push(Open { id: root, name: html, lower: html, tag: .Html })
     p.tree.reset_mode()
     let above = context
     while !above.is_none() {

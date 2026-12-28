@@ -69,7 +69,7 @@ fn Tree.start_foreign(mut t: Tree, mut doc: dom.Document, mut token: Tokenizer) 
 
 /// Inserts a foreign element with its names corrected, and closes it when the tag closes itself.
 fn Tree.insert_foreign(mut t: Tree, mut doc: dom.Document, mut token: Tokenizer, space: dom.Space) {
-    let e = Open { id: dom.NONE, name: token.atom, tag: token.tag, space }
+    let e = Open { id: dom.NONE, name: token.atom, lower: token.atom, tag: token.tag, space }
     if space == .Svg && pair_of(SVG_TAGS, doc.names.text(token.atom)) is .Some(name) { e.name = doc.names.intern(name) }
     if space == .MathMl && token.tag == .AnnotationXml {
         for a in token.attrs {
@@ -101,7 +101,7 @@ priv fn correct_attr(mut a: dom.Attr, mut names: base.Names, space: dom.Space) {
 }
 
 /// `false` when the token is still to be handled, by the rules for HTML.
-fn Tree.end_foreign(mut t: Tree, doc: dom.Document, token: Tokenizer) -> bool {
+fn Tree.end_foreign(mut t: Tree, token: Tokenizer) -> bool {
     if token.tag == .Br || token.tag == .P { t.leave_foreign(); return false }
     let top = t.current()
     if token.tag == .Script && top.tag == .Script && top.space == .Svg {
@@ -111,8 +111,7 @@ fn Tree.end_foreign(mut t: Tree, doc: dom.Document, token: Tokenizer) -> bool {
     }
     let i = t.open.len() - 1
     while i > 0 {
-        let e = t.open[i]
-        if e.name == token.atom || std.text.eq_ignore_ascii_case(doc.names.text(e.name), doc.names.text(token.atom)) {
+        if t.open[i].lower == token.atom {
             t.close_to(i)
             return true
         }
