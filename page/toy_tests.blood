@@ -22,6 +22,7 @@ layer Engine.Toy: Engine, Toy {
         bench.with { mut b => b.sheets.push(source.clone()) }
         let s = css.parse_sheet("", origin, mut names)
         s.imports = toy_imports(source)
+        s.fonts = css.parse_sheet(source, origin, mut names).fonts.clone()
         s
     }
     fn style(doc: dom.Document, sheets: Vec<css.Sheet>, _media: css.Media, at: css.Interaction) -> css.Styles {
@@ -129,6 +130,7 @@ priv fn toy_styles(doc: dom.Document, at: css.Interaction) -> css.Styles {
         if doc.node(id).kind == .Element {
             if doc.attr(id, "fixed").is_some() { c.position = .Fixed; is_own = true }
             if doc.attr(id, "background") is .Some(url) { c.backgrounds = [css.Background { image: .Url(url.to_owned()) }]; is_own = true }
+            if doc.attr(id, "font") is .Some(family) { c.text.families = [family.to_owned()]; c.text.font_weight = (std.num.parse_u64(attribute(doc, id, "weight")) ?? 400).to_u16(); is_own = true }
             if doc.attr(id, "hot").is_some() && at.hover == id { c.opacity = 0.5; is_own = true }
         }
         if is_own { of.push((2 + own.len()).to_u32()); own.push(c) } else { of.push(if is_block { 1 } else { 0 }) }

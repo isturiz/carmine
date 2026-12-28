@@ -20,6 +20,8 @@ enum Use {
     Background { url: str }
     /// The script with this place in `Loading.scripts`.
     Script { at: u64 }
+    /// The font with this place in `WebFonts.faces`, from this address.
+    Font { at: u64, url: str }
     /// The site's own picture. When it can't be used and isn't the usual one, that comes next.
     Icon { is_usual: bool }
 }
@@ -56,6 +58,7 @@ struct Loading {
     next_script: u64
     images: layout.Images
     pictures: paint.Pictures
+    fonts: WebFonts
     /// The time at which the page is shown, whatever is missing.
     show_by: u64
     /// The page hasn't been shown yet.
@@ -71,7 +74,7 @@ fn Loading.new(key: std.crypto.SipKey) -> Loading {
         scripts: [], next_script: 0
         images: layout.Images { sizes: Map.new<u32, base.Size>() }
         pictures: paint.Pictures { by_node: Map.new<u32, image.Image>(), by_url: Map.new<str, image.Image>() }
-        show_by: 0, is_new: false, is_settled: true
+        fonts: WebFonts {}, show_by: 0, is_new: false, is_settled: true
     }
 }
 
@@ -82,7 +85,7 @@ fn Loading.is_hidden(l: Loading) -> bool { l.is_new && l.sheets.any({ s => s.is_
 fn Loading.is_waiting(l: Loading) -> bool { l.waiting.values_view().any({ u => !(u is .Icon { .. }) }) }
 
 /// Asks for a file, or gives its number up when the page has asked for too many.
-priv fn Page.ask(mut p: Page, url: str, purpose: ipc.Purpose, move for_what: Use) -> bool needs { Wire } {
+fn Page.ask(mut p: Page, url: str, purpose: ipc.Purpose, move for_what: Use) -> bool needs { Wire } {
     if p.loading.asked >= MAX_FILES || !can_be_asked(url) { return false }
     let id = p.loading.next
     p.loading.next += 1
@@ -104,6 +107,7 @@ fn Page.load(mut p: Page, url: str, headers: Vec<(str, str)>, move body: Vec<u8>
     p.window = old.window
     p.has_started = true
     p.fonts = move old.fonts
+    p.web_fonts = move old.web_fonts
     p.screen = move old.screen
     p.screen.spoil()
     // Answers to the page before have other numbers.
@@ -280,6 +284,7 @@ priv fn Page.sheet_came(mut p: Page, serial: u64, source: str) needs { Wire, Eng
     if !(media.is_empty() || std.text.eq_ignore_ascii_case(media, "all") || std.text.eq_ignore_ascii_case(media, "screen")) { whole = "@media $media {\n$whole\n}" }
     let sheet = Engine.sheet(whole, .Page, mut p.doc.names)
     let imports = sheet.imports.clone()
+    p.note_fonts(sheet.fonts)
     p.loading.parsed[at] = move sheet
     p.loading.sheets[at].is_waiting = false
     p.mark(.Style)
@@ -394,6 +399,7 @@ fn Page.fetched(mut p: Page, id: u64, move reply: Option<ipc.Reply>) needs { Wir
                 p.screen.spoil()
             }
         }
+        .Font { at, url } => p.font_came(at, url, if good && move reply is .Some(r) { r.body.clone() } else { [] })
         .Icon { is_usual } => p.icon_came(if good && move reply is .Some(r) { r.body.clone() } else { [] }, is_usual)
         .Script { at } => if at < p.loading.scripts.len() {
             if good && move reply is .Some(r) { p.loading.scripts[at].source = .Some(std.text.from_utf8_lossy(r.body)) } else { p.loading.scripts[at].is_failed = true }

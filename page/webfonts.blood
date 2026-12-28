@@ -1,0 +1,147 @@
+/// Fonts that a page brings along (`@font-face`). Text is shown in another font until they come, and only those that the page has text for are asked for: a family from a font service is often cut into dozens of files by script.
+namespace page
+
+/// More rules than this aren't looked at.
+priv const MAX_WEB_FONTS: u64 = 2_000
+
+@derive(Copy, Eq, Show) enum FontState { Idle, Waiting, Done }
+
+priv struct WebFont {
+    face: css.FontFace
+    /// The source that is tried next.
+    next: u64 = 0
+    state: FontState = FontState.Idle
+}
+
+struct WebFonts {
+    faces: Vec<WebFont> = []
+    /// One bit for each character that the document has, by its number.
+    letters: Vec<u64> = []
+    /// The revision of the document that `letters` is of.
+    letters_of: Option<u64> = .None
+}
+
+/// Notes the fonts of a sheet that has come. One that several sheets name is one.
+fn Page.note_fonts(mut p: Page, faces: Vec<css.FontFace>) {
+    for face in faces {
+        if p.loading.fonts.faces.len() >= MAX_WEB_FONTS { return }
+        if face.family.is_empty() || p.loading.fonts.faces.any({ w => w.face == face }) { continue }
+        p.loading.fonts.faces.push(WebFont { face: face.clone() })
+    }
+}
+
+/// Asks for the fonts that the present styles and texts use and that haven't been asked for.
+fn Page.want_fonts(mut p: Page) needs { Wire } {
+    if !p.loading.fonts.faces.any({ w => w.state == .Idle }) { return }
+    p.gather_letters()
+    // Styles by the thousand share a few fonts.
+    let used: Vec<(str, u16, bool)> = []
+    for c in p.styles.list {
+        for family in c.text.families {
+            if !p.loading.fonts.faces.any({ w => std.text.eq_ignore_ascii_case(w.face.family, family) }) { continue }
+            let one = (std.text.ascii_lower_str(family), c.text.font_weight, c.text.italic)
+            if !used.any({ u => u.0 == one.0 && u.1 == one.1 && u.2 == one.2 }) { used.push(one) }
+        }
+    }
+    for u in used {
+        let .Some(best) = p.nearest_face(u.0, u.1, u.2) else { continue }
+        for at in 0..p.loading.fonts.faces.len() {
+            let w = p.loading.fonts.faces[at]
+            let fits = w.state == .Idle && std.text.eq_ignore_ascii_case(w.face.family, u.0) && w.face.weight == best.0 && w.face.italic == best.1
+            if fits && has_letters(p.loading.fonts.letters, w.face.ranges) { p.fetch_font(at) }
+        }
+    }
+}
+
+/// The weight and slant that a family has nearest to those that a style asks for (CSS Fonts 4, 5.2).
+priv fn Page.nearest_face(p: Page, family: str, weight: u16, italic: bool) -> Option<([f32; 2], bool)> {
+    let best: Option<([f32; 2], bool)> = .None
+    let least = std.f32.INFINITY
+    for w in p.loading.fonts.faces {
+        if !std.text.eq_ignore_ascii_case(w.face.family, family) { continue }
+        let d = weight_distance(weight.to_f32(), w.face.weight) + (if w.face.italic == italic { 0.0 } else { 10_000.0 })
+        if d < least { least = d; best = .Some((w.face.weight, w.face.italic)) }
+    }
+    best
+}
+
+/// Smaller is better. The standard looks in one direction first, so everything in the other one is farther than all of that.
+priv fn weight_distance(want: f32, range: [f32; 2]) -> f32 {
+    let (low, high) = (std.f32.min(range[0], range[1]), std.f32.max(range[0], range[1]))
+    if want >= low && want <= high { return 0.0 }
+    let is_lighter = high < want
+    let d = if is_lighter { want - high } else { low - want }
+    if want >= 400.0 && want <= 500.0 {
+        // First up to 500, then lighter, then the rest.
+        if !is_lighter && low <= 500.0 { return d }
+        return d + (if is_lighter { 1_000.0 } else { 2_000.0 })
+    }
+    if (want < 400.0) == is_lighter { d } else { d + 1_000.0 }
+}
+
+/// The characters of all texts that can be shown.
+priv fn Page.gather_letters(mut p: Page) {
+    if p.loading.fonts.letters_of is .Some(r) && r == p.doc.revision { return }
+    let bits = Vec.filled<u64>(0x110000 / 64, 0)
+    // Counters, markers and cut lines bring characters that no text has.
+    for c in "0123456789.\u{2022}\u{2026}-".chars() { bits[c.to_u64() / 64] |= 1u64 << c.to_u64() % 64 }
+    for n in p.doc.nodes {
+        if n.kind == .Text { for c in n.text.chars() { bits[c.to_u64() / 64] |= 1u64 << c.to_u64() % 64 } }
+        for a in n.attrs { if a.value.len() < 1_000 { for c in a.value.chars() { bits[c.to_u64() / 64] |= 1u64 << c.to_u64() % 64 } } }
+    }
+    p.loading.fonts.letters = bits
+    p.loading.fonts.letters_of = .Some(p.doc.revision)
+}
+
+/// Whether one of these ranges has a character of the page in it. No range is all characters.
+priv fn has_letters(bits: Vec<u64>, ranges: Vec<css.CharRange>) -> bool {
+    if ranges.is_empty() { return true }
+    for r in ranges {
+        let at = r.first.to_u64()
+        let last = std.num.min(r.last.to_u64(), 0x10ffff)
+        while at <= last {
+            if at % 64 == 0 && at + 63 <= last { if bits[at / 64] != 0 { return true }; at += 64; continue }
+            if bits[at / 64] >> at % 64 & 1 == 1 { return true }
+            at += 1
+        }
+    }
+    false
+}
+
+/// Asks for the next source of a font that could be read.
+priv fn Page.fetch_font(mut p: Page, at: u64) needs { Wire } {
+    while p.loading.fonts.faces[at].next < p.loading.fonts.faces[at].face.sources.len() {
+        let source = p.loading.fonts.faces[at].face.sources[p.loading.fonts.faces[at].next].clone()
+        p.loading.fonts.faces[at].next += 1
+        // A font of this computer is found under its name anyway, when a style names it.
+        let css.FontSource.Url { href, format } = source else { continue }
+        let kind = std.text.ascii_lower_str(format)
+        if kind == "svg" || kind == "embedded-opentype" { continue }
+        let .Some(url) = join(p.base, href) else { continue }
+        // Another page of this site has brought it already.
+        if p.web_fonts.any({ f => f.0 == url && f.1 == p.loading.fonts.faces[at].face }) { p.loading.fonts.faces[at].state = .Done; return }
+        p.loading.fonts.faces[at].state = .Waiting
+        if data_of(url) is .Some(data) {
+            if p.add_font(at, url, data.1) { return }
+            continue
+        }
+        if p.ask(url, .Font, .Font { at, url: url.clone() }) { return }
+    }
+    p.loading.fonts.faces[at].state = .Done
+}
+
+/// A file of a font, or nothing when it didn't come.
+fn Page.font_came(mut p: Page, at: u64, url: str, move file: Vec<u8>) needs { Wire } {
+    if at >= p.loading.fonts.faces.len() || p.loading.fonts.faces[at].state != .Waiting { return }
+    if !p.add_font(at, url, move file) { p.fetch_font(at) }
+}
+
+priv fn Page.add_font(mut p: Page, at: u64, url: str, move file: Vec<u8>) -> bool {
+    let face = p.loading.fonts.faces[at].face.clone()
+    let web = text.WebFace { family: face.family.clone(), weights: .Some((face.weight[0].to_u16(), face.weight[1].to_u16())), italic: .Some(face.italic), ranges: [(r.first, r.last) for r in face.ranges] }
+    if file.is_empty() || (try p.fonts.add_web(move file, move web)).is_err() { return false }
+    p.loading.fonts.faces[at].state = .Done
+    p.web_fonts.push((url.clone(), face))
+    p.mark(.Layout)
+    true
+}
