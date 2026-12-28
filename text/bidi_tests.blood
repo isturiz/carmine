@@ -85,7 +85,13 @@ test "breaks and levels hold together for any text" (seed: u64) {
         let text = anything(mut dice, length)
         let end = text.len().to_u32()
         let last: u32 = 0
-        let found = breaks(text)
+        // Pieces may be empty, overlap, end inside a character or lie behind the text.
+        let rules = [BreakRules {
+            to: dice.roll(text.len() + 8).to_u32(), cjk: dice.roll(2) == 0
+            words: match dice.roll(3) { 0 => .Normal, 1 => .BreakAll, _ => .KeepAll }
+            lines: match dice.roll(5) { 0 => .Auto, 1 => .Loose, 2 => .Normal, 3 => .Strict, _ => .Anywhere }
+        } for _ in 0..dice.roll(6)]
+        let found = breaks(text, rules)
         for b in found {
             assert b.at > last || text.is_empty()
             assert text.is_char_boundary(b.at.to_u64())

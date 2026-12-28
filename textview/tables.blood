@@ -4,7 +4,7 @@ namespace textview.tables
 priv const LIMIT: u64 = 0x110000
 
 /// The order is the one of `text.Lb`.
-priv const LINE_CLASSES: str = "AL BK CR LF NL SP ZW WJ GL CM ZWJ CL CP EX SY OP QU IS NS B2 CB HY HH BA BB HL IN NU PR PO ID EB EM JL JV JT H2 H3 AK AP AS VF VI RI"
+priv const LINE_CLASSES: str = "AL BK CR LF NL SP ZW WJ GL CM ZWJ CL CP EX SY OP QU IS NS B2 CB HY HH BA BB HL IN NU PR PO ID EB EM JL JV JT H2 H3 AK AP AS VF VI RI CJ"
 /// The order is the one of `text.Bidi`.
 priv const BIDI_CLASSES: str = "L R AL EN ES ET AN CS NSM BN B S WS ON LRE LRO RLE RLO PDF LRI RLI FSI PDI"
 /// The order is the one of `text.Script`. Scripts that aren't here share the number 2.
@@ -109,8 +109,8 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
 
     rows(std.sys.Fs.read_text(std.path.join(dir, "LineBreak.txt"))?, false) { lo, hi, name =>
         for cp in lo..=hi {
-            // LB1 resolves the classes that depend on more than the character.
-            let class = if name == "AI" || name == "SG" || name == "XX" { index(LINE_CLASSES, "AL") } else if name == "CJ" { index(LINE_CLASSES, "NS") } else if name == "SA" { index(LINE_CLASSES, if marks[cp] > 0 { "CM" } else { "AL" }) } else { index(LINE_CLASSES, name) }
+            // LB1 resolves the classes that depend on more than the character. `CJ` is left, since `line-break` decides about it.
+            let class = if name == "AI" || name == "SG" || name == "XX" { index(LINE_CLASSES, "AL") } else if name == "SA" { index(LINE_CLASSES, if marks[cp] > 0 { "CM" } else { "AL" }) } else { index(LINE_CLASSES, name) }
             let .Some(at) = class else { assert false; return }
             put(mut table, cp, cp, 0, 6, at)
             if name == "SA" { put(mut table, cp, cp, 40, 1, 1) }

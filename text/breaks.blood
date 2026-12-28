@@ -4,36 +4,79 @@ namespace text
 /// Where a line may or must end: before the byte `at`.
 @derive(Copy, Eq, Show) pub struct Break { pub at: u32, pub must: bool }
 
+/// `word-break`.
+@derive(Copy, Eq, Show) pub enum WordBreak { Normal, BreakAll, KeepAll }
+
+/// `line-break`. `Auto` is `Normal` in Chinese and Japanese, and what Unicode says, which is strict, in all other languages.
+@derive(Copy, Eq, Show) pub enum LineBreak { Auto, Loose, Normal, Strict, Anywhere }
+
+/// How the text up to the byte `to` breaks, from where the rules before end. `cjk` says that it is written in Chinese or Japanese (`lang`), which allows more in some places.
+@derive(Copy, Eq, Show)
+pub struct BreakRules { pub to: u32, pub words: WordBreak = WordBreak.Normal, pub lines: LineBreak = LineBreak.Auto, pub cjk: bool = false }
+
 /// A character with the combining marks after it, which count as one (LB9).
 @derive(Copy)
-priv struct Unit { at: u32, class: u8, asian: bool, initial: bool, final: bool, dotted: bool, future: bool, zwj: bool }
+priv struct Unit {
+    at: u32
+    class: u8
+    asian: bool = false
+    initial: bool = false
+    final: bool = false
+    dotted: bool = false
+    future: bool = false
+    zwj: bool = false
+    /// With `word-break: keep-all`: no line ends between two of these.
+    keeps: bool = false
+    /// Lines may end between two of these although they are inseparable: `line-break: loose`.
+    parts: bool = false
+}
 
 /// The unit that stands for the start and the end of the text.
 priv const EDGE: u8 = 255
 
-priv fn units(text: str) -> Vec<Unit> {
+/// The text for one set of rules.
+priv fn units(text: str, rules: BreakRules) -> Vec<Unit> {
     let b: [u8] = text
     let out: Vec<Unit> = Vec.with_capacity(b.len() + 1)
     let at: u64 = 0
     while at < b.len() {
         let (ch, len) = decode(b, at)
         let u = unicode(ch)
-        let class = line_class(u)
+        let class = tailored(line_class(u), ch, u, rules)
         if class == LB_CM || class == LB_ZWJ {
             let last = out.len()
             if last > 0 && !(out[last - 1].class.to_u64() >= LB_BK && out[last - 1].class.to_u64() <= LB_ZW) {
                 out[last - 1].zwj = class == LB_ZWJ
             } else {
                 // LB10: a mark without a base is like a letter.
-                out.push(Unit { at: at.to_u32(), class: LB_AL.to_u8(), asian: false, initial: false, final: false, dotted: false, future: false, zwj: class == LB_ZWJ })
+                out.push(Unit { at: at.to_u32(), class: LB_AL.to_u8(), zwj: class == LB_ZWJ })
             }
         } else {
-            out.push(Unit { at: at.to_u32(), class: class.to_u8(), asian: is_east_asian(u), initial: is_initial_quote(u), final: is_final_quote(u), dotted: ch == 0x25CC, future: is_future_emoji(u), zwj: false })
+            out.push(Unit { at: at.to_u32(), class: class.to_u8(), asian: is_east_asian(u), initial: is_initial_quote(u), final: is_final_quote(u), dotted: ch == 0x25CC, future: is_future_emoji(u), keeps: rules.words == .KeepAll && within(line_class(u).to_u8(), KEPT), parts: rules.lines == .Loose && class == LB_IN })
         }
         at += len
     }
-    out.push(Unit { at: b.len().to_u32(), class: EDGE, asian: false, initial: false, final: false, dotted: false, future: false, zwj: false })
+    out.push(Unit { at: b.len().to_u32(), class: EDGE })
     out
+}
+
+/// The class that a character counts as under some rules (CSS Text 3, sections 5.2 and 5.3).
+priv fn tailored(class: u64, ch: u32, u: u64, rules: BreakRules) -> u64 {
+    if rules.words == .BreakAll && (class == LB_AL || class == LB_HL || class == LB_NU) { return LB_ID }
+    if class == LB_CJ { return if rules.lines == .Strict || rules.lines == .Auto && !rules.cjk { LB_NS } else { LB_ID } }
+    if rules.lines == .Strict || class == LB_AL || class == LB_ID { return class }
+    // Hyphens, the wave dash and the double hyphen of katakana.
+    if rules.cjk && (ch == 0x2010 || ch == 0x2013 || ch == 0x301C || ch == 0x30A0) { return LB_ID }
+    if rules.lines != .Loose { return class }
+    // Marks that repeat the character before.
+    if ch == 0x3005 || ch == 0x303B || ch == 0x309D || ch == 0x309E || ch == 0x30FD || ch == 0x30FE { return LB_ID }
+    if !rules.cjk { return class }
+    // Punctuation in the middle of its square.
+    if ch == 0x30FB || ch == 0xFF1A || ch == 0xFF1B || ch == 0xFF65 || ch == 0x203C || ch >= 0x2047 && ch <= 0x2049 || ch == 0xFF01 || ch == 0xFF1F { return LB_ID }
+    // Signs before and after numbers whose East Asian width is ambiguous, full or wide.
+    if class != LB_PO && class != LB_PR { return class }
+    let is_wide = is_east_asian(u) && ch != 0x20A9 || ch == 0xA4 || ch == 0xB0 || ch == 0xB1 || ch == 0x2030 || ch == 0x2032 || ch == 0x2033 || ch == 0x2035 || ch == 0x20AC || ch == 0x2103 || ch == 0x2109 || ch == 0x2116
+    if is_wide { LB_ID } else { class }
 }
 
 /// A set of classes as bits.
@@ -51,6 +94,8 @@ priv const HARD: u64 = (1 << LB_BK) | (1 << LB_CR) | (1 << LB_LF) | (1 << LB_NL)
 priv const NEVER_BEFORE: u64 = (1 << LB_CL) | (1 << LB_CP) | (1 << LB_EX) | (1 << LB_SY)
 priv const PICTURES: u64 = (1 << LB_ID) | (1 << LB_EB) | (1 << LB_EM)
 priv const HANGUL: u64 = (1 << LB_JL) | (1 << LB_JV) | (1 << LB_JT) | (1 << LB_H2) | (1 << LB_H3)
+/// Letters, numbers and ideographs, as `keep-all` counts them.
+priv const KEPT: u64 = LETTERS | HANGUL | (1 << LB_NU) | (1 << LB_ID) | (1 << LB_CJ) | (1 << LB_AK) | (1 << LB_AP) | (1 << LB_AS)
 priv const BEFORE_OPEN_QUOTE: u64 = HARD | (1 << LB_OP) | (1 << LB_QU) | (1 << LB_GL) | (1 << LB_SP) | (1 << LB_ZW)
 priv const AFTER_CLOSE_QUOTE: u64 = HARD | (1 << LB_SP) | (1 << LB_GL) | (1 << LB_WJ) | (1 << LB_CL) | (1 << LB_QU) | (1 << LB_CP) | (1 << LB_EX) | (1 << LB_IS) | (1 << LB_SY) | (1 << LB_ZW)
 priv const BEFORE_WORD_HYPHEN: u64 = HARD | (1 << LB_SP) | (1 << LB_ZW) | (1 << LB_CB) | (1 << LB_GL)
@@ -69,17 +114,52 @@ priv struct Past {
 }
 
 /// Line break opportunities, in order. The last one is always the end of the text.
-pub fn breaks(text: str) -> Vec<Break> {
-    let u = units(text)
+///
+/// `rules` are for pieces of the text, one after the other, and what they leave over breaks in the usual way. Between two pieces the rules of the second one count, for the characters on both sides.
+pub fn breaks(text: str, rules: Vec<BreakRules> = []) -> Vec<Break> {
+    let usual = BreakRules { to: std.u32.MAX }
+    if rules.is_empty() { return broken(text, usual) }
+    // A text in many pieces has few kinds of rules, so each kind goes over the whole text once.
+    let kinds: Vec<Ruled> = []
+    let out: Vec<Break> = []
+    let from: u32 = 0
+    for i in 0..=rules.len() {
+        let r = if i < rules.len() { rules[i] } else { usual }
+        let to = if r.to.to_u64() >= text.len() { usual.to } else { r.to }
+        if to <= from { continue }
+        let known = kinds.find_index { k => k.rules == (BreakRules { to: k.rules.to, ..r }) }
+        if known is .None { kinds.push(Ruled { rules: r, found: broken(text, r) }) }
+        let k = known ?? kinds.len() - 1
+        while kinds[k].next < kinds[k].found.len() && kinds[k].found[kinds[k].next].at < from { kinds[k].next += 1 }
+        while kinds[k].next < kinds[k].found.len() && kinds[k].found[kinds[k].next].at < to {
+            out.push(kinds[k].found[kinds[k].next])
+            kinds[k].next += 1
+        }
+        from = to
+    }
+    out
+}
+
+/// The breaks of the whole text under one kind of rules, and the first that hasn't been used.
+priv struct Ruled { rules: BreakRules, found: Vec<Break>, next: u64 = 0 }
+
+/// The breaks of a text that has the same rules everywhere.
+priv fn broken(text: str, rules: BreakRules) -> Vec<Break> {
+    let u = units(text, rules)
     let n = u.len() - 1
     let out: Vec<Break> = []
     let past = Past { solid: EDGE, opens: false, number: 0u8, odd_flag: false }
+    // `line-break: anywhere` divides only what a reader sees as one.
+    let whole: u64 = 0
     for i in 0..n {
         if i > 0 {
+            let at = u[i].at
+            while rules.lines == .Anywhere && whole < at.to_u64() { whole = std.text.next_grapheme(text, whole) }
+            let may = if rules.lines == .Anywhere { whole == at.to_u64() && !within(u[i].class, HARD) } else { may_break(u, i, past) && !(u[i - 1].keeps && u[i].keeps) }
             if within(u[i - 1].class, HARD) && !(u[i - 1].class.to_u64() == LB_CR && u[i].class.to_u64() == LB_LF) {
-                out.push(Break { at: u[i].at, must: true })
-            } else if may_break(u, i, past) {
-                out.push(Break { at: u[i].at, must: false })
+                out.push(Break { at, must: true })
+            } else if may {
+                out.push(Break { at, must: false })
             }
         }
         past = past.after(u, i)
@@ -137,7 +217,7 @@ priv fn may_break(u: [Unit], i: u64, past: Past) -> bool {
     // LB21 to LB22.
     if bc == LB_BA || within(b.class, HYPHENS) || bc == LB_NS || ac == LB_BB { return false }
     if before.class.to_u64() == LB_HL && within(a.class, HYPHENS) && bc != LB_HL { return false }
-    if ac == LB_SY && bc == LB_HL || bc == LB_IN { return false }
+    if ac == LB_SY && bc == LB_HL || bc == LB_IN && !(a.parts && b.parts) { return false }
     // LB23 to LB24.
     if within(a.class, LETTERS) && bc == LB_NU || ac == LB_NU && within(b.class, LETTERS) { return false }
     if ac == LB_PR && within(b.class, PICTURES) || within(a.class, PICTURES) && bc == LB_PO { return false }

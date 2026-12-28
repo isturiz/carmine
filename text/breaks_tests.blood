@@ -31,3 +31,61 @@ test "breaks say which ends are forced" {
     assert breaks("") == [Break { at: 0, must: true }]
     assert breaks("a\r\n") == [Break { at: 3, must: true }]
 }
+
+/// The pieces that a text breaks into, with the same rules everywhere.
+priv fn pieces(text: str, words: WordBreak, lines: LineBreak, cjk: bool) -> str {
+    let out = ""
+    let from: u64 = 0
+    for b in breaks(text, [BreakRules { to: text.len().to_u32(), words, lines, cjk }]) {
+        if from > 0 { out.push("|") }
+        out.push(text[from..b.at.to_u64()])
+        from = b.at.to_u64()
+    }
+    out
+}
+
+priv fn by_words(text: str, words: WordBreak) -> str { pieces(text, words, .Auto, false) }
+priv fn by_lines(text: str, lines: LineBreak, cjk: bool) -> str { pieces(text, .Normal, lines, cjk) }
+priv fn ends(rules: Vec<BreakRules>) -> Vec<u32> { [b.at for b in breaks("aaa bbb ccc", rules)] }
+
+test "word-break" {
+    assert by_words("ab-c 12 (d)", .Normal) == "ab-|c |12 |(d)"
+    assert by_words("ab-c 12 (d)", .BreakAll) == "a|b-|c |1|2 |(d)"
+    // Marks stay with their letter, and punctuation where it was.
+    assert by_words("e\u{301}a, b.", .BreakAll) == "e\u{301}|a, |b."
+    assert by_words("漢字、漢字 한국 ab漢", .Normal) == "漢|字、|漢|字 |한|국 |ab|漢"
+    assert by_words("漢字、漢字 한국 ab漢", .KeepAll) == "漢字、|漢字 |한국 |ab漢"
+}
+
+test "line-break" {
+    for (text, strict, normal, loose) in [
+        // Small kana and the mark for long vowels.
+        ("サッカー", "サッ|カー", "サ|ッ|カ|ー", "サ|ッ|カ|ー")
+        ("人々", "人々", "人々", "人|々")
+        ("……", "……", "……", "…|…")
+        ("文〜文", "文〜|文", "文|〜|文", "文|〜|文")
+        ("文・文！", "文・|文！", "文・|文！", "文|・|文|！")
+        ("50％", "50％", "50％", "50|％")
+        ("￥5", "￥5", "￥5", "￥|5")
+    ] {
+        assert by_lines(text, .Strict, true) == strict
+        assert by_lines(text, .Normal, true) == normal
+        assert by_lines(text, .Auto, true) == normal
+        assert by_lines(text, .Loose, true) == loose
+    }
+    // Elsewhere only some of it counts.
+    assert by_lines("サッ", .Auto, false) == "サッ" && by_lines("サッ", .Normal, false) == "サ|ッ"
+    assert by_lines("文・文", .Loose, false) == "文・|文" && by_lines("人々", .Loose, false) == "人|々"
+    assert by_lines("a (b)\u{a0}c e\u{301}", .Anywhere, false) == "a| |(|b|)|\u{a0}|c| |e\u{301}"
+    assert breaks("a\nb", [BreakRules { to: 3, lines: .Anywhere }]) == [Break { at: 2, must: true }, Break { at: 3, must: true }]
+}
+
+test "pieces with rules of their own" {
+    assert ends([]) == [4, 8, 11]
+    // Before the first letter of the second piece its rules count, and before what follows it those of the third.
+    assert ends([BreakRules { to: 5 }, BreakRules { to: 7, words: .BreakAll }]) == [4, 5, 6, 8, 11]
+    assert ends([BreakRules { to: 1, words: .BreakAll }, BreakRules { to: 9 }, BreakRules { to: 11, words: .BreakAll }]) == [4, 8, 9, 10, 11]
+    // Pieces that are empty, go back or go too far.
+    assert ends([BreakRules { to: 0 }, BreakRules { to: 4 }, BreakRules { to: 2, words: .BreakAll }, BreakRules { to: 99 }]) == [4, 8, 11]
+    assert breaks("", [BreakRules { to: 5, lines: .Anywhere }]) == [Break { at: 0, must: true }]
+}
