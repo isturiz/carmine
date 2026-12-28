@@ -7,7 +7,7 @@ struct Picture { w: u32, h: u32, opaque: bool, pixels: Vec<u8> }
 
 /// Which picture, at which size.
 @derive(Eq, Ord, Show)
-struct PictureKey { node: u32, url: str, w: u32, h: u32 }
+struct PictureKey { node: u32, url: str, w: u32, h: u32, unit: u32 = 0 }
 
 /// Pictures that take more than this together are forgotten between frames.
 priv const PICTURE_BYTES: u64 = 256_000_000
@@ -16,9 +16,9 @@ priv const ENLARGED: u64 = 4_000_000
 /// A frame shows no more pictures when it has used this much.
 priv const FRAME_BYTES: u64 = 512_000_000
 
-struct Album { pictures: Vec<Picture> = [], places: std.BTreeMap<PictureKey, u32>, sizes: std.BTreeMap<PictureKey, (f64, f64)>, bytes: u64 = 0, revision: u64 = 0 }
+struct Album { pictures: Vec<Picture> = [], places: std.BTreeMap<PictureKey, u32>, sizes: std.BTreeMap<PictureKey, Natural>, bytes: u64 = 0, revision: u64 = 0 }
 
-fn Album.new() -> Album { Album { places: std.BTreeMap.new<PictureKey, u32>(), sizes: std.BTreeMap.new<PictureKey, (f64, f64)>() } }
+fn Album.new() -> Album { Album { places: std.BTreeMap.new<PictureKey, u32>(), sizes: std.BTreeMap.new<PictureKey, Natural>() } }
 
 fn Album.trim(mut a: Album, revision: u64) {
     if a.bytes <= PICTURE_BYTES && a.revision == revision { return }

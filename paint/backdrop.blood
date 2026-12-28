@@ -4,42 +4,46 @@ namespace paint
 /// Tiles up to this many pixels are drawn once and repeated. Larger ones are few on any screen.
 priv const TILE: i64 = 1_000_000
 
-/// The natural size of a background's image in CSS pixels.
-priv fn Painter.natural(mut p: Painter, image: css.Image, pictures: Pictures) -> Option<(f64, f64)> {
-    let .Url { href } = image else { return .None }
-    if pictures.by_url.get_view(href) is .Some(i) { return if sound(i) { .Some((i.w.to_f64(), i.h.to_f64())) } else { .None } }
-    if pictures.vectors_by_url.get_view(href) is .Some(bytes) { return p.album.vector_size(href, bytes) }
+/// The natural size of a background's image, `None` when there is no image. Gradients have none of their own.
+priv fn Painter.natural(mut p: Painter, i: css.Image, pictures: Pictures) -> Option<Natural> {
+    let .Url { href } = i else { return .Some(Natural {}) }
+    if pictures.by_url.get_view(href) is .Some(m) { return if sound(m) { .Some(Natural { w: .Some(m.w.to_f32()), h: .Some(m.h.to_f32()), ratio: .Some(m.w.to_f32() / m.h.to_f32()) }) } else { .None } }
+    if pictures.vectors_by_url.get_view(href) is .Some(bytes) { return .Some(p.album.natural(href, bytes)) }
     .None
 }
 
 /// A length of `background-size`, `None` for `auto`.
 priv fn given(e: css.Extent, whole_len: f64) -> Option<f64> { if e is .Set { to } { .Some(std.f64.max(known(to.px) + known(to.percent) / 100.0 * whole_len, 0.0)) } else { .None } }
 
-/// The size of a background image in CSS pixels (section 3.9).
-priv fn tile_size(b: css.Background, origin: base.Rect, natural: Option<(f64, f64)>) -> (f64, f64) {
+/// A size with the ratio `r`: as large as fits into `w` by `h`, or as small as covers it.
+priv fn filled(w: f64, h: f64, r: f64, cover: bool) -> (f64, f64) { if (w / r > h) != cover { (h * r, h) } else { (w, w / r) } }
+
+/// The size of a background image in CSS pixels (section 3.9, with the default sizes of CSS Images 3, section 5.3).
+priv fn tile_size(b: css.Background, origin: base.Rect, natural: Natural) -> (f64, f64) {
     let (w, h) = (known(origin.w), known(origin.h))
-    let (nw, nh) = natural ?? (w, h)
+    let ratio: Option<f64> = if natural.ratio is .Some(r) && r > 0.0 { .Some(known(r)) } else { .None }
+    let (nw, nh): (Option<f64>, Option<f64>) = (natural.w.map { move v => known(v) }, natural.h.map { move v => known(v) })
     match b.size {
-        .Auto => (nw, nh)
-        .Cover | .Contain => {
-            if natural.is_none() || nw <= 0.0 || nh <= 0.0 { return (w, h) }
-            let k = if b.size is .Cover { std.f64.max(w / nw, h / nh) } else { std.f64.min(w / nw, h / nh) }
-            (nw * k, nh * k)
+        .Cover | .Contain => if ratio is .Some(r) { filled(w, h, r, b.size is .Cover) } else { (w, h) }
+        .Auto => match (nw, nh, ratio) {
+            (.Some(x), .Some(y), _) => (x, y)
+            (.Some(x), .None, .Some(r)) => (x, x / r)
+            (.None, .Some(y), .Some(r)) => (y * r, y)
+            (.None, .None, .Some(r)) => filled(w, h, r, false)
+            (x, y, .None) => (x ?? w, y ?? h)
         }
-        .Set { w: a, h: c } => {
-            match (given(a, w), given(c, h)) {
-                (.Some(x), .Some(y)) => (x, y)
-                (.Some(x), .None) => (x, if natural.is_some() && nw > 0.0 { x * nh / nw } else { nh })
-                (.None, .Some(y)) => (if natural.is_some() && nh > 0.0 { y * nw / nh } else { nw }, y)
-                (.None, .None) => (nw, nh)
-            }
+        .Set { w: a, h: c } => match (given(a, w), given(c, h)) {
+            (.Some(x), .Some(y)) => (x, y)
+            (.Some(x), .None) => (x, if ratio is .Some(r) { x / r } else { nh ?? h })
+            (.None, .Some(y)) => (if ratio is .Some(r) { y * r } else { nw ?? w }, y)
+            (.None, .None) => tile_size(css.Background { size: .Auto }, origin, natural)
         }
     }
 }
 
 fn Drawing.draw_backdrop(mut d: Drawing, mut p: Painter, l: List, b: Backdrop, item: Item, corners: u32, shy: bool, m: Matrix, pictures: Pictures, seen: Seen) {
-    if b.image.image is .Url { .. } && p.natural(b.image.image, pictures).is_none() { return }
-    let (tw, th) = tile_size(b.image, b.origin, p.natural(b.image.image, pictures))
+    let .Some(natural) = p.natural(b.image.image, pictures) else { return }
+    let (tw, th) = tile_size(b.image, b.origin, natural)
     if !(tw > 0.0) || !(th > 0.0) { return }
     let (ox, oy) = (known(b.origin.x) + known(b.image.x.px) + known(b.image.x.percent) / 100.0 * (known(b.origin.w) - tw), known(b.origin.y) + known(b.image.y.px) + known(b.image.y.percent) / 100.0 * (known(b.origin.h) - th))
     if !m.is_upright() { d.draw_turned_backdrop(mut p, l, b, item, corners, m, pictures, seen, Span2 { x0: ox, y0: oy, x1: ox + tw, y1: oy + th }); return }
@@ -124,7 +128,7 @@ struct PictureOf { node: u32, href: Option<str> }
 /// The ink of a picture that fills `tile` and repeats from there.
 fn Drawing.picture_ink(mut d: Drawing, mut p: Painter, of: PictureOf, tile: Pixels, pictures: Pictures) -> Option<Ink> {
     let (w, h) = (tile.width().to_u32(), tile.height().to_u32())
-    let .Some(at) = p.album.find(of, pictures, w, h) else { return .None }
+    let .Some(at) = p.album.find(of, pictures, w, h, d.scale) else { return .None }
     let got = p.album.pictures[at.to_u64()]
     let fit = if got.w == w && got.h == h { Fit.Grid { x: tile.x0, y: tile.y0 } } else {
         let (sx, sy) = (got.w.to_f64() / w.to_f64(), got.h.to_f64() / h.to_f64())
@@ -134,14 +138,15 @@ fn Drawing.picture_ink(mut d: Drawing, mut p: Painter, of: PictureOf, tile: Pixe
     .Some(Ink.Picture { at: (d.frame.uses.len() - 1).to_u32() })
 }
 
-fn Album.find(mut a: Album, of: PictureOf, pictures: Pictures, w: u32, h: u32) -> Option<u32> {
+/// `unit` is how many of the `w` by `h` device pixels make a CSS pixel.
+fn Album.find(mut a: Album, of: PictureOf, pictures: Pictures, w: u32, h: u32, unit: f64) -> Option<u32> {
     if of.href is .Some(href) {
         if pictures.by_url.get_view(href) is .Some(i) { return a.sized(NOBODY, href, i, w, h) }
-        if pictures.vectors_by_url.get_view(href) is .Some(bytes) { return a.vector(NOBODY, href, bytes, w, h) }
+        if pictures.vectors_by_url.get_view(href) is .Some(bytes) { return a.vector(NOBODY, href, bytes, w, h, unit) }
         return .None
     }
     if pictures.by_node.get_view(of.node) is .Some(i) { return a.sized(of.node, "", i, w, h) }
-    if pictures.vectors_by_node.get_view(of.node) is .Some(bytes) { return a.vector(of.node, "", bytes, w, h) }
+    if pictures.vectors_by_node.get_view(of.node) is .Some(bytes) { return a.vector(of.node, "", bytes, w, h, unit) }
     .None
 }
 
@@ -170,7 +175,7 @@ priv fn Drawing.turned_ink(mut d: Drawing, mut p: Painter, of: PictureOf, tile: 
     let (w, h) = (tile.x1 - tile.x0, tile.y1 - tile.y0)
     let (sx, sy) = (std.f64.hypot(m.a, m.b), std.f64.hypot(m.c, m.d))
     let .Some(back) = m.inverse() else { return .None }
-    let .Some(at) = p.album.find(of, pictures, copy_side(w * sx), copy_side(h * sy)) else { return .None }
+    let .Some(at) = p.album.find(of, pictures, copy_side(w * sx), copy_side(h * sy), m.stretch()) else { return .None }
     let got = p.album.pictures[at.to_u64()]
     let (kx, ky) = (got.w.to_f64() / w, got.h.to_f64() / h)
     d.frame.uses.push(Use { local: false, picture: at, fit: Fit.Smooth { m: back.then(Matrix { a: kx, d: ky, e: -tile.x0 * kx, f: -tile.y0 * ky }), repeat } })

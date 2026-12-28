@@ -4,23 +4,138 @@ namespace paint
 /// Longest side of an SVG picture in device pixels. Beyond that it is enlarged.
 priv const VECTOR_SIDE: f64 = 4096.0
 
-/// The size an SVG file asks for, in CSS pixels.
-fn Album.vector_size(mut a: Album, url: str, bytes: Vec<u8>) -> Option<(f64, f64)> {
-    let key = PictureKey { node: NOBODY, url: url.clone(), w: 0, h: 0 }
-    if a.sizes.get_cloned(key) is .Some(s) { return if s.0 > 0.0 { .Some(s) } else { .None } }
-    let got: (f64, f64) = try { let v = svg.probe_svg_viewport(bytes, 0, 0)?; (v.width.to_f64(), v.height.to_f64()) } catch { svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => (0.0, 0.0) }
-    a.sizes.insert(key, got)
-    if got.0 > 0.0 && got.1 > 0.0 { .Some(got) } else { .None }
+/// The size a picture has by itself, in CSS pixels. An SVG file can leave any of it open.
+@derive(Copy, Eq, Show)
+pub struct Natural { pub w: Option<f32> = .None, pub h: Option<f32> = .None, pub ratio: Option<f32> = .None }
+
+/// `width`, `height`, `viewBox` and `preserveAspectRatio` of the outermost element.
+@derive(Eq, Show)
+struct Root { w: Option<f64> = .None, h: Option<f64> = .None, view: Option<(f64, f64, f64, f64)> = .None, align_x: f64 = 0.5, align_y: f64 = 0.5, slice: bool = false, stretch: bool = false }
+
+/// The natural size of an SVG file (CSS Images 3, section 4.1).
+pub fn natural_size(svg_file: Vec<u8>) -> Natural {
+    let r = read_root(svg_file)
+    let ratio: Option<f64> = match (r.w, r.h, r.view) {
+        (.Some(w), .Some(h), _) => if w > 0.0 && h > 0.0 { .Some(w / h) } else { .None }
+        (_, _, .Some((_, _, w, h))) => .Some(w / h)
+        _ => .None
+    }
+    Natural { w: r.w.map { move v => v.to_f32() }, h: r.h.map { move v => v.to_f32() }, ratio: ratio.map { move v => v.to_f32() } }
 }
 
-/// An SVG file as `w` by `h` device pixels.
-fn Album.vector(mut a: Album, node: u32, url: str, bytes: Vec<u8>, w: u32, h: u32) -> Option<u32> {
+/// Reads the attributes of the first `<svg` tag. Whatever is wrong there counts as missing.
+fn read_root(bytes: Vec<u8>) -> Root {
+    let r = Root {}
+    // Something else than this many bytes before the first element is no picture.
+    let end = std.num.min(bytes.len(), 200_000)
+    let b = bytes.view_of()[0..end]
+    let at: u64 = 0
+    while at + 4 < end && !(b[at] == 60u8 && b[at + 1] == 115u8 && b[at + 2] == 118u8 && b[at + 3] == 103u8 && is_space(b[at + 4])) {
+        // The name can have a prefix, and a comment can mention the tag.
+        if b[at] == 60u8 && b[at + 1] == 33u8 && b[at + 2] == 45u8 { at += 4; while at + 2 < end && !(b[at] == 45u8 && b[at + 1] == 45u8 && b[at + 2] == 62u8) { at += 1 } }
+        at += 1
+    }
+    if at + 4 >= end { return r }
+    at += 4
+    while at < end && b[at] != 62u8 {
+        while at < end && (is_space(b[at]) || b[at] == 47u8) { at += 1 }
+        let from = at
+        while at < end && !is_space(b[at]) && b[at] != 61u8 && b[at] != 62u8 { at += 1 }
+        let name = std.text.from_utf8_slice(b[from..at]) ?? ""
+        while at < end && is_space(b[at]) { at += 1 }
+        if at >= end || b[at] != 61u8 { continue }
+        at += 1
+        while at < end && is_space(b[at]) { at += 1 }
+        if at >= end || (b[at] != 34u8 && b[at] != 39u8) { break }
+        let quote = b[at]
+        at += 1
+        let start = at
+        while at < end && b[at] != quote { at += 1 }
+        let value = b[start..at]
+        at += 1
+        if name == "width" { r.w = length_in(value) }
+        else if name == "height" { r.h = length_in(value) }
+        else if name == "viewBox" {
+            let n = numbers_in(value)
+            if n.len() == 4 && n[2] > 0.0 && n[3] > 0.0 { r.view = .Some((n[0], n[1], n[2], n[3])) }
+        } else if name == "preserveAspectRatio" {
+            let words = std.text.from_utf8_slice(value) ?? ""
+            r.stretch = words.contains("none")
+            r.slice = words.contains("slice")
+            r.align_x = if words.contains("xMin") { 0.0 } else if words.contains("xMax") { 1.0 } else { 0.5 }
+            r.align_y = if words.contains("YMin") { 0.0 } else if words.contains("YMax") { 1.0 } else { 0.5 }
+        }
+    }
+    r
+}
+
+priv fn is_space(c: u8) -> bool { c == 32u8 || (c >= 9u8 && c <= 13u8) }
+
+/// Numbers with spaces or commas between them.
+priv fn numbers_in(value: [u8]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i < value.len && out.len() < 5 {
+        while i < value.len && (is_space(value[i]) || value[i] == 44u8) { i += 1 }
+        let from = i
+        while i < value.len && !is_space(value[i]) && value[i] != 44u8 { i += 1 }
+        if from == i { break }
+        let word = std.text.from_utf8_slice(value[from..i]) ?? ""
+        let n = std.num.parse_f64(word) ?? std.f64.NAN
+        if !std.f64.is_finite(n) { return [] }
+        out.push(n)
+    }
+    out
+}
+
+/// A length in CSS pixels. Percentages depend on what is around and count as missing, like everything unknown.
+priv fn length_in(value: [u8]) -> Option<f64> {
+    let words = std.text.from_utf8_slice(value) ?? ""
+    let word = words.trim()
+    let units: [(str, f64); 9] = [("px", 1.0), ("pt", 4.0 / 3.0), ("pc", 16.0), ("in", 96.0), ("cm", 96.0 / 2.54), ("mm", 96.0 / 25.4), ("em", 16.0), ("ex", 8.0), ("", 1.0)]
+    for (unit, by) in units {
+        if !word.ends_with(unit) { continue }
+        let digits = word[0..word.len() - unit.len()].clone()
+        let n = std.num.parse_f64(digits) ?? std.f64.NAN
+        return if std.f64.is_finite(n) && n >= 0.0 { .Some(n * by) } else { .None }
+    }
+    .None
+}
+
+/// Where the content of a file goes in a picture of `w` by `h` device pixels, `unit` of them to a CSS pixel (SVG 2, section 8).
+priv fn viewport_of(r: Root, w: f64, h: f64, unit: f64) -> svg.Viewport {
+    let (vx, vy, vw, vh, stretch): (f64, f64, f64, f64, bool) = match r.view {
+        .Some((x, y, bw, bh)) => (x, y, bw, bh, r.stretch)
+        // With a size and without a `viewBox`, a picture is stretched as if it had one of that size.
+        .None => if r.w is .Some(nw) && r.h is .Some(nh) && nw > 0.0 && nh > 0.0 { (0.0, 0.0, nw, nh, true) } else { (0.0, 0.0, w / unit, h / unit, true) }
+    }
+    let (sx, sy) = (w / vw, h / vh)
+    if !stretch { let s = if r.slice { std.f64.max(sx, sy) } else { std.f64.min(sx, sy) }; sx = s; sy = s }
+    let tf = svg.Transform { a: sx, b: 0.0, c: 0.0, d: sy, e: (w - vw * sx) * r.align_x - vx * sx, f: (h - vh * sy) * r.align_y - vy * sy }
+    svg.Viewport { width: w.to_u64(), height: h.to_u64(), root_tf: tf, ref_w: vw, ref_h: vh }
+}
+
+/// The natural size of a file, remembered by its address.
+fn Album.natural(mut a: Album, url: str, bytes: Vec<u8>) -> Natural {
+    let key = PictureKey { node: NOBODY, url: url.clone(), w: 0, h: 0, unit: 0 }
+    if a.sizes.get_cloned(key) is .Some(n) { return n }
+    let n = natural_size(bytes)
+    a.sizes.insert(key, n)
+    n
+}
+
+/// An SVG file as `w` by `h` device pixels, `unit` of them to a CSS pixel.
+fn Album.vector(mut a: Album, node: u32, url: str, bytes: Vec<u8>, w: u32, h: u32, unit: f64) -> Option<u32> {
     if w == 0 || h == 0 || a.bytes > FRAME_BYTES { return .None }
     let k = std.f64.min(1.0, VECTOR_SIDE / std.num.max(w, h).to_f64())
     let (sw, sh) = (std.num.max((w.to_f64() * k).to_u32(), 1), std.num.max((h.to_f64() * k).to_u32(), 1))
-    let key = PictureKey { node, url: url.clone(), w: sw, h: sh }
+    let scale = std.f64.clamp(unit * k, 1.0e-3, 1.0e3)
+    let key = PictureKey { node, url: url.clone(), w: sw, h: sh, unit: (scale * 1024.0).to_u32() }
     if a.places.get_cloned(key) is .Some(at) { return .Some(at) }
-    let drawn = try { svg.render(bytes, sw.to_u64(), sh.to_u64())? } catch { svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return .None }
+    let canvas = try { svg.canvas_try_new(sw.to_u64(), sh.to_u64())? } catch { svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return .None }
+    let context = svg.svg_context_new()
+    svg.render_svg_into(bytes, viewport_of(read_root(bytes), sw.to_f64(), sh.to_f64(), scale), 0u32, false, mut canvas, mut context)
+    let drawn = svg.canvas_into_surface(move canvas)
     let i = image.Image { w: sw, h: sh, pixels: std.mem.take(mut drawn.pixels) }
     if !sound(i) { return .None }
     .Some(a.keep(move key, converted(i)))

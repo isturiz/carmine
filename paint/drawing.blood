@@ -170,8 +170,9 @@ priv fn Drawing.draw_shadow(mut d: Drawing, mut p: Painter, l: List, s: css.Shad
     let spread = known(s.spread)
     let (dx, dy) = (known(s.dx), known(s.dy))
     if !m.is_upright() { d.draw_turned_shadow(mut p, l, s, r, corners, m, sigma, seen); return }
-    let px = snapped(m.around(Span2.of(r)))
-    if px.is_empty() { return }
+    let box_ = m.around(Span2.of(r))
+    // A box without a size still throws a shadow when that is spread.
+    let px = if box_.is_empty() { Pixels { x0: whole(box_.x0), y0: whole(box_.y0), x1: whole(box_.x1), y1: whole(box_.y1) } } else { snapped(box_) }
     let edge = round_on(l.corners[corners.to_u64()], px, m)
     let (sx, sy) = (whole(dx * m.a), whole(dy * m.d))
     let by = whole(spread * m.a).to_f64()
@@ -219,17 +220,23 @@ priv fn Drawing.blur(mut d: Drawing, mut p: Painter, shape: Round, moved: Pixels
     (d.frame.blurs.len() - 1).to_u32()
 }
 
-/// A shape spread outwards. Corners that are nearly square stay so (CSS Backgrounds 3, section 6.1.1).
+/// A shape spread outwards. Corners that are nearly square stay so, and a circle stays one (CSS Borders 4, "corner shaping").
 priv fn swelled(r: Round, by: f64) -> Round {
     let out = Round { x0: r.x0 - by, y0: r.y0 - by, x1: r.x1 + by, y1: r.y1 + by }
-    for i in 0..4 { out.rx[i] = swelled_radius(r.rx[i], by); out.ry[i] = swelled_radius(r.ry[i], by) }
+    let (w, h) = (r.x1 - r.x0, r.y1 - r.y0)
+    for i in 0..4 {
+        if r.rx[i] <= 0.0 || r.ry[i] <= 0.0 { continue }
+        // How much of the box its corners take.
+        let part = std.f64.min(2.0 * std.f64.min(r.rx[i] / w, r.ry[i] / h), 1.0)
+        out.rx[i] = swelled_radius(r.rx[i], by, part)
+        out.ry[i] = swelled_radius(r.ry[i], by, part)
+    }
     out.fitted()
 }
-priv fn swelled_radius(r: f64, by: f64) -> f64 {
-    if r <= 0.0 { return 0.0 }
+priv fn swelled_radius(r: f64, by: f64, part: f64) -> f64 {
     if r >= by { return r + by }
-    let t = r / by - 1.0
-    r + by * (1.0 + t * t * t)
+    let t = 1.0 - r / by
+    r + by * (1.0 - t * t * t * (1.0 - part * part * part))
 }
 
 /// In a turned space a shadow is an ink: the blur mask, looked up through the matrix, on everything outside or inside the box.
