@@ -1,0 +1,41 @@
+/// How smoothly a page moves, for `app.shot`.
+namespace app
+
+/// The time between two turns of the wheel: those of a trackpad come as often as a fast screen shows something.
+priv const BEAT_NS: u64 = 8_333_333
+
+priv fn Browser.picture_turn(b: Browser) -> u64 {
+    let tab = b.state.windows[0].tab().id
+    if b.held.find_index({ h => h.tab == tab }) is .Some(at) && b.held[at].picture is .Some(p) { p.turn } else { 0 }
+}
+
+priv fn Browser.turn_wheel(mut b: Browser, dy: f32) {
+    let cmds = ui.Cmds.new<look.Msg>()
+    b.on(.Page { window: b.state.windows[0].id, event: .Wheel { x: WINDOW_W / 2.0, y: WINDOW_H / 2.0, dx: 0.0, dy, keys: ipc.Keys {} } }, mut cmds)
+}
+
+/// Turns the wheel `steps` times at an even beat, as a hand does, and says how many pictures a second that gave, and the time between two of them: the
+/// middle one, the longest in ten, and the longest.
+fn measure_scrolling(mut b: Browser, mut r: ui.app.Runner<shell.WindowId, look.Msg>, mut pixels: Vec<u8>, steps: u64) -> str needs { ui.WindowHost, Pages, Loader, Store, Desk, std.sys.Clock } {
+    let gaps: Vec<u64> = []
+    let begun = std.sys.Clock.now()
+    let last = begun
+    let shown = b.picture_turn()
+    let done = 0u64
+    while done < steps {
+        let now = std.sys.Clock.now()
+        // Down and up again, so that short pages have enough to show too.
+        if now >= begun + done * BEAT_NS { b.turn_wheel(if done % 120 < 60 { 12.0 } else { -12.0 }); done += 1 }
+        let _ = turn(mut b, mut r, mut pixels)
+        if b.picture_turn() == shown { continue }
+        shown = b.picture_turn()
+        gaps.push(std.sys.Clock.now() - last)
+        last = std.sys.Clock.now()
+    }
+    if gaps.is_empty() { return "the page doesn't scroll" }
+    let rate = gaps.len() * 1_000_000_000 / (last - begun)
+    gaps.sort()
+    "$rate pictures a second, ${in_ms(gaps[gaps.len() / 2])} / ${in_ms(gaps[gaps.len() * 9 / 10])} / ${in_ms(gaps[gaps.len() - 1])} ms apart"
+}
+
+priv fn in_ms(ns: u64) -> str { "${ns / 1_000_000}.${ns / 100_000 % 10}" }

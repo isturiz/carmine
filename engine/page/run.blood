@@ -7,8 +7,10 @@ priv const FRAME_NS: u64 = 8_000_000
 priv const LEAST_NS: u64 = 1_000_000
 /// How long the engine may sleep when nothing is due. A message wakes it earlier.
 priv const SLEEP_NS: u64 = 1_000_000_000
-/// How often a page is looked at that can change without a trace in its document: one with a canvas.
+/// How often a page is looked at that can change without a trace in its document: one with a canvas or an animation.
 priv const LOOK_NS: u64 = 33_000_000
+/// The same while an animation can be seen.
+priv const MOVE_NS: u64 = 16_666_667
 
 /// Runs pages until the browser process is gone. `asks` takes what the engine says about dialogs.
 pub fn run(move io: net.Handle, move asks: std.sync.Sink<Vec<u8>>) needs { Wire } {
@@ -47,6 +49,6 @@ fn State.sleeps_until(s: State, p: web.Page) -> u64 {
     if !s.has_page { return now + SLEEP_NS }
     // The engine always gets some time, or a page that is due for a picture would never come further.
     if s.is_stale && s.can_draw() { return if s.is_held_back(p, now) { std.num.max(std.num.min(s.show_by, now + SLEEP_NS), now + LEAST_NS) } else { std.num.max(s.drawn_at + FRAME_NS, now + LEAST_NS) } }
-    if s.is_lively(p) { return now + LOOK_NS }
+    if s.is_lively(p) { return std.num.max(s.drawn_at + if s.animates { MOVE_NS } else { LOOK_NS }, now + LEAST_NS) }
     now + SLEEP_NS
 }

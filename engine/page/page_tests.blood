@@ -1,9 +1,9 @@
 namespace page
 
-/// The first column of a row that is mostly red. The bytes are blue, green, red and opacity.
+/// The first column of a row that is mostly red. The bytes are red, green, blue and opacity.
 priv fn left_of_red(y: u64) -> Option<u64> needs { Heard } {
     let (w, _, pixels) = Heard.picture()
-    for x in 0..w.to_u64() { let at = (y * w.to_u64() + x) * 4; if pixels[at + 2] > 200 && pixels[at] < 60 && pixels[at + 1] < 60 { return .Some(x) } }
+    for x in 0..w.to_u64() { let at = (y * w.to_u64() + x) * 4; if pixels[at] > 200 && pixels[at + 2] < 60 && pixels[at + 1] < 60 { return .Some(x) } }
     .None
 }
 
@@ -52,7 +52,7 @@ test "what comes late is painted, though the document stays the same" {
         let _ = d.p.host.work.layouts
         d.p.host.ensure_layout()
         assert !d.p.host.view.layout_dirty
-        let marks = d.s.marks
+        let marks = d.s.seen.marks
         assert d.s.marks_now(mut d.p) != marks
         d.leave()
     }

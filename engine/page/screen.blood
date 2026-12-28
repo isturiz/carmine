@@ -1,11 +1,18 @@
 /// From the engine's boxes to the frame memory.
 namespace page
 
-/// Which places for pictures the window still has.
-struct Slots { busy: [bool; 3] = [false; 3] }
+/// The places for pictures: which of them the window still has, and which rows of each aren't those of the last picture.
+struct Slots { busy: [bool; 3] = [false; 3], missing: [paint.Rows; 3] = [paint.Rows {}; 3] }
 
 fn Slots.give_back(mut s: Slots, slot: u32) { if slot < ipc.SLOTS { s.busy[slot.to_u64()] = false } }
-fn Slots.spoil(mut s: Slots) { let _ = s.busy }
+
+/// These rows of a picture with `h` rows are new.
+priv fn Slots.lack(mut s: Slots, rows: paint.Rows, h: u32) {
+    for at in 0..3u64 {
+        let old = s.missing[at]
+        s.missing[at] = if old.from >= old.to { rows } else { paint.Rows { from: std.num.min(old.from, rows.from), to: std.num.min(std.num.max(old.to, rows.to), h) } }
+    }
+}
 
 /// A slot to draw on. One picture is on the screen and one on its way, and the page waits until the window has taken that. More would only show older things later.
 priv fn Slots.free(s: Slots) -> Option<u32> {
@@ -15,75 +22,132 @@ priv fn Slots.free(s: Slots) -> Option<u32> {
     if busy >= 2 { .None } else { free }
 }
 
+/// What the last picture showed.
+struct Seen {
+    /// `marks_now`
+    marks: u64 = 0
+    /// The engine's count of layouts and scrolling, and of what its animations changed.
+    moves: u64 = 0
+    samples: u64 = 0
+    /// Where each box was scrolled to that scrolls by itself.
+    boxes: Vec<(base.NodeId, base.Point)> = []
+}
+
 /// Whether a picture could be sent now.
 fn State.can_draw(s: State) -> bool { s.has_page && s.view.visible && ipc.place(0, s.view.w, s.view.h).is_some() && s.slots.free().is_some() }
 
 /// Whether the page can change without a trace in its document.
 fn State.is_lively(s: State, p: web.Page) -> bool { s.view.visible && (!p.host.cssom.anims.is_empty() || s.has_canvas) }
 
-/// A number that changes when what the page shows may have changed.
+/// A number that changes when more of what the page shows may have changed than what is scrolled or animated.
 fn State.marks_now(mut s: State, mut p: web.Page) -> u64 {
     let version = p.host.doc.version
     if version != s.canvas_at { s.canvas_at = version; s.has_canvas = p.host.doc.find(p.host.doc.root, base.atom.CANVAS).is_some() }
     let b = std.bytes.Bytes.new()
+    let moves = !p.host.cssom.anims.is_empty()
     for doc in 0u32..p.host.documents() {
         p.host.enter(doc)
         if p.host.view.retired { continue }
         b.push_u64_le(p.host.doc.version)
-        b.push_u32_le(p.host.view.style_pass.to_u32())
-        for v in [p.host.view.scroll.x, p.host.view.scroll.y, p.host.view.size.w, p.host.view.size.h] { b.push_u32_le(v.to_bits()) }
         b.push_u32_le(p.host.view.images.len().to_u32())
-        if !p.host.cssom.anims.is_empty() || s.has_canvas { b.push_u64_le(std.perf.now_ns()) }
+        for v in [p.host.view.size.w, p.host.view.size.h] { b.push_u32_le(v.to_bits()) }
+        // Of the page itself only the parts are painted that moved. A frame is a picture in it, and painted as a whole.
+        if doc == p.top { continue }
+        for v in [p.host.view.scroll.x, p.host.view.scroll.y] { b.push_u32_le(v.to_bits()) }
+        b.push_u32_le(p.host.view.style_pass.to_u32())
+        if moves && p.host.cssom.anims.any({ a => a.doc == doc }) { b.push_u64_le(std.perf.now_ns()) }
     }
+    let top = p.top
+    p.host.cssom.scrolls.for_each { at, offset => if at.0 != top { for v in [at.0, at.1, offset.x.to_bits(), offset.y.to_bits()] { b.push_u32_le(v) } } }
     p.host.enter(p.top)
     // Fonts and pictures change what is seen without changing the document. The engine marks what they touch and then works it off, so only its counts still show it here.
-    for v in [p.host.work.layouts, p.host.work.styles, p.host.pictures.items.len(), p.host.active.to_u64(), s.turn] { b.push_u64_le(v) }
+    let there = p.host.images.count({ i => !(i.state is .Loading) })
+    for v in [p.host.pictures.items.len(), there, p.host.db.version, s.turn] { b.push_u64_le(v) }
+    // Animations are styled and laid out all the time. Whether a box is somewhere else then is found out when it's painted.
+    if !moves { for v in [p.host.work.styles, p.host.work.layouts] { b.push_u64_le(v) } }
+    if s.has_canvas { b.push_u64_le(std.perf.now_ns()) }
     std.bytes.load_u64_le(std.hash.blake3(b), 0)
 }
 
 /// A page that still waits for its style sheets would only flash, so it isn't shown for a moment.
 fn State.is_held_back(s: State, p: web.Page, now: u64) -> bool { now < s.show_by && p.host.active != 0 && !(p.host.view.phase is .Complete) }
 
+/// Whether there may be something new to see.
+priv fn State.has_news(mut s: State, mut p: web.Page) -> bool {
+    if s.marks_now(mut p) != s.seen.marks { s.is_stale = true }
+    s.is_stale || p.host.cssom.moves != s.seen.moves || !p.host.cssom.anims.is_empty()
+}
+
 /// Sends a picture when there is something new to see and a slot for it.
 fn State.draw(mut s: State, mut p: web.Page) needs { Wire } {
-    let marks = s.marks_now(mut p)
-    if marks != s.marks { s.marks = marks; s.is_stale = true }
-    if !s.is_stale || !s.can_draw() || !(p.host.view.phase is .Interactive | .Complete | .Loading) { return }
+    if !s.has_news(mut p) || !s.can_draw() || !(p.host.view.phase is .Interactive | .Complete | .Loading) { return }
     if s.is_held_back(p, std.perf.now_ns()) { return }
     let .Some(slot) = s.slots.free() else { return }
+    s.drawn_at = std.perf.now_ns()
+    if !s.renew(mut p) { return }
+    let (w, h) = (s.kept.picture.w, s.kept.picture.h)
+    let rows = s.slots.missing[slot.to_u64()]
+    let line = w.to_u64() * 4
+    if w != s.view.w || h != s.view.h || rows.from >= rows.to || rows.to > h { return }
+    if !Wire.put(slot, w, h, rows.from, s.kept.picture.px.view_of()[rows.from.to_u64() * line..rows.to.to_u64() * line]) { return }
+    s.slots.missing[slot.to_u64()] = paint.Rows {}
+    s.slots.busy[slot.to_u64()] = true
+    Wire.send(.Frame { slot, w, h })
+}
+
+/// Brings the picture up to date and says whether it is another one now.
+priv fn State.renew(mut s: State, mut p: web.Page) -> bool {
     let d = s.view.density()
     let clip = base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: s.view.w.to_f32() / d, h: s.view.h.to_f32() / d }
     // Moves animations on, wakes what comes into sight, and lays everything out.
-    if (try p.screenshot_clip(web.ShotOptions { clip: .Some(clip) })) is .Err { return }
-    let shot = p.host.paint(clip, base.WHITE)
-    s.drawn_at = std.perf.now_ns()
-    if !lay(slot, s.view.w, s.view.h, 0, move shot) { return }
-    s.is_stale = false
-    s.slots.busy[slot.to_u64()] = true
-    Wire.send(.Frame { slot, w: s.view.w, h: s.view.h })
-}
-
-/// Puts a picture of the engine into the frame memory, in the order of bytes that the window has. One that is a pixel larger or smaller, because sizes are rounded, is cut or filled up.
-priv fn lay(slot: u32, w: u32, h: u32, top: u32, move shot: raster.Bitmap) -> bool needs { Wire } {
-    let raster.Bitmap { w: sw, h: sh, px } = move shot
-    if sw == 0 || sh == 0 { return false }
-    swap_red_and_blue(mut px)
-    if sw == w { return Wire.put(slot, w, h, top, px.view_of()[0..std.num.min(sh, h - top).to_u64() * w.to_u64() * 4]) }
-    let rows = std.num.min(sh, h - top)
-    let out = Vec.filled<u8>(rows.to_u64() * w.to_u64() * 4, 255)
-    let line = std.num.min(sw, w).to_u64() * 4
-    for y in 0..rows.to_u64() { out.copy_from_slice(y * w.to_u64() * 4, px, y * sw.to_u64() * 4, line) }
-    Wire.put(slot, w, h, top, out)
-}
-
-priv fn swap_red_and_blue(mut px: Vec<u8>) {
-    let at = 0u64
-    while at + 4 <= px.len() {
-        let red = px[at]
-        px[at] = px[at + 2]
-        px[at + 2] = red
-        at += 4
+    if (try p.screenshot_clip(web.ShotOptions { clip: .Some(clip) })) is .Err { return false }
+    let same = s.marks_now(mut p) == s.seen.marks && !s.is_stale
+    let moving: Vec<paint.Moving> = []
+    let is_changed = false
+    for (doc, n, _) in p.host.cssom.moving {
+        if doc != p.top { continue }
+        let node = base.NodeId { ix: n }
+        let changed = p.host.view.css.sampled_since(node, s.seen.samples)
+        is_changed = is_changed || changed
+        moving.push(paint.Moving { node, changed })
     }
+    let boxes: Vec<(base.NodeId, base.Point)> = []
+    let top = p.top
+    p.host.cssom.scrolls.for_each { at, offset => if at.0 == top { boxes.push((base.NodeId { ix: at.1 }, offset)) } }
+    boxes.sort_by { a, b => a.0.ix.cmp(b.0.ix) }
+    for i in 0..boxes.len() {
+        let changed = i >= s.seen.boxes.len() || s.seen.boxes[i] != boxes[i]
+        is_changed = is_changed || changed
+        moving.push(paint.Moving { node: boxes[i].0, changed })
+    }
+    let samples = p.host.view.css.samples_so_far()
+    let is_new = false
+    if !same || is_changed || p.host.cssom.moves != s.seen.moves {
+        p.host.prepare_pictures(clip)
+        for round in 0..3u64 {
+            web.paint_selection(mut p.host)
+            let o = web.screen_paint(clip, d, base.WHITE, false, p.host.o.lcd_text)
+            let rows = paint.repaint(mut p.host.paint_cache, p.host.view.tree, p.host.doc, p.host.view.styles, mut p.host.db, p.host.pictures, o, moving, same && round == 0, mut s.kept)
+            if rows.from < rows.to { s.slots.lack(rows, s.kept.picture.h); is_new = true }
+            // Painting can be the first to need a font.
+            if !p.host.repaint_for_fonts() { break }
+        }
+    }
+    s.seen = Seen { marks: s.marks_now(mut p), moves: p.host.cssom.moves, samples, boxes }
+    s.is_stale = false
+    s.animates = same && is_changed && is_new
+    is_new
+}
+
+/// Puts a picture of the engine into the frame memory. One that is a pixel larger or smaller, because sizes are rounded, is cut or filled up.
+priv fn lay(slot: u32, w: u32, h: u32, top: u32, shot: raster.Bitmap) -> bool needs { Wire } {
+    if shot.w == 0 || shot.h == 0 { return false }
+    let rows = std.num.min(shot.h, h - top)
+    if shot.w == w { return Wire.put(slot, w, h, top, shot.px.view_of()[0..rows.to_u64() * w.to_u64() * 4]) }
+    let out = Vec.filled<u8>(rows.to_u64() * w.to_u64() * 4, 255)
+    let line = std.num.min(shot.w, w).to_u64() * 4
+    for y in 0..rows.to_u64() { out.copy_from_slice(y * w.to_u64() * 4, shot.px, y * shot.w.to_u64() * 4, line) }
+    Wire.put(slot, w, h, top, out)
 }
 
 /// How many rows of a tall picture are drawn at a time.
@@ -104,9 +168,9 @@ fn State.picture(mut s: State, mut p: web.Page, slot: u32) needs { Wire } {
     while y < h {
         let rows = std.num.min(BAND, h - y)
         let shot = p.host.paint(base.Rect { x: 0.0, y: y.to_f32() / d, w: w.to_f32() / d, h: rows.to_f32() / d }, base.WHITE)
-        if !lay(slot, w, h, y, move shot) { return }
+        if !lay(slot, w, h, y, shot) { return }
         y += rows
     }
-    if slot < ipc.SLOTS { s.slots.busy[slot.to_u64()] = true }
+    if slot < ipc.SLOTS { s.slots.busy[slot.to_u64()] = true; s.slots.missing[slot.to_u64()] = paint.Rows { from: 0, to: s.view.h } }
     Wire.send(.Frame { slot, w, h })
 }

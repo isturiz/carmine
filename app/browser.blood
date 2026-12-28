@@ -106,6 +106,9 @@ pub struct Browser {
     private_icons: Map<str, SiteIcon>
     ticks: u64 = 0
     lively_until: u64 = 0
+    /// What the window can sleep on (`Pages.wakes`) since the last round, and which of it the window watches.
+    wakes: Vec<(PageId, i32)> = []
+    watched: Vec<i32> = []
     /// Pages that were asked whether they mind being left, and until when.
     asked: Vec<(shell.TabId, u64, u64)> = []
     unsaved_history: bool = false
@@ -263,6 +266,7 @@ pub fn Browser.work(mut b: Browser) -> Vec<Need> needs { Pages, Loader, Store, D
     b.tell_sizes()
     b.show(mut needs_list)
     b.save()
+    b.keep_watch()
     if !b.state.windows.is_empty() { b.closing = .None }
     if !b.started { b.started = true; b.changed = true }
     needs_list
@@ -291,9 +295,18 @@ priv fn Browser.run(mut b: Browser, id: shell.WindowId, move command: shell.Comm
 
 /// How long the window may sleep before it asks again, in milliseconds.
 pub fn Browser.patience(b: Browser) -> u64 {
-    if b.changed { return 0 }
-    if b.ticks < b.lively_until || !b.asked.is_empty() || b.jobs.any({ j => !(j.reason is .File { .. }) }) || b.held.any({ h => h.coming is .Some(_) }) { return 4 }
+    if b.changed || !b.effects.is_empty() { return 0 }
+    if b.ticks < b.lively_until && b.watched.is_empty() || !b.asked.is_empty() || b.jobs.any({ j => !(j.reason is .File { .. }) }) || b.held.any({ h => h.coming is .Some(_) }) { return 4 }
     if b.held.is_empty() && b.jobs.is_empty() { 1000 } else { 50 }
+}
+
+/// Looks which descriptors say that a page has spoken. A number that belongs to another page now is left out for a round, so that the window lets go of the old one first.
+priv fn Browser.keep_watch(mut b: Browser) needs { Pages } {
+    let now: Vec<(PageId, i32)> = []
+    Pages.wakes(mut now)
+    b.watched.clear()
+    for (page, fd) in now { if !b.wakes.any({ w => w.1 == fd && w.0 != page }) { b.watched.push(fd) } }
+    b.wakes = move now
 }
 
 /// Has every window drawn again at the next turn.

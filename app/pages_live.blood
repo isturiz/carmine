@@ -41,7 +41,7 @@ pub layer Pages.Live: Pages needs { mac.System, std.sys.Process } {
     fn frame(page: PageId, slot: u32, w: u32, h: u32, mut into: Vec<u8>) -> bool { running.with { mut r => r.frame(page, slot, w, h, mut into) } }
     fn close(page: PageId) { running.with { mut r => r.close(page) } }
     fn reacts(page: PageId) -> bool { running.with { r => r.find(page) is .Some(at) && r.pages[at].reacts() } }
-    fn wakes(mut into: Vec<i32>) { running.with { mut r => for p in r.pages { into.push(p.wire.borrow().raw_fd()); into.push(p.side.borrow().raw_fd()) } } }
+    fn wakes(mut into: Vec<(PageId, i32)>) { running.with { mut r => for p in r.pages { into.push((p.id, p.wire.borrow().raw_fd())); into.push((p.id, p.side.borrow().raw_fd())) } } }
 }
 
 /// The same with another program or other limits.
@@ -55,7 +55,7 @@ pub layer Pages.With(move config: PagesConfig): Pages needs { mac.System, std.sy
     fn frame(page: PageId, slot: u32, w: u32, h: u32, mut into: Vec<u8>) -> bool { running.with { mut r => r.frame(page, slot, w, h, mut into) } }
     fn close(page: PageId) { running.with { mut r => r.close(page) } }
     fn reacts(page: PageId) -> bool { running.with { r => r.find(page) is .Some(at) && r.pages[at].reacts() } }
-    fn wakes(mut into: Vec<i32>) { running.with { mut r => for p in r.pages { into.push(p.wire.borrow().raw_fd()); into.push(p.side.borrow().raw_fd()) } } }
+    fn wakes(mut into: Vec<(PageId, i32)>) { running.with { mut r => for p in r.pages { into.push((p.id, p.wire.borrow().raw_fd())); into.push((p.id, p.side.borrow().raw_fd())) } } }
 }
 
 priv fn none_running() -> Running { Running { pages: Vec.new_linear<Process>(), spare: Vec.new_linear<Process>(), wants_spare: false, next: 1 } }

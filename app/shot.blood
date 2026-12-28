@@ -1,5 +1,5 @@
 /// The whole browser without a screen: opens addresses one after the other as a person would, and takes a picture of the window. Connections that broke at their start are listed below the address.
-/// `blood build --release app.shot.main -o build/shot`, and `carmine-page` beside it, then `build/shot [--wait MS] [--log] [--eval SCRIPT] PICTURE.png URL...`. `--wait` is how long the window goes on after a page says that it has everything, `--log` writes its console, and `--eval` writes what a script in it gives after that.
+/// `blood build --release app.shot.main -o build/shot`, and `carmine-page` beside it, then `build/shot [--wait MS] [--log] [--eval SCRIPT] [--scroll STEPS] PICTURE.png URL...`. `--wait` is how long the window goes on after a page says that it has everything, `--log` writes its console, and `--eval` writes what a script in it gives after that.
 namespace app.shot
 
 /// How long an address may take, in milliseconds.
@@ -16,6 +16,8 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         if listens { args = args.slice(1, args.len()) }
         let script = ""
         if args.len() > 2 && args[0] == "--eval" { script = args[1].clone(); args = args.slice(2, args.len()) }
+        let steps: u64 = 0
+        if args.len() > 2 && args[0] == "--scroll" { steps = std.num.parse_u64(args[1]) ?? 0; args = args.slice(2, args.len()) }
         if args.len() < 2 { std.sys.Stdio.eprintln("a file for the picture and an address are missing"); return 2 }
         provide { ui.WindowHost, mac.AppKit, mac.MenuKit, mac.Events, mac.Windows.Live, mac.Menus.Live, mac.Hand.Live, app.Desk.Mac(std.os.env("CARMINE_FONT_INDEX") ?? ""), app.Pages.Live, app.Loader.Net(net.Config { user_agent: ipc.USER_AGENT }, app.FileFolders {}), app.Store.Memory(app.Kept {}) } {
             let b = app.Browser.start()
@@ -44,6 +46,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     while b.answers.is_empty() && std.sys.Clock.now() - asked < 5_000_000_000 { let _ = app.turn(mut b, mut r, mut pixels); std.sys.Clock.sleep(std.time.millis(2)) }
                     std.sys.Stdio.write_out("    ${if b.answers.is_empty() { "no answer" } else { b.answers[0] }}\n")?
                 }
+                if steps > 0 { std.sys.Stdio.write_out("    scrolling ${app.measure_scrolling(mut b, mut r, mut pixels, steps)}\n")? }
                 for line in std.mem.take(mut b.console) { std.sys.Stdio.write_out("    console $line\n")? }
                 for lost in app.Loader.take_lost() { std.sys.Stdio.write_out("    lost $lost\n")? }
                 for broken in app.Loader.take_broken_starts() { std.sys.Stdio.write_out("    ${broken.text()}\n")? }

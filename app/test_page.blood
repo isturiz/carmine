@@ -1,7 +1,7 @@
 /// Pages that nobody loaded, drawn from numbers: what the window shows until the engine is joined to it, in tests, and in the pictures of the documentation.
 namespace app
 
-/// A picture in premultiplied BGRA with simple shapes, in CSS pixels.
+/// A picture in premultiplied RGBA with simple shapes, in CSS pixels.
 priv struct Sheet { w: u32, h: u32, scale: f32, scroll: f32, pixels: Vec<u8> }
 
 @derive(Copy) priv struct Tint { r: u8, g: u8, b: u8 }
@@ -14,9 +14,9 @@ priv fn Sheet.fill(mut s: Sheet, x: f32, y: f32, w: f32, h: f32, c: Tint) {
     for py in y0..y1 {
         for px in x0..x1 {
             let at = (py * s.w.to_u64() + px) * 4
-            s.pixels[at] = c.b
+            s.pixels[at] = c.r
             s.pixels[at + 1] = c.g
-            s.pixels[at + 2] = c.r
+            s.pixels[at + 2] = c.b
         }
     }
 }

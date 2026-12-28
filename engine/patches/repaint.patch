@@ -1,0 +1,327 @@
+diff --git a/pkg/css/sampled.blood b/pkg/css/sampled.blood
+new file mode 100644
+index 0000000..cb75b0c
+--- /dev/null
++++ b/pkg/css/sampled.blood
+@@ -0,0 +1,7 @@
++namespace css
++
++/// A number for `Engine.sampled_since`: what is animated from now on comes after it.
++pub fn Engine.samples_so_far(e: Engine) -> u64 { e.last_mark }
++
++/// Whether the animations of a node have gone on since `samples_so_far` gave `mark`.
++pub fn Engine.sampled_since(e: Engine, n: base.NodeId, mark: u64) -> bool { (e.sample_marks.lookup(n.ix) ?? 0) > mark }
+diff --git a/pkg/paint/repaint.blood b/pkg/paint/repaint.blood
+new file mode 100644
+index 0000000..14b387a
+--- /dev/null
++++ b/pkg/paint/repaint.blood
+@@ -0,0 +1,308 @@
++/// Brings a picture of the page up to date instead of drawing all of it again. When a page is scrolled nearly everything only
++/// moves, and an animation touches a small part of what is in sight.
++namespace paint
++
++/// A picture for `repaint` to go on from. Empty at first.
++pub struct Kept {
++    pub picture: raster.Bitmap
++    priv clip: base.Rect
++    priv scale: f32
++    priv loose: Vec<Loose>
++    /// The engine's number for a set of styles. Another one means that any of them may be new.
++    priv epoch: u64
++    priv places: Vec<Laid>
++    priv words: Vec<layout.Frag>
++}
++
++/// A box that doesn't stay where the rest of the page is, and how far its ink reached on the page when it was drawn last.
++@derive(Copy)
++priv struct Loose { box: u32, ink: base.Rect }
++
++/// Where layout put a box. Its `scroll_x` and `scroll_y` are the caller's to tell, and pins are among the loose ones.
++@derive(Copy, Eq)
++priv struct Laid { node: base.NodeId, origin: u32, x: f32, y: f32, w: f32, h: f32 }
++
++/// Rows of a picture, from the top, without the last one.
++@derive(Copy, Eq, Show)
++pub struct Rows { pub from: u32 = 0, pub to: u32 = 0 }
++
++/// A node with an animation, and whether that has gone on since the last picture.
++@derive(Copy)
++pub struct Moving { pub node: base.NodeId, pub changed: bool }
++
++/// Whole device pixels.
++@derive(Copy, Eq)
++priv struct Part { x0: i64, y0: i64, x1: i64, y1: i64 }
++
++/// More than this share of the picture is drawn as one, and so are more parts than this.
++priv const MOST_OF_IT: f32 = 0.7
++priv const MOST_PARTS: u64 = 12
++
++pub fn Kept.new() -> Kept { Kept { picture: raster.Bitmap { w: 0, h: 0, px: [] }, clip: EMPTY, scale: 0.0, loose: [], epoch: 0, places: [], words: [] } }
++
++/// Makes `kept` the picture that `render_with` gives, and says which of its rows are new. `same` is the caller's word that nothing
++/// has changed since the last time but the place of `o.clip`, what follows from that, and the nodes in `moving`. An animation can have
++/// the page laid out again, mostly to the same end, so that is looked at here.
++pub fn repaint(mut cache: Cache, tree: layout.Tree, doc: dom.Document, styles: css.Styles, mut db: fonts.FontDb, images: Images, o: Options,
++    moving: [Moving], same: bool, mut kept: Kept) -> Rows {
++    let scale = if o.scale > 0.01 && o.scale < 100.0 { o.scale } else { 1.0 }
++    let w = clamp3(std.f32.ceil(o.clip.w * scale - 0.01), 1.0, 65_535.0).to_u32()
++    let h = clamp3(std.f32.ceil(o.clip.h * scale - 0.01), 1.0, 131_072.0).to_u32()
++    if tree.boxes.is_empty() || !valid_links(tree, doc, styles) || w.to_u64() * h.to_u64() > MAX_PIXELS || o.backdrop.a != 255 {
++        kept.picture = render_with(mut cache, tree, doc, styles, mut db, images, o)
++        kept.scale = 0.0
++        return Rows { from: 0, to: kept.picture.h }
++    }
++    let scene = build(tree, doc, styles)
++    let v = View { tree, doc, css: styles, images, scene, scale }
++    let loose: Vec<Loose> = [Loose { box: pin.box, ink: shown_ink(v, pin.box) } for pin in tree.pins]
++    let pins = loose.len()
++    for m in moving {
++        let b = box_of(tree, doc, m.node)
++        loose.push(Loose { box: b, ink: if b == NONE { EMPTY } else { shown_ink(v, b) } })
++    }
++    let places: Vec<Laid> = [Laid { node: b.node, origin: b.origin, x: b.x, y: b.y, w: b.w, h: b.h } for b in tree.boxes]
++    for pin in tree.pins { places[pin.box].x = 0.0; places[pin.box].y = 0.0 }
++    let parts: Vec<Part> = []
++    let whole = Part { x0: 0, y0: 0, x1: w.to_i64(), y1: h.to_i64() }
++    let down = (o.clip.y - kept.clip.y) * scale
++    let by = down.round().to_i64()
++    let goes_on = same && kept.epoch == styles.epoch && kept.scale == scale && kept.picture.w == w && kept.picture.h == h && kept.clip.x == o.clip.x
++        && abs1(down - down.round()) < 0.01 && by.abs() < h.to_i64() && kept.loose.len() == loose.len() && (by == 0 || !has_fixed_background(styles))
++        && kept.places == places && kept.words == tree.frags
++    if goes_on {
++        if by > 0 { parts.push(Part { y0: whole.y1 - by, ..whole }) } else if by < 0 { parts.push(Part { y1: 0 - by, ..whole }) }
++        for i in 0..loose.len() {
++            if loose[i].box != kept.loose[i].box { goes_on = false; break }
++            let (now, before) = (loose[i].ink, kept.loose[i].ink)
++            if now == before && (i < pins || !moving[i - pins].changed) { continue }
++            for r in [before, now] { if part_of(r, o.clip, scale, whole) is .Some(p) { parts.push(p) } }
++        }
++    }
++    if goes_on { goes_on = join(mut parts, whole) }
++    if !goes_on { parts = [whole] }
++    let rows = Rows {}
++    if !parts.is_empty() {
++        let px = std.mem.take(mut kept.picture.px)
++        let line = w.to_u64() * 4
++        if !goes_on { px = Vec.filled(line * h.to_u64(), 255) }
++        else if by > 0 { px.copy_within(0, by.to_u64() * line, (h.to_u64() - by.to_u64()) * line) }
++        else if by < 0 { px.copy_within((0 - by).to_u64() * line, 0, (h.to_u64() - (0 - by).to_u64()) * line) }
++        kept.picture = raster.Bitmap { w, h, px: move px }
++        draw_parts(mut cache, v, mut db, o, mut kept.picture, parts)
++        if by != 0 || !goes_on { rows = Rows { from: 0, to: h } }
++        else {
++            rows.from = h
++            for p in parts { rows.from = std.num.min(rows.from, p.y0.to_u32()); rows.to = std.num.max(rows.to, p.y1.to_u32()) }
++        }
++    }
++    kept.clip = o.clip
++    kept.scale = scale
++    kept.loose = move loose
++    kept.places = move places
++    kept.epoch = styles.epoch
++    if !goes_on { kept.words = tree.frags.clone() }
++    rows
++}
++
++/// Draws parts of the picture anew. What is in them is covered first, so it doesn't matter when they overlap.
++priv fn draw_parts(mut cache: Cache, v: View, mut db: fonts.FontDb, o: Options, mut bm: raster.Bitmap, parts: Vec<Part>) {
++    for a in parts {
++        let around = backdrop_margin(v, a, o.clip)
++        if around == 0 {
++            let all = std.mem.replace(mut bm, raster.Bitmap { w: 0, h: 0, px: [] })
++            bm = draw_part(mut cache, v, mut db, o, move all, a, 0, 0)
++            continue
++        }
++        // What is blurred needs its surroundings as they are below it. The picture has them only as they are in the end, and not at all past its edges.
++        let b = Part { x0: a.x0 - around, y0: a.y0 - around, x1: a.x1 + around, y1: a.y1 + around }
++        let (w, h) = ((b.x1 - b.x0).to_u64(), (b.y1 - b.y0).to_u64())
++        let apart = draw_part(mut cache, v, mut db, o, raster.Bitmap { w: w.to_u32(), h: h.to_u32(), px: Vec.filled(w * h * 4, 255) }, b, b.x0, b.y0)
++        let line = (a.x1 - a.x0).to_u64() * 4
++        for y in a.y0..a.y1 {
++            bm.px.copy_from_slice((y.to_u64() * bm.w.to_u64() + a.x0.to_u64()) * 4, apart.px, ((y - b.y0).to_u64() * w + (a.x0 - b.x0).to_u64()) * 4, line)
++        }
++    }
++}
++
++/// Draws one part on a bitmap whose corner is at `left` and `top` of the picture.
++priv fn draw_part(mut cache: Cache, v: View, mut db: fonts.FontDb, o: Options, move bm: raster.Bitmap, a: Part, left: i64, top: i64) -> raster.Bitmap {
++    let canvas = raster.Canvas.over(move bm)
++    canvas.bound_work()
++    let r = rect((a.x0 - left).to_f32(), (a.y0 - top).to_f32(), (a.x1 - a.x0).to_f32(), (a.y1 - a.y0).to_f32())
++    let p = Painter {
++        c: Device { canvas: move canvas }, cache: std.mem.replace(mut cache, Cache.new()), m: base.IDENTITY
++        cull: r, states: [], depth: 0, text_mask: false, lcd: o.lcd
++    }
++    let backdrop = if v.scene.dark_canvas && o.backdrop == base.WHITE {
++        css.resolve_color(.Kw(css.kw.CANVAS), css.ColorCtx { dark: true }).c
++    } else { o.backdrop }
++    clip_rect(mut p, r)
++    concat(mut p, translate(0.0 - left.to_f32(), 0.0 - top.to_f32()).mul(scaling(v.scale, v.scale)).mul(translate(0.0 - sane(o.clip.x), 0.0 - sane(o.clip.y))))
++    let page = p.cull
++    p.c.fill_rect(grow(page, 1.0), backdrop)
++    paint_canvas(mut p, mut db, v, page)
++    paint_item(mut p, mut db, v, 0, 0)
++    cache = move p.cache
++    p.c.canvas.finish()
++}
++
++/// How far around a part something looks, in device pixels, that filters its backdrop and lies only partly in it. It sees nothing past its own edges.
++priv fn backdrop_margin(v: View, a: Part, clip: base.Rect) -> i64 {
++    let most: f32 = 0.0
++    for k in 1..v.scene.items.len() {
++        if !v.scene.items[k].changes_canvas { continue }
++        let s = style(v, v.scene.items[k].box)
++        if s.backdrop_filters.is_empty() { continue }
++        let all = part_around(whole_reach(v, k.to_u32()), clip, v.scale)
++        if !a.touches(all) || a.with(all) == a { continue }
++        let by: f32 = 0.0
++        for f in s.backdrop_filters { match f { .Blur(sigma) => by += sigma * 3.0, .Reference(_) => by += 1024.0, .DropShadow(sh) => by += abs1(sh.dx) + abs1(sh.dy) + sh.blur * 3.0, _ => () } }
++        // A transform may make it larger.
++        most = max2(most, by * v.scale * if whole_reach(v, k.to_u32()) == v.scene.items[k].reach && s.transform.is_empty() { 1.0 } else { 4.0 } + 2.0)
++    }
++    // Past this a blur is so wide that nobody sees where it ends.
++    min2(most.ceil(), 600.0).to_i64()
++}
++
++/// The box that shows a node. Those inside of an SVG have none and are painted with it. `NONE` when it isn't shown.
++priv fn box_of(t: layout.Tree, d: dom.Document, n: base.NodeId) -> u32 {
++    let at = n
++    let steps: u32 = 0
++    while at.is_some() && at.ix < d.nodes.len() && steps < 100_000 {
++        let b = if at.ix < t.of_node.len() { t.of_node[at.ix] } else { NONE }
++        if b != NONE { return if at == n || t.boxes[b].kind is .Replaced { b } else { NONE } }
++        at = d.at(at).parent
++        steps += 1
++    }
++    NONE
++}
++
++/// Backgrounds that stay with the window while the page moves.
++priv fn has_fixed_background(st: css.Styles) -> bool { st.pool.any({ s => s.bg_layers.any({ l => l.fixed }) }) }
++
++/// The device pixels that ink on the page can touch. Edges are snapped, so there is a little room around it.
++priv fn part_around(r: base.Rect, clip: base.Rect, scale: f32) -> Part {
++    Part {
++        x0: in_pixels(std.f32.floor((r.x - clip.x) * scale) - 2.0), y0: in_pixels(std.f32.floor((r.y - clip.y) * scale) - 2.0)
++        x1: in_pixels(std.f32.ceil((r.right() - clip.x) * scale) + 2.0), y1: in_pixels(std.f32.ceil((r.bottom() - clip.y) * scale) + 2.0)
++    }
++}
++
++priv fn in_pixels(v: f32) -> i64 { clamp3(v, -1.0e6, 1.0e6).to_i64() }
++
++/// The same as far as it lies in the picture.
++priv fn part_of(r: base.Rect, clip: base.Rect, scale: f32, whole: Part) -> Option<Part> {
++    if r.is_empty() { return .None }
++    let p = part_around(r, clip, scale)
++    let q = Part { x0: std.num.max(p.x0, 0), y0: std.num.max(p.y0, 0), x1: std.num.min(p.x1, whole.x1), y1: std.num.min(p.y1, whole.y1) }
++    if q.x1 <= q.x0 || q.y1 <= q.y0 { .None } else { .Some(q) }
++}
++
++priv fn Part.pixels(p: Part) -> i64 { (p.x1 - p.x0) * (p.y1 - p.y0) }
++priv fn Part.touches(p: Part, q: Part) -> bool { p.x0 < q.x1 && q.x0 < p.x1 && p.y0 < q.y1 && q.y0 < p.y1 }
++priv fn Part.with(p: Part, q: Part) -> Part { Part { x0: std.num.min(p.x0, q.x0), y0: std.num.min(p.y0, q.y0), x1: std.num.max(p.x1, q.x1), y1: std.num.max(p.y1, q.y1) } }
++
++/// Puts parts together that overlap. Says `false` when it is less work to draw everything.
++priv fn join(mut parts: Vec<Part>, whole: Part) -> bool {
++    if parts.is_empty() { return true }
++    let i = 0u64
++    while i < parts.len() {
++        let j = i + 1
++        while j < parts.len() {
++            let both = parts[i].with(parts[j])
++            if parts[i].touches(parts[j]) && both.pixels() * 4 <= (parts[i].pixels() + parts[j].pixels()) * 5 {
++                parts[i] = both
++                let _ = try parts.remove(j)
++                j = i + 1
++            } else { j += 1 }
++        }
++        i += 1
++    }
++    let sum = 0i64
++    for p in parts { sum += p.pixels() }
++    parts.len() <= MOST_PARTS && sum.to_f32() <= whole.pixels().to_f32() * MOST_OF_IT
++}
++
++/// The ink of an item on the page. Its own reach doesn't know yet about transforms and filters of the items around it.
++priv fn whole_reach(v: View, ix: u32) -> base.Rect {
++    let r = v.scene.items[ix].reach
++    let steps: u32 = 0
++    let b = v.tree.boxes[v.scene.items[ix].box].parent
++    while b != NONE && steps < 100_000 {
++        let k = v.scene.layer[b]
++        if k != NONE && v.scene.items[k].box == b && v.scene.items[k].changes_canvas { r = v.scene.items[k].reach }
++        b = v.tree.boxes[b].parent
++        steps += 1
++    }
++    r
++}
++
++/// The part of the page where a box and everything in it can be seen. It is never too small, and only as large as an item around
++/// the box when that has a transform or a filter.
++priv fn shown_ink(v: View, b: u32) -> base.Rect {
++    let r = own_and_inner_ink(v, b)
++    if r.is_empty() { return EMPTY }
++    let steps: u32 = 0
++    let at = v.tree.boxes[b].parent
++    while at != NONE && steps < 100_000 {
++        let k = v.scene.layer[at]
++        if k != NONE && v.scene.items[k].box == at && v.scene.items[k].changes_canvas { return whole_reach(v, k) }
++        at = v.tree.boxes[at].parent
++        steps += 1
++    }
++    // Without a transform around it, what clips it stands straight.
++    at = v.tree.boxes[b].origin
++    steps = 0
++    while at != NONE && steps < MAX_DEPTH {
++        if clips(v, at) { r = r.intersect(grow(overflow_box(v, at).r, 1.0)) }
++        at = v.tree.boxes[at].origin
++        steps += 1
++    }
++    if r.is_empty() { EMPTY } else { r }
++}
++
++/// Ink below a box, without boxes that draw nothing themselves: a layer over the whole window often holds one small button.
++priv fn own_and_inner_ink(v: View, b: u32) -> base.Rect {
++    let out = EMPTY
++    let todo: Vec<u32> = [b]
++    while (try todo.pop()).ok() is .Some(at) {
++        let s = style(v, at)
++        let k = v.scene.layer[at]
++        if k != NONE && v.scene.items[k].box == at && v.scene.items[k].changes_canvas {
++            if s.opacity > 0.0 || !s.backdrop_filters.is_empty() { out = out.union(v.scene.items[k].reach) }
++            continue
++        }
++        let box = v.tree.boxes[at]
++        let r = border_box(v, at)
++        // Those inside of lines have their ink from there.
++        let shows_itself = visible(text_style(v, at))
++        if box.kind is .Inline | .Text { if shows_itself { out = out.union(v.scene.ink[at]) } } else if shows_itself && draws(v, at, s) { out = out.union(grow(own_ink(s, r), text_style(v, at).size)) }
++        let ox = r.x - box.scroll_x
++        let oy = r.y - box.scroll_y
++        for l in box.lines_from..box.lines_to {
++            for f in v.tree.lines[l].from..v.tree.lines[l].to {
++                let fr = v.tree.frags[f]
++                let fs = style(v, fr.box)
++                if !visible(used_text(v.scene, v.css, fs.text)) { continue }
++                let q = rect(ox + fr.x, oy + fr.y, fr.w, fr.h)
++                out = out.union(if fr.run != NONE { text_ink(used_text(v.scene, v.css, fs.text), q) } else { own_ink(fs, q) })
++            }
++        }
++        let c = box.first
++        while c != NONE { todo.push(c); c = v.tree.boxes[c].next }
++    }
++    out
++}
++
++/// Whether a box draws anything but its content.
++priv fn draws(v: View, b: u32, s: css.ComputedStyle) -> bool {
++    if !(v.tree.boxes[b].kind is .Block | .Flex | .Grid) { return true }
++    let n = v.tree.boxes[b].node
++    if n.is_some() {
++        let name = v.doc.at(n).name
++        if name == base.atom.INPUT || name == base.atom.BUTTON || name == base.atom.SELECT || name == base.atom.TEXTAREA { return true }
++    }
++    has_background(s) || has_border(s) || has_outline(s) || shows(s.column_rule) || !s.box_shadows.is_empty()
++        || resolved(v.css, v.tree.boxes[b].style, css.prop.BORDER_IMAGE_SOURCE).is_some()
++}

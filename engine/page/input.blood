@@ -44,6 +44,8 @@ priv fn button_mask(button: u8) -> u16 { match button { 0 => 1, 1 => 4, 2 => 2, 
 
 fn State.input(mut s: State, mut p: web.Page, event: ipc.Input) needs { Wire } {
     let zoom = s.view.zoom
+    // A selection and the text of a field aren't in the document, so nothing but this says that they may have changed.
+    if !(event is .Wheel { .. } | .Leave | .Focus { .. } | .Move { .. }) || event is .Move { .. } && s.mouse.held != 0 { s.is_stale = true }
     match event {
         .Move { x, y } => {
             let at = base.Point { x: x / zoom, y: y / zoom }

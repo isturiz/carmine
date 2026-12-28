@@ -22,6 +22,8 @@ priv fn declare(b: Browser, mut sh: ui.app.Shell<shell.WindowId, look.Msg>) {
         sh.on_close(l.run(.CloseWindow))
         sh.on_change { info => .Changed { window: id, info } }
     }
+    // The loop sleeps until a page says something. The message only wakes it: `work` hears what was said.
+    if !b.state.windows.is_empty() { for fd in b.watched { sh.fd(fd, .Follow { window: b.state.windows[0].id }) } }
 }
 
 /// Opens `addresses`, each in a tab, and runs until the last window has closed. Answers 2 when no window could be opened.
@@ -58,7 +60,7 @@ priv fn fulfil(mut b: Browser, mut r: ui.app.Runner<shell.WindowId, look.Msg>, m
             if !Pages.frame(picture.page, picture.slot, picture.w, picture.h, mut pixels) { return }
             if pixels.len() != picture.w.to_u64() * picture.h.to_u64() * 4 { return }
             let done = false
-            let _ = r.with_window(window, |mut sh| { done = sh.upload_external(PAGE_SLOT, pixels, picture.w.to_u64(), picture.h.to_u64(), .Bgra8) })
+            let _ = r.with_window(window, |mut sh| { done = sh.upload_external(PAGE_SLOT, pixels, picture.w.to_u64(), picture.h.to_u64(), .Rgba8) })
             if !done { return }
             // Its own size in points: one pixel of the page is one of the screen, whatever the window's size is by now.
             let scale = b.views[at].info.scale

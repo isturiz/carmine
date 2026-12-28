@@ -46,10 +46,13 @@ struct State {
     /// Whether the document has a canvas, and the version of it that this is about.
     has_canvas: bool = false
     canvas_at: u64 = 0
-    /// What the last picture showed (`marks_now`), and when it was drawn.
-    marks: u64 = 0
+    /// The last picture, what it showed, and when it was drawn.
+    kept: paint.Kept = paint.Kept.new()
+    seen: Seen = Seen {}
     drawn_at: u64 = 0
-    /// Something has changed since the last picture.
+    /// The last picture was another one because of an animation.
+    animates: bool = false
+    /// Anything may have changed since the last picture, not only what is scrolled or animated.
     is_stale: bool = false
     /// When to go somewhere else by itself (`<meta http-equiv=refresh>`).
     refresh: Option<(u64, str)> = .None
@@ -142,7 +145,6 @@ fn State.fit(mut s: State, mut p: web.Page, tell: bool) {
     }
     p.host.enter(p.top)
     s.is_stale = true
-    s.slots.spoil()
     if tell && s.has_page && p.open_heap(p.top) is .Some(h) {
         web.user_resized(mut p.runtimes[h.ix])
         p.close_heap(h)

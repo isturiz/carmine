@@ -64,3 +64,39 @@ fn Desk.leave(move d: Desk) {
     p.close()
     std.sync.Channel.release(move asks)
 }
+
+/// What the page looks like when all of it is drawn anew.
+fn Desk.drawn_anew(mut d: Desk) -> Vec<u8> {
+    let o = web.screen_paint(d.in_sight(), d.s.view.density(), base.WHITE, false)
+    let kept = paint.Kept.new()
+    let _ = paint.repaint(mut d.p.host.paint_cache, d.p.host.view.tree, d.p.host.doc, d.p.host.view.styles, mut d.p.host.db, d.p.host.pictures, o, [], false, mut kept)
+    kept.picture.px.clone()
+}
+
+/// The part of the page that the window shows.
+fn Desk.in_sight(mut d: Desk) -> base.Rect {
+    let density = d.s.view.density()
+    d.p.host.enter(d.p.top)
+    let at = d.p.host.view.scroll
+    base.Rect { x: at.x, y: at.y, w: d.s.view.w.to_f32() / density, h: d.s.view.h.to_f32() / density }
+}
+
+/// Pixels of the last picture that aren't as they should be: how many, how far off the worst one is, and the rows between which they lie.
+@derive(Copy, Show) struct Faults { n: u64 = 0, worst: u64 = 0, first: u64 = 0, last: u64 = 0 }
+
+fn Desk.faults(mut d: Desk) -> Faults needs { Heard } {
+    let (w, _, is) = Heard.picture()
+    let should = d.drawn_anew()
+    if is.len() != should.len() { return Faults { n: is.len() + 1 } }
+    let f = Faults { first: is.len() }
+    for i in 0..is.len() / 4 {
+        let off = 0u64
+        for k in 0..3u64 { off = std.num.max(off, (is[i * 4 + k].to_i64() - should[i * 4 + k].to_i64()).abs().to_u64()) }
+        if off == 0 { continue }
+        f.n += 1
+        f.worst = std.num.max(f.worst, off)
+        f.first = std.num.min(f.first, i / w.to_u64())
+        f.last = std.num.max(f.last, i / w.to_u64())
+    }
+    f
+}

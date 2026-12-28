@@ -254,9 +254,9 @@ test "closing a page leaves nothing, also when it hangs" {
             let hanging = Pages.open(100, 100)?
             let forgotten = Pages.open(100, 100)?
             // Two sockets of each that a window can sleep on.
-            let fds: Vec<i32> = []
+            let fds: Vec<(PageId, i32)> = []
             Pages.wakes(mut fds)
-            assert fds.len() == 6 && fds.all({ fd => fd > 2 })
+            assert fds.len() == 6 && fds.all({ x => x.1 > 2 }) && fds.count({ x => x.0 == hanging }) == 2
             assert waiting != hanging && hanging != forgotten
             let pids = [pid_of(waiting)?, pid_of(hanging)?]
             left.push(pid_of(forgotten)?)
@@ -400,9 +400,9 @@ test "a page that moves sends one whole picture after the other" {
     }
 }
 
-/// The first column of a row of a picture 640 pixels wide that is mostly red. Its bytes are blue, green, red and opacity.
+/// The first column of a row of a picture 640 pixels wide that is mostly red. Its bytes are red, green, blue and opacity.
 priv fn left_of_red(picture: Vec<u8>, y: u64) -> Option<u64> {
-    for x in 0..640u64 { let at = (y * 640 + x) * 4; if picture[at + 2] > 200 && picture[at] < 60 && picture[at + 1] < 60 { return .Some(x) } }
+    for x in 0..640u64 { let at = (y * 640 + x) * 4; if picture[at] > 200 && picture[at + 2] < 60 && picture[at + 1] < 60 { return .Some(x) } }
     .None
 }
 

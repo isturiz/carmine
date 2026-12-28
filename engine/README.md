@@ -19,6 +19,10 @@ The page process of Carmine, as a Blood workspace of its own. `docs/DECISIONS.md
 
 Drop it when Blood Browser compiles with our version of Blood by itself.
 
+`repaint.patch` adds `paint.repaint`, which brings a picture of a page up to date instead of drawing all of it. The engine is made for one picture at a time, and a window needs a hundred of them a second. When a page is scrolled the rows that stay in sight are moved, and only the new ones are drawn, together with what doesn't move with the page (`fixed`, `sticky`, animations) where it was and where it is. It has to be in their package `paint`, because it uses how far the ink of each box reaches, which is private there. Both files are new, so it fits other versions as long as those names stay. `engine/page/repaint_tests.blood` holds it to the picture that is drawn whole.
+
+They could use it too, for `screencast` and for a window of their own.
+
 ## When a new version doesn't fit
 
 `vendor` stops and names the patch. Fetch the version, take out of the patch what they have fixed, repair the rest in `blood-browser/`, and write it again with `git -C engine/blood-browser diff > engine/patches/NAME.patch`. If they have a newer Blood than `engine/workspace.blood`, raise the `toolchain` there first: the root can stay where it is as long as `ipc` and `mac` compile with both.

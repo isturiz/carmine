@@ -1,0 +1,157 @@
+/// Only what is new in a picture is drawn. It has to look as if all of it were.
+namespace page
+
+/// Things that don't move with the page, or that mix with what is around them.
+priv const HARD: [str; 9] = [
+    "body { margin: 0; font: 15px/20px sans-serif; background: #dfe8f0 }"
+    "h1 { position: sticky; top: 0; margin: 0; background: #fffc; backdrop-filter: blur(4px); font-size: 24px; line-height: 40px }"
+    ".corner { position: fixed; right: 10px; bottom: 10px; width: 60px; height: 30px; border-radius: 15px; background: #a13; box-shadow: 0 4px 12px #0008 }"
+    ".cover { position: fixed; inset: 0; pointer-events: none }"
+    ".blur { filter: blur(3px); background: #37c; height: 40px; margin: 10px 40px }"
+    ".turned { transform: rotate(7deg); background: #cea; width: 200px; height: 60px }"
+    ".faint { opacity: .5; background: #333; height: 50px; border-radius: 9px }"
+    ".port { height: 90px; overflow: auto; border: 1px solid } .port b { position: sticky; top: 0; background: gold }"
+    ".mixed { mix-blend-mode: multiply; background: #fc6; height: 30px }"
+]
+
+priv fn hard_page(sections: u64) -> str {
+    let out = "<!doctype html><title>Hard</title><style>${std.text.join([s.clone() for s in HARD], " ")}</style><div class=cover><div class=corner></div></div>"
+    for i in 0..sections {
+        out.push("<h1>Section $i</h1><p>Some words that go on for a while, so that there is a second line of them in number $i.<div class=blur></div><div class=turned>Turned $i</div><div class=faint>Faint</div><div class=mixed></div>")
+        out.push("<div class=port id=p$i><b>Head</b>")
+        for k in 0..12u64 { out.push("<p>Line $k of the box $i</p>") }
+        out.push("</div>")
+    }
+    out
+}
+
+test "a page that is scrolled looks as if it had been drawn there" {
+    provide { Wire.Kept } {
+        // Colours of a gradient are worked out from the corner of the picture, and may round to the next one from another corner.
+        for (more, allowed) in [("", 0u64), ("<style>body { background: linear-gradient(#fff, #cde) }</style>", 1)] {
+            let d = sit_down("${hard_page(6)}$more")?
+            assert d.faults().n == 0
+            // Little and much, down and up, past both ends, and by parts of a pixel.
+            for dy in [40.0f32, 7.0, 1.0, 250.0, -33.0, 0.5, 0.5, 90.25, -120.0, 800.0, -5000.0, 13.0, 9000.0, -64.0] {
+                d.hears(.Wheel { x: 390.0, y: 150.0, dx: 0.0, dy, keys: ipc.Keys {} })
+                let f = d.faults()
+                if f.worst > allowed { std.test.fail_msg("after $dy at ${d.p.host.view.scroll.y}: $f") }
+            }
+            d.leave()
+        }
+    }
+}
+
+test "a whole picture is the one that the engine paints" {
+    provide { Wire.Kept } {
+        // But for glass that the edge of the window cuts: the engine paints nothing past the edge and blurs that in.
+        let d = sit_down("${hard_page(6)}<style>h1 { backdrop-filter: none }</style>")?
+        for dy in [0.0f32, 111.0, 700.0] {
+            d.hears(.Wheel { x: 390.0, y: 150.0, dx: 0.0, dy, keys: ipc.Keys {} })
+            let part = d.in_sight()
+            assert d.drawn_anew() == d.p.host.paint(part, base.WHITE).px
+        }
+        d.leave()
+    }
+}
+
+test "only the rows that a scroll brings are drawn" {
+    provide { Wire.Kept } {
+        let d = sit_down("<body style='margin:0'><p style='height:3000px'>Text")?
+        // Somebody draws on the picture. What only moves keeps it.
+        let line = d.s.kept.picture.w.to_u64() * 4
+        for x in 0..400u64 { d.s.kept.picture.px[200 * line + x * 4] = 77 }
+        d.hears(.Wheel { x: 200.0, y: 150.0, dx: 0.0, dy: 50.0, keys: ipc.Keys {} })
+        assert d.s.kept.picture.px[150 * line] == 77 && d.s.kept.picture.px[200 * line] == 255
+        let f = d.faults()
+        assert f.n == 400 && f.first == 150 && f.last == 150
+        d.leave()
+    }
+}
+
+test "a box that is scrolled by itself is drawn again" {
+    provide { Wire.Kept } {
+        let d = sit_down("<body style='margin:0'><div id=port style='height:100px;overflow:auto'><p style='height:80px;background:red;margin:0'></p><p style='height:900px;background:blue;margin:0'></p></div><p>after")?
+        let before = Heard.picture().2
+        d.hears(.Wheel { x: 100.0, y: 50.0, dx: 0.0, dy: 60.0, keys: ipc.Keys {} })
+        assert d.value("document.getElementById('port').scrollTop") == "60" && d.value("scrollY") == "0"
+        assert Heard.picture().2 != before && d.faults().n == 0
+        d.hears(.Wheel { x: 100.0, y: 50.0, dx: 0.0, dy: 30.0, keys: ipc.Keys {} })
+        assert d.faults().n == 0
+        // The same by a script, long after anybody did something.
+        let _ = d.value("(document.getElementById('port').scrollTop = 5, 1)")
+        d.pass(40)
+        assert d.faults().n == 0
+        d.leave()
+    }
+}
+
+test "a selection shows, and so does what is typed" {
+    provide { Wire.Kept } {
+        let d = sit_down("<body style='margin:0;font:20px sans-serif'><p id=p style='margin:0'>one two three</p><input id=i style='display:block;width:200px;height:30px;font-size:20px'>")?
+        let plain = Heard.picture().2
+        d.hears(.Down { x: 1.0, y: 10.0, button: 0, clicks: 1, keys: ipc.Keys {} })
+        d.hears(.Move { x: 80.0, y: 10.0 })
+        d.pass(20)
+        let marked = Heard.picture().2
+        assert marked != plain && d.faults().n == 0
+        d.hears(.Up { x: 80.0, y: 10.0, button: 0, keys: ipc.Keys {} })
+        d.hears(.Down { x: 50.0, y: 40.0, button: 0, clicks: 1, keys: ipc.Keys {} })
+        d.hears(.Up { x: 50.0, y: 40.0, button: 0, keys: ipc.Keys {} })
+        d.pass(20)
+        let empty = Heard.picture().2
+        d.hears(.KeyDown { key: "W", text: "W", keys: ipc.Keys {}, repeat: false })
+        d.pass(20)
+        assert Heard.picture().2 != empty && d.faults().n == 0
+        // A script changes the value, which isn't in the document.
+        let _ = d.value("(document.getElementById('i').value = 'by a script', 1)")
+        d.pass(40)
+        assert d.faults().n == 0
+        d.leave()
+    }
+}
+
+test "what is animated is drawn again where it was and where it is" {
+    provide { Wire.Kept } {
+        let d = sit_down("<!doctype html><style>@keyframes go { to { transform: translate(200px, 90px) } } div { width: 50px; height: 50px; background: red; box-shadow: 0 0 9px #000; animation: go 1s linear infinite alternate } </style><body style='margin:0;background:#eee'><div></div><p>Below")?
+        for _ in 0..12 {
+            d.pass(20)
+            // The animation goes on while the test looks, so the picture is compared with itself: what lies outside of its way stays as it was.
+            let (w, h, is) = Heard.picture()
+            assert w == 400 && h == 300
+            let red = 0u64
+            for i in 0..is.len() / 4 { if is[i * 4] == 255 && is[i * 4 + 1] == 0 { red += 1 } }
+            if red <= 2_300 || red > 2_600 { std.test.fail_msg("$red pixels are red") }
+        }
+        d.leave()
+    }
+}
+
+test "an animation inside of a picture made of shapes is seen" {
+    provide { Wire.Kept } {
+        let d = sit_down("<!doctype html><style>@keyframes go { to { transform: translateX(150px) } } rect { animation: go 1s linear infinite alternate } .gone { display: none; animation: go 1s infinite }</style><body style='margin:0'><svg width=300 height=60><rect width=40 height=40 fill=red /></svg><div class=gone>Gone</div>")?
+        let first = Heard.picture().2
+        d.pass(100)
+        let second = Heard.picture().2
+        assert first != second
+        d.pass(100)
+        assert Heard.picture().2 != second
+        d.leave()
+    }
+}
+
+test "glass that comes in over the edge looks as it does inside" {
+    provide { Wire.Kept } {
+        let stripes = "repeating-linear-gradient(90deg, #000 0 8px, #fff 8px 16px)"
+        let d = sit_down("<body style='margin:0'><div style='height:2000px;background:$stripes'><div style='position:absolute;top:100px;left:50px;width:300px;height:80px;backdrop-filter:blur(6px)'></div></div>")?
+        let whole = Heard.picture().2
+        // Away over the edge at the top, and back by little steps.
+        for dy in [150.0f32, 200.0, -170.0, -13.0, -40.0, -50.0, -9.0, -68.0] { d.hears(.Wheel { x: 390.0, y: 150.0, dx: 0.0, dy, keys: ipc.Keys {} }) }
+        assert d.value("scrollY") == "0"
+        let back = Heard.picture().2
+        let worst = 0i64
+        for i in 0..whole.len() { worst = std.num.max(worst, (whole[i].to_i64() - back[i].to_i64()).abs()) }
+        if worst > 1 { std.test.fail_msg("a colour is off by $worst") }
+        d.leave()
+    }
+}
