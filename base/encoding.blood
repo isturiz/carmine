@@ -64,6 +64,8 @@ priv enum Jis { Ascii, Roman, Katakana, Lead, Trail, EscapeStart, Escape }
 
 pub fn Decoder.new(encoding: Encoding) -> Decoder { Decoder { encoding, held: std.bytes.Bytes.new() } }
 
+impl std.Default for Decoder { fn default() -> Decoder { Decoder.new(.Utf8) } }
+
 /// Entry `at` of a table in `encoding_tables.blood`; 0 when there is no character.
 fn table_entry(table: str, at: u64) -> u32 {
     let t: [u8] = table

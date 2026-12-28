@@ -20,6 +20,7 @@ pub layer js.Host.Web: js.Host needs { Page } {
 fn page_of(data: u64) -> u64 { std.hot.with_box<World, u64>(data) { w => w.page } }
 
 fn call(mut vm: js.Vm, id: u32, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    if id >= CALL_PAIRS { return call_pairs(mut vm, id - CALL_PAIRS, a)? }
     if id >= CALL_INNER { return inner(mut vm, id - CALL_INNER, a)? }
     if id >= CALL_MAKER { return call_maker(mut vm, id - CALL_MAKER, a)? }
     let row = ROWS[(id >> 1u32).to_u64()]
@@ -63,7 +64,7 @@ fn rejected(mut vm: js.Vm) -> js.Value {
 }
 
 /// What `this` stands for. Members of the window and of what it inherits work without `this`.
-priv fn this_of(mut vm: js.Vm, a: js.Args, f: u32, row: u64) -> u64 fails { js.Throw } {
+fn this_of(mut vm: js.Vm, a: js.Args, f: u32, row: u64) -> u64 fails { js.Throw } {
     let v = vm.this(a)
     if vm.host_of(v) is .Some(h) && is_a(h.class, f) { return me_of(h.class, h.slot) }
     if is_a(I_WINDOW, f) && (v.is_nullish() || v == window_value(vm)) { return me_of(I_WINDOW, 0) }

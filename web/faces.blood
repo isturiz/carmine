@@ -126,8 +126,8 @@ priv fn add_member(mut vm: js.Vm, object: u32, maker: u32, i: u32) {
             share(mut vm, object, "values", "@@iterator", js.HIDDEN)
             for n in ["entries", "keys", "values", "forEach"] { share(mut vm, object, n, n, js.PLAIN) }
         }
-        // Not there until pairs are.
-        K_PAIRS | K_NONE => {}
+        K_PAIRS => add_pairs(mut vm, object, i)
+        K_NONE => {}
         _ => {
             let get = vm.host_function(i * 2, "get $name", 0, js.UNDEFINED, js.UNDEFINED, js.UNDEFINED)
             let set = if can_set(row) { vm.host_function(i * 2 + 1, "set $name", 1, js.UNDEFINED, js.UNDEFINED, js.UNDEFINED) } else { js.UNDEFINED }

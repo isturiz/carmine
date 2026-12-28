@@ -164,7 +164,7 @@ priv fn World.trace(mut w: World, class: u32, slot: u64, mut t: js.Tracer) {
             w.trace_record(r, mut t)
             for k in [slot << 1u64, slot << 1u64 | 1] { if w.record_lists.get_cloned(k) is .Some(o) { t.value(js.Value.obj(o)) } }
         }
-        _ => {}
+        _ => w.aside.trace(class, slot, mut t),
     }
 }
 
@@ -212,7 +212,7 @@ priv fn World.forget(mut w: World, class: u32, slot: u64) {
             for k in [slot << 1u64, slot << 1u64 | 1] { let _ = w.record_lists.remove(k) }
             w.records.drop_at(slot.to_u32())
         }
-        _ => {}
+        _ => w.aside.forget(class, slot),
     }
 }
 

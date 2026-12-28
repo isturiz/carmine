@@ -1,0 +1,112 @@
+/// Interfaces that are lists of pairs, such as `URLSearchParams`: `entries`, `keys`, `values`, `forEach` and `for (const [name, value] of ...)`, Web IDL section 3.7.10; and pairs that a script gives.
+///
+/// An interface takes part with an arm `PAIRS_...`. It is asked for one pair at a time: the one at place `a.n`, as an array of two, or undefined past the end. So a walk sees what a script changes on the way, as the standard wants.
+namespace web
+
+/// Numbers of functions from here on belong to a row of pairs: eight for each, `PAIRS_ENTRIES` and so on.
+const CALL_PAIRS: u32 = 0x30_0000
+priv const ENTRIES: u32 = 0
+priv const KEYS: u32 = 1
+priv const VALUES: u32 = 2
+priv const FOR_EACH: u32 = 3
+priv const NEXT: u32 = 4
+
+/// `HostData.class` of the iterators, which is no interface.
+const CLASS_WALK: u32 = 0xfffe
+
+/// An iterator: the object that it walks, what `PAIRS_...` needs to know of it, and the place it has reached. `of` is 0 when it has ended.
+@derive(std.Default)
+struct Walk { of: u32, me: u64, how: u32, at: u32 }
+
+/// Puts the members of a row of pairs on a prototype.
+fn add_pairs(mut vm: js.Vm, object: u32, row: u32) {
+    let first = CALL_PAIRS + row * 8
+    let proto = vm.new_object_of(vm.proto(js.I_ITERATOR_PROTO))
+    vm.heap.keep(js.Value.obj(proto))
+    let next = vm.host_function(first + NEXT, "next", 0, js.UNDEFINED, js.UNDEFINED, js.UNDEFINED)
+    vm.put_named(proto, "next", next, js.PLAIN)
+    vm.put_tag(proto, "${face_name(ROW_FACES[row.to_u64()].to_u32())} Iterator")
+    let rows: [(str, u32); 3] = [("entries", ENTRIES), ("keys", KEYS), ("values", VALUES)]
+    for (name, how) in rows {
+        let f = vm.host_function(first + how, name, 0, js.Value.obj(proto), js.UNDEFINED, js.UNDEFINED)
+        vm.put_named(object, name, f, js.PLAIN)
+        if how == ENTRIES { vm.put_named(object, "@@iterator", f, js.HIDDEN) }
+    }
+    let each = vm.host_function(first + FOR_EACH, "forEach", 1, js.UNDEFINED, js.UNDEFINED, js.UNDEFINED)
+    vm.put_named(object, "forEach", each, js.PLAIN)
+}
+
+fn call_pairs(mut vm: js.Vm, id: u32, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let (at, what) = ((id / 8).to_u64(), id % 8)
+    let row = ROWS[at]
+    let name = face_name(ROW_FACES[at].to_u32())
+    if what == NEXT {
+        let Option.Some(h) = vm.host_of(vm.this(a)) else { fail vm.type_error("next called on an object that is no $name Iterator") }
+        if h.class != CLASS_WALK { fail vm.type_error("next called on an object that is no $name Iterator") }
+        let (of, me, how, place) = world(vm) { w => let x = w.aside.walks.items[h.slot]; (x.of, x.me, x.how, x.at) }
+        if of == 0 { return vm.iter_result(js.UNDEFINED, true) }
+        let pair = run_arm(mut vm, row_get(row), me, js.Args { n: place, ..a })?
+        world(vm) { w => if pair.is_object() { w.aside.walks.items[h.slot].at += 1 } else { w.aside.walks.items[h.slot].of = 0 } }
+        if !pair.is_object() { return vm.iter_result(js.UNDEFINED, true) }
+        if how == ENTRIES { return vm.iter_result(pair, false) }
+        let v = vm.get(pair, js.Key.index(if how == KEYS { 0 } else { 1 }))?
+        return vm.iter_result(v, false)
+    }
+    let me = this_of(mut vm, a, ROW_FACES[at].to_u32(), row)?
+    if what == FOR_EACH {
+        let f = vm.arg(a, 0)
+        if !vm.is_callable(f) { fail vm.type_error("Failed to execute 'forEach' on '$name': parameter 1 is not a function") }
+        let place: u32 = 0
+        while true {
+            let pair = run_arm(mut vm, row_get(row), me, js.Args { n: place, ..a })?
+            if !pair.is_object() { return js.UNDEFINED }
+            let (k, v) = (vm.get(pair, js.Key.index(0))?, vm.get(pair, js.Key.index(1))?)
+            let _ = vm.call(f, vm.arg(a, 1), [v, k, vm.this(a)])?
+            place += 1
+        }
+    }
+    let of = vm.this(a).handle()
+    let slot = world(vm) { w => w.aside.walks.put(Walk { of, me, how: what, at: 0 }) }
+    let proto = vm.native_of(a).a.handle()
+    vm.new_host_object(proto, CLASS_WALK, slot.to_u64(), false)
+}
+
+/// A pair for an arm `PAIRS_...`.
+fn pair_value(mut vm: js.Vm, pair: Option<(str, str)>) -> js.Value {
+    let Option.Some((name, value)) = pair else { return js.UNDEFINED }
+    let n = vm.string(name)
+    vm.heap.keep(n)
+    let v = vm.string(value)
+    vm.heap.keep(v)
+    js.Value.obj(vm.new_array([n, v]))
+}
+
+/// Pairs that a script gives: a sequence of sequences of two, or else a record.
+fn read_pairs(mut vm: js.Vm, v: js.Value, name: str) -> Vec<(str, str)> needs { js.Host } fails { js.Throw } {
+    let out: Vec<(str, str)> = []
+    let method = vm.get_method(v, js.Key.symbol(js.SYM_ITERATOR))?
+    if !method.is_undefined() {
+        for x in vm.list_with(v, method)? {
+            vm.heap.keep(x)
+            if !x.is_object() { fail vm.type_error("Failed to construct '$name': the provided value cannot be converted to a sequence") }
+            let inner = vm.get_method(x, js.Key.symbol(js.SYM_ITERATOR))?
+            if inner.is_undefined() { fail vm.type_error("Failed to construct '$name': the object must have a callable @@iterator property") }
+            let two = vm.list_with(x, inner)?
+            for y in two { vm.heap.keep(y) }
+            if two.len() != 2 { fail vm.type_error("Failed to construct '$name': sequence initializer must only contain pair elements") }
+            let first = vm.to_text(two[0])?
+            out.push((first, vm.to_text(two[1])?))
+        }
+        return out
+    }
+    for k in vm.own_keys(v.handle())? {
+        let Option.Some(d) = vm.own_property(v.handle(), k)? else { continue }
+        if (d.attrs & js.ENUMERABLE) == 0 { continue }
+        if k.is_symbol() { fail vm.type_error("Failed to construct '$name': a symbol cannot be converted to a string") }
+        let field = if k.is_index() { "${k.as_index()}" } else { vm.heap.text(k.handle()) }
+        let value = vm.to_text(vm.get(v, k)?)?
+        // Names that only lone surrogates told apart become one.
+        if out.find_index({ p => p.0 == field }) is .Some(i) { out[i].1 = value } else { out.push((field, value)) }
+    }
+    out
+}

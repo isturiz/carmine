@@ -41,6 +41,8 @@ pub struct World {
     tag_faces: Vec<u16>
     /// Exceptions of the class `DOMException`: name and message.
     errors: js.Slab<DomError>
+    /// The data of objects that aren't nodes.
+    aside: Aside
     /// The namespaces of elements that aren't of HTML, SVG or MathML.
     spaces: Map<u32, str>
     lists: js.Slab<List>
@@ -95,7 +97,7 @@ struct DomError { name: str, message: str }
 fn World.new(move doc: dom.Document, page: u64, url: str) -> World {
     World {
         doc: move doc, page, url: url.clone(), charset: "UTF-8", objects: [], bits: [], marks: [], round: 0, kept: Map.new<u64, u32>(), protos: [], makers: [], tag_faces: []
-        errors: std.Default.default<js.Slab<DomError>>(), spaces: Map.new<u32, str>(), lists: std.Default.default<js.Slab<List>>(), attrs: std.Default.default<js.Slab<AttrNode>>(), attr_objects: Map.new<u64, u64>()
+        errors: std.Default.default<js.Slab<DomError>>(), aside: std.Default.default<Aside>(), spaces: Map.new<u32, str>(), lists: std.Default.default<js.Slab<List>>(), attrs: std.Default.default<js.Slab<AttrNode>>(), attr_objects: Map.new<u64, u64>()
         observers: std.Default.default<js.Slab<Observer>>(), watches: Map.new<u32, Vec<Watch>>(), records: std.Default.default<js.Slab<Record>>(), record_lists: Map.new<u64, u32>(), has_news: false, will_notify: false, events: std.Default.default<js.Slab<Event>>(), event_now: js.UNDEFINED, listeners: Map.new<u64, Vec<Listener>>(), last_listener: 0, last_target: 0, unload_text: "", signals: std.Default.default<js.Slab<Signal>>(), start: 0.0, controls: Map.new<u32, Control>(), undo: [], clicking: [], submitting: [], queries: []
     }
 }

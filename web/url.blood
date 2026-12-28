@@ -1,0 +1,95 @@
+/// `URL`, URL standard section 6.1. Its parameters are in `url_params.blood`.
+namespace web
+
+/// An address, and the object of its `searchParams` once a script has asked for it.
+@derive(std.Default)
+struct UrlData { url: base.Url, params_object: u32, params: u32 }
+
+/// What an address says, as a string value.
+priv fn part(mut vm: js.Vm, slot: u64, f: |base.Url| -> str from {}) -> js.Value {
+    let s = world(vm) { w => f(w.aside.urls.items[slot].url) }
+    vm.string(s)
+}
+
+fn impl_url(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let slot = me & 0xffff_ffff
+    match op {
+        NEW_URL => {
+            let proto = proto_for(mut vm, a.target, I_URL)?
+            let Option.Some(u) = parsed(mut vm, a) else { fail vm.type_error("Failed to construct 'URL': Invalid URL") }
+            new_url(mut vm, proto, u)
+        }
+        URL_PARSE => {
+            let Option.Some(u) = parsed(mut vm, a) else { return js.NULL }
+            let proto = world(vm) { w => w.protos[I_URL.to_u64()] }
+            new_url(mut vm, proto, u)
+        }
+        URL_CAN_PARSE => js.Value.bool(parsed(mut vm, a).is_some())
+        URL_HREF | URL_TO_JSON => part(mut vm, slot, { u => u.href().to_owned() })
+        URL_ORIGIN => part(mut vm, slot, { u => u.origin().serialize() })
+        URL_PROTOCOL => part(mut vm, slot, { u => u.protocol() })
+        URL_USERNAME => part(mut vm, slot, { u => u.username().to_owned() })
+        URL_PASSWORD => part(mut vm, slot, { u => u.password().to_owned() })
+        URL_HOST => part(mut vm, slot, { u => u.host_and_port() })
+        URL_HOSTNAME => part(mut vm, slot, { u => if u.host() is .Some(h) { h.to_owned() } else { "" } })
+        URL_PORT => part(mut vm, slot, { u => if u.port() is .Some(p) { "$p" } else { "" } })
+        URL_PATHNAME => part(mut vm, slot, { u => u.path().to_owned() })
+        URL_SEARCH => part(mut vm, slot, { u => u.search() })
+        URL_HASH => part(mut vm, slot, { u => u.hash() })
+        URL_SEARCH_PARAMS => search_params(mut vm, slot, vm.this(a))
+        SET_URL_HREF => {
+            let Option.Some(u) = base.Url.parse(text_of(mut vm, vm.arg(a, 0))) else { fail vm.type_error("Failed to set the 'href' property on 'URL': Invalid URL") }
+            world(vm) { w => w.aside.urls.items[slot].url = u.clone(); w.aside.refresh(slot) }
+            js.UNDEFINED
+        }
+        SET_URL_SEARCH => {
+            let s = text_of(mut vm, vm.arg(a, 0))
+            world(vm) { w => w.aside.urls.items[slot].url.set_search(s) }
+            world(vm) { w => w.aside.refresh(slot) }
+            js.UNDEFINED
+        }
+        SET_URL_PROTOCOL => { let s = text_of(mut vm, vm.arg(a, 0)); world(vm) { w => w.aside.urls.items[slot].url.set_protocol(s) }; js.UNDEFINED }
+        SET_URL_USERNAME => { let s = text_of(mut vm, vm.arg(a, 0)); world(vm) { w => w.aside.urls.items[slot].url.set_username(s) }; js.UNDEFINED }
+        SET_URL_PASSWORD => { let s = text_of(mut vm, vm.arg(a, 0)); world(vm) { w => w.aside.urls.items[slot].url.set_password(s) }; js.UNDEFINED }
+        SET_URL_HOST => { let s = text_of(mut vm, vm.arg(a, 0)); world(vm) { w => w.aside.urls.items[slot].url.set_host(s) }; js.UNDEFINED }
+        SET_URL_HOSTNAME => { let s = text_of(mut vm, vm.arg(a, 0)); world(vm) { w => w.aside.urls.items[slot].url.set_hostname(s) }; js.UNDEFINED }
+        SET_URL_PORT => { let s = text_of(mut vm, vm.arg(a, 0)); world(vm) { w => w.aside.urls.items[slot].url.set_port(s) }; js.UNDEFINED }
+        SET_URL_PATHNAME => { let s = text_of(mut vm, vm.arg(a, 0)); world(vm) { w => w.aside.urls.items[slot].url.set_pathname(s) }; js.UNDEFINED }
+        SET_URL_HASH => { let s = text_of(mut vm, vm.arg(a, 0)); world(vm) { w => w.aside.urls.items[slot].url.set_hash(s) }; js.UNDEFINED }
+        _ => js.UNDEFINED,
+    }
+}
+
+/// The address in the first argument, relative to the second if there is one.
+priv fn parsed(mut vm: js.Vm, a: js.Args) -> Option<base.Url> {
+    let text = text_of(mut vm, vm.arg(a, 0))
+    if vm.arg(a, 1).is_undefined() { return base.Url.parse(text) }
+    let Option.Some(around) = base.Url.parse(text_of(mut vm, vm.arg(a, 1))) else { return .None }
+    around.join(text)
+}
+
+priv fn new_url(mut vm: js.Vm, proto: u32, u: base.Url) -> js.Value {
+    let slot = world(vm) { w => w.aside.urls.put(UrlData { url: u.clone(), params_object: 0, params: 0 }) }
+    vm.new_host_object(proto, I_URL, slot.to_u64(), false)
+}
+
+/// `searchParams`, always the same object.
+priv fn search_params(mut vm: js.Vm, slot: u64, me: js.Value) -> js.Value {
+    let old = world(vm) { w => w.aside.urls.items[slot].params_object }
+    if old != 0 { return js.Value.obj(old) }
+    let list = world(vm) { w => base.parse_form(w.aside.urls.items[slot].url.query() ?? "") }
+    let (at, proto) = world(vm) { w => (w.aside.params.put(ParamsData { list: list.clone(), url_object: me.handle(), url: slot.to_u32() }), w.protos[I_URL_SEARCH_PARAMS.to_u64()]) }
+    let v = vm.new_host_object(proto, I_URL_SEARCH_PARAMS, at.to_u64(), false)
+    world(vm) { w =>
+        w.aside.urls.items[slot].params_object = v.handle()
+        w.aside.urls.items[slot].params = at
+    }
+    v
+}
+
+/// The query changed, so the parameters do.
+priv fn Aside.refresh(mut a: Aside, slot: u64) {
+    if a.urls.items[slot].params_object == 0 { return }
+    let list = base.parse_form(a.urls.items[slot].url.query() ?? "")
+    a.params.items[a.urls.items[slot].params.to_u64()].list = list
+}

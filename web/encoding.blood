@@ -1,0 +1,116 @@
+/// `TextEncoder` and `TextDecoder`, Encoding standard section 7.
+namespace web
+
+@derive(std.Default)
+struct DecoderData {
+    decoder: base.Decoder
+    fatal: bool
+    ignore_bom: bool
+    /// "Do not flush": the next piece goes on where the last one ended.
+    goes_on: bool
+    /// A first character was given out, so that a mark after it is one of the text.
+    is_past_bom: bool
+}
+
+fn impl_encoding(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let slot = me & 0xffff_ffff
+    match op {
+        NEW_TEXT_ENCODER => { let proto = proto_for(mut vm, a.target, I_TEXT_ENCODER)?; vm.new_host_object(proto, I_TEXT_ENCODER, 0, false) }
+        TEXT_ENCODER_COMMON_ENCODING => vm.string("utf-8")
+        TEXT_ENCODER_ENCODE => { let s = text_of(mut vm, vm.arg(a, 0)); new_bytes(mut vm, std.bytes.of_str(s))? }
+        TEXT_ENCODER_ENCODE_INTO => {
+            let s = text_of(mut vm, vm.arg(a, 0))
+            let into = vm.arg(a, 1)
+            let Option.Some(room) = room_of(vm, into) else { fail vm.type_error("Failed to execute 'encodeInto' on 'TextEncoder': parameter 2 is not of type 'Uint8Array'") }
+            if vm.typed_kind(into.handle()) != js.T_U8 { fail vm.type_error("Failed to execute 'encodeInto' on 'TextEncoder': parameter 2 is not of type 'Uint8Array'") }
+            // As many whole characters as there is room for.
+            let b: [u8] = s
+            let end = std.num.min(b.len(), room.len)
+            while end > 0 && end < b.len() && (b[end] & 0xc0) == 0x80 { end -= 1 }
+            let units: u64 = 0
+            for c in b[0..end] { if (c & 0xc0) != 0x80 { units += if c >= 0xf0 { 2 } else { 1 } } }
+            for i in 0..end { vm.heap.buffers.items[room.buffer].bytes[room.from + i] = b[i] }
+            let o = vm.new_object()
+            vm.heap.keep(js.Value.obj(o))
+            vm.put_named(o, "read", js.Value.from_u64(units), js.PLAIN)
+            vm.put_named(o, "written", js.Value.from_u64(end), js.PLAIN)
+            js.Value.obj(o)
+        }
+        NEW_TEXT_DECODER => {
+            let proto = proto_for(mut vm, a.target, I_TEXT_DECODER)?
+            let label = text_of(mut vm, vm.arg(a, 0))
+            let options = read_dict(mut vm, vm.arg(a, 1), D_TEXT_DECODER_OPTIONS)?
+            let encoding = base.Encoding.from_label(label) ?? base.Encoding.Replacement
+            if encoding == .Replacement { fail vm.range_error("Failed to construct 'TextDecoder': The encoding label provided ('$label') is invalid") }
+            let (fatal, ignore_bom) = (options[TEXT_DECODER_OPTIONS_FATAL] == js.TRUE, options[TEXT_DECODER_OPTIONS_IGNORE_BOM] == js.TRUE)
+            let at = world(vm) { w => w.aside.decoders.put(DecoderData { decoder: base.Decoder.new(encoding), fatal, ignore_bom, goes_on: false, is_past_bom: false }) }
+            vm.new_host_object(proto, I_TEXT_DECODER, at.to_u64(), false)
+        }
+        TEXT_DECODER_COMMON_ENCODING => { let s = world(vm) { w => std.text.ascii_lower_str(w.aside.decoders.items[slot].decoder.encoding.name()) }; vm.string(s) }
+        TEXT_DECODER_COMMON_FATAL => js.Value.bool(world(vm) { w => w.aside.decoders.items[slot].fatal })
+        TEXT_DECODER_COMMON_IGNORE_BOM => js.Value.bool(world(vm) { w => w.aside.decoders.items[slot].ignore_bom })
+        TEXT_DECODER_DECODE => {
+            let input = vm.arg(a, 0)
+            let options = read_dict(mut vm, vm.arg(a, 1), D_TEXT_DECODE_OPTIONS)?
+            let stream = options[TEXT_DECODE_OPTIONS_STREAM] == js.TRUE
+            // The options may have run a script, so the bytes are looked at afterwards.
+            let bytes: Vec<u8> = []
+            if !input.is_undefined() {
+                let Option.Some(room) = room_of(vm, input) else { fail vm.type_error("Failed to execute 'decode' on 'TextDecoder': parameter 1 is not of type 'ArrayBuffer' or 'ArrayBufferView'") }
+                bytes = vm.heap.buffers.items[room.buffer].bytes[room.from..room.from + room.len].to_vec()
+            }
+            let (text, is_wrong) = world(vm) { w => w.aside.decoders.items[slot].decode(bytes, stream) }
+            if is_wrong { fail vm.type_error("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid") }
+            vm.string(text)
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+/// The text of the next piece, and whether it was wrong where that is fatal.
+priv fn DecoderData.decode(mut d: DecoderData, bytes: [u8], stream: bool) -> (str, bool) {
+    let encoding = d.decoder.encoding
+    if !d.goes_on { d.decoder = base.Decoder.new(encoding); d.is_past_bom = false }
+    d.goes_on = stream
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let before = d.decoder.errors
+    d.decoder.push(bytes, mut out)
+    if !stream { d.decoder.finish(mut out) }
+    if d.fatal && d.decoder.errors > before { return ("", true) }
+    if !d.is_past_bom && out.len() > 0 {
+        d.is_past_bom = true
+        if !d.ignore_bom && (encoding is .Utf8 | .Utf16be | .Utf16le) && out.view_of().starts_with(b"\xef\xbb\xbf") { out.consume(3) }
+    }
+    (std.text.from_utf8_lossy(out), false)
+}
+
+/// Where the bytes of an `ArrayBuffer` or of a view of one lie: its place among the buffers, and which part of it.
+@derive(Copy)
+struct Room { buffer: u64, from: u64, len: u64 }
+
+/// `None` for a value that is neither. A buffer that was given away has no bytes.
+fn room_of(vm: js.Vm, v: js.Value) -> Option<Room> {
+    if !v.is_object() { return .None }
+    let o = v.handle()
+    match vm.heap.class_of(o) {
+        js.C_ARRAY_BUFFER => { let buffer = vm.buffer_ix(o); .Some(Room { buffer, from: 0, len: vm.heap.buffers.items[buffer].bytes.len() }) }
+        js.C_TYPED_ARRAY | js.C_DATA_VIEW => {
+            let x = vm.heap.views.items[vm.heap.objs[o.to_u64()].data.to_u64()]
+            let buffer = vm.buffer_ix(x.buffer)
+            let all = vm.heap.buffers.items[buffer].bytes.len()
+            let size: u64 = if vm.heap.class_of(o) == js.C_DATA_VIEW { 1 } else { js.type_size(x.kind) }
+            if x.offset > all { return .Some(Room { buffer, from: 0, len: 0 }) }
+            let len = if x.tracks { (all - x.offset) / size * size } else { x.length * size }
+            .Some(if x.offset + len > all { Room { buffer, from: 0, len: 0 } } else { Room { buffer, from: x.offset, len } })
+        }
+        _ => .None,
+    }
+}
+
+/// A new `Uint8Array`.
+fn new_bytes(mut vm: js.Vm, bytes: Vec<u8>) -> js.Value fails { js.Throw } {
+    let b = vm.new_buffer(vm.proto(js.I_ARRAY_BUFFER_PROTO), bytes.len(), false)?
+    vm.heap.keep(js.Value.obj(b))
+    vm.heap.buffers.items[vm.buffer_ix(b)].bytes = bytes.clone()
+    js.Value.obj(vm.new_view(vm.proto(js.I_TYPED_PROTOS + js.T_U8.to_u32()), js.ViewData { buffer: b, offset: 0, length: bytes.len(), tracks: false, kind: js.T_U8 }))
+}

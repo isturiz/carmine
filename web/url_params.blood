@@ -1,0 +1,99 @@
+/// `URLSearchParams`, URL standard section 6.2.
+namespace web
+
+/// A list of pairs, and the address that it belongs to, if any.
+@derive(std.Default)
+struct ParamsData { list: Vec<(str, str)>, url_object: u32, url: u32 }
+
+/// "Update": the parameters changed, so the query of their address does.
+priv fn Aside.write_back(mut a: Aside, slot: u64) {
+    if a.params.items[slot].url_object == 0 { return }
+    let text = base.form_text(a.params.items[slot].list)
+    a.urls.items[a.params.items[slot].url.to_u64()].url.set_search(text)
+}
+
+fn impl_url_params(mut vm: js.Vm, op: u32, me: u64, a: js.Args) -> js.Value needs { js.Host, Page } fails { js.Throw } {
+    let slot = me & 0xffff_ffff
+    match op {
+        NEW_URL_SEARCH_PARAMS => {
+            let proto = proto_for(mut vm, a.target, I_URL_SEARCH_PARAMS)?
+            let v = vm.arg(a, 0)
+            let list = if v.is_object() { read_pairs(mut vm, v, "URLSearchParams")? } else if v.is_undefined() { [] } else {
+                let s = vm.to_text(v)?
+                if s.starts_with("?") { base.parse_form(s[1..]) } else { base.parse_form(s) }
+            }
+            let at = world(vm) { w => w.aside.params.put(ParamsData { list: list.clone(), url_object: 0, url: 0 }) }
+            vm.new_host_object(proto, I_URL_SEARCH_PARAMS, at.to_u64(), false)
+        }
+        URL_SEARCH_PARAMS_SIZE => js.Value.from_u64(world(vm) { w => w.aside.params.items[slot].list.len() })
+        URL_SEARCH_PARAMS_TO_STRING => { let s = world(vm) { w => base.form_text(w.aside.params.items[slot].list) }; vm.string(s) }
+        PAIRS_URL_SEARCH_PARAMS => {
+            let pair: Option<(str, str)> = world(vm) { w => let l = w.aside.params.items[slot].list; if a.n.to_u64() < l.len() { .Some(l[a.n.to_u64()].clone()) } else { .None } }
+            pair_value(mut vm, pair)
+        }
+        URL_SEARCH_PARAMS_GET => {
+            let name = text_of(mut vm, vm.arg(a, 0))
+            let found: Option<str> = world(vm) { w => let l = w.aside.params.items[slot].list; if l.find_index({ p => p.0 == name }) is .Some(i) { .Some(l[i].1.clone()) } else { .None } }
+            maybe(mut vm, found)
+        }
+        URL_SEARCH_PARAMS_GET_ALL => {
+            let name = text_of(mut vm, vm.arg(a, 0))
+            let found = world(vm) { w => [p.1.clone() for p in w.aside.params.items[slot].list if p.0 == name] }
+            let list: Vec<js.Value> = []
+            for s in found { let v = vm.string(s); vm.heap.keep(v); list.push(v) }
+            js.Value.obj(vm.new_array(list))
+        }
+        URL_SEARCH_PARAMS_HAS => {
+            let (name, value) = (text_of(mut vm, vm.arg(a, 0)), wanted(mut vm, vm.arg(a, 1)))
+            js.Value.bool(world(vm) { w => w.aside.params.items[slot].list.any({ p => fits(p, name, value) }) })
+        }
+        URL_SEARCH_PARAMS_APPEND => {
+            let (name, value) = (text_of(mut vm, vm.arg(a, 0)), text_of(mut vm, vm.arg(a, 1)))
+            world(vm) { w => w.aside.params.items[slot].list.push((name.clone(), value.clone())); w.aside.write_back(slot) }
+            js.UNDEFINED
+        }
+        URL_SEARCH_PARAMS_DELETE => {
+            let (name, value) = (text_of(mut vm, vm.arg(a, 0)), wanted(mut vm, vm.arg(a, 1)))
+            world(vm) { w => w.aside.params.items[slot].list = [p.clone() for p in w.aside.params.items[slot].list if !fits(p, name, value)]; w.aside.write_back(slot) }
+            js.UNDEFINED
+        }
+        URL_SEARCH_PARAMS_SET => {
+            let (name, value) = (text_of(mut vm, vm.arg(a, 0)), text_of(mut vm, vm.arg(a, 1)))
+            world(vm) { w =>
+                let out: Vec<(str, str)> = []
+                let is_done = false
+                for p in w.aside.params.items[slot].list {
+                    if p.0 != name { out.push(p.clone()) } else if !is_done { out.push((name.clone(), value.clone())); is_done = true }
+                }
+                if !is_done { out.push((name.clone(), value.clone())) }
+                w.aside.params.items[slot].list = out
+                w.aside.write_back(slot)
+            }
+            js.UNDEFINED
+        }
+        URL_SEARCH_PARAMS_SORT => {
+            world(vm) { w => w.aside.params.items[slot].list.sort_by({ x, y => by_units(x.0, y.0) }); w.aside.write_back(slot) }
+            js.UNDEFINED
+        }
+        _ => js.UNDEFINED,
+    }
+}
+
+/// An optional string argument.
+priv fn wanted(mut vm: js.Vm, v: js.Value) -> Option<str> { if v.is_undefined() { .None } else { .Some(text_of(mut vm, v)) } }
+
+priv fn fits(p: (str, str), name: str, value: Option<str>) -> bool { p.0 == name && (if value is .Some(v) { p.1 == v } else { true }) }
+
+/// The order of UTF-16 code units, in which characters beyond U+FFFF come before U+E000. That of UTF-8 bytes is the order of characters.
+fn by_units(x: str, y: str) -> std.Ordering {
+    let a: [u8] = x
+    let b: [u8] = y
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1 }
+    if i < a.len() && i < b.len() {
+        // The first bytes that differ tell the plane when they begin a character; within one, both are in the same.
+        let (p, q) = (a[i] >= 0xf0, b[i] >= 0xf0)
+        if p != q { let other = if p { b[i] } else { a[i] }; if other >= 0xee && other < 0xf0 { return if p { .Less } else { .Greater } } }
+    }
+    x.cmp(y)
+}
