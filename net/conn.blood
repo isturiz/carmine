@@ -63,6 +63,10 @@ priv struct Conn {
     priv h2: http.H2Conn
     /// HTTP/2: which stream works for which load.
     priv streams: Vec<(u32, u64)> = []
+    /// HTTP/2: how many streams at a time, as far as the server has shown.
+    priv most: u64 = 100
+    /// HTTP/2: when it was asked whether it is still there. 0 once anything has come since.
+    priv pinged: u64 = 0
 }
 
 priv fn empty_conn(gen: u32) -> Conn {

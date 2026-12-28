@@ -113,7 +113,8 @@ priv fn tell(mut e: Engine, id: u64, move event: Event) {
 /// Reads again from connections that had to wait. The poller tells about them on its own once they are watched again.
 priv fn resume(mut e: Engine) needs { std.sys.Poll } {
     e.paused = false
-    for i in 0..e.conns.len_linear() { watch(mut e, i) }
+    // An answer to a ping may have been waiting all the while.
+    for i in 0..e.conns.len_linear() { e.conns[i].pinged = 0; watch(mut e, i) }
 }
 
 // Groups.
@@ -158,6 +159,8 @@ priv fn dispatch(mut e: Engine, key: str) needs { Tls, std.sys.Net, std.sys.Poll
         let coming: u64 = 0
         for i in 0..e.conns.len_linear() {
             if e.conns[i].stage is .Free || e.conns[i].group != key { continue }
+            // What takes no more requests stands in nobody's way.
+            if e.conns[i].speaks_h2 && (e.conns[i].closing || e.conns[i].h2.draining()) { continue }
             open += 1
             if !(e.conns[i].stage is .Ready) { coming += 1 } else if free is .None && can_take(e.conns[i], safe, e.now) { free = .Some(i) }
         }
@@ -188,7 +191,7 @@ priv fn group_key(site: str, url: std.url.Url) -> str { "$site ${url.scheme}://$
 /// Whether a connection can work for one more load now.
 priv fn can_take(c: Conn, safe: bool, now: u64) -> bool {
     if c.closing { return false }
-    if c.speaks_h2 { return !c.h2.draining() && c.h2.active() < 100 }
+    if c.speaks_h2 { return !c.h2.draining() && c.h2.active() < c.most }
     // An idle connection may have been closed by the server a moment ago. What can't be sent twice only goes on one that was used just now.
     c.load == 0 && (safe || c.served == 0 || now - c.last_used < 5000 * MS)
 }

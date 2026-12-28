@@ -14,6 +14,8 @@ priv fn send_load(mut e: Engine, i: u64, l: u64) needs { Tls, std.sys.Net, std.s
     e.loads[l].deadline = e.now + e.config.limits.response_ms * MS
     e.loads[l].waits_for = .Response
     e.loads[l].asked = seconds_now()
+    // One that has rested for a while may be gone without a word, so it has to show soon that it isn't.
+    let rested = e.conns[i].speaks_h2 && e.conns[i].served > 0 && e.conns[i].streams.is_empty() && e.now - e.conns[i].last_used > e.config.limits.quiet_ms * MS
     e.conns[i].served += 1
     e.conns[i].last_used = e.now
     let url = e.loads[l].url.clone()
@@ -30,7 +32,7 @@ priv fn send_load(mut e: Engine, i: u64, l: u64) needs { Tls, std.sys.Net, std.s
     }
     let fields: Vec<http.H2Field> = [
         http.H2Field.new(":method", method), http.H2Field.new(":scheme", url.scheme),
-        http.H2Field.new(":authority", header(e.loads[l].sent, "host") ?? url.host.clone()), http.H2Field.new(":path", target),
+        http.H2Field.new(":authority", header(e.loads[l].sent, "host") ?? url.host.clone()), http.H2Field.new(":path", strict_target(target)),
     ]
     for h in e.loads[l].sent { if h.0 != "host" { fields.push(http.H2Field.new(h.0, h.1)) } }
     let empty = e.loads[l].sent_body.is_empty()
@@ -38,11 +40,42 @@ priv fn send_load(mut e: Engine, i: u64, l: u64) needs { Tls, std.sys.Net, std.s
         .Ok(stream) => {
             e.conns[i].streams.push((stream, id))
             if !empty { e.conns[i].h2.send_data(stream, e.loads[l].sent_body, true, mut e.conns[i].tx) ?? () }
+            if rested { ping(mut e, i) }
             flush(mut e, i)
         }
-        // The server has just said that it takes no more. Another connection will do.
-        .Err(_) => { e.conns[i].closing = true; enqueue(mut e, id) }
+        // The server takes no more at a time, so this one waits for another to end. If it takes none at all, another connection may.
+        .Err(http.H2Error { code: .RefusedStream, .. }) => {
+            if e.conns[i].h2.active() == 0 || e.conns[i].h2.draining() { e.conns[i].closing = true } else { e.conns[i].most = e.conns[i].h2.active() }
+            enqueue(mut e, id)
+        }
+        // It can't be put into HTTP/2, on this connection or any other.
+        .Err(_) => fail_load(mut e, id, .BadAddress { url: "${url.scheme}://${url.host}$target" })
     }
+}
+
+/// The target of a request with everything encoded that RFC 3986 doesn't allow, which is all that `http` takes. The URL standard leaves a few characters such as `|` and `}` alone that sites do use, and servers decode them.
+priv fn strict_target(target: str) -> str {
+    let b = std.bytes.of_str(target)
+    let out = std.bytes.Bytes.new()
+    let in_query = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '?' { in_query = true }
+        let fine = std.text.is_ascii_alnum(c) || match c {
+            '-' | '.' | '_' | '~' | '!' | '$' | '&' | 0x27 | '(' | ')' | '*' | '+' | ',' | ';' | '=' | ':' | '@' | '/' | '?' => true
+            '[' | ']' => in_query
+            '%' => i + 2 < b.len() && std.text.is_ascii_hexdigit(b[i + 1]) && std.text.is_ascii_hexdigit(b[i + 2])
+            _ => false
+        }
+        if fine { out.push_byte(c) } else { let hex = b"0123456789ABCDEF"; out.push_byte('%'); out.push_byte(hex[(c >> 4).to_u64()]); out.push_byte(hex[(c & 15).to_u64()]) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Asks the server whether it is still there (RFC 9113, section 6.7).
+priv fn ping(mut e: Engine, i: u64) {
+    e.conns[i].pinged = e.now
+    e.conns[i].tx.push_bytes([0, 0, 8, 6, 0, 0, 0, 0, 0, 99, 97, 114, 109, 105, 110, 101, 63])
 }
 
 /// Sends what is waiting to go out, and has the poller watch for the rest.
@@ -96,7 +129,7 @@ priv fn read_line(mut e: Engine, i: u64) needs { Tls, std.sys.Net, std.sys.Poll,
     e.conns[i].unread = false
     while total < e.config.limits.turn && !e.paused {
         match line_read(mut e.conns[i].line, mut e.conns[i].rx) {
-            .Some { n } => { total += n; e.conns[i].last_used = e.now; digest(mut e, i) }
+            .Some { n } => { total += n; e.conns[i].last_used = e.now; e.conns[i].pinged = 0; digest(mut e, i) }
             .Blocked => return
             .Ended => return conn_ended(mut e, i)
             .Failed { fault } => return conn_broke(mut e, i, fault)
@@ -253,6 +286,8 @@ priv fn on_h2(mut e: Engine, i: u64, move event: http.H2StreamEvent) needs { Tls
                 e.groups[g].http2 = .None
                 e.conns[i].closing = true
             }
+            // It takes no more at a time than what is left.
+            if code == 7 && !e.conns[i].streams.is_empty() { e.conns[i].most = std.num.min(e.conns[i].most, e.conns[i].streams.len()) }
             let l = load_index(e, id)
             if l < e.loads.len() && (code == 7 || code == 13) && !e.loads[l].answered && e.loads[l].retries < 3 {
                 e.loads[l].retries += 1
@@ -264,7 +299,11 @@ priv fn on_h2(mut e: Engine, i: u64, move event: http.H2StreamEvent) needs { Tls
             // Streams after the last one were never looked at.
             let unseen = [s for s in e.conns[i].streams if s.0 > last]
             e.conns[i].streams.retain({ s => s.0 <= last })
-            for s in unseen { enqueue(mut e, s.1) }
+            for s in unseen {
+                let l = load_index(e, s.1)
+                if l == e.loads.len() { continue }
+                if e.loads[l].retries < 3 { e.loads[l].retries += 1; enqueue(mut e, s.1) } else { fail_load(mut e, s.1, .BadResponse { host: e.conns[i].host.clone(), fault: .CutOff }) }
+            }
         }
     }
 }
@@ -319,8 +358,8 @@ priv fn conn_broke(mut e: Engine, i: u64, fault: ConnectFault) needs { Tls, std.
         let l = load_index(e, id)
         if l == e.loads.len() { continue }
         if e.loads[l].answered { fail_load(mut e, id, .BadResponse { host: host.clone(), fault: .CutOff }); continue }
-        // A kept connection may have died before the request reached it.
-        if e.loads[l].on_used && is_repeatable(e.loads[l].sent_method) && e.loads[l].retries < 3 { e.loads[l].retries += 1; enqueue(mut e, id); continue }
+        // A kept connection may have died before the request reached it. A new one hardly does, but asking once more does no harm (RFC 9110, section 9.2.2).
+        if is_repeatable(e.loads[l].sent_method) && e.loads[l].retries < (if e.loads[l].on_used { 3 } else { 1 }) { e.loads[l].retries += 1; enqueue(mut e, id); continue }
         fail_load(mut e, id, if fault is .Closed { .BadResponse { host: host.clone(), fault: .Empty } } else { .Connect { host: host.clone(), port, fault } })
     }
     dispatch(mut e, key)
@@ -402,6 +441,13 @@ priv fn timers(mut e: Engine) -> Option<u64> needs { Tls, std.sys.Net, std.sys.P
                 next = std.num.min(next, e.conns[i].deadline)
             }
             .Ready => {
+                if e.conns[i].speaks_h2 && !e.conns[i].streams.is_empty() && !e.paused {
+                    if e.conns[i].pinged == 0 && e.now >= e.conns[i].last_used + e.config.limits.quiet_ms * MS { ping(mut e, i); flush(mut e, i); next = 0; continue }
+                    let until = if e.conns[i].pinged == 0 { e.conns[i].last_used + e.config.limits.quiet_ms * MS } else { e.conns[i].pinged + e.config.limits.ping_ms * MS }
+                    if e.now >= until { conn_broke(mut e, i, .Closed); next = 0; continue }
+                    next = std.num.min(next, until)
+                }
+                if e.conns[i].speaks_h2 && e.conns[i].closing && e.conns[i].streams.is_empty() { free_conn(mut e, i); continue }
                 if e.conns[i].load != 0 && e.conns[i].load != NOBODY { continue }
                 if !e.conns[i].streams.is_empty() { continue }
                 if e.now >= e.conns[i].deadline { free_conn(mut e, i); continue }
