@@ -66,11 +66,19 @@ priv fn blend_of(w: Word) -> Option<Blend> {
 priv fn flex_direction_of(w: Word) -> Option<FlexDirection> { match w { .Row => .Some(.Row), .RowReverse => .Some(.RowReverse), .Column => .Some(.Column), .ColumnReverse => .Some(.ColumnReverse), _ => .None } }
 priv fn flex_wrap_of(w: Word) -> Option<FlexWrap> { match w { .Nowrap => .Some(.NoWrap), .Wrap => .Some(.Wrap), .WrapReverse => .Some(.WrapReverse), _ => .None } }
 priv fn area_of(w: Word) -> Option<Area> { match w { .BorderBox | .BorderArea => .Some(.Border), .PaddingBox => .Some(.Padding), .ContentBox => .Some(.Content), .Text => .Some(.Text), _ => .None } }
-/// `justify-*` and `align-*`. `left` and `right` are only for the first, and there `start` and `end` stand for them when text goes from left to right.
+/// `justify-*` and `align-*`.
 priv fn align_of(w: Word) -> Option<Align> {
     match w {
-        .Auto => .Some(.Auto), .Normal | .Legacy => .Some(.Normal), .Stretch => .Some(.Stretch), .Start | .FlexStart | .SelfStart | .Left => .Some(.Start), .End | .FlexEnd | .SelfEnd | .Right => .Some(.End), .Center | .AnchorCenter => .Some(.Center)
-        .Baseline => .Some(.Baseline), .SpaceBetween => .Some(.SpaceBetween), .SpaceAround => .Some(.SpaceAround), .SpaceEvenly => .Some(.SpaceEvenly), _ => .None
+        .Auto => .Some(.Auto), .Normal | .Legacy => .Some(.Normal), .Stretch => .Some(.Stretch), .Start | .SelfStart | .FlexStart | .Left => .Some(.Start), .End | .SelfEnd | .FlexEnd | .Right => .Some(.End), .Center | .AnchorCenter => .Some(.Center)
+        .Baseline => .Some(.Baseline), .LastBaseline => .Some(.Baseline), .SpaceBetween => .Some(.SpaceBetween), .SpaceAround => .Some(.SpaceAround), .SpaceEvenly => .Some(.SpaceEvenly), _ => .None
+    }
+}
+/// `mask-composite`. The prefixed property has names of its own for the same things (compat, 5.3).
+priv fn composite_of(w: Word, prefixed: bool) -> Option<Composite> {
+    match w {
+        .Add => .Some(.Add), .Subtract => .Some(.Subtract), .Intersect => .Some(.Intersect), .Exclude => .Some(.Exclude)
+        .SourceOver if prefixed => .Some(.Add), .SourceOut if prefixed => .Some(.Subtract), .SourceIn if prefixed => .Some(.Intersect), .Xor if prefixed => .Some(.Exclude)
+        _ => .None
     }
 }
 priv fn stretch_of(w: Word) -> Option<f32> {

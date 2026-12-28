@@ -83,6 +83,7 @@ pub fn Worth.layered(x: Worth, mut layers: Vec<Background>, p: Prop, v: Val) {
                 }
             }
             .Repeats { of } => { let (a, b) = of[n % of.len()]; layers[n].repeat_x = a; layers[n].repeat_y = b }
+            .Words { of } => { let w = of[n % of.len()]; if p == .MaskMode { layers[n].luminance = w == .Luminance } else { layers[n].composite = composite_of(w, true) ?? .Add } }
             .Flags { of } => { layers[n].fixed = of[n % of.len()] }
             .Areas { of } => { let a = of[n % of.len()]; if p is .BackgroundOrigin | .MaskOrigin { layers[n].origin = a } else { layers[n].clip = a } }
             _ => ()
@@ -156,7 +157,7 @@ pub fn Worth.set(x: Worth, mut c: Computed, p: Prop, v: Val) {
         .BackgroundImage => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Images { of } { c.backgrounds = x.pictures(of, .Padding) } }
         .BackgroundPositionX | .BackgroundPositionY | .BackgroundSize | .BackgroundRepeat | .BackgroundAttachment | .BackgroundOrigin | .BackgroundClip => x.layered(mut c.backgrounds, p, v)
         .MaskImage => { if v is .Rich { at } && x.store.rich[at.to_u64()] is .Images { of } { c.masks = x.pictures(of, .Border); if c.masks.all({ b => b.image == Image.None }) { c.masks = [] } } }
-        .MaskPosition | .MaskSize | .MaskRepeat | .MaskOrigin | .MaskClip => x.layered(mut c.masks, p, v)
+        .MaskPosition | .MaskSize | .MaskRepeat | .MaskOrigin | .MaskClip | .MaskComposite | .MaskMode => x.layered(mut c.masks, p, v)
         .BoxShadow => { c.shadows = if v is .Rich { at } && x.store.rich[at.to_u64()] is .Shadows { of } { [x.shadow(s) for s in of] } else { [] } }
         .OutlineWidth => { if v is .Dim { d } { c.outline.width = std.f32.max(x.px(d), 0.0) } }, .OutlineStyle => { c.outline.style = if w == .Auto { .Solid } else { line_style_of(w) ?? .None } }, .OutlineColor => { c.outline.color = x.color(v) }
         .OutlineOffset => { if v is .Dim { d } { c.outline_offset = x.px(d) } }
@@ -212,8 +213,7 @@ pub fn Worth.set_inherited(x: Worth, mut t: Inherited, p: Prop, v: Val) {
         .LetterSpacing => { t.letter_spacing = if v is .Dim { d } { x.length(d).resolve(x.m.em) } else { 0.0 } }, .WordSpacing => { t.word_spacing = if v is .Dim { d } { x.length(d).resolve(x.m.em) } else { 0.0 } }
         .TextIndent => { if v is .Dim { d } { t.text_indent = x.length(d) } }
         .TextAlignLast => { t.text_align_last = text_align_of(w) }, .TextTransform => { t.text_transform = transform_case_of(w) ?? .None }
-        .OverflowWrap => { t.break_words = w is .BreakWord | .Anywhere }
-        .WordBreak => { t.break_all = w == .BreakAll; t.keep_all = w == .KeepAll; if w == .BreakWord { t.break_words = true } }
+        .WordBreak => { t.break_all = w == .BreakAll; t.keep_all = w == .KeepAll }
         .Hyphens => { t.hyphens = hyphens_of(w) ?? .Manual }
         .TabSize => { t.tab_size = match v { .Num { v: n } => .Spaces { count: n }, .Dim { d } => .Px { to: std.f32.max(x.px(d), 0.0) }, _ => .Spaces { count: 8.0 } } }
         .Direction => { t.direction = if w == .Rtl { .Rtl } else { .Ltr } }, .WritingMode => { t.writing_mode = writing_mode_of(w) ?? .Horizontal }
@@ -295,7 +295,7 @@ priv fn copy_inherited(mut t: Inherited, from: Inherited, p: Prop) {
         .LetterSpacing => { t.letter_spacing = from.letter_spacing }, .WordSpacing => { t.word_spacing = from.word_spacing }, .TextIndent => { t.text_indent = from.text_indent }, .TextAlign => { t.text_align = from.text_align }, .TextAlignLast => { t.text_align_last = from.text_align_last }
         .TextTransform => { t.text_transform = from.text_transform }
         .WhiteSpaceCollapse => { t.white_space = white_space_of(collapse_of(from.white_space), wrap_of(t.white_space)) }, .TextWrapMode => { t.white_space = white_space_of(collapse_of(t.white_space), wrap_of(from.white_space)) }
-        .OverflowWrap => { t.break_words = from.break_words }, .WordBreak => { t.break_all = from.break_all; t.keep_all = from.keep_all }, .Hyphens => { t.hyphens = from.hyphens }, .TabSize => { t.tab_size = from.tab_size }
+        .WordBreak => { t.break_all = from.break_all; t.keep_all = from.keep_all }, .Hyphens => { t.hyphens = from.hyphens }, .TabSize => { t.tab_size = from.tab_size }
         .Direction => { t.direction = from.direction }, .WritingMode => { t.writing_mode = from.writing_mode }, .Visibility => { t.visibility = from.visibility }, .Cursor => { t.cursor = from.cursor }
         .ListStyleType => { t.marker = from.marker; t.marker_text = from.marker_text.clone() }, .ListStylePosition => { t.marker_inside = from.marker_inside }, .ListStyleImage => { t.marker_image = from.marker_image.clone() }
         .BorderSpacing => { t.border_spacing = from.border_spacing }, .BorderCollapse => { t.border_collapse = from.border_collapse }, .CaptionSide => { t.caption_bottom = from.caption_bottom }, .EmptyCells => { t.hide_empty_cells = from.hide_empty_cells }

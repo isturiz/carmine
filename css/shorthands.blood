@@ -21,7 +21,7 @@ priv fn parts_of(p: Prop) -> Vec<Prop> {
         .BorderBlockWidth => [.BorderBlockStartWidth, .BorderBlockEndWidth], .BorderBlockStyle => [.BorderBlockStartStyle, .BorderBlockEndStyle], .BorderBlockColor => [.BorderBlockStartColor, .BorderBlockEndColor]
         .Overflow => [.OverflowX, .OverflowY], .Gap => [.RowGap, .ColumnGap], .PlaceContent => [.AlignContent, .JustifyContent], .PlaceItems => [.AlignItems, .JustifyItems], .PlaceSelf => [.AlignSelf, .JustifySelf]
         .Background => [.BackgroundColor, .BackgroundImage, .BackgroundPositionX, .BackgroundPositionY, .BackgroundSize, .BackgroundRepeat, .BackgroundAttachment, .BackgroundOrigin, .BackgroundClip], .BackgroundPosition => [.BackgroundPositionX, .BackgroundPositionY]
-        .Mask => [.MaskImage, .MaskPosition, .MaskSize, .MaskRepeat, .MaskOrigin, .MaskClip]
+        .Mask => [.MaskImage, .MaskPosition, .MaskSize, .MaskRepeat, .MaskOrigin, .MaskClip, .MaskComposite, .MaskMode]
         .Font => [.FontStyle, .FontVariantCaps, .FontWeight, .FontStretch, .FontSize, .LineHeight, .FontFamily, .FontVariantNumeric, .FontFeatureSettings], .FontVariant => [.FontVariantCaps, .FontVariantNumeric]
         .ListStyle => [.ListStyleType, .ListStylePosition, .ListStyleImage], .Flex => [.FlexGrow, .FlexShrink, .FlexBasis], .FlexFlow => [.FlexDirection, .FlexWrap]
         .Grid => [.GridTemplateRows, .GridTemplateColumns, .GridTemplateAreas, .GridAutoRows, .GridAutoColumns, .GridAutoFlow], .GridTemplate => [.GridTemplateRows, .GridTemplateColumns, .GridTemplateAreas]
@@ -101,7 +101,7 @@ pub fn Store.four(mut s: Store, p: Prop, mut i: In) -> Option<()> {
 pub fn Store.two_values(mut s: Store, p: Prop, mut i: In) -> Option<()> {
     let of = parts_of(p)
     let a = s.longhand(of[0], mut i)?
-    let b = if i.done() { if a is .Word { w } && of[1] == .JustifyContent && w == .Baseline { Val.Word { w: .Start } } else { a } } else { s.longhand(of[1], mut i)? }
+    let b = if i.done() { if a is .Word { w } && of[1] == .JustifyContent && w is .Baseline | .LastBaseline { Val.Word { w: .Start } } else { a } } else { s.longhand(of[1], mut i)? }
     s.add(of[0], a)
     s.add(of[1], b)
     .Some(())
@@ -235,8 +235,10 @@ pub fn Store.corners(mut s: Store, mut i: In) -> Option<()> {
 pub fn Store.background(mut s: Store, mut i: In, mask: bool) -> Option<()> {
     let (images, xs, ys, sizes): (Vec<ImageSpec>, Vec<Dim>, Vec<Dim>, Vec<SizeSpec>) = ([], [], [], [])
     let (turns, fixed, origins, clips): (Vec<(bool, bool)>, Vec<bool>, Vec<Area>, Vec<Area>) = ([], [], [], [])
+    let (composites, modes): (Vec<Word>, Vec<Word>) = ([], [])
     let color: Option<Val> = .None
     while true {
+        let (composite, mode): (Option<Word>, Option<Word>) = (.None, .None)
         let (image, turn, still): (Option<ImageSpec>, Option<(bool, bool)>, Option<bool>) = (.None, .None, .None)
         let (at, size, areas): (Option<(Dim, Dim)>, Option<SizeSpec>, Vec<Area>) = (.None, .None, [])
         let any = false
@@ -253,8 +255,8 @@ pub fn Store.background(mut s: Store, mut i: In, mask: bool) -> Option<()> {
                 let j = i.until(i.end)
                 if s.place(mut j) is .Some(p) { at = .Some(p); i.at = j.at; if i.eat_delim('/') { size = .Some(s.background_size(mut i)?) }; continue }
             }
-            // How masks are put together and what of them counts is read; every mask counts by its alpha here.
-            if mask && i.word() is .Some(.Add | .Subtract | .Intersect | .Exclude | .Alpha | .Luminance | .MatchSource) { i.bump(); continue }
+            if mask && composite.is_none() && i.word() is .Some(w) && composite_of(w, false).is_some() { composite = .Some(w); i.bump(); continue }
+            if mask && mode.is_none() && i.word() is .Some(w) && is_mask_mode(w) { mode = .Some(w); i.bump(); continue }
             if color.is_some() || mask { return .None }
             color = .Some(s.color(mut i)?)
         }
@@ -268,15 +270,18 @@ pub fn Store.background(mut s: Store, mut i: In, mask: bool) -> Option<()> {
         fixed.push(still ?? false)
         origins.push(if areas.len() > 0 && areas[0] != .Text { areas[0] } else if mask { .Border } else { .Padding })
         clips.push(if areas.len() > 1 { areas[1] } else if areas.len() > 0 { areas[0] } else { .Border })
+        composites.push(composite ?? .Add)
+        modes.push(mode ?? .MatchSource)
         if i.done() { break }
         if color.is_some() || images.len() > MAX_LIST { return .None }
         i.bump()
     }
     if mask {
         let places: Vec<(Dim, Dim)> = [(xs[n], ys[n]) for n in 0..xs.len()]
-        let all: [(Prop, Val); 6] = [
+        let all: [(Prop, Val); 8] = [
             (.MaskImage, s.put(.Images { of: images })), (.MaskPosition, s.put(.Places { of: places })), (.MaskSize, s.put(.Sizes { of: sizes }))
             (.MaskRepeat, s.put(.Repeats { of: turns })), (.MaskOrigin, s.put(.Areas { of: origins })), (.MaskClip, s.put(.Areas { of: clips }))
+            (.MaskComposite, s.put(.Words { of: composites })), (.MaskMode, s.put(.Words { of: modes }))
         ]
         for a in all { s.add(a.0, a.1) }
         return .Some(())

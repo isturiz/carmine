@@ -126,7 +126,7 @@ pub fn Run.make(mut r: Run, e: Env, node: u32, parent: u32, kind: Pseudo) -> u32
     let scope = r.scopes.enter(handed.scope, move own)
     r.settle(e, scope)
     let c = Computed { text: r.out.list[pa].text.clone() }
-    let x = Extra { scope, line: handed.line, step: handed.step, absolute: handed.absolute, mono: handed.mono, align: handed.align, schemes: handed.schemes, quotes: handed.quotes }
+    let x = Extra { scope, line: handed.line, step: handed.step, absolute: handed.absolute, mono: handed.mono, wrap: handed.wrap, breaks: handed.breaks, schemes: handed.schemes, quotes: handed.quotes }
     r.basics(e, mut c, mut x, parent)
     r.fonts(e, mut c, mut x, parent, root)
     let current = c.text.color
@@ -177,10 +177,10 @@ pub fn Run.text_rest(r: Run, e: Env, mut c: Computed, mut x: Extra, parent: u32)
     let above = r.out.list[parent.to_u64()]
     if r.given(.TextAlign) is .Some(g) {
         match g.val {
-            .Wide { to: .Initial } => { c.text.text_align = .Start; x.align = 0 }
-            .Word { w: .InternalCenter } => { if above.text.text_align == .Start && x.align == 0 { c.text.text_align = .Center } }
+            .Wide { to: .Initial } => { c.text.text_align = .Start; c.text.text_align_blocks = false }
+            .Word { w: .InternalCenter } => { if above.text.text_align == .Start { c.text.text_align = .Center } }
             .Word { w: .MatchParent } => { let rtl = above.text.direction == .Rtl; c.text.text_align = match above.text.text_align { .Start => if rtl { .Right } else { .Left }, .End => if rtl { .Left } else { .Right }, a => a } }
-            .Word { w } => { c.text.text_align = text_align_of(w) ?? .Start; x.align = match w { .WebkitLeft => 1, .WebkitCenter => 2, .WebkitRight => 3, _ => 0 } }
+            .Word { w } => { c.text.text_align = text_align_of(w) ?? .Start; c.text.text_align_blocks = w is .WebkitLeft | .WebkitCenter | .WebkitRight }
             _ => ()
         }
     }
@@ -191,6 +191,10 @@ pub fn Run.text_rest(r: Run, e: Env, mut c: Computed, mut x: Extra, parent: u32)
         if b is .Some(g) { if g.val is .Word { w } { wrap = w } else if g.val is .Wide { to: .Initial } { wrap = .Wrap } }
         c.text.white_space = white_space_of(keep_as, wrap)
     }
+    if r.given(.OverflowWrap) is .Some(g) { if g.val is .Word { w } { x.wrap = match w { .BreakWord => 1, .Anywhere => 2, _ => 0 } } else if g.val is .Wide { to: .Initial } { x.wrap = 0 } }
+    if r.given(.WordBreak) is .Some(g) { if g.val is .Word { w } { x.breaks = w == .BreakWord } else if g.val is .Wide { to: .Initial } { x.breaks = false } }
+    c.text.break_words = x.wrap > 0 || x.breaks
+    c.text.break_anywhere = x.wrap == 2 || x.breaks
     // `auto` follows a parent that can't be selected, or only as a whole (css-ui-4, 6.1).
     c.user_select = if above.user_select == .Text { .Text } else { above.user_select }
     if r.given(.UserSelect) is .Some(g) && g.val is .Word { w } && w != .Auto { c.user_select = user_select_of(w) ?? .Text }
@@ -283,6 +287,7 @@ priv fn is_replaced(doc: dom.Document, node: u32) -> bool {
 pub fn Run.finish(r: Run, e: Env, mut c: Computed, mut x: Extra, node: u32, parent: u32, kind: Pseudo) {
     let handed = r.extra[parent.to_u64()]
     if c.position is .Absolute | .Fixed { c.float = .None }
+    c.was_inline = (c.float != .None || c.position is .Absolute | .Fixed) && c.display is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable
     let root = node == e.root && kind == .None
     if c.display != .None && c.display != .Contents && (root || c.float != .None || c.position is .Absolute | .Fixed || handed.blocks) { c.display = blockified(c.display) }
     if root && c.display == .Contents { c.display = .Block }
@@ -303,11 +308,6 @@ pub fn Run.finish(r: Run, e: Env, mut c: Computed, mut x: Extra, node: u32, pare
         c.overflow_y = match b { .Visible => .Auto, .Clip => .Hidden, _ => b }
     }
     if c.position == .Static && !handed.blocks { c.z_index = .None }
-    // Pictures behind an old `align=center` block, and tables in it, are moved by their margins (html, 15.2).
-    if handed.align != 0 && kind == .None && c.float == .None && !(c.position is .Absolute | .Fixed) && (c.display == .Table || (c.display is .Block | .FlowRoot | .ListItem | .Flex | .Grid && c.width != .Auto)) && c.margin[1].is_some() && c.margin[3].is_some() {
-        if handed.align != 1 { c.margin[3] = .None }
-        if handed.align != 3 { c.margin[1] = .None }
-    }
     // A control that the page gave a background or a border of its own no longer looks like the system's.
     if c.native && (r.from_page(e, .BackgroundColor) || r.from_page(e, .BackgroundImage) || r.from_page(e, .BorderTopStyle) || r.from_page(e, .BorderTopWidth) || r.from_page(e, .BorderTopColor)) && !(is_input(e.doc, dom.NodeId { ix: node }, "checkbox") || is_input(e.doc, dom.NodeId { ix: node }, "radio") || is_input(e.doc, dom.NodeId { ix: node }, "range")) { c.native = false }
     if kind is .Before | .After && is_replaced(e.doc, node) { c.display = .None }

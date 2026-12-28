@@ -133,7 +133,7 @@ pub fn Store.longhand(mut s: Store, p: Prop, mut i: In) -> Option<Val> {
         .FontFamily | .FontSize | .FontWeight | .FontStyle | .FontStretch | .FontFeatureSettings | .FontVariantNumeric | .LineHeight => s.font_longhand(p, mut i)
         .TextShadow | .BoxShadow => s.shadows(mut i, p == .BoxShadow)
         .BackgroundImage | .MaskImage => s.images(mut i, 64)
-        .BackgroundPositionX | .BackgroundPositionY | .BackgroundSize | .BackgroundRepeat | .BackgroundAttachment | .BackgroundOrigin | .BackgroundClip | .MaskPosition | .MaskSize | .MaskRepeat | .MaskOrigin | .MaskClip => s.layered(p, mut i)
+        .BackgroundPositionX | .BackgroundPositionY | .BackgroundSize | .BackgroundRepeat | .BackgroundAttachment | .BackgroundOrigin | .BackgroundClip | .MaskPosition | .MaskSize | .MaskRepeat | .MaskOrigin | .MaskClip | .MaskComposite | .MaskMode => s.layered(p, mut i)
         .ObjectPosition => { let (a, b) = s.place(mut i)?; .Some(s.put(.Pair { a, b })) }
         .TransformOrigin => { let (a, b) = s.place(mut i)?; let _ = s.size(mut i, .Any, false); .Some(s.put(.Pair { a, b })) }
         .Transform => s.transform(mut i)
@@ -254,17 +254,27 @@ pub fn Store.ratio(mut s: Store, mut i: In) -> Option<Val> {
     .Some(s.put(.Ratio { of: a / b, auto }))
 }
 
+/// `align-*` and `justify-*` (css-align-3, 5 and 6).
 priv fn alignment(p: Prop, mut i: In) -> Option<Val> {
-    let _ = i.eat(.Safe) || i.eat(.Unsafe) || i.eat(.First) || i.eat(.Last) || i.eat(.Legacy)
-    let w = i.word() ?? { if i.done() && i.at > 0 { return .Some(.Word { w: .Normal }) }; return .None }
-    let a = align_of(w)?
-    let ok = match p {
-        .JustifyContent => a is .Normal | .Start | .End | .Center | .SpaceBetween | .SpaceAround | .SpaceEvenly | .Stretch, .AlignContent => a != .Auto && !(w is .Left | .Right)
-        .JustifyItems | .AlignItems => !(a is .Auto | .SpaceBetween | .SpaceAround | .SpaceEvenly), _ => !(a is .SpaceBetween | .SpaceAround | .SpaceEvenly)
+    if i.word() is .Some(o) && o is .First | .Last {
+        i.bump()
+        if i.word() != .Some(.Baseline) || p == .JustifyContent { return .None }
+        i.bump()
+        return .Some(.Word { w: if o == .Last { .LastBaseline } else { .Baseline } })
     }
-    if !ok || (w is .Left | .Right && p is .AlignItems | .AlignSelf) { return .None }
+    // Whether an item may stick out isn't kept; `legacy` alone says nothing here.
+    let placed = i.eat(.Safe) || i.eat(.Unsafe)
+    if p == .JustifyItems && i.eat(.Legacy) && i.done() { return .Some(.Word { w: .Normal }) }
+    let w = i.word()?
+    let a = align_of(w)?
+    let position = a is .Start | .End | .Center | .FlexStart | .FlexEnd | .Left | .Right
+    let share = a is .SpaceBetween | .SpaceAround | .SpaceEvenly
+    let ok = !(placed && !position) && w != .LastBaseline && !(w is .Left | .Right && p is .AlignContent | .AlignItems | .AlignSelf) && match p {
+        .JustifyContent => !(a is .Auto | .Baseline), .AlignContent => a != .Auto, .JustifyItems | .AlignItems => a != .Auto && !share, _ => !share
+    }
+    if !ok { return .None }
     i.bump()
-    let _ = i.eat(.Legacy)
+    if p == .JustifyItems { let _ = i.eat(.Legacy) }
     .Some(.Word { w })
 }
 

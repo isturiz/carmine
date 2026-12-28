@@ -192,6 +192,7 @@ pub fn Store.one_declaration(mut s: Store, name: str, value: In) -> bool {
     if name.starts_with("--") { return s.custom_declaration(name, v, important) }
     let p = find_prop(name) ?? return false
     if v.done() || p == .Custom { return false }
+    s.prefixed = name.starts_with("-")
     s.declare(p, mut v, important)
 }
 
