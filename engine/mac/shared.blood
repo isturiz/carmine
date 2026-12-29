@@ -65,6 +65,9 @@ pub fn Shared.write(s: Shared, to: u64, bytes: [u8]) -> bool needs { Darwin } {
     true
 }
 
+/// The address of `bytes` writable bytes from `from` on, for calls of the system that write there themselves.
+fn Shared.room(s: Shared, from: u64, bytes: u64) -> Option<u64> { if !s.writable || from > s.bytes || bytes > s.bytes - from { .None } else { .Some(s.at + from) } }
+
 pub fn Shared.close(move s: Shared) needs { Darwin } {
     let Shared { at, bytes, .. } = move s
     let _ = Darwin.munmap(at, bytes)

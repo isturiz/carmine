@@ -12,7 +12,7 @@ The first version in `docs/STATE.md`: the window in both styles, tabs, addresses
 
 ## 2. What pages still miss
 
-Frames, each site in a process of its own. Text that an input method is still working on. Local storage that outlives the page. Service workers and WebSockets through the browser process. Permissions. Sound and film.
+Frames, each site in a process of its own. Text that an input method is still working on. Local storage that outlives the page. Service workers and WebSockets through the browser process. Permissions. Sound and film: what `MediaSource` plays works (`docs/DECISIONS.md`, 11); files, WebM and AV1 are missing.
 
 **Exit:** a page in a frame can't reach the one around it unless both are of one origin, which a test proves from inside a page process that breaks the rules. Signing in and staying signed in works on a test site of ours. Thirty recorded sites of different kinds work for reading, searching and forms.
 

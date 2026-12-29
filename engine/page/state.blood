@@ -68,6 +68,7 @@ struct State {
     requests: u64 = 0
     offered: Option<Offer> = .None
     caret: Caret = Caret {}
+    films: Films = Films {}
 }
 
 /// How long a page waits for its style sheets before it shows itself without them.
@@ -117,6 +118,7 @@ fn State.take(mut s: State, mut p: web.Page, move message: ipc.ToPage) needs { W
             Wire.send(.Evaluated { id, value: clipped(match answer { .Ok(v) => v, .Err(v) => v }, ipc.MAX_TEXT), failed })
         }
         .Picture { slot } => s.picture(mut p, slot)
+        .Played { player, news } => if s.has_page { s.hear_film(mut p, player, news) }
         // Whoever holds the other ends of the engine's channels takes these.
         .Fetched { id, reply } => if s.has_page { s.icon_came(mut p, id, move reply) }
         // The list lies with whoever holds the other ends of the engine's channels. Looking at it early saves the first page the wait.
@@ -157,6 +159,7 @@ priv fn State.load(mut s: State, mut p: web.Page, move reply: ipc.Reply, y: Opti
     let url = reply.url.clone()
     Wire.expect(move reply)
     // It has everything already, so this only waits for the other thread.
+    s.stop_films()
     let _ = try p.goto_timed(url, 10_000)
     s.begin(mut p, url, y)
 }
@@ -212,6 +215,7 @@ fn State.turn(mut s: State, mut p: web.Page) needs { Wire } {
     if !s.has_page { return }
     s.follow_wishes(mut p)
     s.drop_notes(mut p)
+    s.play_films(mut p)
     let now = std.perf.now_ns()
     if now >= s.drawn_at + FRAME_NS && s.view.visible {
         // Styles that scripts changed are worked out as often as a screen would show them.

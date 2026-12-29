@@ -49,6 +49,7 @@ priv const NATIVE_DEPTH: u32 = 92
 /// When the engine should come back at the latest.
 fn State.sleeps_until(s: State, p: web.Page) -> u64 {
     let next = s.looks_again_at(p)
+    if s.has_page && s.films_due(p, std.perf.now_ns()) is .Some(at) { next = std.num.min(next, at) }
     if s.has_page && s.view.visible && s.caret.next_turn(std.perf.now_ns()) is .Some(at) { std.num.min(next, at) } else { next }
 }
 
@@ -56,7 +57,7 @@ priv fn State.looks_again_at(s: State, p: web.Page) -> u64 {
     let now = std.perf.now_ns()
     if !s.has_page { return now + SLEEP_NS }
     // The engine always gets some time, or a page that is due for a picture would never come further.
-    if s.is_stale && s.can_draw() { return if s.is_held_back(p, now) { std.num.max(std.num.min(s.show_by, now + SLEEP_NS), now + LEAST_NS) } else { std.num.max(s.drawn_at + FRAME_NS, now + LEAST_NS) } }
+    if (s.is_stale || s.films.has_news) && s.can_draw() { return if s.is_held_back(p, now) { std.num.max(std.num.min(s.show_by, now + SLEEP_NS), now + LEAST_NS) } else { std.num.max(s.drawn_at + FRAME_NS, now + LEAST_NS) } }
     if s.is_lively(p) { return std.num.max(s.drawn_at + if s.animates { MOVE_NS } else { LOOK_NS }, now + LEAST_NS) }
     now + SLEEP_NS
 }

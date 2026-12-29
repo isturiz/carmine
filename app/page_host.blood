@@ -7,8 +7,8 @@ priv const POLL_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 /// How much may wait for a page that doesn't read. Several of the largest pages fit.
 priv const MAX_WAITING: u64 = 512u64 * 1024u64 * 1024u64
 /// The buffers of the socket. The system's 8 KiB would cost thousands of calls for a picture.
-priv const SOCKET_BYTES: i32 = 1024 * 1024
-priv const SIDE_BYTES: i32 = 8192
+const SOCKET_BYTES: i32 = 1024 * 1024
+const SIDE_BYTES: i32 = 8192
 priv const MEMORY_EVERY_MS: u64 = 250
 priv const ASK_EVERY_MS: u64 = 1_000
 /// How long an answer may take from a page that does its work. A long layout takes less.
@@ -20,17 +20,19 @@ priv const MAX_NOTE: u64 = 2_000
 linear struct Process {
     id: PageId
     child: mac.Child
-    wire: std.os.Fd
+    line: Line
     side: std.os.Fd
     /// The process ends when this is closed.
     life: std.os.Fd
     memory: mac.Shared
-    inbox: ipc.Inbox
-    outbox: std.VecDeque<ipc.Frame>
-    /// How much of the first frame in `outbox` is written.
-    written: u64
-    /// All bytes in `outbox`.
-    waiting: u64
+    /// The memory in which the pictures of films lie. Only the page and the process that plays look into it.
+    films: std.os.Fd
+    /// The process that plays, at most one, once the page has wanted it, how many it has had, and which of its players are open.
+    stage: Vec<Stage>
+    stages: u64
+    players: u32
+    /// Why the last one ended.
+    stage_end: str
     /// The size of the last picture in each slot.
     pictures: [(u32, u32); 4]
     locked: bool
@@ -45,12 +47,12 @@ linear struct Process {
 
 /// Starts a process and doesn't wait for it.
 priv fn start(config: PagesConfig) -> Process needs { mac.System, std.sys.Process } fails { std.sys.IoError } {
-    let program = if config.program is .Some(path) { path.clone() } else { beside(std.sys.Process.self_path()?) }
+    let program = if config.program is .Some(path) { path.clone() } else { beside(std.sys.Process.self_path()?, PAGE_PROGRAM) }
     try { start_program(program, config.argument)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, program) }
 }
 
 /// On the side socket, from the page: it is locked in.
-priv const LOCKED: u8 = 1
+const LOCKED: u8 = 1
 /// The answer to `ASK`.
 priv const ALIVE: u8 = 2
 /// To the page: is the loop still running?
@@ -59,10 +61,10 @@ priv const ASK: u8 = 5
 /// The name of the program for pages, which lies in the folder of this one.
 pub const PAGE_PROGRAM: str = "carmine-page"
 
-priv fn beside(path: str) -> str {
+fn beside(path: str, program: str) -> str {
     let cut = path.len()
     while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
-    "${path[0..cut]}$PAGE_PROGRAM"
+    "${path[0..cut]}$program"
 }
 
 priv fn start_program(program: str, argument: str) -> Process needs { mac.System } fails { std.os.Errno } {
@@ -82,19 +84,22 @@ priv fn start_program(program: str, argument: str) -> Process needs { mac.System
     defer mac.System.close(move their_memory)
     let memory = mac.System.map(their_memory, ipc.MEMORY_BYTES, false)?
     errdefer mac.System.unmap(move memory)
+    let films = mac.System.new_shared(ipc.FILMS_BYTES)?
+    errdefer mac.System.close(move films)
     // In the order of the constants in `engine/process/main.blood`, from 2 on.
-    let child = mac.System.spawn(program, [argument.clone()], [their_side.borrow(), their_wire.borrow(), their_life.borrow(), their_memory.borrow()])?
+    let child = mac.System.spawn(program, [argument.clone()], [their_side.borrow(), their_wire.borrow(), their_life.borrow(), their_memory.borrow(), films.borrow()])?
     Process {
         id: PageId { n: 0 }
         child: move child
-        wire: move wire
+        line: Line.new(move wire)
         side: move side
         life: move life
         memory: move memory
-        inbox: ipc.Inbox.new()
-        outbox: std.VecDeque.new<ipc.Frame>()
-        written: 0
-        waiting: 0
+        films: move films
+        stage: Vec.new_linear<Stage>()
+        stages: 0
+        players: 0
+        stage_end: ""
         pictures: [(0, 0); 4]
         locked: false
         note: std.bytes.Bytes.new()
@@ -117,7 +122,7 @@ fn Process.wait_until_locked(mut p: Process, config: PagesConfig) -> bool needs 
             p.end = .Some("it wasn't locked in after ${config.start_ms} ms")
             return false
         }
-        let _ = mac.System.wait(p.side, p.wire, .Some(until - now))
+        let _ = mac.System.wait(p.side, p.line.wire, .Some(until - now))
     }
     if !mac.System.is_locked_in(p.child.pid()) {
         p.end = .Some("it says that it is locked in and isn't")
@@ -157,33 +162,16 @@ fn Process.send(mut p: Process, move message: ipc.ToPage) needs { mac.System } {
             try { ipc.ToPage.Fetched { id, reply: .None }.into_frame()? } catch { e => { p.stop("a message to it can't be sent: $e"); return } }
         }
     }
-    p.waiting += frame.len()
-    p.outbox.push_back(move frame)
-    if p.waiting > MAX_WAITING { p.stop("it doesn't read what it is sent") }
-    p.flush()
-}
-
-/// Writes as much as the socket takes.
-priv fn Process.flush(mut p: Process) needs { mac.System } {
-    while p.outbox.front() is .Some(f) {
-        let head = f.head.len()
-        let whole = f.len()
-        let rest = if p.written < head { f.head.view_of()[p.written..head] } else { f.body.view_of()[p.written - head..whole - head] }
-        // A broken socket shows when it is read.
-        let .Bytes { n: wrote } = mac.System.write(p.wire, rest) else { return }
-        p.written += wrote
-        p.waiting -= wrote
-        if p.written == whole {
-            let _ = p.outbox.pop_front()
-            p.written = 0
-        }
-    }
+    p.line.put(move frame)
+    if p.line.waiting > MAX_WAITING { p.stop("it doesn't read what it is sent") }
+    p.line.flush()
 }
 
 /// Sends what waits, takes what has come, and looks after the process.
-fn Process.pump(mut p: Process, config: PagesConfig, mut into: Vec<(PageId, PageEvent)>) needs { mac.System } {
-    p.flush()
-    p.take_messages(mut into)
+fn Process.pump(mut p: Process, config: PagesConfig, mut into: Vec<(PageId, PageEvent)>) needs { mac.System, std.sys.Process } {
+    p.line.flush()
+    p.take_messages(config, mut into)
+    p.watch_stage()
     p.read_side()
     if p.end.is_some() { return }
     let now = clock_ms()
@@ -200,11 +188,11 @@ fn Process.pump(mut p: Process, config: PagesConfig, mut into: Vec<(PageId, Page
     }
 }
 
-priv fn Process.take_messages(mut p: Process, mut into: Vec<(PageId, PageEvent)>) needs { mac.System } {
+priv fn Process.take_messages(mut p: Process, config: PagesConfig, mut into: Vec<(PageId, PageEvent)>) needs { mac.System, std.sys.Process } {
     let messages = 0u64
     let bytes = 0u64
     while messages < POLL_MESSAGES && bytes < POLL_BYTES {
-        let next = try { p.inbox.next()? } catch { e => { p.stop("it broke the protocol: $e"); return } }
+        let next = try { p.line.inbox.next()? } catch { e => { p.stop("it broke the protocol: $e"); return } }
         if next is .Some(frame) {
             messages += 1
             let said = try { frame.clone().into_from_page()? } catch { e => { p.stop("it broke the protocol: $e"); return } }
@@ -215,6 +203,7 @@ priv fn Process.take_messages(mut p: Process, mut into: Vec<(PageId, PageEvent)>
                 }
                 p.pictures[slot.to_u64()] = (w, h)
             }
+            if said is .Play { player, order } { p.play(config, player, order.clone()); continue }
             into.push((p.id, .Said { message: move said }))
             continue
         }
@@ -226,15 +215,13 @@ priv fn Process.take_messages(mut p: Process, mut into: Vec<(PageId, PageEvent)>
 
 /// Reads once. Returns 0 when there is nothing now.
 priv fn Process.fill(mut p: Process) -> u64 needs { mac.System } {
-    let result = mac.Moved.Nothing
-    let wire = p.wire.borrow()
-    let got = p.inbox.fill({ (mut into: std.bytes.Bytes, most: u64) -> u64 =>
-        result = mac.System.read(wire, mut into, most)
-        if result is .Bytes { n } { n } else { 0 }
-    })
-    if result is .Ended { p.stop("it ended") }
-    if result is .Broken { code } { p.stop("its connection broke: error $code") }
-    got
+    match p.line.fill() {
+        .Bytes { n } => return n
+        .Nothing => ()
+        .Ended => p.stop("it ended")
+        .Broken { code } => p.stop("its connection broke: error $code")
+    }
+    0
 }
 
 /// Why it ended, with what it wrote itself.
@@ -248,9 +235,11 @@ fn Process.reason(p: Process) -> str {
 
 /// Ends the process and gives back everything it had.
 fn Process.end(move p: Process) -> std.sys.Exit needs { mac.System } {
-    let Process { child, wire, side, life, memory, .. } = move p
+    let Process { child, line, side, life, memory, films, stage, .. } = move p
+    drop_stage(move stage)
     let how = mac.System.end(move child)
-    mac.System.close(move wire)
+    line.close()
+    mac.System.close(move films)
     mac.System.close(move side)
     mac.System.close(move life)
     mac.System.unmap(move memory)

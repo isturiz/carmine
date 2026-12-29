@@ -1,0 +1,17 @@
+/// `play_probe.main PROGRAM ATTEMPT...` locks itself in like the process that plays, and then tries what somebody would who has taken it over. For the test in `app/stage_tests.blood`.
+namespace play_probe
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let args = std.os.args()
+        if args.len() < 2 { return 2 }
+        let program = std.sys.Fs.resolve(args[0])?
+        let locked = try mac.System.lock_in(play.profile(program))
+        if locked is .Err(e) { std.sys.Stdio.write_out("not locked in: ${e.why}\n")?; return 1 }
+        for i in 1..args.len() {
+            let came = mac.Attempts.attempt(args[i])
+            std.sys.Stdio.write_out("${args[i]}: ${if came is .Some(o) { o.text() } else { "unknown" }}\n")?
+        }
+    }
+    0
+}

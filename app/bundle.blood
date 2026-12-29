@@ -56,7 +56,7 @@ pub fn info_plist() -> str {
     out
 }
 
-/// The terms of what the two programs are made of: file, and its name in the app.
+/// The terms of what the three programs are made of: file, and its name in the app.
 priv const NOTICES: [(str, str); 9] = [
     ("LICENSE", "Carmine.txt"), ("THIRD-PARTY.md", "Carmine-third-party.md")
     ("engine/blood-browser/LICENSE", "Blood-Browser.txt"), ("engine/blood-browser/THIRD-PARTY.md", "Blood-Browser-third-party.md")
@@ -93,13 +93,14 @@ pub fn main() -> u8 fails { std.sys.IoError, svg.Error, image.Error } {
         // The program for pages, from the workspace of the engine. Paths there start one folder further down.
         let page = std.sys.Fs.resolve("$made/Contents/MacOS")?
         if !step(blood, ["build", "--release", "process.main", "-o", "$page/${app.PAGE_PROGRAM}"], "engine")? { return 1 }
+        if !step(blood, ["build", "--release", "play.main", "-o", "$made/Contents/MacOS/${app.PLAY_PROGRAM}"])? { return 1 }
         std.sys.Fs.write("$made/Contents/Info.plist", std.bytes.of_str(info_plist()))?
         std.sys.Fs.write("$made/Contents/Resources/$NAME.icns", icon_file()?)?
         // What is inside was made by others too, and their terms ask that these go along.
         std.sys.Fs.make_dir_all("$made/Contents/Resources/Notices")?
         for (from, name) in NOTICES { std.sys.Fs.write("$made/Contents/Resources/Notices/$name", std.sys.Fs.read(from)?)? }
         // The one inside first: the seal of the app covers it.
-        for what in ["$made/Contents/MacOS/${app.PAGE_PROGRAM}", made.clone()] { if !step("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", what.clone()])? { return 1 } }
+        for what in ["$made/Contents/MacOS/${app.PAGE_PROGRAM}", "$made/Contents/MacOS/${app.PLAY_PROGRAM}", made.clone()] { if !step("/usr/bin/codesign", ["--force", "--sign", "-", "--timestamp=none", what.clone()])? { return 1 } }
         std.sys.Stdio.write_out("$made\n")?
     }
     0

@@ -28,7 +28,8 @@ We don't try to pass for something else. `docs/DECISIONS.md`, 10, says what Carm
 ## What a reader notices
 
 - News sites have large empty fields at the top. They are places for advertising.
-- Sound and film don't play, so video sites are lists of pictures.
+- Sound and film play when a site uses Media Source Extensions with H.264 and AAC, as the reference player of dash.js does. *New since this list was made. The video sites in it haven't been looked at again.* A film that is a plain file (`<video src=film.mp4>`) doesn't play yet.
+- YouTube answers `build/shot`, which has no cookies and nobody in front of it, with "sign in to confirm you're not a bot". We don't work around that, so nobody has seen a film of YouTube play here yet. A person has to try it in the window.
 - What a site puts into a frame stays empty: players, maps inside of articles, some forms of consent.
 
 ## How smoothly they move

@@ -1,0 +1,145 @@
+/// Films and sounds in bytes: what a page wants to have played, and what comes of it. The browser process hands both on to the process that plays, in the same frames.
+namespace ipc
+
+/// How many players a page has at most, and with them how many pictures can lie in the memory for films.
+pub const PLAYERS: u32 = 8
+/// One picture is shown, one waits, and one is drawn on.
+pub const FILM_SLOTS: u32 = 3
+/// The most bytes of a picture of a film: 4096 by 2304 pixels. Larger ones are made smaller before they come here.
+pub const FILM_BYTES: u64 = 36u64 * 1024u64 * 1024u64
+/// The memory that the process that plays writes and the page reads. As with `MEMORY_BYTES`, what nobody writes costs nothing.
+pub const FILMS_BYTES: u64 = 8u64 * 3u64 * FILM_BYTES
+
+/// The byte at which a picture of this size starts in the memory for films, or `None` when it has no place there.
+pub fn film_place(player: u32, slot: u32, w: u32, h: u32) -> Option<u64> {
+    let row = w.to_u64() * 4
+    if player >= PLAYERS || slot >= FILM_SLOTS || row == 0 || h == 0 || row > FILM_BYTES / h.to_u64() { return .None }
+    .Some((player.to_u64() * FILM_SLOTS.to_u64() + slot.to_u64()) * FILM_BYTES)
+}
+
+/// The most samples in one order. A second of sound has 50, and a second of film up to 120.
+pub const MAX_SAMPLES: u64 = 10_000u64
+/// What a decoder has to know. The largest are records for H.265 with many parameter sets.
+pub const MAX_CONFIG: u64 = 64u64 * 1024u64
+
+priv const PLAY: u8 = 27
+priv const PLAYED: u8 = 21
+
+priv fn put_time(mut out: std.bytes.Bytes, t: i64) fails { Bad } {
+    if t.abs() > film.FAR { fail Bad.Value }
+    out.push_u64_le(t.to_u64())
+}
+
+priv fn get_time(mut r: std.bytes.Reader) -> i64 fails { Bad } {
+    let t = get_u64(mut r)?.to_i64()
+    if t > film.FAR || t < -film.FAR { fail Bad.Value }
+    t
+}
+
+priv fn codec_number(c: film.Codec) -> u8 { match c { .Avc => 0, .Hevc => 1, .Av1 => 2, .Vp9 => 3, .Aac => 4, .Opus => 5 } }
+priv fn codec_of(n: u8) -> film.Codec fails { Bad } { match n { 0 => .Avc, 1 => .Hevc, 2 => .Av1, 3 => .Vp9, 4 => .Aac, 5 => .Opus, _ => fail Bad.Value } }
+
+fn play_frame(player: u32, move order: film.Order) -> Frame fails { Bad } {
+    let out = head(PLAY)
+    out.push_u32_le(player)
+    let body: Vec<u8> = []
+    match move order {
+        .Open => out.push_byte(0)
+        .Speak { format } => {
+            out.push_byte(1)
+            out.push_byte(codec_number(format.codec))
+            for v in [format.width, format.height, format.rate, format.channels] { out.push_u32_le(v) }
+            if format.config.len() > MAX_CONFIG { fail Bad.TooLong }
+            body = format.config.clone()
+        }
+        .Samples { round, kind, list } => {
+            out.push_byte(2)
+            out.push_u32_le(round)
+            put_bool(mut out, kind is .Audio)
+            if list.len() > MAX_SAMPLES { fail Bad.TooLong }
+            out.push_u32_le(list.len().to_u32())
+            for x in list {
+                put_time(mut out, x.at)?
+                put_time(mut out, x.due)?
+                put_time(mut out, x.lasts)?
+                put_bool(mut out, x.key)
+                out.push_u32_le(x.bytes.len().to_u32())
+                body.append_copy(x.bytes)
+            }
+        }
+        .Restart { round, at } => { out.push_byte(3); out.push_u32_le(round); put_time(mut out, at)? }
+        .Run { rate } => { out.push_byte(4); put_f32(mut out, rate)? }
+        .Volume { to, muted } => { out.push_byte(5); put_f32(mut out, to)?; put_bool(mut out, muted) }
+        .Fit { w, h } => { out.push_byte(6); out.push_u32_le(w); out.push_u32_le(h) }
+        .Shown { slot } => { out.push_byte(7); out.push_u32_le(slot) }
+        .Finish { round } => { out.push_byte(8); out.push_u32_le(round) }
+        .Close => out.push_byte(9)
+    }
+    finish(move out, move body)?
+}
+
+fn into_play(mut r: std.bytes.Reader, body: Vec<u8>) -> FromPage fails { Bad } {
+    let player = get_u32(mut r)?
+    if player >= PLAYERS { fail Bad.Value }
+    let which = get_u8(mut r)?
+    if which != 1 && which != 2 && !body.is_empty() { fail Bad.Extra }
+    let order: film.Order = match which {
+        0 => .Open
+        1 => {
+            let codec = codec_of(get_u8(mut r)?)?
+            if body.len() > MAX_CONFIG { fail Bad.TooLong }
+            .Speak { format: film.Format { codec, width: get_u32(mut r)?, height: get_u32(mut r)?, rate: get_u32(mut r)?, channels: get_u32(mut r)?, config: body.clone() } }
+        }
+        2 => {
+            let round = get_u32(mut r)?
+            let kind: film.Kind = if get_bool(mut r)? { .Audio } else { .Video }
+            let count = get_u32(mut r)?.to_u64()
+            if count > MAX_SAMPLES { fail Bad.TooLong }
+            let list: Vec<film.Sample> = []
+            let from = 0u64
+            for _ in 0..count {
+                let (at, due, lasts, key) = (get_time(mut r)?, get_time(mut r)?, get_time(mut r)?, get_bool(mut r)?)
+                let len = get_u32(mut r)?.to_u64()
+                if len > body.len() - from { fail Bad.Cut }
+                list.push(film.Sample { at, due, lasts, key, bytes: body.slice(from, from + len) })
+                from += len
+            }
+            if from != body.len() { fail Bad.Extra }
+            .Samples { round, kind, list }
+        }
+        3 => .Restart { round: get_u32(mut r)?, at: get_time(mut r)? }
+        4 => .Run { rate: get_f32(mut r)? }
+        5 => .Volume { to: get_f32(mut r)?, muted: get_bool(mut r)? }
+        6 => .Fit { w: get_u32(mut r)?, h: get_u32(mut r)? }
+        7 => .Shown { slot: get_u32(mut r)? }
+        8 => .Finish { round: get_u32(mut r)? }
+        9 => .Close
+        _ => fail Bad.Unknown
+    }
+    finished(r)?
+    .Play { player, order }
+}
+
+fn played_frame(player: u32, news: film.News) -> Frame fails { Bad } {
+    let out = head(PLAYED)
+    out.push_u32_le(player)
+    match news {
+        .Clock { round, at, since, rate } => { out.push_byte(0); out.push_u32_le(round); put_time(mut out, at)?; out.push_u64_le(since); put_f32(mut out, rate)? }
+        .Picture { round, slot, w, h, at, dropped } => { out.push_byte(1); for v in [round, slot, w, h] { out.push_u32_le(v) }; put_time(mut out, at)?; out.push_u32_le(dropped) }
+        .Failed { code } => { out.push_byte(2); out.push_u32_le(code.to_u32()) }
+    }
+    finish(move out)?
+}
+
+fn into_played(mut r: std.bytes.Reader) -> ToPage fails { Bad } {
+    let player = get_u32(mut r)?
+    if player >= PLAYERS { fail Bad.Value }
+    let news: film.News = match get_u8(mut r)? {
+        0 => .Clock { round: get_u32(mut r)?, at: get_time(mut r)?, since: get_u64(mut r)?, rate: get_f32(mut r)? }
+        1 => .Picture { round: get_u32(mut r)?, slot: get_u32(mut r)?, w: get_u32(mut r)?, h: get_u32(mut r)?, at: get_time(mut r)?, dropped: get_u32(mut r)? }
+        2 => .Failed { code: get_u32(mut r)?.to_i32() }
+        _ => fail Bad.Unknown
+    }
+    finished(r)?
+    .Played { player, news }
+}

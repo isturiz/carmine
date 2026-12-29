@@ -1,0 +1,988 @@
+diff --git a/pkg/engine/package.blood b/pkg/engine/package.blood
+index 3652bdb..0ed0625 100644
+--- a/pkg/engine/package.blood
++++ b/pkg/engine/package.blood
+@@ -7,6 +7,7 @@ Package {
+     deps: [
+         Dep { name: "base" }, Dep { name: "dom" }, Dep { name: "html" }, Dep { name: "css" }, Dep { name: "fonts" }
+         Dep { name: "raster" }, Dep { name: "layout" }, Dep { name: "paint" }, Dep { name: "net" }
++        Dep { name: "film" }
+         Dep { name: "unorm" }
+         Dep { name: "webcrypto" }
+         Dep { name: "webgl" }
+diff --git a/pkg/engine/web/blob_url.blood b/pkg/engine/web/blob_url.blood
+index 6a21242..00d84b5 100644
+--- a/pkg/engine/web/blob_url.blood
++++ b/pkg/engine/web/blob_url.blood
+@@ -66,7 +66,11 @@ priv fn blob_access(h:Host, key:str) -> bool {
+     origin != "null" || h.network.opaque_creators.lookup(key) == .Some(blob_principal(h))
+ }
+ 
+-pub fn URL_create_object_url(mut rt: js.Runtime, obj: Handle) -> str {
++pub fn URL_create_object_url(mut rt: js.Runtime, value: js.Value) -> str fails { js.Throw } {
++    let r = unwrap(rt, value)
++    if r.cls == CLS_MEDIA_SOURCE { return media_address(mut rt, Handle { ix: r.ix }) }
++    if r.cls != CLS_BLOB && r.cls != CLS_FILE { fail rt.type_error("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.") }
++    let obj = Handle { ix: r.ix }
+     let origin = WindowOrWorkerGlobalScope_origin(rt)
+     let key = "blob:$origin/${fetch_nonce(mut rt.host)}"
+     let b = rt.host.slots.blob.at[obj.ix].clone()
+@@ -79,6 +83,7 @@ pub fn URL_create_object_url(mut rt: js.Runtime, obj: Handle) -> str {
+     key
+ }
+ pub fn URL_revoke_object_url(mut rt: js.Runtime, url: str) {
++    if revoke_media(mut rt, url) { return }
+     if blob_access(rt.host,url) {
+         let _ = rt.host.network.objects.remove(url)
+         let _ = rt.host.network.opaque_creators.remove(url)
+diff --git a/pkg/engine/web/html_media.blood b/pkg/engine/web/html_media.blood
+index 467be96..7e98ebb 100644
+--- a/pkg/engine/web/html_media.blood
++++ b/pkg/engine/web/html_media.blood
+@@ -1,8 +1,8 @@
+-/// Explicit load() can read PCM WAV metadata. No decoder or playback is available.
++/// Media elements. What a `MediaSource` holds is played (media_film.blood). Of files, only the metadata of PCM WAV can be read.
+ namespace web
+ 
+-pub struct TimeRanges {}
+-pub struct MediaError {}
++pub struct TimeRanges { pub list: Vec<(f64, f64)> = [] }
++pub struct MediaError { pub code: u16 = 4 }
+ 
+ pub fn Audio_new(mut d: dom.Document, src: Option<str>) -> base.NodeId {
+     let n = d.create_element("audio")
+@@ -18,6 +18,7 @@ pub fn HTMLMediaElement_current_src(mut rt: js.Runtime, this: base.NodeId) -> st
+ }
+ pub fn HTMLMediaElement_ready_state(mut rt: js.Runtime, this: base.NodeId) -> u16 {
+     let i = media_ix(mut rt.host, this)
++    if rt.host.html_api.media[i].hold.is_some() { return rt.host.html_api.media[i].film.ready.to_u16() }
+     if rt.host.html_api.media[i].duration.is_finite() { 1 } else { 0 }
+ }
+ pub fn HTMLMediaElement_network_state(rt: js.Runtime, this: base.NodeId) -> u16 { media_network_state(rt.host, this) }
+@@ -26,31 +27,66 @@ priv fn media_network_state(h: Host, this: base.NodeId) -> u16 {
+     0
+ }
+ pub fn HTMLMediaElement_error(mut rt: js.Runtime, this: base.NodeId) -> Handle {
++    let i = media_ix(mut rt.host, this)
++    if rt.host.html_api.media[i].film.failed { return add_media_error(mut rt, MediaError { code: 3 }) }
+     if media_network_state(rt.host, this) == 3 { add_media_error(mut rt, MediaError {}) } else { NO_HANDLE }
+ }
+-pub fn MediaError_code() -> u16 { 4 }
+-pub fn MediaError_message() -> str { "No supported media decoder" }
+-pub fn HTMLMediaElement_seeking() -> bool { false }
+-pub fn HTMLMediaElement_ended() -> bool { false }
+-pub fn HTMLMediaElement_paused() -> bool { true }
++pub fn MediaError_code(rt: js.Runtime, this: Handle) -> u16 { rt.host.slots.media_error.at[this.ix].code }
++pub fn MediaError_message(rt: js.Runtime, this: Handle) -> str { if rt.host.slots.media_error.at[this.ix].code == 3 { "The film can't be decoded" } else { "No supported media decoder" } }
++pub fn HTMLMediaElement_seeking(mut rt: js.Runtime, this: base.NodeId) -> bool { let i = media_ix(mut rt.host, this); rt.host.html_api.media[i].film.seeking }
++pub fn HTMLMediaElement_ended(mut rt: js.Runtime, this: base.NodeId) -> bool { let i = media_ix(mut rt.host, this); rt.host.html_api.media[i].film.ended }
++pub fn HTMLMediaElement_paused(mut rt: js.Runtime, this: base.NodeId) -> bool { let i = media_ix(mut rt.host, this); rt.host.html_api.media[i].film.paused }
+ pub fn HTMLMediaElement_duration(mut rt: js.Runtime, this: base.NodeId) -> f64 {
+     let i = media_ix(mut rt.host, this)
++    if rt.host.html_api.media[i].hold.is_some() { return if rt.host.html_api.media[i].film.ready == film.NOTHING { std.f64.NAN } else { film_length(rt.host.html_api.media[i].film.lasts) } }
+     rt.host.html_api.media[i].duration
+ }
+-pub fn HTMLMediaElement_pause() {}
+-pub fn HTMLMediaElement_play(mut rt: js.Runtime) -> js.Value fails { js.Throw } { fail html_error(mut rt, "NotSupportedError") }
++pub fn HTMLMediaElement_pause(mut rt: js.Runtime, this: base.NodeId) { let i = media_ix(mut rt.host, this); rt.host.html_api.media[i].film.pause(std.perf.now_ns()) }
++pub fn HTMLMediaElement_play(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } {
++    let i = media_ix(mut rt.host, this)
++    if rt.host.html_api.media[i].hold.is_none() || rt.host.html_api.media[i].film.failed { fail html_error(mut rt, "NotSupportedError") }
++    if !may_sound(rt.host, i) { fail dom_error(mut rt, "NotAllowedError", "play() failed because the user didn't interact with the document first.") }
++    let promise = rt.new_promise()
++    let root = rt.root(promise)
++    rt.host.html_api.media[i].promises.push(root)
++    rt.host.html_api.media[i].film.play(std.perf.now_ns())
++    promise
++}
+ pub fn HTMLMediaElement_load(mut rt: js.Runtime, this: base.NodeId) {
+     HTMLMediaElement_set_current_time(mut rt, this, 0.0)
+     media_request(mut rt.host, this)
+ }
+-pub fn HTMLVideoElement_video_width() -> u32 { 0 }
+-pub fn HTMLVideoElement_video_height() -> u32 { 0 }
+-pub fn HTMLMediaElement_buffered(mut rt: js.Runtime) -> Handle { add_time_ranges(mut rt, TimeRanges {}) }
+-pub fn HTMLMediaElement_played(mut rt: js.Runtime) -> Handle { add_time_ranges(mut rt, TimeRanges {}) }
+-pub fn HTMLMediaElement_seekable(mut rt: js.Runtime) -> Handle { add_time_ranges(mut rt, TimeRanges {}) }
+-pub fn TimeRanges_length() -> u32 { 0 }
+-pub fn TimeRanges_start(mut rt: js.Runtime, i: u32) -> f64 fails { js.Throw } { let _ = i; fail html_error(mut rt, "IndexSizeError") }
+-pub fn TimeRanges_end(mut rt: js.Runtime, i: u32) -> f64 fails { js.Throw } { let _ = i; fail html_error(mut rt, "IndexSizeError") }
++pub fn HTMLVideoElement_video_width(mut rt: js.Runtime, this: base.NodeId) -> u32 { let i = media_ix(mut rt.host, this); rt.host.html_api.media[i].film.width }
++pub fn HTMLVideoElement_video_height(mut rt: js.Runtime, this: base.NodeId) -> u32 { let i = media_ix(mut rt.host, this); rt.host.html_api.media[i].film.height }
++pub fn HTMLMediaElement_buffered(mut rt: js.Runtime, this: base.NodeId) -> Handle {
++    let i = media_ix(mut rt.host, this)
++    let .Some(hold) = rt.host.html_api.media[i].hold else { return add_time_ranges(mut rt, TimeRanges {}) }
++    let list = rt.host.html_api.holds[hold].source.ranges()
++    time_ranges(mut rt, list)
++}
++pub fn HTMLMediaElement_played(mut rt: js.Runtime, this: base.NodeId) -> Handle {
++    let i = media_ix(mut rt.host, this)
++    let list = rt.host.html_api.media[i].film.played.clone()
++    time_ranges(mut rt, list)
++}
++pub fn HTMLMediaElement_seekable(mut rt: js.Runtime, this: base.NodeId) -> Handle {
++    let i = media_ix(mut rt.host, this)
++    let .Some(hold) = rt.host.html_api.media[i].hold else { return add_time_ranges(mut rt, TimeRanges {}) }
++    // Media Source Extensions, 10: up to the end, or for one without an end up to where it has come.
++    let .Some(lasts) = rt.host.html_api.holds[hold].source.lasts else { return add_time_ranges(mut rt, TimeRanges {}) }
++    if lasts < film.FAR { return add_time_ranges(mut rt, TimeRanges { list: [(0.0, film.to_seconds(lasts))] }) }
++    let list = rt.host.html_api.holds[hold].source.ranges()
++    let end = if list.is_empty() { 0.0 } else { film.to_seconds(list[list.len() - 1].to) }
++    if rt.host.html_api.holds[hold].live is .Some(l) { return add_time_ranges(mut rt, TimeRanges { list: [(l.0, std.f64.max(l.1, end))] }) }
++    add_time_ranges(mut rt, TimeRanges { list: if end > 0.0 { [(0.0, end)] } else { [] } })
++}
++pub fn TimeRanges_length(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.time_ranges.at[this.ix].list.len().to_u32() }
++priv fn one_range(mut rt: js.Runtime, this: Handle, i: u32) -> (f64, f64) fails { js.Throw } {
++    if i.to_u64() >= rt.host.slots.time_ranges.at[this.ix].list.len() { fail html_error(mut rt, "IndexSizeError") }
++    rt.host.slots.time_ranges.at[this.ix].list[i]
++}
++pub fn TimeRanges_start(mut rt: js.Runtime, this: Handle, i: u32) -> f64 fails { js.Throw } { one_range(mut rt, this, i)?.0 }
++pub fn TimeRanges_end(mut rt: js.Runtime, this: Handle, i: u32) -> f64 fails { js.Throw } { one_range(mut rt, this, i)?.1 }
+ 
+ pub struct HtmlMedia {
+     pub volume: f64 = 1.0
+@@ -70,13 +106,23 @@ pub struct HtmlMedia {
+     pub network: u16 = 0
+     pub url: str = ""
+     pub duration: f64 = std.f64.NAN
++    /// The document it's in, and the `MediaSource` that it plays.
++    pub doc: u32 = 0
++    pub hold: Option<u32> = .None
++    pub film: film.Playback = film.Playback.new(false)
++    /// The number under which the process that decodes knows it, and where its picture lies.
++    pub player: Option<u32> = .None
++    pub picture: Option<u32> = .None
++    /// What `play()` has promised and not kept yet.
++    pub promises: Vec<js.Root> = []
+ }
+ priv fn media_ix(mut h: Host, n: base.NodeId) -> u32 {
+     let key = html_key(h, n)
+     if h.html_api.media_ix.get_view(key) is .Some(i) { return i.to_owned() }
+     let i = h.html_api.media.len().to_u32()
+     h.html_api.media_ix.insert(key, i)
+-    h.html_api.media.push(HtmlMedia { node: n, muted: has_html(h.doc, n, "muted") })
++    let muted = has_html(h.doc, n, "muted")
++    h.html_api.media.push(HtmlMedia { node: n, muted, doc: h.at, film: film.Playback.new(muted) })
+     i
+ }
+ pub fn HTMLMediaElement_volume(mut rt: js.Runtime, this: base.NodeId) -> f64 {
+@@ -88,7 +134,9 @@ pub fn HTMLMediaElement_set_volume(mut rt: js.Runtime, this: base.NodeId, value:
+     let i = media_ix(mut rt.host, this)
+     if rt.host.html_api.media[i].volume != value {
+         rt.host.html_api.media[i].volume = value
+-        let _ = html_event(mut rt, this, "volumechange", false, false)
++        let muted = rt.host.html_api.media[i].muted
++        rt.host.html_api.media[i].film.set_volume(value, muted)
++        if rt.host.html_api.media[i].hold.is_none() { rt.host.html_api.media[i].film.happened.clear(); let _ = html_event(mut rt, this, "volumechange", false, false) }
+     }
+ }
+ pub fn HTMLMediaElement_muted(mut rt: js.Runtime, this: base.NodeId) -> bool {
+@@ -99,16 +147,20 @@ pub fn HTMLMediaElement_set_muted(mut rt: js.Runtime, this: base.NodeId, v: bool
+     let i = media_ix(mut rt.host, this)
+     if rt.host.html_api.media[i].muted != v {
+         rt.host.html_api.media[i].muted = v
+-        let _ = html_event(mut rt, this, "volumechange", false, false)
++        let volume = rt.host.html_api.media[i].volume
++        rt.host.html_api.media[i].film.set_volume(volume, v)
++        if rt.host.html_api.media[i].hold.is_none() { rt.host.html_api.media[i].film.happened.clear(); let _ = html_event(mut rt, this, "volumechange", false, false) }
+     }
+ }
+ pub fn HTMLMediaElement_fast_seek(mut rt: js.Runtime, this: base.NodeId, time: f64) { HTMLMediaElement_set_current_time(mut rt, this, time) }
+ pub fn HTMLMediaElement_current_time(mut rt: js.Runtime, this: base.NodeId) -> f64 {
+     let i = media_ix(mut rt.host, this)
++    if rt.host.html_api.media[i].hold.is_some() { return film.to_seconds(rt.host.html_api.media[i].film.now(std.perf.now_ns())) }
+     rt.host.html_api.media[i].time
+ }
+ pub fn HTMLMediaElement_set_current_time(mut rt: js.Runtime, this: base.NodeId, value: f64) {
+     let i = media_ix(mut rt.host, this)
++    if rt.host.html_api.media[i].hold.is_some() && film.from_seconds(value) is .Some(to) { rt.host.html_api.media[i].film.seek(to, std.perf.now_ns()); return }
+     rt.host.html_api.media[i].time = value
+ }
+ pub fn HTMLMediaElement_playback_rate(mut rt: js.Runtime, this: base.NodeId) -> f64 {
+@@ -118,6 +170,7 @@ pub fn HTMLMediaElement_playback_rate(mut rt: js.Runtime, this: base.NodeId) ->
+ pub fn HTMLMediaElement_set_playback_rate(mut rt: js.Runtime, this: base.NodeId, value: f64) {
+     let i = media_ix(mut rt.host, this)
+     rt.host.html_api.media[i].rate = value
++    rt.host.html_api.media[i].film.set_speed(std.f64.clamp(value, 0.0, 16.0))
+ }
+ pub fn HTMLMediaElement_default_playback_rate(mut rt: js.Runtime, this: base.NodeId) -> f64 {
+     let i = media_ix(mut rt.host, this)
+@@ -154,14 +207,16 @@ pub fn HTMLMediaElement_get_start_date(mut rt: js.Runtime) -> js.Value {
+     v
+ }
+ 
+-pub struct VideoPlaybackQuality { pub created: f64 = 0.0 }
+-pub fn HTMLVideoElement_get_video_playback_quality(mut rt: js.Runtime) -> Handle {
++pub struct VideoPlaybackQuality { pub created: f64 = 0.0, pub total: u32 = 0, pub dropped: u32 = 0 }
++pub fn HTMLVideoElement_get_video_playback_quality(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+     let created = Performance_now(rt)
+-    add_video_playback_quality(mut rt, VideoPlaybackQuality { created })
++    let i = media_ix(mut rt.host, this)
++    let (shown, dropped) = (rt.host.html_api.media[i].film.shown, rt.host.html_api.media[i].film.dropped)
++    add_video_playback_quality(mut rt, VideoPlaybackQuality { created, total: shown.wrapping_add(dropped), dropped })
+ }
+ pub fn VideoPlaybackQuality_creation_time(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.video_playback_quality.at[this.ix].created }
+-pub fn VideoPlaybackQuality_dropped_video_frames() -> u32 { 0 }
+-pub fn VideoPlaybackQuality_total_video_frames() -> u32 { 0 }
++pub fn VideoPlaybackQuality_dropped_video_frames(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.video_playback_quality.at[this.ix].dropped }
++pub fn VideoPlaybackQuality_total_video_frames(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.video_playback_quality.at[this.ix].total }
+ pub fn VideoPlaybackQuality_corrupted_video_frames() -> u32 { 0 }
+ 
+ pub struct TextTrack {
+@@ -299,6 +354,7 @@ pub fn pcm_wav_metadata(bytes: [u8]) -> Option<WavMetadata> {
+ priv fn media_request(mut h: Host, n: base.NodeId) {
+     let i = media_ix(mut h, n)
+     h.html_api.media[i].generation += 1
++    detach_source(mut h, i)
+     let generation = h.html_api.media[i].generation
+     h.html_api.media[i].duration = std.f64.NAN
+     h.html_api.media[i].url = ""
+@@ -336,6 +392,7 @@ priv fn next_media_source(mut h: Host, i: u32, generation: u64) {
+         h.html_api.media[i].candidate = source
+         h.html_api.media[i].url = url.clone()
+         h.html_api.media[i].network = 2
++        if attach_source(mut h, i, url) { h.html_api.media[i].candidates.clear(); return }
+         let cors = h.doc.has_attr(n, base.atom.CROSSORIGIN)
+         let credentials = lower(attr_or_empty(h.doc, n, base.atom.CROSSORIGIN)) == "use-credentials"
+         let id = h.request(net.Request {
+diff --git a/pkg/engine/web/html_media_types.blood b/pkg/engine/web/html_media_types.blood
+index 6192c2d..ce81607 100644
+--- a/pkg/engine/web/html_media_types.blood
++++ b/pkg/engine/web/html_media_types.blood
+@@ -44,3 +44,37 @@ priv fn media_codecs(params: str) -> str {
+     }
+     base.own(v[..v.find(";") ?? v.len()].trim())
+ }
++
++/// Whether samples of this type can really be decoded and played (`MediaSource.isTypeSupported`). Unlike above, nothing is claimed here that doesn't work.
++priv fn can_decode(t: str) -> bool {
++    let semi = t.find(";") ?? t.len()
++    let kind = t[..semi].trim().lower()
++    if !(kind is "video/mp4" | "audio/mp4") { return false }
++    let list = media_codecs(t[semi..])
++    if list.is_empty() { return false }
++    for item in list.split(",") {
++        let c = item.trim().lower()
++        let good = if c.starts_with("avc1.") || c.starts_with("avc3.") { kind == "video/mp4" && avc_works(c[5..]) } else { c is "mp4a.40.2" | "mp4a.40.02" | "mp4a.40.5" | "mp4a.40.05" | "mp4a.40.29" | "mp4a.67" }
++        if !good { return false }
++    }
++    // Pages ask for sizes that nobody has to find out whether the answers mean anything.
++    let more = t[semi..]
++    media_number(more, "width") <= 4096.0 && media_number(more, "height") <= 2304.0 && media_number(more, "framerate") <= 120.0
++}
++
++/// The profile and level of H.264, as six digits: Baseline, Main and High with 8 bits, up to level 5.2.
++priv fn avc_works(digits: str) -> bool {
++    if digits.len() != 6 { return false }
++    let n = std.num.parse_u64_radix(digits, 16) ?? 0
++    let (profile, level) = (n >> 16, n & 255)
++    profile is 66 | 77 | 88 | 100 && level <= 52
++}
++
++/// The number that a parameter of a type has, or 0.
++priv fn media_number(params: str, name: str) -> f64 {
++    for part in params.split(";") {
++        let eq = part.find("=") ?? { continue }
++        if part[..eq].trim().lower() == name { return std.num.parse_f64(part[eq + 1..].trim().replace("\"", "")) ?? 1e9 }
++    }
++    0.0
++}
+diff --git a/pkg/engine/web/html_state.blood b/pkg/engine/web/html_state.blood
+index d570a12..4b50b27 100644
+--- a/pkg/engine/web/html_state.blood
++++ b/pkg/engine/web/html_state.blood
+@@ -32,6 +32,9 @@ pub struct HtmlState {
+     pub decodes: Vec<DecodeWait> = []
+     pub media_ix: Map<u64, u32> = Map.new()
+     pub media: Vec<HtmlMedia> = []
++    /// What each `MediaSource` holds, and those that have an address.
++    pub holds: Vec<MediaHold> = []
++    pub media_urls: Map<str, u32> = Map.new()
+ }
+ 
+ pub struct FieldState {
+diff --git a/pkg/engine/web/loader_scan.blood b/pkg/engine/web/loader_scan.blood
+index e0f200f..32701c4 100644
+--- a/pkg/engine/web/loader_scan.blood
++++ b/pkg/engine/web/loader_scan.blood
+@@ -126,6 +126,7 @@ pub fn Host.attr_changed(mut h: Host, n: base.NodeId, name: base.Atom) {
+         if h.doc.has_attr(n, name) { queue_script(mut h, n, false) }
+         return
+     }
++    if name == base.atom.SRC && (tag == base.atom.VIDEO || tag == base.atom.AUDIO) && h.doc.nodes[n.ix].ns is .Html { film_address_changed(mut h, n) }
+     if holds_document(h.doc, n) && (name == base.atom.DATA || name == base.atom.SRC || name == base.atom.TYPE) {
+         if h.view.frames.contains(n.ix) { retire_frame(mut h, n) }
+         add_object(mut h, n)
+diff --git a/pkg/engine/web/media_film.blood b/pkg/engine/web/media_film.blood
+new file mode 100644
+index 0000000..2b44438
+--- /dev/null
++++ b/pkg/engine/web/media_film.blood
+@@ -0,0 +1,166 @@
++/// Elements that play a `MediaSource`. When something runs and what has to be sent is decided by `film.Playback`. This tells scripts about it, and gives whoever embeds the engine what the process that decodes has to hear.
++namespace web
++
++/// The most players at a time, as many as `ipc.PLAYERS`.
++priv const MOST_PLAYERS: u32 = 8
++
++/// Connects an element with the source at one of its addresses. Says whether it was one.
++priv fn attach_source(mut h: Host, i: u32, url: str) -> bool {
++    let .Some(hold) = h.html_api.media_urls.lookup(strip_fragment(url)) else { return false }
++    // A source plays in one element at a time.
++    if !(h.html_api.holds[hold].state is .Closed) { return false }
++    let n = h.html_api.media[i].node
++    h.html_api.media[i].hold = .Some(hold)
++    h.html_api.media[i].film.eager = has_html(h.doc, n, "autoplay")
++    h.html_api.holds[hold].users += 1
++    h.html_api.holds[hold].state = .Open
++    h.html_api.holds[hold].source = film.Source.new()
++    h.html_api.holds[hold].live = .None
++    h.html_api.holds[hold].owes.push("sourceopen")
++    true
++}
++
++/// `src` has changed. One that names a source, or takes the place of one, is followed at once, as HTML wants ("media element load algorithm"). Files are only looked at when a script calls `load()`.
++priv fn film_address_changed(mut h: Host, n: base.NodeId) {
++    if !h.doc.has_attr(n, base.atom.SRC) { return }
++    let known = h.html_api.media_ix.lookup(html_key(h, n)) is .Some(i) && h.html_api.media[i].hold.is_some()
++    let url = h.resolve(attr_or_empty(h.doc, n, base.atom.SRC)) ?? ""
++    if known || h.html_api.media_urls.contains(strip_fragment(url)) { media_request(mut h, n) }
++}
++
++/// "Detaching from a media element", 3.15.4.
++priv fn detach_source(mut h: Host, i: u32) {
++    let .Some(hold) = h.html_api.media[i].hold else { return }
++    h.html_api.media[i].hold = .None
++    h.html_api.media[i].film.leave()
++    h.html_api.holds[hold].users -= 1
++    h.html_api.holds[hold].state = .Closed
++    h.html_api.holds[hold].source = film.Source.new()
++    h.html_api.holds[hold].owes.push("sourceclose")
++}
++
++/// Whether a page may make this sound now: without a person's click or key it may only play what is muted.
++priv fn may_sound(h: Host, i: u32) -> bool { h.html_api.ever_active || h.html_api.media[i].film.muted || h.html_api.media[i].film.volume == 0.0 }
++
++/// Moves everything that plays on, and gives the orders for the process that decodes, each with the number of its player.
++pub fn Page.play_films(mut p: Page) -> Vec<(u32, film.Order)> {
++    let out: Vec<(u32, film.Order)> = []
++    let ns = std.perf.now_ns()
++    let back = p.host.at
++    let i = 0u32
++    // A listener can add elements.
++    while i.to_u64() < p.host.html_api.media.len() {
++        let doc = p.host.html_api.media[i].doc
++        let n = p.host.html_api.media[i].node
++        if p.host.html_api.media[i].hold is .Some(hold) && doc < p.host.documents() {
++            p.host.enter(doc)
++            let is_there = !p.host.view.gone && n.ix < p.host.doc.nodes.len()
++            if !is_there { detach_source(mut p.host, i) } else {
++                // Out of the document it falls silent (HTML, "removing steps").
++                if !p.host.doc.is_connected(n) { p.host.html_api.media[i].film.pause(ns) }
++                if !may_sound(p.host, i) { p.host.html_api.media[i].film.eager = false }
++                let loops = has_html(p.host.doc, n, "loop")
++                p.host.html_api.media[i].film.turn(mut p.host.html_api.holds[hold].source, loops, ns)
++            }
++        }
++        for o in std.mem.take(mut p.host.html_api.media[i].film.orders) {
++            if o is .Open { p.host.html_api.media[i].player = free_player(p.host) }
++            let .Some(player) = p.host.html_api.media[i].player else { if o is .Open { p.host.html_api.media[i].film.fail_with() }; continue }
++            if o is .Close { p.host.html_api.media[i].player = .None }
++            out.push((player, o.clone()))
++        }
++        tell_scripts(mut p, i)
++        i += 1
++    }
++    for hold in 0..p.host.html_api.holds.len() { tell_source(mut p, hold.to_u32()) }
++    p.host.enter(back)
++    out
++}
++
++priv fn free_player(h: Host) -> Option<u32> {
++    for k in 0u32..MOST_PLAYERS { if !h.html_api.media.any({ m => m.player == .Some(k) }) { return .Some(k) } }
++    .None
++}
++
++/// Fires the events of an element, and keeps or breaks what `play()` promised, in the order in which it happened.
++priv fn tell_scripts(mut p: Page, i: u32) {
++    if p.host.html_api.media[i].film.happened.is_empty() { return }
++    let happened = std.mem.take(mut p.host.html_api.media[i].film.happened)
++    let n = p.host.html_api.media[i].node
++    let .Some(heap) = p.open_heap(p.host.html_api.media[i].doc) else { return }
++    for x in happened {
++        match x {
++            .Event { name } => { let _ = html_event(mut p.runtimes[heap.ix], n, name, false, false) }
++            .Kept => for r in std.mem.take(mut p.runtimes[heap.ix].host.html_api.media[i].promises) { settle_play(mut p.runtimes[heap.ix], r, true) }
++            .BrokenOff => for r in std.mem.take(mut p.runtimes[heap.ix].host.html_api.media[i].promises) { settle_play(mut p.runtimes[heap.ix], r, false) }
++        }
++    }
++    p.close_heap(heap)
++}
++
++priv fn settle_play(mut rt: js.Runtime, r: js.Root, kept: bool) {
++    let v = rt.rooted(r)
++    rt.unroot(r)
++    if kept { rt.resolve(v, js.UNDEFINED) } else { let e = dom_error(mut rt, "AbortError", "The play() request was interrupted."); rt.reject(v, e.v) }
++}
++
++priv fn tell_source(mut p: Page, hold: u32) {
++    if p.host.html_api.holds[hold].owes.is_empty() { return }
++    let .Some(heap) = p.open_heap(p.host.html_api.holds[hold].doc) else { p.host.html_api.holds[hold].owes.clear(); return }
++    let slot = p.runtimes[heap.ix].host.html_api.holds[hold].slot
++    for name in std.mem.take(mut p.runtimes[heap.ix].host.html_api.holds[hold].owes) { let _ = fire_event(mut p.runtimes[heap.ix], Ref { cls: CLS_MEDIA_SOURCE, ix: slot }, name, false, false, false) }
++    release_source(mut p.runtimes[heap.ix], hold)
++    p.close_heap(heap)
++}
++
++/// Brings news from the process that decodes.
++pub fn Page.hear_film(mut p: Page, player: u32, news: film.News) {
++    for m in mut p.host.html_api.media { if m.player == .Some(player) { m.film.hear(news) } }
++}
++
++/// Whether anything plays or waits for something, so that somebody has to come back soon.
++pub fn Page.has_films(p: Page) -> bool { p.host.html_api.media.any({ m => m.hold.is_some() || !m.film.orders.is_empty() || !m.film.happened.is_empty() }) || p.host.html_api.holds.any({ s => !s.owes.is_empty() }) }
++pub fn Page.is_playing(p: Page) -> bool { p.host.html_api.media.any({ m => m.film.is_running() }) }
++
++/// The players that have a picture, each with the size in CSS pixels at which it's seen: the content box of its element, with the proportion of the film.
++pub fn Page.film_sizes(mut p: Page) -> Vec<(u32, f32, f32)> {
++    let out: Vec<(u32, f32, f32)> = []
++    let back = p.host.at
++    for m in p.host.html_api.media.clone() {
++        let .Some(player) = m.player else { continue }
++        if m.film.width == 0 || m.film.height == 0 { continue }
++        p.host.enter(m.doc)
++        let box = p.host.content_box(m.node) ?? base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
++        let k = std.f32.min(box.w / m.film.width.to_f32(), box.h / m.film.height.to_f32())
++        out.push((player, m.film.width.to_f32() * k, m.film.height.to_f32() * k))
++    }
++    p.host.enter(back)
++    out
++}
++
++/// Shows a picture of a film in its element, and says where that is.
++pub fn Page.show_film(mut p: Page, player: u32, move picture: raster.Bitmap) -> Option<(u32, base.NodeId)> {
++    let .Some(i) = p.host.html_api.media.find_index({ m => m.player == .Some(player) }) else { return .None }
++    let (doc, n) = (p.host.html_api.media[i].doc, p.host.html_api.media[i].node)
++    let back = p.host.at
++    p.host.enter(doc)
++    if p.host.html_api.media[i].picture is .Some(at) && at < p.host.pictures.items.len() { p.host.pictures.items[at] = .Pixels(move picture) } else {
++        let at = p.host.pictures.items.len().to_u32()
++        p.host.pictures.items.push(.Pixels(move picture))
++        p.host.html_api.media[i].picture = .Some(at)
++    }
++    let at = p.host.html_api.media[i].picture ?? 0
++    p.host.view.frame_pictures.insert(n.ix, at)
++    p.host.pictures.by_node.insert(n.ix, at)
++    p.host.enter(back)
++    .Some((doc, n))
++}
++
++/// The natural size of films, for layout.
++priv fn film_naturals(h: Host, mut out: Map<u32, layout.Replaced>) {
++    for m in h.html_api.media {
++        if m.doc != h.at || m.film.width == 0 || m.film.height == 0 { continue }
++        let (w, height) = (m.film.width.to_f32(), m.film.height.to_f32())
++        out.insert(m.node.ix, layout.Replaced { w, h: height, ratio: w / height })
++    }
++}
+diff --git a/pkg/engine/web/media_source.blood b/pkg/engine/web/media_source.blood
+new file mode 100644
+index 0000000..6ed40d0
+--- /dev/null
++++ b/pkg/engine/web/media_source.blood
+@@ -0,0 +1,379 @@
++/// Media Source Extensions: scripts hand over a film in pieces. What the pieces mean, and which of them are kept, is the package `film`.
++namespace web
++
++/// What a `MediaSource` holds. It lies with the page and not in the script's heap, because the element plays it while no script runs.
++pub struct MediaHold {
++    pub source: film.Source = film.Source.new()
++    pub state: ReadyState = .Closed
++    /// The document and the slot of its `MediaSource`.
++    priv doc: u32 = 0
++    priv slot: u32 = 0
++    /// Its object URLs, the elements that play it, and what keeps the object alive for them.
++    priv urls: u32 = 0
++    pub users: u32 = 0
++    priv kept: Option<js.Root> = .None
++    /// Events that it owes.
++    priv owes: Vec<str> = []
++    /// `setLiveSeekableRange`.
++    pub live: Option<(f64, f64)> = .None
++}
++
++pub struct MediaSource {
++    priv hold: u32 = 0
++    /// Its two lists, and its buffers.
++    priv list: js.Value = js.UNDEFINED
++    priv active: js.Value = js.UNDEFINED
++    priv buffers: Vec<js.Value> = []
++}
++pub fn MediaSource.trace(s: MediaSource, mut m: Trace) { m.value(s.list); m.value(s.active); for b in s.buffers { m.value(b) } }
++
++pub struct SourceBufferList { priv owner: js.Value = js.UNDEFINED, priv active: bool = false }
++pub fn SourceBufferList.trace(l: SourceBufferList, mut m: Trace) { m.value(l.owner) }
++
++pub struct SourceBuffer {
++    priv owner: js.Value = js.UNDEFINED
++    priv hold: u32 = 0
++    priv id: u32 = 0
++    priv removed: bool = false
++    pub updating: bool = false
++    /// What it does at the moment: bytes to take in, or a stretch to take out.
++    priv bytes: Vec<u8> = []
++    priv cuts: Option<(i64, i64)> = .None
++    /// Counts what it began, so that work that was broken off is known.
++    priv serial: u32 = 0
++}
++pub fn SourceBuffer.trace(b: SourceBuffer, mut m: Trace) { m.value(b.owner) }
++
++/// The number of `media_step` among the engine's own functions (`stream_dispatch`).
++priv const MEDIA_STEP: u32 = 120
++
++pub fn MediaSource_new(mut rt: js.Runtime) -> Handle {
++    let hold = rt.host.html_api.holds.len().to_u32()
++    let doc = rt.host.at
++    let h = add_media_source(mut rt, MediaSource { hold })
++    rt.host.html_api.holds.push(MediaHold { doc, slot: h.ix })
++    h
++}
++
++priv fn hold_of(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.media_source.at[this.ix].hold }
++
++pub fn MediaSource_can_construct_in_dedicated_worker() -> bool { false }
++pub fn MediaSource_is_type_supported(t: str) -> bool { can_decode(t) }
++pub fn MediaSource_ready_state(rt: js.Runtime, this: Handle) -> ReadyState { rt.host.html_api.holds[hold_of(rt, this)].state }
++
++pub fn MediaSource_source_buffers(mut rt: js.Runtime, this: Handle) -> Handle { buffer_list(mut rt, this, false) }
++pub fn MediaSource_active_source_buffers(mut rt: js.Runtime, this: Handle) -> Handle { buffer_list(mut rt, this, true) }
++priv fn buffer_list(mut rt: js.Runtime, this: Handle, active: bool) -> Handle {
++    let s = rt.host.slots.media_source.at[this.ix]
++    let known = if active { s.active } else { s.list }
++    if known.is_object() { return Handle { ix: unwrap(rt, known).ix } }
++    let owner = wrap_media_source(mut rt, this)
++    let h = add_source_buffer_list(mut rt, SourceBufferList { owner, active })
++    let v = wrap_source_buffer_list(mut rt, h)
++    if active { rt.host.slots.media_source.at[this.ix].active = v } else { rt.host.slots.media_source.at[this.ix].list = v }
++    h
++}
++
++/// The buffers in a list. "Active" are those that have had a header.
++priv fn buffers_in(rt: js.Runtime, this: Handle) -> Vec<js.Value> {
++    let l = rt.host.slots.source_buffer_list.at[this.ix]
++    let s = rt.host.slots.media_source.at[unwrap(rt, l.owner).ix]
++    let out: Vec<js.Value> = []
++    for v in s.buffers {
++        let b = rt.host.slots.source_buffer.at[unwrap(rt, v).ix]
++        let source: view film.Source = rt.host.html_api.holds[s.hold].source
++        if !l.active || source.at(b.id) is .Some(i) && source.buffers[i].1.has_header { out.push(v) }
++    }
++    out
++}
++pub fn SourceBufferList_length(rt: js.Runtime, this: Handle) -> u32 { buffers_in(rt, this).len().to_u32() }
++pub fn SourceBufferList_indexed_get(rt: js.Runtime, this: Handle, index: u32) -> Handle {
++    let all = buffers_in(rt, this)
++    if index.to_u64() < all.len() { Handle { ix: unwrap(rt, all[index]).ix } } else { NO_HANDLE }
++}
++
++pub fn MediaSource_duration(rt: js.Runtime, this: Handle) -> f64 {
++    let h: view MediaHold = rt.host.html_api.holds[hold_of(rt, this)]
++    if h.state is .Closed { std.f64.NAN } else { film_length(h.source.lasts) }
++}
++/// A length as scripts see it.
++priv fn film_length(t: Option<i64>) -> f64 { if t is .Some(l) { if l >= film.FAR { std.f64.INFINITY } else { film.to_seconds(l) } } else { std.f64.NAN } }
++priv fn film_time(s: f64) -> i64 { if s >= film.FAR.to_f64() / 1e9 { film.FAR } else { film.from_seconds(s) ?? 0 } }
++
++pub fn MediaSource_set_duration(mut rt: js.Runtime, this: Handle, value: f64) fails { js.Throw } {
++    if value.is_nan() || value < 0.0 { fail rt.type_error("The duration is not a length.") }
++    let hold = hold_of(rt, this)
++    if !(rt.host.html_api.holds[hold].state is .Open) || is_busy(rt, this) { fail html_error(mut rt, "InvalidStateError") }
++    let to = film_time(value)
++    let highest = 0i64
++    for b in mut rt.host.html_api.holds[hold].source.buffers { highest = std.num.max(highest, b.1.end()) }
++    if to < highest { fail html_error(mut rt, "InvalidStateError") }
++    rt.host.html_api.holds[hold].source.lasts = .Some(to)
++    rt.host.html_api.holds[hold].source.touched += 1
++}
++
++priv fn is_busy(rt: js.Runtime, this: Handle) -> bool {
++    rt.host.slots.media_source.at[this.ix].buffers.any({ v => rt.host.slots.source_buffer.at[unwrap(rt, v).ix].updating })
++}
++
++pub fn MediaSource_add_source_buffer(mut rt: js.Runtime, this: Handle, kind: str) -> Handle fails { js.Throw } {
++    if kind.is_empty() { fail rt.type_error("The type provided is empty.") }
++    if !can_decode(kind) { fail html_error(mut rt, "NotSupportedError") }
++    let hold = hold_of(rt, this)
++    if rt.host.slots.media_source.at[this.ix].buffers.len() >= 16 { fail html_error(mut rt, "QuotaExceededError") }
++    if !(rt.host.html_api.holds[hold].state is .Open) { fail html_error(mut rt, "InvalidStateError") }
++    let id = rt.host.html_api.holds[hold].source.add()
++    let owner = wrap_media_source(mut rt, this)
++    let h = add_source_buffer(mut rt, SourceBuffer { owner, hold, id })
++    let v = wrap_source_buffer(mut rt, h)
++    rt.host.slots.media_source.at[this.ix].buffers.push(v)
++    list_changed(mut rt, this, "addsourcebuffer")
++    h
++}
++
++/// Says so later, at the list that scripts have.
++priv fn list_changed(mut rt: js.Runtime, this: Handle, name: str) {
++    let list = buffer_list(mut rt, this, false)
++    let v = wrap_source_buffer_list(mut rt, list)
++    media_task(mut rt, v, name, 0)
++}
++
++pub fn MediaSource_remove_source_buffer(mut rt: js.Runtime, this: Handle, buffer: Handle) fails { js.Throw } {
++    let v = wrap_source_buffer(mut rt, buffer)
++    let .Some(at) = rt.host.slots.media_source.at[this.ix].buffers.find_index({ b => b == v }) else { fail html_error(mut rt, "NotFoundError") }
++    if rt.host.slots.source_buffer.at[buffer.ix].updating { break_off(mut rt, buffer) }
++    rt.host.slots.source_buffer.at[buffer.ix].removed = true
++    let _ = rt.host.slots.media_source.at[this.ix].buffers.try_remove(at)
++    let (hold, id) = (rt.host.slots.source_buffer.at[buffer.ix].hold, rt.host.slots.source_buffer.at[buffer.ix].id)
++    rt.host.html_api.holds[hold].source.drop(id)
++    list_changed(mut rt, this, "removesourcebuffer")
++}
++
++pub fn MediaSource_end_of_stream(mut rt: js.Runtime, this: Handle, error: Option<EndOfStreamError>) fails { js.Throw } {
++    let hold = hold_of(rt, this)
++    if !(rt.host.html_api.holds[hold].state is .Open) || is_busy(rt, this) { fail html_error(mut rt, "InvalidStateError") }
++    end_stream(mut rt, hold, error.is_some())
++}
++
++/// "End of stream", 3.15.7.
++priv fn end_stream(mut rt: js.Runtime, hold: u32, broken: bool) {
++    rt.host.html_api.holds[hold].state = .Ended
++    rt.host.html_api.holds[hold].owes.push("sourceended")
++    if broken {
++        for i in 0..rt.host.html_api.media.len() { if rt.host.html_api.media[i].hold == .Some(hold) { rt.host.html_api.media[i].film.fail_with() } }
++        return
++    }
++    let end = rt.host.html_api.holds[hold].source.end()
++    if end > 0 { rt.host.html_api.holds[hold].source.lasts = .Some(end) }
++    rt.host.html_api.holds[hold].source.ended = true
++}
++
++/// More comes after all.
++priv fn reopen_source(mut rt: js.Runtime, hold: u32) {
++    if !(rt.host.html_api.holds[hold].state is .Ended) { return }
++    rt.host.html_api.holds[hold].state = .Open
++    rt.host.html_api.holds[hold].source.ended = false
++    rt.host.html_api.holds[hold].owes.push("sourceopen")
++}
++
++pub fn MediaSource_set_live_seekable_range(mut rt: js.Runtime, this: Handle, start: f64, end: f64) fails { js.Throw } {
++    let hold = hold_of(rt, this)
++    if !(rt.host.html_api.holds[hold].state is .Open) { fail html_error(mut rt, "InvalidStateError") }
++    if start < 0.0 || start > end { fail rt.type_error("The range is not one.") }
++    rt.host.html_api.holds[hold].live = .Some((start, end))
++}
++pub fn MediaSource_clear_live_seekable_range(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
++    let hold = hold_of(rt, this)
++    if !(rt.host.html_api.holds[hold].state is .Open) { fail html_error(mut rt, "InvalidStateError") }
++    rt.host.html_api.holds[hold].live = .None
++}
++
++/// The place of a buffer among those of its source. It fails for one that was removed, and for one that is busy.
++priv fn idle_buffer(mut rt: js.Runtime, this: Handle) -> (u32, u64) fails { js.Throw } {
++    let b = rt.host.slots.source_buffer.at[this.ix]
++    if b.removed || b.updating { fail html_error(mut rt, "InvalidStateError") }
++    place_of(mut rt, this)?
++}
++priv fn place_of(mut rt: js.Runtime, this: Handle) -> (u32, u64) fails { js.Throw } {
++    let (hold, id) = (rt.host.slots.source_buffer.at[this.ix].hold, rt.host.slots.source_buffer.at[this.ix].id)
++    let .Some(at) = rt.host.html_api.holds[hold].source.at(id) else { fail html_error(mut rt, "InvalidStateError") }
++    (hold, at)
++}
++
++pub fn SourceBuffer_updating(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.source_buffer.at[this.ix].updating }
++pub fn SourceBuffer_buffered(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } {
++    let (hold, at) = place_of(mut rt, this)?
++    let ended = rt.host.html_api.holds[hold].source.ended
++    let list = rt.host.html_api.holds[hold].source.buffers[at].1.ranges(ended)
++    time_ranges(mut rt, list)
++}
++priv fn time_ranges(mut rt: js.Runtime, list: Vec<film.Range>) -> Handle { add_time_ranges(mut rt, TimeRanges { list: [(film.to_seconds(r.from), film.to_seconds(r.to)) for r in list] }) }
++
++pub fn SourceBuffer_mode(mut rt: js.Runtime, this: Handle) -> AppendMode fails { js.Throw } {
++    let (hold, at) = place_of(mut rt, this)?
++    if rt.host.html_api.holds[hold].source.buffers[at].1.mode is .Sequence { .Sequence } else { .Segments }
++}
++pub fn SourceBuffer_set_mode(mut rt: js.Runtime, this: Handle, mode: AppendMode) fails { js.Throw } {
++    let (hold, at) = idle_buffer(mut rt, this)?
++    reopen_source(mut rt, hold)
++    if rt.host.html_api.holds[hold].source.buffers[at].1.is_in_segment() { fail html_error(mut rt, "InvalidStateError") }
++    let end = rt.host.html_api.holds[hold].source.buffers[at].1.group_to
++    if mode is .Sequence { rt.host.html_api.holds[hold].source.buffers[at].1.group_from = .Some(end) }
++    rt.host.html_api.holds[hold].source.buffers[at].1.mode = if mode is .Sequence { .Sequence } else { .Segments }
++}
++
++pub fn SourceBuffer_timestamp_offset(mut rt: js.Runtime, this: Handle) -> f64 fails { js.Throw } {
++    let (hold, at) = place_of(mut rt, this)?
++    film.to_seconds(rt.host.html_api.holds[hold].source.buffers[at].1.offset)
++}
++pub fn SourceBuffer_set_timestamp_offset(mut rt: js.Runtime, this: Handle, value: f64) fails { js.Throw } {
++    let (hold, at) = idle_buffer(mut rt, this)?
++    let .Some(to) = film.from_seconds(value) else { fail rt.type_error("The offset is not a time.") }
++    reopen_source(mut rt, hold)
++    if rt.host.html_api.holds[hold].source.buffers[at].1.is_in_segment() { fail html_error(mut rt, "InvalidStateError") }
++    if rt.host.html_api.holds[hold].source.buffers[at].1.mode is .Sequence { rt.host.html_api.holds[hold].source.buffers[at].1.group_from = .Some(to) }
++    rt.host.html_api.holds[hold].source.buffers[at].1.offset = to
++}
++
++pub fn SourceBuffer_append_window_start(mut rt: js.Runtime, this: Handle) -> f64 fails { js.Throw } {
++    let (hold, at) = place_of(mut rt, this)?
++    film.to_seconds(rt.host.html_api.holds[hold].source.buffers[at].1.window_from)
++}
++pub fn SourceBuffer_set_append_window_start(mut rt: js.Runtime, this: Handle, value: f64) fails { js.Throw } {
++    let (hold, at) = idle_buffer(mut rt, this)?
++    let to = film_time(value)
++    if value < 0.0 || to >= rt.host.html_api.holds[hold].source.buffers[at].1.window_to { fail rt.type_error("The window would be empty.") }
++    rt.host.html_api.holds[hold].source.buffers[at].1.window_from = to
++}
++pub fn SourceBuffer_append_window_end(mut rt: js.Runtime, this: Handle) -> f64 fails { js.Throw } {
++    let (hold, at) = place_of(mut rt, this)?
++    film_length(.Some(rt.host.html_api.holds[hold].source.buffers[at].1.window_to))
++}
++pub fn SourceBuffer_set_append_window_end(mut rt: js.Runtime, this: Handle, value: f64) fails { js.Throw } {
++    let (hold, at) = idle_buffer(mut rt, this)?
++    if value.is_nan() || film_time(value) <= rt.host.html_api.holds[hold].source.buffers[at].1.window_from { fail rt.type_error("The window would be empty.") }
++    rt.host.html_api.holds[hold].source.buffers[at].1.window_to = film_time(value)
++}
++
++/// "Prepare append", 3.5.4, and what follows later.
++pub fn SourceBuffer_append_buffer(mut rt: js.Runtime, this: Handle, data: js.Value) fails { js.Throw } {
++    let .Some((buffer, from, len)) = js.platform_span(rt, data) else { fail rt.type_error("parameter 1 is not of type 'ArrayBuffer' or 'ArrayBufferView'.") }
++    let (hold, at) = idle_buffer(mut rt, this)?
++    if rt.host.html_api.media.any({ m => m.hold == .Some(hold) && m.film.failed }) { fail html_error(mut rt, "InvalidStateError") }
++    reopen_source(mut rt, hold)
++    let now = 0i64
++    for m in rt.host.html_api.media { if m.hold == .Some(hold) { now = m.film.now(std.perf.now_ns()) } }
++    if !rt.host.html_api.holds[hold].source.buffers[at].1.make_room(now, len) { fail html_error(mut rt, "QuotaExceededError") }
++    rt.host.slots.source_buffer.at[this.ix].bytes = rt.buffers[buffer].view_of()[from..from + len].to_vec()
++    begin_update(mut rt, this)
++}
++
++pub fn SourceBuffer_remove(mut rt: js.Runtime, this: Handle, start: f64, end: f64) fails { js.Throw } {
++    let (hold, _) = idle_buffer(mut rt, this)?
++    let .Some(lasts) = rt.host.html_api.holds[hold].source.lasts else { fail rt.type_error("The duration is not known.") }
++    if start < 0.0 || film_time(start) > lasts || end.is_nan() || end <= start { fail rt.type_error("The range is not one.") }
++    reopen_source(mut rt, hold)
++    rt.host.slots.source_buffer.at[this.ix].cuts = .Some((film_time(start), film_time(end)))
++    begin_update(mut rt, this)
++}
++
++priv fn begin_update(mut rt: js.Runtime, this: Handle) {
++    let serial = rt.host.slots.source_buffer.at[this.ix].serial.wrapping_add(1)
++    rt.host.slots.source_buffer.at[this.ix].serial = serial
++    rt.host.slots.source_buffer.at[this.ix].updating = true
++    let v = wrap_source_buffer(mut rt, this)
++    media_task(mut rt, v, "", serial)
++}
++
++/// What was under way doesn't happen.
++priv fn break_off(mut rt: js.Runtime, this: Handle) {
++    let b = rt.host.slots.source_buffer.at[this.ix]
++    let serial = b.serial.wrapping_add(1)
++    rt.host.slots.source_buffer.at[this.ix].serial = serial
++    rt.host.slots.source_buffer.at[this.ix].updating = false
++    rt.host.slots.source_buffer.at[this.ix].bytes = []
++    rt.host.slots.source_buffer.at[this.ix].cuts = .None
++    let v = wrap_source_buffer(mut rt, this)
++    media_task(mut rt, v, "abort", 0)
++    media_task(mut rt, v, "updateend", 0)
++}
++
++pub fn SourceBuffer_abort(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
++    let (hold, at) = place_of(mut rt, this)?
++    if rt.host.slots.source_buffer.at[this.ix].removed || !(rt.host.html_api.holds[hold].state is .Open) || rt.host.slots.source_buffer.at[this.ix].cuts.is_some() { fail html_error(mut rt, "InvalidStateError") }
++    if rt.host.slots.source_buffer.at[this.ix].updating { break_off(mut rt, this) }
++    rt.host.html_api.holds[hold].source.buffers[at].1.reset()
++    rt.host.html_api.holds[hold].source.buffers[at].1.window_from = 0
++    rt.host.html_api.holds[hold].source.buffers[at].1.window_to = film.FAR
++}
++
++pub fn SourceBuffer_change_type(mut rt: js.Runtime, this: Handle, kind: str) fails { js.Throw } {
++    if kind.is_empty() { fail rt.type_error("The type provided is empty.") }
++    let (hold, at) = idle_buffer(mut rt, this)?
++    if !can_decode(kind) { fail html_error(mut rt, "NotSupportedError") }
++    reopen_source(mut rt, hold)
++    rt.host.html_api.holds[hold].source.buffers[at].1.reset()
++    rt.host.html_api.holds[hold].source.buffers[at].1.may_change = true
++}
++
++/// Does something for an object of these interfaces as a task of its own: fires `name`, or with an empty one goes on with what the buffer began.
++priv fn media_task(mut rt: js.Runtime, target: js.Value, name: str, serial: u32) {
++    let text = rt.str(name)
++    data_task(mut rt, MEDIA_STEP, [target, text, js.Value.raw(serial.to_u64())], 0)
++}
++
++priv fn media_step(mut rt: js.Runtime, target: js.Value, cb: js.Value) {
++    let r = unwrap(rt, target)
++    let name = rt.to_utf8(rt.hidden(cb, 3))
++    if !name.is_empty() { let _ = fire_event(mut rt, r, name, false, false, false); return }
++    let serial = rt.hidden(cb, 4).ix()
++    if rt.host.slots.source_buffer.at[r.ix].serial != serial { return }
++    let _ = fire_event(mut rt, r, "updatestart", false, false, false)
++    if rt.host.slots.source_buffer.at[r.ix].serial != serial { return }
++    let (hold, id) = (rt.host.slots.source_buffer.at[r.ix].hold, rt.host.slots.source_buffer.at[r.ix].id)
++    let bytes = std.mem.take(mut rt.host.slots.source_buffer.at[r.ix].bytes)
++    let cuts = std.mem.take(mut rt.host.slots.source_buffer.at[r.ix].cuts)
++    rt.host.slots.source_buffer.at[r.ix].updating = false
++    let is_good = true
++    if rt.host.html_api.holds[hold].source.at(id) is .Some(at) {
++        if cuts is .Some(c) { rt.host.html_api.holds[hold].source.buffers[at].1.remove(c.0, c.1) } else { is_good = rt.host.html_api.holds[hold].source.take(at, bytes) }
++    }
++    if is_good { let _ = fire_event(mut rt, r, "update", false, false, false) } else {
++        // "Append error", 3.5.3.
++        rt.host.html_api.holds[hold].source.buffers[rt.host.html_api.holds[hold].source.at(id) ?? 0].1.reset()
++        let _ = fire_event(mut rt, r, "error", false, false, false)
++    }
++    let _ = fire_event(mut rt, r, "updateend", false, false, false)
++    if !is_good && rt.host.html_api.holds[hold].state is .Open { end_stream(mut rt, hold, true) }
++}
++
++/// An address for a source, which an element can play from.
++priv fn media_address(mut rt: js.Runtime, this: Handle) -> str {
++    let hold = hold_of(rt, this)
++    let origin = WindowOrWorkerGlobalScope_origin(rt)
++    let key = "blob:$origin/${fetch_nonce(mut rt.host)}"
++    keep_source(mut rt, hold, this)
++    rt.host.html_api.holds[hold].urls += 1
++    rt.host.html_api.media_urls.insert(key.clone(), hold)
++    key
++}
++
++priv fn keep_source(mut rt: js.Runtime, hold: u32, this: Handle) {
++    if rt.host.html_api.holds[hold].kept.is_some() { return }
++    let v = wrap_media_source(mut rt, this)
++    rt.host.html_api.holds[hold].kept = .Some(rt.root(v))
++}
++
++/// Says whether the address was one of these.
++priv fn revoke_media(mut rt: js.Runtime, url: str) -> bool {
++    let .Some(hold) = rt.host.html_api.media_urls.remove(url) else { return false }
++    rt.host.html_api.holds[hold].urls -= 1
++    release_source(mut rt, hold)
++    true
++}
++
++/// The object may go when nobody can reach it by an address or through an element any more.
++priv fn release_source(mut rt: js.Runtime, hold: u32) {
++    if rt.host.html_api.holds[hold].urls > 0 || rt.host.html_api.holds[hold].users > 0 || !rt.host.html_api.holds[hold].owes.is_empty() { return }
++    if std.mem.take(mut rt.host.html_api.holds[hold].kept) is .Some(root) { rt.unroot(root) }
++}
+diff --git a/pkg/engine/web/nav_media.blood b/pkg/engine/web/nav_media.blood
+index ab18be1..eea280d 100644
+--- a/pkg/engine/web/nav_media.blood
++++ b/pkg/engine/web/nav_media.blood
+@@ -1,5 +1,4 @@
+-/// Media session, media capabilities and key systems. Nothing plays here, so nothing can be decoded, and what
+-/// pages tell the system's media controls is only kept for them to read back.
++/// Media session, media capabilities and key systems. What pages tell the system's media controls is only kept for them to read back.
+ namespace web
+ 
+ pub struct MediaMetadata {
+@@ -79,9 +78,9 @@ priv fn media_info(mut rt: js.Runtime, video: Option<MediaVideoConfiguration>, a
+     if video is .Some(v) && !media_type("video", v.content_type) { fail rt.type_error("The video configuration dictionary is not valid.") }
+     if audio is .Some(a) && !media_type("audio", a.content_type) { fail rt.type_error("The audio configuration dictionary is not valid.") }
+     let o = rt.new_object()
+-    win_put(mut rt, o, "powerEfficient", js.FALSE)
+-    win_put(mut rt, o, "smooth", js.FALSE)
+-    win_put(mut rt, o, "supported", js.FALSE)
++    // Sizes and rates count like those in a type (html_media_types.blood). What the chip decodes itself runs smoothly.
++    let good = decoding && !(video is .Some(v) && !(can_decode(v.content_type) && v.width <= 4096 && v.height <= 2304 && v.framerate <= 120.0)) && !(audio is .Some(a) && !can_decode(a.content_type))
++    for name in ["powerEfficient", "smooth", "supported"] { win_put(mut rt, o, name, if good { js.TRUE } else { js.FALSE }) }
+     if decoding { win_put(mut rt, o, "keySystemAccess", js.NULL) }
+     o
+ }
+diff --git a/pkg/engine/web/page_render.blood b/pkg/engine/web/page_render.blood
+index eeaffd2..bd8119e 100644
+--- a/pkg/engine/web/page_render.blood
++++ b/pkg/engine/web/page_render.blood
+@@ -326,6 +326,7 @@ priv fn natural_sizes(h: Host) -> Map<u32, layout.Replaced> {
+     }
+     h.view.frames.for_each { node, _ => out.insert(node, layout.Replaced { w: 300.0, h: 150.0, ratio: 0.0 }) }
+     cv_sizes(h, mut out)
++    film_naturals(h, mut out)
+     out
+ }
+ 
+diff --git a/pkg/engine/web/stream_read.blood b/pkg/engine/web/stream_read.blood
+index 41dfbcf..b6fc1a1 100644
+--- a/pkg/engine/web/stream_read.blood
++++ b/pkg/engine/web/stream_read.blood
+@@ -131,6 +131,7 @@ priv fn stream_callback(mut rt: js.Runtime, id: u32, callback: js.Value, obj: js
+         50 => { if rt.hidden(obj,7) != js.TRUE { fork_finish(mut rt,obj,js.EMPTY) } }
+         6 | 7 => body_step(mut rt,callback,obj,arg,id == 7)
+         8 | 9 | 10 => fetch_callback(mut rt,h,id,arg)
++        MEDIA_STEP => media_step(mut rt,obj,callback)
+         11 | 12 | 13 | 14 | 51 | 52 | 53 | 54 | 61 | 62 | 63 | 64 | 71 => file_deliver(mut rt,h,id,callback)?
+         15 => { if WebSocket_ready_state(rt,h) == 1 { rt.host.slots.web_socket.at[h.ix].queued = 0 } }
+         16 => source_connect(mut rt,h)
+diff --git a/tools/idl/fileapi.idl b/tools/idl/fileapi.idl
+index 886393d..131ed0c 100644
+--- a/tools/idl/fileapi.idl
++++ b/tools/idl/fileapi.idl
+@@ -99,6 +99,6 @@ interface FileReaderSync {
+ 
+ [Exposed=(Window,DedicatedWorker,SharedWorker)]
+ partial interface URL {
+-  static DOMString createObjectURL(Blob obj);
++  static DOMString createObjectURL(any obj);
+   static undefined revokeObjectURL(DOMString url);
+ };
+diff --git a/tools/idl/xmedia.idl b/tools/idl/xmedia.idl
+new file mode 100644
+index 0000000..34bfd64
+--- /dev/null
++++ b/tools/idl/xmedia.idl
+@@ -0,0 +1,50 @@
++// media-source.idl, without workers and without ManagedMediaSource.
++enum ReadyState { "closed", "open", "ended" };
++enum EndOfStreamError { "network", "decode" };
++enum AppendMode { "segments", "sequence" };
++
++[Exposed=Window]
++interface MediaSource : EventTarget {
++  constructor();
++  readonly attribute SourceBufferList sourceBuffers;
++  readonly attribute SourceBufferList activeSourceBuffers;
++  readonly attribute ReadyState readyState;
++  attribute unrestricted double duration;
++  attribute EventHandler onsourceopen;
++  attribute EventHandler onsourceended;
++  attribute EventHandler onsourceclose;
++  static readonly attribute boolean canConstructInDedicatedWorker;
++  SourceBuffer addSourceBuffer(DOMString type);
++  undefined removeSourceBuffer(SourceBuffer sourceBuffer);
++  undefined endOfStream(optional EndOfStreamError error);
++  undefined setLiveSeekableRange(double start, double end);
++  undefined clearLiveSeekableRange();
++  static boolean isTypeSupported(DOMString type);
++};
++
++[Exposed=Window]
++interface SourceBuffer : EventTarget {
++  attribute AppendMode mode;
++  readonly attribute boolean updating;
++  readonly attribute TimeRanges buffered;
++  attribute double timestampOffset;
++  attribute double appendWindowStart;
++  attribute unrestricted double appendWindowEnd;
++  attribute EventHandler onupdatestart;
++  attribute EventHandler onupdate;
++  attribute EventHandler onupdateend;
++  attribute EventHandler onerror;
++  attribute EventHandler onabort;
++  undefined appendBuffer(BufferSource data);
++  undefined abort();
++  undefined changeType(DOMString type);
++  undefined remove(double start, unrestricted double end);
++};
++
++[Exposed=Window]
++interface SourceBufferList : EventTarget {
++  readonly attribute unsigned long length;
++  attribute EventHandler onaddsourcebuffer;
++  attribute EventHandler onremovesourcebuffer;
++  getter SourceBuffer (unsigned long index);
++};

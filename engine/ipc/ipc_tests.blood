@@ -14,8 +14,8 @@ priv fn some_headers(mut t: std.Tape) -> Vec<(str, str)> {
 }
 
 priv const INPUTS: u64 = 10u64
-priv const TO_PAGE: u64 = 20u64
-priv const FROM_PAGE: u64 = 25u64
+priv const TO_PAGE: u64 = 21u64
+priv const FROM_PAGE: u64 = 26u64
 
 priv fn some_input(which: u64, mut t: std.Tape) -> Input {
     match which {
@@ -67,8 +67,41 @@ priv fn some_to_page(which: u64, mut t: std.Tape) -> ToPage {
         }
         16 => .FontRead { id: t.pick_any(), bytes: t.bytes(300) },
         18 => .Chosen { id: t.pick_any(), at: small(mut t) },
+        19 => .Played { player: t.pick(8).to_u32(), news: some_news(mut t) },
         17 => .CookieText { id: t.pick_any(), text: words(mut t) },
         _ => .Picture { slot: small(mut t) },
+    }
+}
+
+priv fn some_time(mut t: std.Tape) -> i64 { t.pick(2_000_000_000_000).to_i64() - 1_000_000_000_000 }
+
+priv fn some_news(mut t: std.Tape) -> film.News {
+    match t.pick(3) {
+        0 => .Clock { round: small(mut t), at: some_time(mut t), since: t.pick_any(), rate: number(mut t) }
+        1 => .Picture { round: small(mut t), slot: small(mut t), w: small(mut t), h: small(mut t), at: some_time(mut t), dropped: small(mut t) }
+        _ => .Failed { code: t.pick(5).to_i32() - 3 }
+    }
+}
+
+priv fn some_order(mut t: std.Tape) -> film.Order {
+    match t.pick(10) {
+        0 => .Open
+        1 => {
+            let codecs: [film.Codec; 6] = [.Avc, .Hevc, .Av1, .Vp9, .Aac, .Opus]
+            .Speak { format: film.Format { codec: codecs[t.pick(6)], config: t.bytes(60), width: small(mut t), height: small(mut t), rate: small(mut t), channels: small(mut t) } }
+        }
+        2 => {
+            let list: Vec<film.Sample> = []
+            for _ in 0..t.pick(5) { list.push(film.Sample { at: some_time(mut t), due: some_time(mut t), lasts: some_time(mut t), key: t.bool(), bytes: t.bytes(60) }) }
+            .Samples { round: small(mut t), kind: if t.bool() { .Video } else { .Audio }, list }
+        }
+        3 => .Restart { round: small(mut t), at: some_time(mut t) }
+        4 => .Run { rate: number(mut t) }
+        5 => .Volume { to: number(mut t), muted: t.bool() }
+        6 => .Fit { w: small(mut t), h: small(mut t) }
+        7 => .Shown { slot: small(mut t) }
+        8 => .Finish { round: small(mut t) }
+        _ => .Close
     }
 }
 
@@ -114,6 +147,7 @@ priv fn some_from_page(which: u64, mut t: std.Tape) -> FromPage {
             .Choose { id: t.pick_any(), x: number(mut t), y: number(mut t), w: number(mut t), h: number(mut t), at: small(mut t), lines }
         }
         22 => .Travel { by: t.pick(5).to_i32() - 2 },
+        24 => .Play { player: t.pick(8).to_u32(), order: some_order(mut t) },
         18 => .Leaves { id: t.pick_any(), minds: t.bool() },
         _ => .IconPixels { pixels: Vec.filled<u8>(ICON_BYTES, t.pick(256).to_u8()) },
     }
@@ -323,4 +357,11 @@ test "pictures of any size have a place inside the memory or none" {
             }
         }
     }
+}
+
+test "a picture of a film has a place only when it fits, and no two places touch" {
+    assert film_place(0, 0, 4096, 2304) == .Some(0)
+    assert film_place(7, 2, 4096, 2304) == .Some(FILMS_BYTES - FILM_BYTES)
+    assert film_place(8, 0, 1, 1) is .None && film_place(0, 3, 1, 1) is .None
+    assert film_place(0, 0, 4096, 2305) is .None && film_place(0, 0, 0, 5) is .None && film_place(0, 0, std.u32.MAX, std.u32.MAX) is .None
 }

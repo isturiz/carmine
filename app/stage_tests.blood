@@ -1,0 +1,154 @@
+/// The process that plays, for real: with the decoders and the sound of this Mac, and with our own clips.
+///
+/// These tests need a run outside any other sandbox, because the process locks itself in and macOS doesn't nest that. Inside one they fail and say so.
+namespace app
+
+priv fn film_of(name: str) -> (film.Format, Vec<film.Sample>) needs { std.sys.Fs } fails { std.sys.IoError, film.Broken } {
+    let m = film.Mp4.new()
+    let format = film.Format { codec: .Avc }
+    let all: Vec<film.Sample> = []
+    for p in m.feed(std.sys.Fs.read("engine/film/clips/$name")?)? {
+        match p { .Header { header } => { format = header.tracks[0].format.clone() }, .Sample { sample, .. } => all.push(sample.clone()) }
+    }
+    (format, all)
+}
+
+/// A process that plays, with the memory for its pictures.
+linear struct Hall { stage: Stage, films: std.os.Fd, memory: mac.Shared, news: Vec<film.News> }
+
+priv fn open_hall(program: str) -> Hall needs { mac.System } fails { std.os.Errno } {
+    let films = mac.System.new_shared(ipc.FILMS_BYTES)?
+    errdefer mac.System.close(move films)
+    let memory = mac.System.map(films, ipc.FILMS_BYTES, false)?
+    errdefer mac.System.unmap(move memory)
+    Hall { stage: start_stage(program, films)?, films: move films, memory: move memory, news: [] }
+}
+
+priv fn Hall.leave(move h: Hall) needs { mac.System } {
+    let Hall { stage, films, memory, .. } = move h
+    stage.close()
+    mac.System.unmap(move memory)
+    mac.System.close(move films)
+}
+
+priv fn Hall.order(mut h: Hall, move o: film.Order) fails { ipc.Bad } { h.stage.line.put(ipc.FromPage.Play { player: 0, order: move o }.into_frame()?) }
+
+/// Listens until `enough` says so, and gives back each picture's place at once. Fails after five seconds.
+priv fn Hall.listen(mut h: Hall, enough: (Vec<film.News>) -> bool) needs { mac.System, std.sys.Clock, std.test.Asserts } fails { ipc.Bad } {
+    let until = std.perf.now_ns() + 5_000_000_000
+    while !enough(h.news) {
+        std.test.assert_msg(std.perf.now_ns() < until, "it said only ${h.news.len()} things in five seconds")
+        let got: Vec<(u32, film.News)> = []
+        h.stage.pump(mut got)
+        std.test.assert_msg(h.stage.end is .None, "the process ended: ${h.stage.end ?? ""} ${std.text.from_utf8_lossy(h.stage.note)}")
+        for (_, n) in got {
+            if n is .Failed { code } { std.test.assert_msg(false, "it can't play: error $code") }
+            if n is .Picture { slot, .. } { h.order(.Shown { slot })? }
+            h.news.push(n)
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn pictures(news: Vec<film.News>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for n in news { if n is .Picture { at, .. } { out.push(at / 1_000_000) } }
+    out
+}
+
+@timeout(ms: 180000)
+test "a film is decoded behind the lock, shown in its order, and has the right colours" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-play")?
+        defer dir.close()?
+        let h = open_hall(built(dir, ".", "play.main")?)?
+        defer h.leave()
+        let (format, all) = film_of("colours.mp4")?
+        h.order(.Open)?
+        h.order(.Restart { round: 1, at: 0 })?
+        h.order(.Speak { format })?
+        h.order(.Samples { round: 1, kind: .Video, list: all })?
+        h.listen({ n => pictures(n).len() >= 1 })?
+        let .Some(first) = h.news.find({ n => n is .Picture { .. } }) else { assert false; return }
+        let .Picture { slot, w, h: height, at, .. } = first else { return }
+        assert (w, height, at / 1_000_000) == (320, 180, 66)
+        let from = ipc.film_place(0, slot, w, height) ?? 0
+        let seen: Vec<(u8, u8, u8, u8)> = []
+        for x in [20u64, 60, 100, 140, 180, 220, 260, 300] {
+            let pixel: [u8; 4] = [0; 4]
+            assert mac.System.load(h.memory, from + (60 * 320 + x) * 4, mut pixel)
+            seen.push((pixel[0], pixel[1], pixel[2], pixel[3]))
+        }
+        // The bars that ffmpeg gives for the same file.
+        let bars: [(u8, u8, u8); 8] = [(0, 0, 0), (0, 255, 255), (255, 0, 254), (0, 0, 255), (254, 254, 0), (0, 255, 1), (254, 0, 0), (255, 255, 255)]
+        for i in 0..8u64 {
+            let (a, b) = (seen[i], bars[i])
+            let off = std.num.max((a.0.to_i64() - b.0.to_i64()).abs(), std.num.max((a.1.to_i64() - b.1.to_i64()).abs(), (a.2.to_i64() - b.2.to_i64()).abs()))
+            std.test.assert_msg(off <= 3 && a.3 == 255, "bar $i is $a and not $b")
+        }
+        h.news.clear()
+        h.order(.Run { rate: 1.0 })?
+        h.listen({ n => pictures(n).any({ t => t >= 1900 }) })?
+        let shown = pictures(h.news)
+        for i in 1..shown.len() { assert shown[i] > shown[i - 1] }
+        std.test.assert_msg(shown.len() >= 50, "only ${shown.len()} of 60 pictures were shown")
+    }
+}
+
+@timeout(ms: 180000)
+test "sound plays behind the lock, and its clock keeps time" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-tone")?
+        defer dir.close()?
+        let h = open_hall(built(dir, ".", "play.main")?)?
+        defer h.leave()
+        let (format, all) = film_of("tone.mp4")?
+        h.order(.Open)?
+        h.order(.Volume { to: 0.0, muted: true })?
+        h.order(.Restart { round: 1, at: 500_000_000 })?
+        h.order(.Speak { format })?
+        h.order(.Samples { round: 1, kind: .Audio, list: all })?
+        h.order(.Run { rate: 1.0 })?
+        h.listen({ n => n.any({ x => x is .Clock { at, rate, .. } && rate == 1.0 && at > 500_000_000 }) })?
+        // After that it only says something when the page would be wrong.
+        let until = std.perf.now_ns() + 700_000_000
+        h.listen({ _ => std.perf.now_ns() >= until })?
+        h.order(.Run { rate: 0.0 })?
+        let now = std.perf.now_ns()
+        // It may have stood for a moment while the loudspeaker woke up.
+        h.listen({ n => n.any({ x => x is .Clock { rate, since, .. } && rate == 0.0 && since >= now }) })?
+        let .Some(last) = h.news.find({ x => x is .Clock { rate, since, .. } && rate == 0.0 && since >= now }) else { return }
+        let .Clock { at, since, .. } = last else { return }
+        std.test.assert_msg(at > 1_100_000_000 && at < 1_700_000_000, "the clock stood at ${at / 1_000_000} ms: ${h.news}")
+        assert since < now + 500_000_000
+    }
+}
+
+@timeout(ms: 180000)
+test "what plays can't reach files, the network, programs or other services" {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Attempts.Live } {
+        let dir = std.r#test.TempDir.with_prefix("carmine-play-lock")?
+        defer dir.close()?
+        let program = built(dir, ".", "play_probe.main")?
+        let ours = std.sys.Fs.resolve("CLAUDE.md")?
+        let tcp = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move tcp)?
+        let me = std.os.current_pid()
+        let attempts = ["read $ours", "status $ours", "read /etc/passwd", "write ${dir.join("new")?}", "tcp ${std.sys.Net.local_port(tcp)?}", "listen", "run /usr/bin/true", "signal $me", "arguments $me"
+            "mach com.apple.windowserver.active", "mach com.apple.pasteboard.1", "mach com.apple.coreservices.launchservicesd", "mach com.apple.cfprefsd.agent"]
+        for what in attempts {
+            let here = mac.Attempts.attempt(what) ?? mac.Outcome.Refused { code: -1 }
+            std.test.assert_msg(here is .Worked { .. }, "`$what` proves nothing, because it doesn't work outside the sandbox either: ${here.text()}")
+        }
+        for what in attempts {
+            // `argv_command` would drop what it says.
+            let cmd = std.sys.command(program)
+            std.sys.arg(mut cmd, program)
+            std.sys.arg(mut cmd, what)
+            let done = std.sys.Process.run_status(cmd)?
+            // The system's library takes a service that it can't look up for a fatal mistake at times, and ends the process.
+            let ended = what.starts_with("mach ") && done.status is .Signal { .. }
+            std.test.assert_msg(ended || done.stdout.starts_with("$what: refused "), "what plays could do this: $what gave \"${done.stdout.trim()}\" ${done.stderr} (${done.status})")
+        }
+    }
+}

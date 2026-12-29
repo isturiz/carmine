@@ -1,6 +1,6 @@
 /// The inside of a page process: how it locks itself in, and how its threads start.
 ///
-/// It has six descriptors. 0 and 1 are `/dev/null`, so that nothing else ever gets these numbers. The others are the constants below. It gets no environment and no arguments but the one that says what it is.
+/// It has seven descriptors. 0 and 1 are `/dev/null`, so that nothing else ever gets these numbers. The others are the constants below. It gets no environment and no arguments but the one that says what it is.
 namespace process
 
 /// A socket for everything that isn't a message: that the process is locked in, that it is alive, and what the runtime writes when it traps, which goes to descriptor 2.
@@ -11,6 +11,8 @@ priv const WIRE: i32 = 3
 priv const LIFE: i32 = 4
 /// The shared memory. Closed once it is mapped.
 priv const MEMORY: i32 = 5
+/// The memory in which the pictures of films lie. This process only reads it. Closed once it is mapped.
+priv const FILMS: i32 = 6
 
 /// On the side socket: it is locked in.
 priv const LOCKED: u8 = 1
@@ -35,6 +37,7 @@ pub linear struct Cell {
     pub is_closed: bool
     priv end: Option<mac.Lifeline>
     priv memory: Option<mac.Shared>
+    priv films: Option<mac.Shared>
     priv common: Common
     priv inbox: std.sync.Channel<Item>
     priv threads: Vec<std.sys.Thread<()>>
@@ -56,6 +59,13 @@ pub fn enter() -> (Cell, net.Handle, std.sync.Sink<Vec<u8>>) needs { std.sys.Ran
         .Err(e) => { problem = "it can't map its memory: error ${e.code}" }
     }
     mac.System.close(move opened)
+    let opened_films = std.os.from_raw(FILMS)
+    let films: Option<mac.Shared> = .None
+    match move (try mac.System.map(opened_films, ipc.FILMS_BYTES, false)) {
+        .Ok(m) => drop_memory(std.mem.replace(mut films, .Some(move m)))
+        .Err(e) => { problem = "it can't map the memory for films: error ${e.code}" }
+    }
+    mac.System.close(move opened_films)
     // Both have to be asked for before the door closes.
     let seed: [u8; 32] = [0; 32]
     if (try std.sys.Random.bytes(32)) is .Ok(fresh) { for i in 0..32u64 { seed[i] = fresh[i] } } else { problem = "there are no random numbers" }
@@ -90,7 +100,7 @@ pub fn enter() -> (Cell, net.Handle, std.sync.Sink<Vec<u8>>) needs { std.sys.Ran
         }
     }
     if problem.is_empty() { write_whole(SIDE, [LOCKED]) } else { write_whole(SIDE, problem) }
-    (Cell { is_closed: problem.is_empty(), end: move end, memory: move memory, common: move common, inbox: move inbox, threads: move threads }, move io, move asks)
+    (Cell { is_closed: problem.is_empty(), end: move end, memory: move memory, films: move films, common: move common, inbox: move inbox, threads: move threads }, move io, move asks)
 }
 
 /// The engine calls whoever does its network awake after each command, and without somebody to call it takes itself for offline: then
@@ -110,11 +120,12 @@ priv fn drop_memory(move m: Option<mac.Shared>) needs { mac.System } { if move m
 
 /// Ends the process.
 pub fn Cell.leave(move c: Cell) -> u8 needs { mac.System } {
-    let Cell { is_closed, end, memory, common, inbox, threads } = move c
+    let Cell { is_closed, end, memory, films, common, inbox, threads } = move c
     let code: u8 = if is_closed { 0 } else { 3 }
     if move end is .Some(l) { mac.System.exit(move l, code) }
     // Nothing gets here unless the end couldn't be prepared. The rest is for the compiler, which wants to know where everything goes.
     drop_memory(move memory)
+    drop_memory(move films)
     std.sync.Channel.release(move inbox)
     common.release()
     threads.drain_with { move t => std.sys.Thread.join(move t) }
@@ -196,6 +207,12 @@ pub layer Inside(cell: Cell): page.Wire needs { mac.System } {
         let row = w.to_u64() * 4
         if top > h || rows.len > (h - top).to_u64() * row { return false }
         mac.System.store(memory, at + top.to_u64() * row, rows)
+    }
+    fn film(player: u32, slot: u32, w: u32, h: u32) -> Option<Vec<u8>> {
+        let .Some(at) = ipc.film_place(player, slot, w, h) else { return .None }
+        let .Some(memory) = cell.films else { return .None }
+        let px = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+        if mac.System.load(memory, at, mut px.view_of_mut()) { .Some(px) } else { .None }
     }
     fn expect(move reply: ipc.Reply) { std.sync.Shared.with_mutex(cell.common.held, { mut h => { h.document = .Some(reply.clone()) } }) }
     fn is_open() -> bool { open.with({ o => o }) }

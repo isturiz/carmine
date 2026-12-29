@@ -10,6 +10,8 @@ pub struct PagesConfig {
     /// The program to start. `None` is `PAGE_PROGRAM`, beside this one.
     pub program: Option<str> = .None
     pub argument: str = ipc.PAGE_ARGUMENT
+    /// The program that plays. `None` is `PLAY_PROGRAM`, beside this one.
+    pub player: Option<str> = .None
     /// The most memory a page may really use, as the system counts it.
     pub memory: u64 = PAGE_MEMORY
     /// How long a page may go without answering.
@@ -41,7 +43,7 @@ pub layer Pages.Live: Pages needs { mac.System, std.sys.Process } {
     fn frame(page: PageId, slot: u32, w: u32, h: u32, mut into: Vec<u8>) -> bool { running.with { mut r => r.frame(page, slot, w, h, mut into) } }
     fn close(page: PageId) { running.with { mut r => r.close(page) } }
     fn reacts(page: PageId) -> bool { running.with { r => r.find(page) is .Some(at) && r.pages[at].reacts() } }
-    fn wakes(mut into: Vec<(PageId, i32)>) { running.with { mut r => for p in r.pages { into.push((p.id, p.wire.borrow().raw_fd())); into.push((p.id, p.side.borrow().raw_fd())) } } }
+    fn wakes(mut into: Vec<(PageId, i32)>) { running.with { mut r => for p in r.pages { p.wakes(mut into) } } }
 }
 
 /// The same with another program or other limits.
@@ -55,7 +57,7 @@ pub layer Pages.With(move config: PagesConfig): Pages needs { mac.System, std.sy
     fn frame(page: PageId, slot: u32, w: u32, h: u32, mut into: Vec<u8>) -> bool { running.with { mut r => r.frame(page, slot, w, h, mut into) } }
     fn close(page: PageId) { running.with { mut r => r.close(page) } }
     fn reacts(page: PageId) -> bool { running.with { r => r.find(page) is .Some(at) && r.pages[at].reacts() } }
-    fn wakes(mut into: Vec<(PageId, i32)>) { running.with { mut r => for p in r.pages { into.push((p.id, p.wire.borrow().raw_fd())); into.push((p.id, p.side.borrow().raw_fd())) } } }
+    fn wakes(mut into: Vec<(PageId, i32)>) { running.with { mut r => for p in r.pages { p.wakes(mut into) } } }
 }
 
 priv fn none_running() -> Running { Running { pages: Vec.new_linear<Process>(), spare: Vec.new_linear<Process>(), wants_spare: false, next: 1 } }
@@ -66,7 +68,7 @@ priv fn end_all(move running: std.sync.Mutex<Running>) needs { mac.System } {
     spare.drain_with { move p => { let _ = p.end() } }
 }
 
-priv fn clock_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+fn clock_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
 
 priv fn Running.find(r: Running, page: PageId) -> Option<u64> { r.pages.find_index({ p => p.id == page }) }
 

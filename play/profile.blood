@@ -1,0 +1,42 @@
+/// What the process that plays may do once it is locked in.
+///
+/// The bytes that it decodes come from a page, so it's held for as hostile as the page: it can't open a file of a person, reach the network or start a program. What it has beyond a page process are the services that decode and those that play sound, because that's its work. It has no page, no cookie and no address.
+///
+/// Each line was found by taking it out: `spikes/lock` does that with our clips and says what breaks. Preferences, the window server, the log and every other service aren't needed.
+namespace play
+
+/// `program` is where the program of this process lies.
+pub fn profile(program: str) -> str {
+    let path = program.replace("\\", "\\\\").replace("\"", "\\\"")
+    "$BEFORE$path$AFTER"
+}
+
+priv const BEFORE: str = r#"(version 1)
+(deny default)
+
+; The parts of the system that decode and sound are loaded when they're used first. Nothing personal lies there.
+(allow file-read* (subpath "/System/Library"))
+; They ask for the folders on the way to the program that they work for, and crash without an answer. Not for what is in them.
+(allow file-read-metadata (path-ancestors ""#
+
+priv const AFTER: str = r#""))
+
+(allow mach-lookup
+    ; Decodes pictures, in a process of the system's.
+    (global-name "com.apple.coremedia.videodecoder")
+    ; Without it there's no clock to play by (`AVSampleBufferRenderSynchronizer`).
+    (global-name "com.apple.coremedia.routingcontext.xpc")
+    ; The loudspeaker, and what turns AAC into sound.
+    (global-name "com.apple.audio.audiohald")
+    (global-name "com.apple.audio.AudioComponentRegistrar"))
+
+; Decoded pictures lie in memory that the chip's media engine shares.
+(allow iokit-open (iokit-user-client-class "IOSurfaceRootUserClient"))
+
+; "deny default" leaves these ways into the kernel open: with `sysctl` it could read the arguments of every program of the person, and it
+; could make sockets, although not connect them. Neither the decoders nor sound use them.
+(deny syscall-unix (syscall-number
+    SYS_sysctl SYS_sysctlbyname SYS_proc_info
+    SYS_socket SYS_socketpair SYS_connect SYS_bind SYS_listen
+    SYS_fork SYS_vfork SYS_posix_spawn SYS_execve SYS_kill SYS_ptrace))
+"#

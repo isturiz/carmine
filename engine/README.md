@@ -4,7 +4,7 @@ The page process of Carmine, as a Blood workspace of its own. `docs/DECISIONS.md
 
 - `blood-browser/`: [Blood Browser](https://github.com/context-dot-dev/blood-browser), a submodule. Never edit it in place: what isn't in a patch is lost with the next version.
 - `patches/`: what we change in it.
-- `ipc/`, `mac/`: shared with the browser process. They have to compile in both workspaces.
+- `ipc/`, `mac/`, `film/`: shared with the browser process or the one that plays. They have to compile in both workspaces.
 - `pkg`: a link, because tests of Blood Browser read their own sources from there.
 
 `blood run vendor.main` in the root of the repository fetches the submodule and puts the patches on it. `blood run vendor.main -- newest` moves to the newest version; the workflow `engine` does that daily.
@@ -28,6 +28,10 @@ They could use it too, for `screencast` and for a window of their own.
 `depth.patch` makes each child of a `preserve-3d` element a plane of its own, with all that is in it. Without it, placed elements two levels down were drawn where they would be without the transform. On duckduckgo.com the closed menu lay over the results. Send it to them.
 
 `fields.patch` draws the text of a field from where the field is scrolled to. The engine scrolls it, but always drew it from its start, so the end of a long text couldn't be seen. Send it to them.
+
+`media.patch` adds Media Source Extensions: `MediaSource`, `SourceBuffer` and `SourceBufferList`, and media elements that play what is in them. The engine has none of it, and video sites play nothing without it. What the interfaces mean is in our package `film`; the patch makes objects, events and promises of it, and gives whoever embeds the engine the orders for a decoder (`Page.play_films`). Two new files hold nearly all of it. `navigator.mediaCapabilities` said that nothing can be played, and now says what `isTypeSupported` says.
+
+`media-bindings.patch` is only what their generator makes of `tools/idl/xmedia.idl`, which is in `media.patch`. Never repair it by hand. For a new version leave it out, put the others on, run `python3 tools/idl/gen.py` in `blood-browser/`, and write it again from the changed `gen_*.blood`. The IDL file has its name because the generator numbers by it, and one that comes last changes the fewest numbers.
 
 ## When a new version doesn't fit
 

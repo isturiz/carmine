@@ -75,7 +75,7 @@ fn State.is_held_back(s: State, p: web.Page, now: u64) -> bool { now < s.show_by
 /// Whether there may be something new to see.
 priv fn State.has_news(mut s: State, mut p: web.Page) -> bool {
     if s.marks_now(mut p) != s.seen.marks { s.is_stale = true }
-    s.is_stale || p.host.cssom.moves != s.seen.moves || !p.host.cssom.anims.is_empty()
+    s.is_stale || s.films.has_news || p.host.cssom.moves != s.seen.moves || !p.host.cssom.anims.is_empty()
 }
 
 /// Sends a picture when there is something new to see and a slot for it.
@@ -127,6 +127,7 @@ priv fn State.renew(mut s: State, mut p: web.Page) -> bool {
         is_changed = is_changed || changed
         moving.push(paint.Moving { node, changed })
     }
+    for m in s.films.shown { is_changed = is_changed || m.changed; moving.push(m) }
     let boxes: Vec<(base.NodeId, base.Point)> = []
     let top = p.top
     p.host.cssom.scrolls.for_each { at, offset => if at.0 == top { boxes.push((base.NodeId { ix: at.1 }, offset)) } }
@@ -151,6 +152,8 @@ priv fn State.renew(mut s: State, mut p: web.Page) -> bool {
     }
     s.seen = Seen { marks: s.marks_now(mut p), moves: p.host.cssom.moves, samples, boxes }
     s.is_stale = false
+    s.films.has_news = false
+    for m in mut s.films.shown { m.changed = false }
     s.animates = same && is_changed && is_new
     is_new
 }

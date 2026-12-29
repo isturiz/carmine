@@ -1,0 +1,112 @@
+/// The inside of the process that plays.
+///
+/// It has six descriptors. 0 and 1 are `/dev/null`. The others are the constants below. It gets no environment, and two arguments: the one that says what it is, and where its program lies.
+namespace play
+
+/// The argument with which the browser process starts it.
+pub const ARGUMENT: str = "--play-process"
+
+/// What isn't a message: that it is locked in, and what the runtime writes when it traps.
+priv const SIDE: i32 = 2
+/// Messages.
+priv const WIRE: i32 = 3
+/// Closed by the system when the browser process ends.
+priv const LIFE: i32 = 4
+/// The memory for pictures. Closed once it is mapped.
+priv const MEMORY: i32 = 5
+
+/// On the side socket: it is locked in.
+priv const LOCKED: u8 = 1
+
+/// Beyond what it maps at its start. A decoded picture of 4096 by 2304 pixels has 14 MiB, and the system keeps some for itself.
+priv const ADDRESSES: u64 = 8u64 * 1024u64 * 1024u64 * 1024u64
+/// The descriptors that the system may open for its decoders and for sound.
+priv const DESCRIPTORS: u64 = 64
+
+/// How players reach the page.
+service Say { fn news(player: u32, news: film.News) }
+
+/// Writes to the socket and waits when it's full: nobody else has something to do meanwhile.
+layer Say.Wire: Say needs { mac.System } {
+    fn news(player: u32, news: film.News) {
+        let frame = try { ipc.ToPage.Played { player, news }.into_frame()? } catch { e => { write_whole(SIDE, "news were dropped: $e"); return } }
+        write_whole(WIRE, frame.head)
+        write_whole(WIRE, frame.body)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Av, mac.Film.Live } {
+        if (std.sys.Env.arg(0) ?? "") != ARGUMENT { return 2 }
+        let life = mac.System.end_with(std.os.from_raw(LIFE)) catch { std.sys.IoError { .. } => { write_whole(SIDE, "it can't watch the browser process"); return 3 } }
+        // The lock compares real places, and the way to this one may lead over a link.
+        let named = std.sys.Env.arg(1) ?? ""
+        let program = std.sys.Fs.resolve(named) ?? named
+        let opened = std.os.from_raw(MEMORY)
+        let mapped = try mac.System.map(opened, ipc.FILMS_BYTES, true)
+        mac.System.close(move opened)
+        match move mapped {
+            .Ok(memory) => {
+                let problem = try {
+                    mac.System.limit(ADDRESSES, DESCRIPTORS)?
+                    mac.System.lock_in(profile(program))?
+                    ""
+                } catch {
+                    std.os.Errno { code } => "it can't limit itself: error $code"
+                    mac.NotLockedIn { why } => "the sandbox refused: $why"
+                }
+                if problem.is_empty() { write_whole(SIDE, [LOCKED]); provide { Say.Wire } { serve(memory) } } else { write_whole(SIDE, problem) }
+                mac.System.unmap(move memory)
+            }
+            .Err(e) => write_whole(SIDE, "it can't map its memory: error ${e.code}")
+        }
+        mac.System.exit(move life, 0)
+    }
+    0
+}
+
+/// Plays until the browser process is gone or breaks the protocol.
+fn serve(memory: mac.Shared) needs { mac.System, mac.Film, Say } {
+    let players: Vec<Player> = Vec.new_linear<Player>()
+    let wire = std.os.from_raw(WIRE)
+    let side = std.os.from_raw(SIDE)
+    let coming = ipc.Inbox.new()
+    let is_open = true
+    while is_open {
+        let pool = mac.Film.open_pool()
+        loop {
+            let next = try { coming.next()? } catch { e => { write_whole(SIDE, "a message is malformed: $e"); is_open = false; break } }
+            let .Some(frame) = next else { break }
+            let said = try { frame.clone().into_from_page()? } catch { e => { write_whole(SIDE, "a message is malformed: $e"); is_open = false; break } }
+            if said is .Play { player, order } { hand_on(mut players, player, order.clone(), memory) }
+        }
+        let wait: Option<u64> = .None
+        for i in 0..players.len() { if players[i].turn(memory) is .Some(ms) { wait = .Some(std.num.min(wait ?? ms, ms)) } }
+        mac.Film.close_pool(pool)
+        if !is_open { break }
+        let (message, _) = mac.System.wait(wire, side, wait)
+        if message && coming.fill({ (mut into: std.bytes.Bytes, most: u64) -> u64 => if mac.System.read(wire.borrow(), mut into, most) is .Bytes { n } { n } else { 0 } }) == 0 { is_open = false }
+    }
+    players.drain_with { move p => p.close() }
+    let _ = std.os.into_raw(move wire)
+    let _ = std.os.into_raw(move side)
+}
+
+fn hand_on(mut players: Vec<Player>, id: u32, move order: film.Order, memory: mac.Shared) needs { mac.Film, Say } {
+    let at = players.find_index({ p => p.id == id })
+    if order is .Open | .Close {
+        if at is .Some(i) { let p = players.remove(i) ?? { return }; p.close() }
+        if order is .Close { return }
+        match move (try Player.open(id)) { .Ok(p) => players.push_linear(move p), .Err(e) => Say.news(id, .Failed { code: e.code }) }
+        return
+    }
+    if at is .Some(i) { players[i].take(move order, memory) }
+}
+
+/// Writes everything and waits when the socket is full. When the browser process is gone, reading says so.
+priv fn write_whole(raw: i32, bytes: [u8]) needs { mac.System } {
+    let fd = std.os.from_raw(raw)
+    let at = 0u64
+    while at < bytes.len { if mac.System.write(fd, bytes[at..bytes.len]) is .Bytes { n } { at += n } else { break } }
+    let _ = std.os.into_raw(move fd)
+}

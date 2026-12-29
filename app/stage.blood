@@ -1,0 +1,129 @@
+/// The process that decodes films and plays sounds for one page (`play`), as the browser process sees it. It's started when the page first wants to play something, and ends with the page.
+///
+/// The browser process only passes on. It has decoded each message with its limits before, and looks into none of the samples.
+namespace app
+
+/// The name of the program that plays, which lies in the folder of this one.
+pub const PLAY_PROGRAM: str = "carmine-play"
+/// The argument that says to it what it is: `play.ARGUMENT`. The browser can't depend on that package, which has a `main` of its own.
+priv const PLAY_ARGUMENT: str = "--play-process"
+/// How much may wait for one that doesn't read: many seconds of the largest films.
+priv const MAX_FILM: u64 = 256u64 * 1024u64 * 1024u64
+/// The most memory that it may really use.
+priv const PLAY_MEMORY: u64 = 2u64 * 1024u64 * 1024u64 * 1024u64
+priv const PLAY_START_MS: u64 = 10_000
+/// So often a page may lose it and get another one.
+priv const MOST_STAGES: u64 = 4
+/// What the page hears instead of a number of the system: there's nobody to play.
+priv const NOBODY: i32 = -10
+
+linear struct Stage {
+    child: mac.Child
+    line: Line
+    side: std.os.Fd
+    life: std.os.Fd
+    /// It has said that it's locked in, and the kernel agrees. Before that it gets nothing.
+    locked: bool
+    begun_ms: u64
+    next_memory_ms: u64
+    note: std.bytes.Bytes
+    end: Option<str>
+}
+
+priv fn start_stage(program: str, films: std.os.Fd) -> Stage needs { mac.System } fails { std.os.Errno } {
+    let (wire, their_wire) = mac.System.pair(SOCKET_BYTES)?
+    errdefer mac.System.close(move wire)
+    defer mac.System.close(move their_wire)
+    let (side, their_side) = mac.System.pair(SIDE_BYTES)?
+    errdefer mac.System.close(move side)
+    defer mac.System.close(move their_side)
+    let (life, their_life) = mac.System.pair(SIDE_BYTES)?
+    errdefer mac.System.close(move life)
+    defer mac.System.close(move their_life)
+    mac.System.never_wait(wire)?
+    mac.System.never_wait(side)?
+    // In the order of the constants in `play/main.blood`, from 2 on.
+    let child = mac.System.spawn(program, [PLAY_ARGUMENT, program.clone()], [their_side.borrow(), their_wire.borrow(), their_life.borrow(), films.borrow()])?
+    Stage { child: move child, line: Line.new(move wire), side: move side, life: move life, locked: false, begun_ms: clock_ms(), next_memory_ms: 0, note: std.bytes.Bytes.new(), end: .None }
+}
+
+fn Stage.close(move s: Stage) needs { mac.System } {
+    let Stage { child, line, side, life, .. } = move s
+    let _ = mac.System.end(move child)
+    line.close()
+    mac.System.close(move side)
+    mac.System.close(move life)
+}
+
+priv fn Stage.stop(mut s: Stage, why: str) { if s.end.is_none() { s.end = .Some(why.clone()) } }
+
+/// Sends what waits and takes what has come.
+fn Stage.pump(mut s: Stage, mut news: Vec<(u32, film.News)>) needs { mac.System } {
+    let said = std.bytes.Bytes.new()
+    loop {
+        match mac.System.read(s.side.borrow(), mut said, 1024) { .Bytes { .. } => (), .Nothing => break, .Ended => { s.stop("it ended"); break }, .Broken { code } => { s.stop("its connection broke: error $code"); break } }
+    }
+    for b in said.view_of() { if b == LOCKED && s.note.is_empty() { s.locked = true } else if s.note.len() < 2_000 { s.note.push_byte(b) } }
+    if s.end.is_some() { return }
+    let now = clock_ms()
+    if !s.locked { if now - s.begun_ms > PLAY_START_MS { s.stop("it wasn't locked in in time") }; return }
+    if s.next_memory_ms == 0 && !mac.System.is_locked_in(s.child.pid()) { s.stop("it says that it is locked in and isn't"); return }
+    if now >= s.next_memory_ms {
+        s.next_memory_ms = now + 1_000
+        if mac.System.footprint(s.child.pid()) is .Some(bytes) && bytes > PLAY_MEMORY { s.stop("it used too much memory: ${bytes / 1_048_576} MiB"); return }
+    }
+    s.line.flush()
+    for _ in 0..512u64 {
+        let next = try { s.line.inbox.next()? } catch { e => { s.stop("it broke the protocol: $e"); return } }
+        if next is .Some(frame) {
+            let told = try { frame.clone().into_to_page()? } catch { e => { s.stop("it broke the protocol: $e"); return } }
+            let .Played { player, news: n } = told else { s.stop("it said what only the browser may say"); return }
+            news.push((player, n))
+            continue
+        }
+        match s.line.fill() { .Bytes { .. } => (), .Nothing => return, .Ended => { s.stop("it ended"); return }, .Broken { code } => { s.stop("its connection broke: error $code"); return } }
+    }
+}
+
+/// Hands on what a page wants from its players, and starts the process for the first of them.
+fn Process.play(mut p: Process, config: PagesConfig, player: u32, move order: film.Order) needs { mac.System, std.sys.Process } {
+    let is_first = order is .Open
+    if is_first { p.players |= 1u32 << player }
+    if order is .Close { p.players &= ~(1u32 << player) }
+    if p.stage.is_empty() {
+        if !is_first || p.stages >= MOST_STAGES { if is_first { p.send(.Played { player, news: .Failed { code: NOBODY } }) }; return }
+        p.stages += 1
+        let program = if config.player is .Some(path) { path.clone() } else { beside(std.sys.Process.self_path() ?? "", PLAY_PROGRAM) }
+        match move (try start_stage(program, p.films)) {
+            .Ok(s) => p.stage.push_linear(move s)
+            .Err(_) => { p.send(.Played { player, news: .Failed { code: NOBODY } }); return }
+        }
+    }
+    let frame = ipc.FromPage.Play { player, order: move order }.into_frame() catch { e => { p.stage[0].stop("an order can't be sent: $e"); return } }
+    p.stage[0].line.put(move frame)
+    if p.stage[0].line.waiting > MAX_FILM { p.stage[0].stop("it doesn't read what it is sent") }
+    if p.stage[0].locked { p.stage[0].line.flush() }
+}
+
+fn drop_stage(move s: Vec<Stage>) needs { mac.System } { s.drain_with { move x => x.close() } }
+
+/// Brings the page the news of its players. When the process that plays has ended, all of them have failed.
+fn Process.watch_stage(mut p: Process) needs { mac.System } {
+    let news: Vec<(u32, film.News)> = []
+    if p.stage.is_empty() { return }
+    p.stage[0].pump(mut news)
+    if p.stage[0].end is .Some(why) {
+        p.stage_end = "$why: ${std.text.from_utf8_lossy(p.stage[0].note)}"
+        drop_stage(std.mem.replace(mut p.stage, Vec.new_linear<Stage>()))
+        for player in 0u32..ipc.PLAYERS { if p.players & (1u32 << player) != 0 { news.push((player, .Failed { code: NOBODY })) } }
+        p.players = 0
+    }
+    for (player, n) in news { p.send(.Played { player, news: n }) }
+}
+
+/// What there is to wait for: the descriptors that have something to read when a page or its player says something.
+fn Process.wakes(p: Process, mut into: Vec<(PageId, i32)>) {
+    into.push((p.id, p.line.wire.borrow().raw_fd()))
+    into.push((p.id, p.side.borrow().raw_fd()))
+    for s in p.stage { into.push((p.id, s.line.wire.borrow().raw_fd())); into.push((p.id, s.side.borrow().raw_fd())) }
+}

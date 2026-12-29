@@ -141,6 +141,7 @@ pub fn FromPage.into_frame(move m: FromPage) -> Frame fails { Bad } {
             if pixels.len() != ICON_BYTES { fail Bad.Value }
             finish(head(16), move pixels)?
         }
+        .Play { player, order } => play_frame(player, move order)?
         .FontWanted { path } => {
             let out = head(17)
             put_text(mut out, path, MAX_NAME)?
@@ -152,6 +153,7 @@ pub fn FromPage.into_frame(move m: FromPage) -> Frame fails { Bad } {
 /// The message in a frame. Any bytes give a message or a failure.
 pub fn Frame.into_from_page(move f: Frame) -> FromPage fails { Bad } {
     let (tag, r) = fields(f)?
+    if tag == PLAY { return into_play(mut r, f.body)? }
     if tag != 2 && tag != 8 && tag != 16 && tag != 23 { bodiless(f)? }
     let m = match tag {
         1 => FromPage.Ready,

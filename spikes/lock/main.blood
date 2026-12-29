@@ -1,0 +1,83 @@
+/// `spike_lock RULES CLIPS`: RULES has one rule in each line, or several for one try with `;;` between them. Prints the rules that nothing works without.
+namespace spike_lock
+
+priv fn samples_of(path: str) -> (film.Format, Vec<film.Sample>) needs { std.sys.Fs } fails { std.sys.IoError, film.Broken } {
+    let m = film.Mp4.new()
+    let format = film.Format { codec: .Avc }
+    let all: Vec<film.Sample> = []
+    for p in m.feed(std.sys.Fs.read(path)?)? { match p { .Header { header } => { format = header.tracks[0].format.clone() }, .Sample { sample, .. } => all.push(sample.clone()) } }
+    (format, all)
+}
+
+/// What fails first, as an exit code.
+priv fn child(rules: str, clips: str) -> u8 needs { std.sys.Fs, std.sys.Clock, mac.System, mac.Film } fails { std.sys.IoError, film.Broken, std.os.Errno } {
+    let (picture, pictures) = samples_of("$clips/colours.mp4")?
+    let (tone, tones) = samples_of("$clips/tone.mp4")?
+    let fd = mac.System.new_shared(320 * 180 * 4)?
+    defer mac.System.close(move fd)
+    let memory = mac.System.map(fd, 320 * 180 * 4, true)?
+    let code = checked(rules, picture, pictures, tone, tones, memory)
+    mac.System.unmap(move memory)
+    code
+}
+
+priv fn checked(rules: str, picture: film.Format, pictures: Vec<film.Sample>, tone: film.Format, tones: Vec<film.Sample>, memory: mac.Shared) -> u8 needs { std.sys.Clock, mac.System, mac.Film } {
+    if (try mac.System.lock_in(rules)) is .Err { return 10 }
+    let d = mac.Film.decoder(mac.Picturing { kind: "avc1", record: "avcC", config: picture.config.clone(), w: picture.width, h: picture.height }) catch { mac.NotPlayed { code } => return if code == -12911 { 11 } else { 12 } }
+    let shown = 0u64
+    let drawn = 0u64
+    for x in pictures { if move (try mac.Film.decode(d, x.bytes)) is .Ok(got) { if move got is .Some(still) { shown += 1; if mac.Film.draw(d, still, memory, 0, 320, 180) { drawn += 1 }; mac.Film.drop(move still) } } }
+    mac.Film.end(move d)
+    if shown != 60 { return 13 }
+    if drawn != 60 { return 14 }
+    let s = mac.Film.speaker() catch { mac.NotPlayed { .. } => return 15 }
+    let code = sounding(mut s, tone, tones)
+    mac.Film.silence(move s)
+    code
+}
+
+priv fn sounding(mut s: mac.Speaker, tone: film.Format, tones: Vec<film.Sample>) -> u8 needs { std.sys.Clock, mac.Film } {
+    if (try mac.Film.give_voice(mut s, tone.config)) is .Err { return 16 }
+    mac.Film.volume(s, 0.0, true)
+    for x in tones { if (try mac.Film.play(s, x.bytes, [mac.Packet.new(0, x.bytes.len())], x.at)) is .Err { return 17 } }
+    mac.Film.run(s, 1.0, 0)
+    std.sys.Clock.sleep(std.time.millis(700))
+    let (one, _) = mac.Film.clock(s)
+    std.sys.Clock.sleep(std.time.millis(300))
+    let (two, _) = mac.Film.clock(s)
+    if mac.Film.is_broken(s) { return 18 }
+    if (two - one - 300_000_000).abs() > 60_000_000 { return 19 }
+    0
+}
+
+priv fn works(rules: Vec<str>, clips: str) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command([std.sys.Process.self_path()?, "--child", std.text.join(rules, "\n"), clips.clone()])
+    let done = std.sys.Process.run_status(cmd)?
+    match done.status { .Code { code: 0 } => "", .Code { code } => "code $code ${done.stderr}", .Signal { number } => "signal $number", .Unknown => "?" }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, film.Broken, std.os.Errno } {
+    provide { std.sys.Host, std.sys.Threads.Live, mac.Darwin, mac.System.Live, mac.Av, mac.Film.Live } {
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == "--child" { return child(args[1], args[2])? }
+        if args.len() < 2 { return 2 }
+        let rules: Vec<str> = []
+        for line in std.sys.Fs.read_text(args[0])?.lines() { if !line.trim().is_empty() && !line.starts_with("#") { rules.push(line.clone()) } }
+        let head = ["(version 1)", "(deny default)"]
+        let all: Vec<str> = []
+        for h in head { all.push(h.clone()) }
+        for r in rules { all.push(r.clone()) }
+        let first = works(all, args[1])?
+        std.sys.Stdio.write_out("with everything: ${if first.is_empty() { "works" } else { first.clone() }}\n")?
+        if !first.is_empty() { return 1 }
+        let kept = rules.clone()
+        for r in rules {
+            let without: Vec<str> = []
+            for h in head { without.push(h.clone()) }
+            for k in kept { if k != r { without.push(k.clone()) } }
+            let how = works(without, args[1])?
+            if how.is_empty() { kept.retain({ k => k != r }) } else { std.sys.Stdio.write_out("needed  $r    [$how]\n")? }
+        }
+    }
+    0
+}

@@ -59,3 +59,19 @@ What would change it: Blood Browser stops, changes its licence, or takes a direc
 `ipc.USER_AGENT` is what servers and scripts hear: the names that Chrome sends, with `Carmine/0.1` at the end. It was `Carmine/0.1` alone before, which claimed nobody else's engine. Forums made with Discourse take a name that they don't know for a crawler and send a page without scripts or styles, and they aren't the only ones. Every browser has solved it this way since the first ones. Ours still says who it is, and servers and scripts hear the same.
 
 What would change it: sites that ask for features and not for names.
+
+## 11. Films are decoded by the system, in a process of their own (2026-12-28)
+
+YouTube and most other video sites play only through Media Source Extensions: a script fetches pieces of a film and hands them over. Blood Browser has none of that and leaves it out on purpose, so all of it is ours: a patch for the interfaces, `engine/film` for what they mean, and `play` for the decoding.
+
+**The system's decoders and not our own.** The chip decodes H.264 in hardware, and there is no decoder in Blood. Measured on an M5 Pro with a film of 1920x1080 at 60 pictures a second, shown at 2200x1238 pixels: every picture shown, none dropped, and 48% of one core for the browser, the page and the player together.
+
+**Not in the page process.** It would have to reach the services of the system, which its lock forbids for good reasons. **Not in the browser process** either, because the bytes come from a page. So there is a third kind of process. Its lock was found by taking out rules until it broke (`spikes/lock`): four services, the memory for pictures, and the read-only part of the system are all it needs.
+
+**Pictures are painted by the page.** Laying the film below the page's picture on the GPU would save two copies of each picture and would keep it moving while scripts are busy. It needs a hole in the page's picture and a second texture in the window. That is the next step when the copies cost too much, at 4K for example.
+
+**Only H.264 and AAC in MP4 for now**, and `MediaSource.isTypeSupported` says so. YouTube has those up to 1080p. AV1 is the way to more: the decoder and the parser know it, but not every Mac has it in hardware, and a page can't ask that yet. VP9 and Opus come in WebM, which needs a parser of its own.
+
+**Without a click or a key a page may only play what is muted**, as in other browsers.
+
+What would change it: Blood Browser gets media of its own.

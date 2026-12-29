@@ -1,6 +1,15 @@
 /// A page without a process around it: messages go in as calls, and what it says and draws is kept.
 namespace page
 
+/// What a film shows in these tests: one colour for each slot.
+const FILM_GREY: u8 = 100
+
+priv fn plain(pixels: u64, grey: u8) -> Vec<u8> {
+    let px = Vec.filled<u8>(pixels * 4, grey)
+    for i in 0..pixels { px[i * 4 + 3] = 255 }
+    px
+}
+
 service Heard {
     fn heard() -> Vec<ipc.FromPage>
     /// The last picture and its size.
@@ -21,6 +30,7 @@ layer Wire.Kept: Wire, Heard {
         } }
         true
     }
+    fn film(player: u32, slot: u32, w: u32, h: u32) -> Option<Vec<u8>> { if ipc.film_place(player, slot, w, h).is_none() { .None } else { .Some(plain(w.to_u64() * h.to_u64(), FILM_GREY + slot.to_u8())) } }
     fn expect(move reply: ipc.Reply) { let _ = reply.status }
     fn is_open() -> bool { true }
     fn heard() -> Vec<ipc.FromPage> { kept.with { mut k => std.mem.take(mut k.said) } }

@@ -1,0 +1,313 @@
+/// Pictures and sound out of compressed samples, with the decoders of the system. Only for the process that plays: the bytes come from a page, and nothing that holds something worth taking should hand them to a decoder.
+///
+/// Pictures are decoded one after the other by VideoToolbox, on the media engine of the chip when it has one for the format. Sound goes to AVFoundation, which decodes it, plays it, and keeps the clock that the pictures follow.
+namespace mac
+
+/// `CMTime`: a number of ticks and how many of them make a second.
+@derive(Copy) @repr(C)
+priv struct Ticks { value: i64, scale: i32, flags: u32, epoch: i64 }
+
+/// `CMSampleTimingInfo`.
+@derive(Copy) @repr(C)
+priv struct Timing { lasts: Ticks, at: Ticks, due: Ticks }
+
+/// `AudioStreamBasicDescription`.
+@derive(Copy) @repr(C)
+priv struct Stream { rate: f64 = 0.0, kind: u32 = 0, flags: u32 = 0, packet_bytes: u32 = 0, packet_frames: u32 = 0, frame_bytes: u32 = 0, channels: u32 = 0, bits: u32 = 0, reserved: u32 = 0 }
+
+/// `AudioStreamPacketDescription`.
+@derive(Copy) @repr(C)
+pub struct Packet { priv from: i64, priv frames: u32 = 0, priv len: u32 }
+
+pub fn Packet.new(from: u64, len: u64) -> Packet { Packet { from: from.to_i64(), len: len.to_u32() } }
+
+/// `VTDecompressionOutputCallbackRecord`.
+@derive(Copy) @repr(C)
+priv struct Listener { call: u64, context: u64 }
+
+/// `vImage_Buffer`.
+@derive(Copy) @repr(C)
+priv struct Area { at: u64, height: u64, width: u64, row: u64 }
+
+@target(os: "macos")
+pub extern service Av {
+    priv fn video_format(allocator: u64, kind: u32, w: i32, h: i32, more: Object, mut out: u64) -> i32 = "CMVideoFormatDescriptionCreate"
+    priv fn audio_format(allocator: u64, stream: Stream, layout_len: u64, layout: u64, cookie_len: u64, @ptr cookie: [u8], more: u64, mut out: u64) -> i32 = "CMAudioFormatDescriptionCreate"
+    priv fn stream_of(what: u32, len: u32, @ptr about: [u8], mut size: u32, mut out: Stream) -> i32 = "AudioFormatGetProperty"
+    priv fn new_block(allocator: u64, memory: u64, len: u64, memory_from: u64, source: u64, offset: u64, used: u64, flags: u32, mut out: u64) -> i32 = "CMBlockBufferCreateWithMemoryBlock"
+    priv fn fill_block(@ptr from: [u8], block: u64, offset: u64, len: u64) -> i32 = "CMBlockBufferReplaceDataBytes"
+    priv fn picture_sample(allocator: u64, block: u64, format: u64, count: i64, timings: i64, timing: Timing, sizes: i64, @ptr size: [u64], mut out: u64) -> i32 = "CMSampleBufferCreateReady"
+    priv fn sound_sample(allocator: u64, block: u64, format: u64, count: i64, move at: Ticks, @ptr packets: [Packet], mut out: u64) -> i32 = "CMAudioSampleBufferCreateReadyWithPacketDescriptions"
+
+    priv fn new_session(allocator: u64, format: u64, decoder: u64, wanted: Object, listener: Listener, mut out: u64) -> i32 = "VTDecompressionSessionCreate"
+    /// `image` goes to `on_picture`, which puts the picture there before this returns.
+    priv fn decode_now(session: u64, sample: u64, flags: u32, mut image: u64, info: u64) -> i32 = "VTDecompressionSessionDecodeFrame"
+    priv fn end_session(session: u64) = "VTDecompressionSessionInvalidate"
+    priv fn is_in_hardware(kind: u32) -> u8 = "VTIsHardwareDecodeSupported"
+    priv fn add_decoder(kind: u32) = "VTRegisterSupplementalVideoDecoderIfAvailable"
+    priv fn new_transfer(allocator: u64, mut out: u64) -> i32 = "VTPixelTransferSessionCreate"
+    priv fn transfer(session: u64, from: u64, to: u64) -> i32 = "VTPixelTransferSessionTransferImage"
+    priv fn end_transfer(session: u64) = "VTPixelTransferSessionInvalidate"
+
+    priv fn pixels_over(allocator: u64, w: u64, h: u64, kind: u32, at: u64, row: u64, release: u64, context: u64, more: u64, mut out: u64) -> i32 = "CVPixelBufferCreateWithBytes"
+    priv fn picture_width(image: u64) -> u64 = "CVPixelBufferGetWidth"
+    priv fn picture_height(image: u64) -> u64 = "CVPixelBufferGetHeight"
+    priv fn swap_channels(from: Area, to: Area, @ptr order: [u8], flags: u32) -> i64 = "vImagePermuteChannels_ARGB8888"
+
+    priv fn hold(thing: u64) -> u64 = "CFRetain"
+    priv fn let_go(thing: u64) = "CFRelease"
+    priv fn store_word(to: u64, @ptr from: [u64], len: u64) -> u64 = "memcpy"
+    priv fn load_word(@ptr mut to: [u64], from: u64, len: u64) -> u64 = "memcpy"
+    priv fn open_pool() -> u64 = "objc_autoreleasePoolPush"
+    priv fn drain_pool(pool: u64) = "objc_autoreleasePoolPop"
+
+    @c_symbol("carmine_on_picture") priv fn on_picture() -> std.ffi.CFn<fn(u64, u64, i32, u32, u64, move Ticks, move Ticks) -> ()>
+    @c_symbol("kCVPixelBufferPixelFormatTypeKey") priv fn pixel_format_key() -> std.ffi.Ptr<u64>
+    @c_symbol("kCVPixelBufferIOSurfacePropertiesKey") priv fn surface_key() -> std.ffi.Ptr<u64>
+    @c_symbol("kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms") priv fn atoms_key() -> std.ffi.Ptr<u64>
+
+    @objc_class("NSMutableDictionary") priv fn film_dictionaries() -> Object
+    @objc("dictionary") priv fn film_dictionary(class: Object) -> Object
+    @objc("setObject:forKey:") priv fn put(dictionary: Object, value: Object, key: Object)
+    @objc_class("NSData") priv fn film_datas() -> Object
+    @objc("dataWithBytes:length:") priv fn film_data(class: Object, bytes: [u8]) -> Object
+    @objc_class("NSNumber") priv fn film_numbers() -> Object
+    @objc("numberWithUnsignedInt:") priv fn film_number(class: Object, value: u32) -> Object
+    @objc_class("NSString") priv fn film_strings() -> Object
+    @objc("stringWithUTF8String:") priv fn film_text(class: Object, from: std.ffi.CStr) -> Object
+
+    @objc_class("AVSampleBufferRenderSynchronizer") priv fn clocks() -> Object
+    @objc_class("AVSampleBufferAudioRenderer") priv fn voices() -> Object
+    @objc("new") priv fn new_object(class: Object) -> Option<Object>
+    @objc("release") priv fn release_object(it: Object)
+    @objc("addRenderer:") priv fn add_voice(clock: Object, voice: Object)
+    @objc("setRate:time:") priv fn set_rate(clock: Object, rate: f32, move at: Ticks)
+    @objc("rate") priv fn rate_of(clock: Object) -> f32
+    @objc("currentTime") priv fn time_of(clock: Object) -> Ticks
+    @objc("enqueueSampleBuffer:") priv fn enqueue(voice: Object, sample: u64)
+    @objc("isReadyForMoreMediaData") priv fn wants_more(voice: Object) -> bool
+    @objc("flush") priv fn flush_voice(voice: Object)
+    @objc("setVolume:") priv fn set_voice_volume(voice: Object, to: f32)
+    @objc("setMuted:") priv fn set_voice_muted(voice: Object, to: bool)
+    @objc("status") priv fn status_of(voice: Object) -> i64
+}
+
+/// VideoToolbox has decoded a picture. It calls this inside of `decode_now`, on the same thread, because that asks for neither of the two ways to do it later.
+@c_fn("carmine_on_picture")
+pub fn on_picture(_context: u64, place: u64, status: i32, _flags: u32, image: u64, move _at: Ticks, move _lasts: Ticks) needs { Av } {
+    if status != 0 || image == 0 || place == 0 { return }
+    let _ = Av.store_word(place, [Av.hold(image)], 8)
+}
+
+/// What the system says when something doesn't work: its number for the reason.
+@derive(Copy, Eq, Show)
+pub struct NotPlayed { pub code: i32 }
+
+/// A format that a decoder has been asked for, by the names that the system has for it.
+pub struct Picturing { pub kind: str, pub record: str, pub config: Vec<u8>, pub w: u32, pub h: u32 }
+
+/// Decodes the pictures of one track.
+pub linear struct Decoder { priv session: u64, priv format: u64, priv transfer: u64 }
+
+/// A picture as the decoder made it. It holds memory of the chip's media engine, of which there is little, so nobody should keep many.
+pub linear struct Still { priv image: u64 }
+
+/// The sound of a player and its clock, which also runs when there's no sound.
+pub linear struct Speaker { priv clock: Object, priv voice: Object, priv format: u64, priv has_voice: bool }
+
+pub service Film default Film.Live {
+    /// Whether the chip decodes this format itself. Others may still work, on the processor.
+    fn is_in_hardware(kind: str) -> bool
+    fn decoder(what: Picturing) -> Decoder fails { NotPlayed }
+    /// The picture in one sample, or nothing when the sample has none to show. In the order in which samples are due.
+    fn decode(d: Decoder, sample: [u8]) -> Option<Still> fails { NotPlayed }
+    fn size(s: Still) -> (u32, u32)
+    /// Puts the picture into shared memory as `w` by `h` opaque pixels of RGBA, whatever size it has itself.
+    fn draw(d: Decoder, s: Still, memory: Shared, to: u64, w: u32, h: u32) -> bool
+    fn drop(move s: Still)
+    fn end(move d: Decoder)
+
+    /// A clock that stands still at 0, without any sound yet.
+    fn speaker() -> Speaker fails { NotPlayed }
+    /// From now on it plays AAC with this descriptor (`esds`).
+    fn give_voice(mut s: Speaker, descriptor: [u8]) fails { NotPlayed }
+    /// Whether it takes more sound now.
+    fn wants_sound(s: Speaker) -> bool
+    /// Sound that begins at `at`, in nanoseconds. The packets lie in `bytes`.
+    fn play(s: Speaker, bytes: [u8], packets: Vec<Packet>, at: i64) fails { NotPlayed }
+    /// Forgets the sound that waits.
+    fn hush(s: Speaker)
+    /// The clock goes on from `at` with this speed. It stands still with 0, and starts late when the sound isn't ready.
+    fn run(s: Speaker, rate: f32, at: i64)
+    /// The clock now, in nanoseconds, and its speed.
+    fn clock(s: Speaker) -> (i64, f32)
+    fn volume(s: Speaker, to: f32, muted: bool)
+    /// Whether the system has given up on the sound.
+    fn is_broken(s: Speaker) -> bool
+    fn silence(move s: Speaker)
+
+    /// Objects that the system makes in passing live until the pool is closed again.
+    fn open_pool() -> u64
+    fn close_pool(pool: u64)
+}
+
+priv const NANO: i32 = 1_000_000_000
+/// `kCMTimeFlags_Valid`.
+priv const VALID: u32 = 1
+/// `kCMBlockBufferAssureMemoryNowFlag`.
+priv const NOW: u32 = 1
+/// `kAudioFormatProperty_ASBDFromESDS`, 'essd'.
+priv const STREAM_OF_DESCRIPTOR: u32 = 0x65737364
+/// `kCVPixelFormatType_32BGRA`, 'BGRA'.
+priv const BGRA: u32 = 0x42475241
+/// `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`, '420v': what the media engine gives without any conversion.
+priv const PLAIN: u32 = 0x34323076
+/// `AVQueuedSampleBufferRenderingStatusFailed`.
+priv const FAILED: i64 = 2
+/// `kCMBlockBufferStructureAllocationFailedErr`.
+priv const NO_MEMORY: i32 = -12700
+/// Ours: the system gave no object for the sound and doesn't say why.
+priv const NO_SOUND: i32 = -2
+
+priv fn ticks(ns: i64) -> Ticks { Ticks { value: ns, scale: NANO, flags: VALID, epoch: 0 } }
+
+/// A name of four letters, as the number that it is in C.
+priv fn number_of(name: str) -> u32 { if name.len() == 4 { std.bytes.load_u32_be(name, 0) } else { 0 } }
+
+/// A constant of the system that is an object. `at` is where the library keeps it.
+priv fn object_at(at: std.ffi.Ptr<u64>) -> Object needs { Av } {
+    let word: [u64; 1] = [0]
+    let _ = Av.load_word(mut word, at.raw(), 8)
+    Object { raw: word[0] }
+}
+
+priv fn done_with(code: i32) fails { NotPlayed } { if code != 0 { fail NotPlayed { code } } }
+
+/// Bytes as the system wants to have them: in a block of its own.
+priv fn block_of(bytes: [u8]) -> u64 needs { Av } fails { NotPlayed } {
+    let block = 0u64
+    done_with(Av.new_block(0, 0, bytes.len, 0, 0, 0, bytes.len, NOW, mut block))?
+    if block == 0 { fail NotPlayed { code: NO_MEMORY } }
+    let code = Av.fill_block(bytes, block, 0, bytes.len)
+    if code != 0 { Av.let_go(block); fail NotPlayed { code } }
+    block
+}
+
+pub layer Film.Live: Film needs { Av } {
+    fn is_in_hardware(kind: str) -> bool { Av.is_in_hardware(number_of(kind)) != 0 }
+
+    fn decoder(what: Picturing) -> Decoder fails { NotPlayed } {
+        let kind = number_of(what.kind)
+        // VP9 and AV1 are only there for programs that ask.
+        Av.add_decoder(kind)
+        let more = Av.film_dictionary(Av.film_dictionaries())
+        provide { std.mem.Arena } {
+            let record = std.ffi.CStr.from_str(what.record) catch { std.Malformed { .. } => fail NotPlayed { code: -1 } }
+            let atoms = Av.film_dictionary(Av.film_dictionaries())
+            Av.put(atoms, Av.film_data(Av.film_datas(), what.config), Av.film_text(Av.film_strings(), record))
+            Av.put(more, atoms, object_at(Av.atoms_key()))
+        }
+        let format = 0u64
+        done_with(Av.video_format(0, kind, what.w.to_i32(), what.h.to_i32(), more, mut format))?
+        errdefer Av.let_go(format)
+        let wanted = Av.film_dictionary(Av.film_dictionaries())
+        Av.put(wanted, Av.film_number(Av.film_numbers(), PLAIN), object_at(Av.pixel_format_key()))
+        Av.put(wanted, Av.film_dictionary(Av.film_dictionaries()), object_at(Av.surface_key()))
+        let session = 0u64
+        done_with(Av.new_session(0, format, 0, wanted, Listener { call: Av.on_picture().raw(), context: 0 }, mut session))?
+        errdefer { Av.end_session(session); Av.let_go(session) }
+        let transfer = 0u64
+        done_with(Av.new_transfer(0, mut transfer))?
+        Decoder { session, format, transfer }
+    }
+
+    fn decode(d: Decoder, sample: [u8]) -> Option<Still> fails { NotPlayed } {
+        if sample.len == 0 { return .None }
+        let block = block_of(sample)?
+        defer Av.let_go(block)
+        let buffer = 0u64
+        // The player keeps the times itself.
+        let timing = Timing { lasts: ticks(0), at: ticks(0), due: ticks(0) }
+        done_with(Av.picture_sample(0, block, d.format, 1, 1, timing, 1, [sample.len], mut buffer))?
+        defer Av.let_go(buffer)
+        let image = 0u64
+        let code = Av.decode_now(d.session, buffer, 0, mut image, 0)
+        if code != 0 { if image != 0 { Av.let_go(image) }; fail NotPlayed { code } }
+        if image == 0 { .None } else { .Some(Still { image }) }
+    }
+
+    fn size(s: Still) -> (u32, u32) { (Av.picture_width(s.image).to_u32(), Av.picture_height(s.image).to_u32()) }
+
+    fn draw(d: Decoder, s: Still, memory: Shared, to: u64, w: u32, h: u32) -> bool {
+        let row = w.to_u64() * 4
+        let .Some(at) = memory.room(to, row * h.to_u64()) else { return false }
+        let over = 0u64
+        if w == 0 || h == 0 || Av.pixels_over(0, w.to_u64(), h.to_u64(), BGRA, at, row, 0, 0, 0, mut over) != 0 { return false }
+        defer Av.let_go(over)
+        if Av.transfer(d.transfer, s.image, over) != 0 { return false }
+        let area = Area { at, height: h.to_u64(), width: w.to_u64(), row }
+        Av.swap_channels(area, area, [2, 1, 0, 3], 0) == 0
+    }
+
+    fn drop(move s: Still) { let Still { image } = move s; Av.let_go(image) }
+
+    fn end(move d: Decoder) {
+        let Decoder { session, format, transfer } = move d
+        Av.end_session(session)
+        Av.let_go(session)
+        Av.end_transfer(transfer)
+        Av.let_go(transfer)
+        Av.let_go(format)
+    }
+
+    fn speaker() -> Speaker fails { NotPlayed } {
+        let .Some(clock) = Av.new_object(Av.clocks()) else { fail NotPlayed { code: NO_SOUND } }
+        let .Some(voice) = Av.new_object(Av.voices()) else { Av.release_object(clock); fail NotPlayed { code: NO_SOUND } }
+        Speaker { clock, voice, format: 0, has_voice: false }
+    }
+
+    fn give_voice(mut s: Speaker, descriptor: [u8]) fails { NotPlayed } {
+        let stream = Stream {}
+        let size = 40u32
+        done_with(Av.stream_of(STREAM_OF_DESCRIPTOR, descriptor.len.to_u32(), descriptor, mut size, mut stream))?
+        let format = 0u64
+        done_with(Av.audio_format(0, stream, 0, 0, descriptor.len, descriptor, 0, mut format))?
+        if s.format != 0 { Av.let_go(s.format) }
+        s.format = format
+        if !s.has_voice { Av.add_voice(s.clock, s.voice); s.has_voice = true }
+    }
+
+    fn wants_sound(s: Speaker) -> bool { s.has_voice && Av.wants_more(s.voice) }
+
+    fn play(s: Speaker, bytes: [u8], packets: Vec<Packet>, at: i64) fails { NotPlayed } {
+        if packets.is_empty() || bytes.len == 0 || s.format == 0 { return }
+        for p in packets { if p.from < 0 || p.from.to_u64() > bytes.len || p.len.to_u64() > bytes.len - p.from.to_u64() { fail NotPlayed { code: -1 } } }
+        let block = block_of(bytes)?
+        defer Av.let_go(block)
+        let buffer = 0u64
+        done_with(Av.sound_sample(0, block, s.format, packets.len().to_i64(), ticks(at), packets, mut buffer))?
+        defer Av.let_go(buffer)
+        Av.enqueue(s.voice, buffer)
+    }
+
+    fn hush(s: Speaker) { Av.flush_voice(s.voice) }
+    fn run(s: Speaker, rate: f32, at: i64) { Av.set_rate(s.clock, rate, ticks(at)) }
+    fn clock(s: Speaker) -> (i64, f32) {
+        let t = Av.time_of(s.clock)
+        let ns = if t.flags & VALID == 0 || t.scale <= 0 { 0i64 } else { (t.value.to_f64() * 1e9 / t.scale.to_f64()).to_i64() }
+        (ns, Av.rate_of(s.clock))
+    }
+    fn volume(s: Speaker, to: f32, muted: bool) { Av.set_voice_volume(s.voice, std.f32.clamp(to, 0.0, 1.0)); Av.set_voice_muted(s.voice, muted) }
+    fn is_broken(s: Speaker) -> bool { s.has_voice && Av.status_of(s.voice) == FAILED }
+    fn silence(move s: Speaker) {
+        let Speaker { clock, voice, format, .. } = move s
+        Av.set_rate(clock, 0.0, ticks(0))
+        Av.flush_voice(voice)
+        Av.release_object(clock)
+        Av.release_object(voice)
+        if format != 0 { Av.let_go(format) }
+    }
+
+    fn open_pool() -> u64 { Av.open_pool() }
+    fn close_pool(pool: u64) { Av.drain_pool(pool) }
+}

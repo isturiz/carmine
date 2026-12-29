@@ -17,14 +17,31 @@ browser process                         page process, one per site
 - A crash, a hang or too much memory ends one page. The window shows that and offers to reload.
 - Pages of different sites never share a process.
 
-## Two workspaces, two programs
+## Films and sound
+
+```
+page process                      browser process            process that plays, one per page
+  MediaSource, demuxer, buffers     passes on                  VideoToolbox, AVFoundation
+  decides what is sent and when                                the clock, pictures in the right size
+        |  samples, orders  ------------>  ------------------------->  |
+        |  <------------  clock, "picture in slot 2"  <--------------  |
+        +<------------------- pictures: shared memory ----------------+
+```
+
+- The page takes films apart itself, in Blood and with limits (`engine/film`). Only samples leave it.
+- Decoders of the system get hostile bytes, so they don't run in the browser process. `carmine-play` starts when a page first wants to play something, locks itself in (`play/profile.blood`), and ends with the page. It reaches the services that decode and those that play sound, and no file, socket or program.
+- The sound's clock leads and pictures follow it. The page works out the time by itself between two pieces of news.
+- Pictures arrive in the size in which they're seen, so the page only copies them. They're drawn like everything else, below or above other things, and only their part of the page is drawn anew (`paint.repaint`).
+- A film goes on while the scripts of its page are busy, up to the four seconds that were sent ahead. Its pictures wait for the page, its sound doesn't.
+
+## Two workspaces, three programs
 
 The browser process and the page process share nothing but `ipc`, so they are two programs, and each has a Blood workspace of its own.
 
-- The root builds the browser: `app.main`.
+- The root builds the browser, `app.main`, and what plays, `play.main`, which lies beside it as `carmine-play`.
 - `engine/` builds the page process, `process.main`, which lies beside the browser as `carmine-page`. It holds the submodule `engine/blood-browser`, whose engine it is, our patches for it in `engine/patches`, and what joins the engine to the browser.
 
-Only `engine/ipc` and `engine/mac` belong to both, and have to compile with the version of Blood that each side has. `docs/DECISIONS.md`, 9, says why.
+Only `engine/ipc`, `engine/mac` and `engine/film` belong to both, and have to compile with the version of Blood that each side has. `docs/DECISIONS.md`, 9, says why.
 
 ## Inside a page process
 
@@ -48,7 +65,9 @@ The browser process decides what a page gets. It fetches for the address on its 
 | `net` | HTTP, TLS, cache, cookies, HSTS, CORS | clock, files, network, random, scheduler |
 | `profile` | history, bookmarks, settings, sessions in `bsqlite` | clock, files |
 | `engine/ipc` | message types, codec, limits | none |
-| `engine/mac` | `extern service` for sandbox, spawn, shared memory, windows, menus | declares `ffi`; no C sources |
+| `engine/film` | MP4, the buffers of Media Source Extensions, and what a media element does with them | none |
+| `play` | the process that decodes and plays | clock, files and threads, before it locks itself in |
+| `engine/mac` | `extern service` for sandbox, spawn, shared memory, windows, menus, decoders and sound | declares `ffi`; no C sources |
 | `engine/page` | what the browser says as calls of the engine, and what the engine draws and wants as messages | none |
 | `engine/process` | the page process: its threads, and how it locks itself in | clock, random and threads, before it locks itself in |
 | `engine/probe` | a page process that tries to get out, for tests | the same |

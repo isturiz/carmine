@@ -1,0 +1,278 @@
+/// One player: samples wait, get decoded a little before their time, and are shown when the clock of the sound says so.
+namespace play
+
+priv enum Item { Speak { format: film.Format }, Sample { sample: film.Sample } }
+
+/// A decoded picture that waits for its time.
+priv linear struct Ready { at: i64, lasts: i64, still: mac.Still }
+
+linear struct Player {
+    id: u32
+    speaker: mac.Speaker
+    decoder: Option<mac.Decoder> = .None
+    pictures: std.VecDeque<Item>
+    sounds: std.VecDeque<Item>
+    /// By the time at which they're shown.
+    ready: Vec<Ready>
+    /// The one that is shown, for when the page wants it in another size.
+    current: Option<Ready> = .None
+    round: u32 = 0
+    /// Nothing from before this is shown or heard.
+    from: i64 = 0
+    rate: f32 = 0.0
+    finished: bool = false
+    /// The first picture of the round has been shown.
+    began: bool = false
+    /// After a failure only a picture that stands by itself helps.
+    needs_key: bool = false
+    faults: u64 = 0
+    /// The format of the pictures that come, to begin again with after the decoder was lost.
+    format: Option<film.Format> = .None
+    busy: [bool; 3] = [false; 3]
+    w: u32 = 0
+    h: u32 = 0
+    is_fitted: bool = false
+    dropped: u32 = 0
+    /// What the page was told about the clock.
+    told: (i64, u64, f32)
+    is_dead: bool = false
+}
+
+/// How many pictures are decoded ahead. Those that lean on later ones come out of order by up to four.
+priv const AHEAD: u64 = 6
+/// A picture is shown this much before its time: about half of what the page and the window need to bring it to the screen.
+priv const EARLY: i64 = 6_000_000
+/// How late the first picture of a film may begin and still be shown at its start.
+priv const FIRST: i64 = 200_000_000
+/// The page's idea of the clock may be off by this much.
+priv const DRIFT: i64 = 12_000_000
+/// Sound is handed over in parts of this length.
+priv const PART: i64 = 200_000_000
+/// So many samples in a row that can't be decoded are a film that can't be played.
+priv const MOST_FAULTS: u64 = 60
+/// `kVTInvalidSessionErr`, after the Mac has slept or the media engine has begun anew.
+priv const LOST: i32 = -12903
+/// Ours: a format that this can't play.
+priv const UNKNOWN: i32 = -3
+
+fn Player.open(id: u32) -> Player needs { mac.Film } fails { mac.NotPlayed } {
+    Player { id, speaker: mac.Film.speaker()?, pictures: std.VecDeque.new<Item>(), sounds: std.VecDeque.new<Item>(), ready: Vec.new_linear<Ready>(), told: (0, 0, 0.0) }
+}
+
+priv fn drop_ready(move r: Ready) needs { mac.Film } { let Ready { still, .. } = move r; mac.Film.drop(move still) }
+priv fn drop_current(move r: Option<Ready>) needs { mac.Film } { if move r is .Some(x) { drop_ready(move x) } }
+priv fn end_decoder(move d: Option<mac.Decoder>) needs { mac.Film } { if move d is .Some(x) { mac.Film.end(move x) } }
+
+fn Player.close(move p: Player) needs { mac.Film } {
+    let Player { speaker, decoder, ready, current, .. } = move p
+    ready.drain_with { move r => drop_ready(move r) }
+    drop_current(move current)
+    end_decoder(move decoder)
+    mac.Film.silence(move speaker)
+}
+
+/// Does what the page wants. What can't be right is left undone.
+fn Player.take(mut p: Player, move order: film.Order, memory: mac.Shared) needs { mac.Film, Say } {
+    match move order {
+        .Speak { format } => if format.codec.kind() is .Video { p.pictures.push_back(.Speak { format }) } else { p.sounds.push_back(.Speak { format }) }
+        .Samples { round, kind, list } => {
+            if round != p.round { return }
+            for x in move list { if kind is .Video { p.pictures.push_back(.Sample { sample: move x }) } else { p.sounds.push_back(.Sample { sample: move x }) } }
+        }
+        .Restart { round, at } => {
+            p.round = round
+            p.from = at
+            p.rate = 0.0
+            p.finished = false
+            p.began = false
+            keep_formats(mut p.pictures)
+            keep_formats(mut p.sounds)
+            while !p.ready.is_empty() { let r = p.ready.pop_linear() ?? { break }; drop_ready(move r) }
+            mac.Film.hush(p.speaker)
+            mac.Film.run(p.speaker, 0.0, at)
+            p.told = (at, std.perf.now_ns(), 0.0)
+        }
+        .Run { rate } => {
+            let to = std.f32.clamp(rate, 0.0, 16.0)
+            if p.is_dead || to == p.rate { return }
+            let (at, _) = mac.Film.clock(p.speaker)
+            p.rate = to
+            mac.Film.run(p.speaker, to, at)
+        }
+        .Volume { to, muted } => mac.Film.volume(p.speaker, to, muted)
+        .Fit { w, h } => {
+            p.is_fitted = true
+            if w == p.w && h == p.h { return }
+            p.w = w
+            p.h = h
+            if p.current.is_some() { let _ = p.show_current(memory) }
+        }
+        .Shown { slot } => if slot < ipc.FILM_SLOTS { p.busy[slot.to_u64()] = false }
+        .Finish { round } => if round == p.round { p.finished = true }
+        .Open | .Close => ()
+    }
+}
+
+/// Samples of another round are of no use, but the last format still holds.
+priv fn keep_formats(mut list: std.VecDeque<Item>) {
+    let last: Option<film.Format> = .None
+    while list.pop_front() is .Some(i) { if i is .Speak { format } { last = .Some(format.clone()) } }
+    if last is .Some(format) { list.push_back(.Speak { format: format.clone() }) }
+}
+
+/// Does the next piece of work, and says in how many milliseconds there's more. `None` waits for the page.
+fn Player.turn(mut p: Player, memory: mac.Shared) -> Option<u64> needs { mac.Film, Say } {
+    if p.is_dead { return .None }
+    p.feed_sound()
+    let (t, rate) = mac.Film.clock(p.speaker)
+    p.tell_clock(t, rate)
+    p.show(t, memory)
+    if p.decode_one() { return .Some(0) }
+    if p.is_dead { return .None }
+    // A sound that waits for room, or a clock that hasn't begun yet, has to be looked at again.
+    let soon = if p.rate != 0.0 { 20u64 } else if !p.sounds.is_empty() { 50 } else { 1_000_000 }
+    if p.rate > 0.0 && p.ready.len() > 0 { soon = std.num.min(soon, std.num.clamp(((p.ready[0].at - EARLY - t).to_f64() / 1e6 / p.rate.to_f64()).to_i64(), 1, 20).to_u64()) }
+    if soon == 1_000_000 { .None } else { .Some(soon) }
+}
+
+priv fn Player.die(mut p: Player, code: i32) needs { mac.Film, Say } {
+    p.is_dead = true
+    p.rate = 0.0
+    mac.Film.run(p.speaker, 0.0, 0)
+    Say.news(p.id, .Failed { code })
+}
+
+/// The page works out the time by itself. It only hears when it would be wrong.
+priv fn Player.tell_clock(mut p: Player, t: i64, rate: f32) needs { Say } {
+    let now = std.perf.now_ns()
+    let thought = p.told.0 + ((now - p.told.1).to_f64() * p.told.2.to_f64()).to_i64()
+    if rate == p.told.2 && (t - thought).abs() < DRIFT { return }
+    p.told = (t, now, rate)
+    Say.news(p.id, .Clock { round: p.round, at: t, since: now, rate })
+}
+
+priv fn Player.feed_sound(mut p: Player) needs { mac.Film, Say } {
+    if mac.Film.is_broken(p.speaker) { p.die(UNKNOWN); return }
+    loop {
+        let .Some(front) = p.sounds.front() else { return }
+        if front is .Speak { format } {
+            let known = if format.codec is .Aac { try mac.Film.give_voice(mut p.speaker, format.config) } else { std.Result<(), mac.NotPlayed>.Err(mac.NotPlayed { code: UNKNOWN }) }
+            let _ = p.sounds.pop_front()
+            if known is .Err(e) { p.die(e.code); return }
+            continue
+        }
+        if !mac.Film.wants_sound(p.speaker) { return }
+        let bytes: Vec<u8> = []
+        let packets: Vec<mac.Packet> = []
+        let (begin, end) = (0i64, 0i64)
+        while p.sounds.front() is .Some(.Sample { sample }) {
+            // One call takes only sound without gaps.
+            if !packets.is_empty() && ((sample.at - end).abs() > 1_000_000 || end - begin >= PART) { break }
+            if sample.at + sample.lasts > p.from && !sample.bytes.is_empty() {
+                if packets.is_empty() { begin = sample.at }
+                end = sample.at + sample.lasts
+                packets.push(mac.Packet.new(bytes.len(), sample.bytes.len()))
+                bytes.append_copy(sample.bytes)
+            }
+            let _ = p.sounds.pop_front()
+        }
+        if packets.is_empty() { continue }
+        if (try mac.Film.play(p.speaker, bytes, packets, begin)) is .Err(e) { p.fault(e.code) }
+    }
+}
+
+priv fn Player.fault(mut p: Player, code: i32) needs { mac.Film, Say } {
+    p.faults += 1
+    if p.faults >= MOST_FAULTS { p.die(code) }
+}
+
+/// Decodes the next picture when there's room for it. Says whether it did something.
+priv fn Player.decode_one(mut p: Player) -> bool needs { mac.Film, Say } {
+    if p.ready.len() >= AHEAD { return false }
+    let .Some(item) = p.pictures.pop_front() else { return false }
+    match move item {
+        .Speak { format } => {
+            p.format = .Some(format)
+            p.begin_decoder()
+        }
+        .Sample { sample } => {
+            if p.needs_key && !sample.key { return true }
+            p.needs_key = false
+            let made = if p.decoder is .Some(d) { try mac.Film.decode(d, sample.bytes) } else { return true }
+            match move made {
+                .Ok(got) => if move got is .Some(still) {
+                    p.faults = 0
+                    // What lies before the start had to be decoded for what comes after it.
+                    if sample.at + sample.lasts <= p.from { mac.Film.drop(move still) } else { p.keep(Ready { at: sample.at, lasts: sample.lasts, still: move still }) }
+                }
+                .Err(e) => { p.needs_key = true; if e.code == LOST { p.begin_decoder() } else { p.fault(e.code) } }
+            }
+        }
+    }
+    true
+}
+
+priv fn Player.begin_decoder(mut p: Player) needs { mac.Film, Say } {
+    end_decoder(std.mem.replace(mut p.decoder, .None))
+    let .Some(f) = p.format else { return }
+    let names: (str, str) = match f.codec { .Avc => ("avc1", "avcC"), .Hevc => ("hvc1", "hvcC"), .Av1 => ("av01", "av1C"), .Vp9 => ("vp09", "vpcC"), _ => { p.die(UNKNOWN); return } }
+    match move (try mac.Film.decoder(mac.Picturing { kind: names.0, record: names.1, config: f.config.clone(), w: f.width, h: f.height })) {
+        .Ok(d) => end_decoder(std.mem.replace(mut p.decoder, .Some(move d)))
+        .Err(e) => p.die(e.code)
+    }
+    p.needs_key = true
+}
+
+priv fn Player.keep(mut p: Player, move r: Ready) {
+    let i = p.ready.len()
+    while i > 0 && p.ready[i - 1].at > r.at { i -= 1 }
+    p.ready.push_linear(move r)
+    let j = p.ready.len() - 1
+    while j > i { p.ready.swap(j - 1, j); j -= 1 }
+}
+
+/// Shows the picture whose time has come, and drops those that it came too late for.
+priv fn Player.show(mut p: Player, t: i64, memory: mac.Shared) needs { mac.Film, Say } {
+    let due = 0u64
+    while due < p.ready.len() && p.ready[due].at <= t + EARLY { due += 1 }
+    if due == 0 && !p.began && p.ready.len() > 0 && p.ready[0].at <= p.from + FIRST {
+        // The first one shows before it runs, once nothing earlier can come any more.
+        let settled = p.ready.len() >= AHEAD || p.pictures.is_empty() || p.pictures.front() is .Some(.Sample { sample }) && sample.due > p.ready[0].at
+        if settled { due = 1 }
+    }
+    if due == 0 { return }
+    let is_free = p.busy.any({ b => !b })
+    // A page that doesn't take pictures gets the newest one when it does again.
+    let most = if is_free { due } else { due - 1 }
+    for i in 0..most {
+        let r = p.ready.remove(0) ?? { return }
+        if i + 1 < due { if r.at >= p.from && p.w != 0 { p.dropped += 1 }; drop_ready(move r); continue }
+        drop_current(std.mem.replace(mut p.current, .Some(move r)))
+        p.began = true
+        let _ = p.show_current(memory)
+    }
+}
+
+/// Puts the current picture into a free slot, in the size that the page wants.
+priv fn Player.show_current(mut p: Player, memory: mac.Shared) -> bool needs { mac.Film, Say } {
+    if p.is_fitted && (p.w == 0 || p.h == 0) { return false }
+    let .Some(slot) = p.busy.find_index({ b => !b }) else { return false }
+    let .Some(r) = p.current else { return false }
+    let .Some(d) = p.decoder else { return false }
+    let (w, h) = if p.is_fitted { fitting(p.w, p.h) } else { let own = mac.Film.size(r.still); fitting(own.0, own.1) }
+    let .Some(to) = ipc.film_place(p.id, slot.to_u32(), w, h) else { return false }
+    let at = r.at
+    if !mac.Film.draw(d, r.still, memory, to, w, h) { return false }
+    p.busy[slot] = true
+    Say.news(p.id, .Picture { round: p.round, slot: slot.to_u32(), w, h, at, dropped: p.dropped })
+    true
+}
+
+/// A size that has a place in the memory, in the same proportion.
+fn fitting(w: u32, h: u32) -> (u32, u32) {
+    let bytes = w.to_f64() * h.to_f64() * 4.0
+    let most = ipc.FILM_BYTES.to_f64()
+    if bytes <= most { return (w, h) }
+    let k = (most / bytes).sqrt()
+    (std.num.max((w.to_f64() * k).floor().to_u32(), 1), std.num.max((h.to_f64() * k).floor().to_u32(), 1))
+}

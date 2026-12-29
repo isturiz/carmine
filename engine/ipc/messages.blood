@@ -76,6 +76,8 @@ pub enum ToPage {
     Evaluate { id: u64, source: str }
     /// Draws the whole page into the frame memory at `slot`, for a picture.
     Picture { slot: u32 }
+    /// What the process that plays says about one of the page's players.
+    Played { player: u32, news: film.News }
 }
 
 @derive(Eq, Show)
@@ -135,4 +137,6 @@ pub enum FromPage {
     /// The answer to a copy: what is selected.
     Selection { text: str }
     Evaluated { id: u64, value: str, failed: bool }
+    /// For the process that plays, about the player with this number, which is below `PLAYERS`. The page takes films apart itself; only their samples go there.
+    Play { player: u32, order: film.Order }
 }

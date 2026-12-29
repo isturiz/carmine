@@ -1,5 +1,5 @@
 /// The whole browser without a screen: opens addresses one after the other as a person would, and takes a picture of the window. Connections that broke at their start are listed below the address.
-/// `blood build --release app.shot.main -o build/shot`, and `carmine-page` beside it, then `build/shot [--wait MS] [--log] [--eval SCRIPT] [--scroll STEPS] PICTURE.png URL...`. `--wait` is how long the window goes on after a page says that it has everything, `--log` writes its console, and `--eval` writes what a script in it gives after that.
+/// `blood build --release app.shot.main -o build/shot`, and `carmine-page` beside it, then `build/shot [--wait MS] [--log] [--eval SCRIPT] [--after MS] [--scroll STEPS] PICTURE.png URL...`. `--wait` is how long the window goes on after a page says that it has everything, `--log` writes its console, and `--eval` writes what a script in it gives after that, and `--after` is how long the page goes on then.
 namespace app.shot
 
 /// How long an address may take, in milliseconds.
@@ -16,6 +16,8 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         if listens { args = args.slice(1, args.len()) }
         let script = ""
         if args.len() > 2 && args[0] == "--eval" { script = args[1].clone(); args = args.slice(2, args.len()) }
+        let more = AFTER
+        if args.len() > 2 && args[0] == "--after" { more = std.num.parse_u64(args[1]) ?? AFTER; args = args.slice(2, args.len()) }
         let steps: u64 = 0
         if args.len() > 2 && args[0] == "--scroll" { steps = std.num.parse_u64(args[1]) ?? 0; args = args.slice(2, args.len()) }
         if args.len() < 2 { std.sys.Stdio.eprintln("a file for the picture and an address are missing"); return 2 }
@@ -47,7 +49,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     std.sys.Stdio.write_out("    ${if b.answers.is_empty() { "no answer" } else { b.answers[0] }}\n")?
                     // What it changed belongs in the picture.
                     let answered = std.sys.Clock.now()
-                    while std.sys.Clock.now() - answered < AFTER * 1_000_000 { let _ = app.turn(mut b, mut r, mut pixels); std.sys.Clock.sleep(std.time.millis(2)) }
+                    while std.sys.Clock.now() - answered < more * 1_000_000 { let _ = app.turn(mut b, mut r, mut pixels); std.sys.Clock.sleep(std.time.millis(2)) }
                 }
                 if steps > 0 { std.sys.Stdio.write_out("    scrolling ${app.measure_scrolling(mut b, mut r, mut pixels, steps)}\n")? }
                 for line in std.mem.take(mut b.console) { std.sys.Stdio.write_out("    console $line\n")? }

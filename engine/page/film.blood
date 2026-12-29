@@ -1,0 +1,74 @@
+/// Films in a page: their orders go to the process that plays, over the browser process, and the pictures that come back are drawn where their elements are.
+namespace page
+
+/// What the page process knows about its players.
+struct Films {
+    /// Those that are open there, a bit for each.
+    open: u32 = 0
+    /// The size in device pixels that each was told.
+    wide: [u32; 8] = [0; 8]
+    high: [u32; 8] = [0; 8]
+    /// The elements that have shown a picture, and whether it's another one than on the last picture of the page.
+    shown: Vec<paint.Moving> = []
+    has_news: bool = false
+}
+
+/// How often films are looked at while they play or wait for data, and while nothing goes on.
+priv const BUSY_NS: u64 = 12_000_000
+priv const IDLE_NS: u64 = 40_000_000
+
+/// When somebody has to look at the films again.
+fn State.films_due(s: State, p: web.Page, now: u64) -> Option<u64> {
+    if p.is_playing() { return .Some(now + BUSY_NS) }
+    if p.has_films() { .Some(now + IDLE_NS) } else { .None }
+}
+
+/// Moves the films on. Called between two turns of the engine.
+fn State.play_films(mut s: State, mut p: web.Page) needs { Wire } {
+    if s.films.open == 0 && !p.has_films() { return }
+    for (player, order) in p.play_films() {
+        let bit = 1u32 << player
+        if order is .Open { s.films.open |= bit; s.films.wide[player.to_u64()] = std.u32.MAX }
+        if order is .Close { s.films.open &= ~bit }
+        Wire.send(.Play { player, order: order.clone() })
+    }
+    p.host.enter(p.top)
+    s.fit_films(mut p)
+}
+
+/// Tells each player how large its picture is seen, so that it comes in that size and is only copied here. Nobody needs one in a tab that nobody sees.
+priv fn State.fit_films(mut s: State, mut p: web.Page) needs { Wire } {
+    let d = s.view.density()
+    for (player, w, h) in p.film_sizes() {
+        if s.films.open & (1u32 << player) == 0 { continue }
+        let size = if s.view.visible { (device(w * d), device(h * d)) } else { (0u32, 0u32) }
+        let k = player.to_u64()
+        if s.films.wide[k] == size.0 && s.films.high[k] == size.1 { continue }
+        s.films.wide[k] = size.0
+        s.films.high[k] = size.1
+        Wire.send(.Play { player, order: .Fit { w: size.0, h: size.1 } })
+    }
+}
+
+priv fn device(v: f32) -> u32 { if v.is_finite() { std.f32.clamp(v.round(), 0.0, 8192.0).to_u32() } else { 0 } }
+
+/// Another document comes. What the one before played has to fall silent, whether its scripts say so or not.
+fn State.stop_films(mut s: State) needs { Wire } {
+    for player in 0u32..ipc.PLAYERS { if s.films.open & (1u32 << player) != 0 { Wire.send(.Play { player, order: .Close }) } }
+    s.films = Films {}
+}
+
+/// Takes what the process that plays says.
+fn State.hear_film(mut s: State, mut p: web.Page, player: u32, news: film.News) needs { Wire } {
+    if player >= ipc.PLAYERS || s.films.open & (1u32 << player) == 0 { return }
+    p.hear_film(player, news)
+    let .Picture { slot, w, h, .. } = news else { return }
+    let px = Wire.film(player, slot, w, h)
+    Wire.send(.Play { player, order: .Shown { slot } })
+    let .Some(pixels) = px else { return }
+    let .Some(at) = p.show_film(player, raster.Bitmap { w, h, px: pixels }) else { return }
+    s.films.has_news = true
+    // A frame is painted as a whole, as part of the picture around it.
+    if at.0 != p.top { s.is_stale = true; return }
+    if s.films.shown.find_index({ m => m.node == at.1 }) is .Some(i) { s.films.shown[i].changed = true } else { s.films.shown.push(paint.Moving { node: at.1, changed: true }) }
+}

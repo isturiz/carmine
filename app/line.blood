@@ -1,0 +1,49 @@
+/// The browser process's end of a connection to one of its processes. It never waits: what the socket doesn't take now goes out later.
+namespace app
+
+linear struct Line {
+    wire: std.os.Fd
+    inbox: ipc.Inbox
+    outbox: std.VecDeque<ipc.Frame>
+    /// How much of the first frame in `outbox` is written.
+    written: u64
+    /// All bytes in `outbox`.
+    waiting: u64
+}
+
+fn Line.new(move wire: std.os.Fd) -> Line { Line { wire: move wire, inbox: ipc.Inbox.new(), outbox: std.VecDeque.new<ipc.Frame>(), written: 0, waiting: 0 } }
+
+fn Line.close(move l: Line) needs { mac.System } { let Line { wire, .. } = move l; mac.System.close(move wire) }
+
+fn Line.put(mut l: Line, move frame: ipc.Frame) {
+    l.waiting += frame.len()
+    l.outbox.push_back(move frame)
+}
+
+/// Writes as much as the socket takes.
+fn Line.flush(mut l: Line) needs { mac.System } {
+    while l.outbox.front() is .Some(f) {
+        let head = f.head.len()
+        let whole = f.len()
+        let rest = if l.written < head { f.head.view_of()[l.written..head] } else { f.body.view_of()[l.written - head..whole - head] }
+        // A broken socket shows when it is read.
+        let .Bytes { n: wrote } = mac.System.write(l.wire, rest) else { return }
+        l.written += wrote
+        l.waiting -= wrote
+        if l.written == whole {
+            let _ = l.outbox.pop_front()
+            l.written = 0
+        }
+    }
+}
+
+/// Reads once.
+fn Line.fill(mut l: Line) -> mac.Moved needs { mac.System } {
+    let result = mac.Moved.Nothing
+    let wire = l.wire.borrow()
+    let _ = l.inbox.fill({ (mut into: std.bytes.Bytes, most: u64) -> u64 =>
+        result = mac.System.read(wire, mut into, most)
+        if result is .Bytes { n } { n } else { 0 }
+    })
+    result
+}
