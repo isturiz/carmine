@@ -206,6 +206,9 @@ priv fn State.return_to(mut s: State, mut p: web.Page, url: str, y: f32) {
 
 /// Does what has to be done between two turns of the engine: tells the news, follows wishes and draws.
 fn State.turn(mut s: State, mut p: web.Page) needs { Wire } {
+    // The engine works for callers that wait for a page to be done, and stops its scripts for good when their time is up: ten seconds after
+    // `goto_timed`, and its functions for input set such a limit as well. Nobody waits here. A single task that takes too long is still ended (`settle_ms`).
+    p.host.deadline = std.u64.MAX
     if !s.has_page { return }
     s.follow_wishes(mut p)
     s.drop_notes(mut p)

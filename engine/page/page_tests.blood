@@ -1,5 +1,18 @@
 namespace page
 
+test "scripts go on when the time for loading a page is over" {
+    provide { Wire.Kept } {
+        let d = sit_down("<p id=p></p><script>var n = 0; setInterval(function () { for (var i = 0, x = 0; i < 20000; i++) x += Math.sqrt(i); n++ }, 5)</script>")?
+        defer d.leave()
+        // What `goto_timed` leaves behind.
+        d.p.host.deadline = std.perf.now_ns() + 30_000_000
+        d.pass(100)
+        let _ = d.value("n = 0")
+        d.pass(200)
+        std.test.assert_msg((std.num.parse_u64(d.value("n")) ?? 0) > 5, "the page's scripts have stopped")
+    }
+}
+
 /// The first column of a row that is mostly red. The bytes are red, green, blue and opacity.
 priv fn left_of_red(y: u64) -> Option<u64> needs { Heard } {
     let (w, _, pixels) = Heard.picture()
