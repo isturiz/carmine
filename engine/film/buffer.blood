@@ -1,0 +1,293 @@
+/// The samples that a script has handed over, in order and ready to be decoded: "track buffers" and "coded frame processing" of Media Source Extensions, 3.5.
+namespace film
+
+/// The samples of one track. They lie in the order in which they're decoded.
+pub struct Shelf {
+    pub kind: Kind
+    priv id: u32
+    priv samples: Vec<Sample> = []
+    /// For each sample, which of `formats` it's in.
+    priv formats_of: Vec<u32> = []
+    priv formats: Vec<Format> = []
+    priv format: u32 = 0
+    /// "last decode timestamp", "last frame duration" and "highest end timestamp" of the group that is coming in.
+    priv last: Option<(i64, i64)> = .None
+    priv highest: Option<i64> = .None
+    priv needs_key: bool = true
+    priv bytes: u64 = 0
+    /// What is there, worked out when somebody asks after a change.
+    priv there: Vec<Range> = []
+    priv changed: bool = false
+}
+
+@derive(Copy, Eq, Show) pub enum Mode { Segments, Sequence }
+
+/// What a `SourceBuffer` holds.
+pub struct Buffer {
+    pub shelves: Vec<Shelf> = []
+    priv parser: Mp4 = Mp4.new()
+    pub mode: Mode = .Segments
+    /// `timestampOffset`, `appendWindowStart` and `appendWindowEnd`.
+    pub offset: i64 = 0
+    pub window_from: i64 = 0
+    pub window_to: i64 = FAR
+    /// "group start timestamp" and "group end timestamp".
+    pub group_from: Option<i64> = .None
+    pub group_to: i64 = 0
+    /// The length that the last header gave.
+    pub lasts: Option<i64> = .None
+    /// It has had a header.
+    pub has_header: bool = false
+    /// The next header may bring another codec (`changeType`).
+    pub may_change: bool = false
+    /// Counts what changes what is there.
+    pub version: u64 = 0
+}
+
+/// How many bytes of samples a buffer keeps. What Chrome keeps for film and for sound; players for the web are written for that.
+pub const VIDEO_ROOM: u64 = 150u64 * 1024u64 * 1024u64
+pub const AUDIO_ROOM: u64 = 12u64 * 1024u64 * 1024u64
+/// How much of what has been seen stays, when room is needed.
+priv const BEHIND: i64 = 10_000_000_000
+
+/// Takes bytes from a script (3.5.5, "Segment Parser Loop").
+pub fn Buffer.take(mut b: Buffer, bytes: [u8]) fails { Broken } {
+    for part in b.parser.feed(bytes)? {
+        b.version += 1
+        match part {
+            .Header { header } => b.start(header)?
+            .Sample { track, sample } => b.put(track, sample.clone())
+        }
+    }
+}
+
+/// Forgets what is half there ("reset parser state", 3.5.2).
+pub fn Buffer.reset(mut b: Buffer) {
+    b.parser.reset()
+    b.end_group()
+    if b.mode is .Sequence { b.group_from = .Some(b.group_to) }
+}
+
+/// Whether a segment is half there, during which some things may not be changed.
+pub fn Buffer.is_in_segment(b: Buffer) -> bool { b.parser.is_in_fragment() }
+
+priv fn Buffer.end_group(mut b: Buffer) {
+    for s in mut b.shelves { s.last = .None; s.highest = .None; s.needs_key = true }
+}
+
+/// "Initialization Segment Received" (3.5.7).
+priv fn Buffer.start(mut b: Buffer, header: Header) fails { Broken } {
+    if header.tracks.is_empty() { fail Broken.Value }
+    b.lasts = header.lasts
+    if b.has_header {
+        // Later headers may change how good the picture is, and not what there is.
+        if header.tracks.len() != b.shelves.len() { fail Broken.Value }
+        for i in 0..header.tracks.len() {
+            let t = header.tracks[i]
+            let at = b.shelves.find_index({ s => s.id == t.id }) ?? i
+            if b.shelves[at].kind != t.format.codec.kind() || !b.may_change && b.shelves[at].formats[0].codec != t.format.codec { fail Broken.Value }
+            b.shelves[at].id = t.id
+            b.shelves[at].speak(t.format)
+        }
+    } else {
+        for t in header.tracks { b.shelves.push(Shelf { kind: t.format.codec.kind(), id: t.id, formats: [t.format.clone()] }) }
+        b.has_header = true
+    }
+    b.may_change = false
+    for s in mut b.shelves { s.needs_key = true }
+}
+
+/// The samples that come from now on are in this format.
+priv fn Shelf.speak(mut s: Shelf, f: Format) {
+    if s.formats.find_index({ x => x == f }) is .Some(i) { s.format = i.to_u32(); return }
+    s.format = s.formats.len().to_u32()
+    s.formats.push(f.clone())
+}
+
+/// "Coded Frame Processing" (3.5.8) for one sample.
+fn Buffer.put(mut b: Buffer, track: u32, move x: Sample) {
+    let .Some(i) = b.shelves.find_index({ s => s.id == track }) else { return }
+    for _round in 0..2u64 {
+        if b.mode is .Sequence && b.group_from is .Some(from) {
+            b.offset = from - x.at
+            b.group_to = from
+            b.group_from = .None
+            for s in mut b.shelves { s.needs_key = true }
+        }
+        let (at, due) = (x.at + b.offset, x.due + b.offset)
+        if at.abs() > FAR || due.abs() > FAR { return }
+        if b.shelves[i].last is .Some(l) && (due < l.0 || due - l.0 > 2 * std.num.max(l.1, x.lasts)) {
+            // Another group begins.
+            if b.mode is .Segments { b.group_to = at } else { b.group_from = .Some(b.group_to) }
+            b.end_group()
+            continue
+        }
+        let end = at + x.lasts
+        if at < b.window_from || end > b.window_to { b.shelves[i].needs_key = true; return }
+        if b.shelves[i].needs_key {
+            if !x.key { return }
+            b.shelves[i].needs_key = false
+        }
+        x.at = at
+        x.due = due
+        b.shelves[i].insert(move x, end)
+        b.group_to = std.num.max(b.group_to, end)
+        return
+    }
+}
+
+/// Steps 13 to 20 of the same.
+priv fn Shelf.insert(mut s: Shelf, move x: Sample, end: i64) {
+    let (at, due) = (x.at, x.due)
+    // What the new sample takes the place of.
+    let from = if s.highest is .Some(h) { if h <= at { Option<i64>.Some(h) } else { Option<i64>.None } } else { Option<i64>.Some(at) }
+    if from is .Some(f) { s.cut(f, end) }
+    s.last = .Some((due, x.lasts))
+    s.highest = .Some(std.num.max(s.highest ?? end, end))
+    s.bytes += x.bytes.len()
+    let place = s.first_due(due)
+    // Two samples of a group that are due at the same time stay as they came.
+    while place < s.samples.len() && s.samples[place].due == due { place += 1 }
+    if place == s.samples.len() { s.samples.push(move x); s.formats_of.push(s.format) } else {
+        s.samples.insert(place, move x) ?? ()
+        s.formats_of.insert(place, s.format) ?? ()
+    }
+    s.changed = true
+}
+
+/// The first sample that is due at `t` or later.
+priv fn Shelf.first_due(s: Shelf, t: i64) -> u64 {
+    let (low, high) = (0u64, s.samples.len())
+    if high > 0 && s.samples[high - 1].due < t { return high }
+    while low < high {
+        let mid = (low + high) / 2
+        if s.samples[mid].due < t { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Takes out what is shown from `from` on and before `to`, and everything that can't be decoded without it.
+priv fn Shelf.cut(mut s: Shelf, from: i64, to: i64) {
+    if s.samples.is_empty() || from >= to { return }
+    let i = s.first_due(from - REACH)
+    // Pictures lie at most a few seconds from where they're decoded.
+    let limit = s.first_due(to + REACH)
+    while i < std.num.min(limit, s.samples.len()) {
+        if s.samples[i].at < from || s.samples[i].at >= to { i += 1; continue }
+        let end = i + 1
+        while end < s.samples.len() && !s.samples[end].key { end += 1 }
+        s.drop(i, end)
+        limit -= std.num.min(end - i, limit)
+    }
+}
+
+/// When the first sample is shown, from `t` on, that can be decoded by itself.
+priv fn Shelf.next_key(s: Shelf, t: i64) -> i64 {
+    let first = FAR
+    for x in s.samples { if x.key && x.at >= t { first = std.num.min(first, x.at) } }
+    first
+}
+
+/// How far the time of a picture may be from when it's decoded.
+priv const REACH: i64 = 10_000_000_000
+
+priv fn Shelf.drop(mut s: Shelf, from: u64, to: u64) {
+    if from >= to { return }
+    for i in from..to { s.bytes -= s.samples[i].bytes.len() }
+    let i = 0u64
+    s.samples.retain({ _ => { let stays = i < from || i >= to; i += 1; stays } })
+    i = 0
+    s.formats_of.retain({ _ => { let stays = i < from || i >= to; i += 1; stays } })
+    s.changed = true
+}
+
+/// "Coded Frame Removal" (3.5.9): from the time `from` on to the first sample at `to` or later that can be decoded by itself.
+pub fn Buffer.remove(mut b: Buffer, from: i64, to: i64) {
+    b.version += 1
+    for i in 0..b.shelves.len() {
+        let end = b.shelves[i].next_key(to)
+        b.shelves[i].cut(from, end)
+    }
+}
+
+/// Makes room for `more` bytes ("Coded Frame Eviction", 3.5.10): first what was seen a while ago, and then what lies far ahead. Says whether there's enough.
+pub fn Buffer.make_room(mut b: Buffer, now: i64, more: u64) -> bool {
+    for s in mut b.shelves {
+        let room = if s.kind is .Video { VIDEO_ROOM } else { AUDIO_ROOM }
+        if s.bytes + more <= room { continue }
+        b.version += 1
+        // Whole groups from the start, as long as all of them is behind.
+        while s.bytes + more > room {
+            let end = 1u64
+            while end < s.samples.len() && !s.samples[end].key { end += 1 }
+            if end >= s.samples.len() || s.samples[end].at > now - BEHIND { break }
+            s.drop(0, end)
+        }
+    }
+    b.shelves.all({ s => s.bytes + more <= if s.kind is .Video { VIDEO_ROOM } else { AUDIO_ROOM } })
+}
+
+/// What can be played, as this track sees it. Gaps of up to a sample are none: rounding makes them, and so do sounds that begin a little after their film.
+fn Shelf.ranges(mut s: Shelf) -> Vec<Range> {
+    if s.changed {
+        let list: Vec<Range> = []
+        let longest = 0i64
+        for x in s.samples {
+            longest = std.num.max(longest, x.lasts)
+            let n = list.len()
+            // Most follow each other, and joining them here keeps the list short.
+            if n > 0 && x.at == list[n - 1].to { list[n - 1].to = x.at + x.lasts } else { list.push(Range { from: x.at, to: x.at + x.lasts }) }
+        }
+        s.there = joined(move list, std.num.min(longest, SECOND / 5))
+        s.changed = false
+    }
+    s.there.clone()
+}
+
+/// What can be played of all tracks (`buffered`, 3.4.1). When no more will come, the track that ends first holds on until the end of the others.
+pub fn Buffer.ranges(mut b: Buffer, ended: bool) -> Vec<Range> {
+    let lists: Vec<Vec<Range>> = []
+    for s in mut b.shelves { lists.push(s.ranges()) }
+    meet(move lists, ended)
+}
+
+fn meet(move lists: Vec<Vec<Range>>, ended: bool) -> Vec<Range> {
+    if lists.is_empty() { return [] }
+    let end = 0i64
+    for l in lists { if l.len() > 0 { end = std.num.max(end, l[l.len() - 1].to) } }
+    let out: Vec<Range> = [Range { from: -FAR, to: FAR }]
+    for l in mut lists {
+        let n = l.len()
+        if ended && n > 0 { l[n - 1].to = end }
+        out = common(out, l)
+    }
+    out
+}
+
+/// The end of the last sample of any track.
+pub fn Buffer.end(mut b: Buffer) -> i64 {
+    let end = 0i64
+    for s in mut b.shelves { let r = s.ranges(); if r.len() > 0 { end = std.num.max(end, r[r.len() - 1].to) } }
+    end
+}
+
+/// Where decoding has to begin so that `t` can be shown: the due time of the last key sample at or before it. Many files begin a little late, so without one the first key sample of the next moment will do. `None` when there's neither.
+fn Shelf.entry(s: Shelf, t: i64, late: i64) -> Option<i64> {
+    let best: Option<i64> = .None
+    let i = s.first_due(t - 60 * SECOND)
+    while i < s.samples.len() && s.samples[i].due <= t + REACH {
+        let x = s.samples[i]
+        if x.key && x.at <= t { best = .Some(x.due) } else if x.key && x.at <= t + late && best is .None { return .Some(x.due) }
+        i += 1
+    }
+    best
+}
+
+/// The sample due next after `due`, with its format. `at_least` includes one that is due at that time itself.
+fn Shelf.next(s: Shelf, due: i64, at_least: bool) -> Option<(u64, u32)> {
+    let i = s.first_due(if at_least { due } else { due + 1 })
+    if i >= s.samples.len() { .None } else { .Some((i, s.formats_of[i])) }
+}
+
+fn Shelf.sample(s: Shelf, i: u64) -> view Sample from { s } { s.samples[i] }
+fn Shelf.format_at(s: Shelf, i: u32) -> Format { s.formats[i.to_u64()].clone() }

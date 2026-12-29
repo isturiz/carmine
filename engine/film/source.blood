@@ -1,0 +1,66 @@
+/// All that there is to play: what a `MediaSource` holds.
+namespace film
+
+pub struct Source {
+    pub buffers: Vec<(u32, Buffer)> = []
+    priv next: u32 = 0
+    /// `None` as long as nobody has said it. `FAR` for one without an end.
+    pub lasts: Option<i64> = .None
+    /// "ended": no more will come.
+    pub ended: bool = false
+    /// Counts changes that come from outside of the buffers.
+    pub touched: u64 = 0
+}
+
+pub fn Source.new() -> Source { Source {} }
+
+/// Gives bytes to one of the buffers, and learns from them how long the whole is ("Initialization Segment Received" and "Segment Parser Loop" in Media Source Extensions). Says `false` when they're broken.
+pub fn Source.take(mut s: Source, at: u64, bytes: [u8]) -> bool {
+    if (try s.buffers[at].1.take(bytes)) is .Err { return false }
+    if s.lasts is .None && s.buffers[at].1.has_header { s.lasts = .Some(s.buffers[at].1.lasts ?? FAR) }
+    let end = s.buffers[at].1.group_to
+    if s.lasts is .Some(l) && end > l { s.lasts = .Some(end) }
+    true
+}
+
+pub fn Source.add(mut s: Source) -> u32 {
+    let id = s.next
+    s.next += 1
+    s.buffers.push((id, Buffer {}))
+    id
+}
+
+pub fn Source.drop(mut s: Source, id: u32) { s.buffers.retain({ b => b.0 != id }) }
+
+pub fn Source.at(s: Source, id: u32) -> Option<u64> { s.buffers.find_index({ b => b.0 == id }) }
+
+/// What can be played (`HTMLMediaElement.buffered` as Media Source Extensions, 3.15, has it).
+pub fn Source.ranges(mut s: Source) -> Vec<Range> {
+    let lists: Vec<Vec<Range>> = []
+    let ended = s.ended
+    // Those without a track aren't "active".
+    for b in mut s.buffers { if b.1.has_header { for shelf in mut b.1.shelves { lists.push(shelf.ranges()) } } }
+    meet(move lists, ended)
+}
+
+/// Every buffer knows what it holds, so the element has its metadata.
+pub fn Source.is_known(s: Source) -> bool { !s.buffers.is_empty() && s.buffers.all({ b => b.1.has_header }) }
+
+/// The size of the picture around a time, or of the first one.
+pub fn Source.size(s: Source) -> Option<(u32, u32)> {
+    for b in s.buffers { for shelf in b.1.shelves { if shelf.kind is .Video { let f = shelf.formats[shelf.format.to_u64()]; return .Some((f.width, f.height)) } } }
+    .None
+}
+
+/// Counts everything that changes what is there.
+pub fn Source.version(s: Source) -> u64 {
+    let n = s.buffers.len() * 1_000_003 + s.touched * 7919 + if s.ended { 1 } else { 0 }
+    for b in s.buffers { n += b.1.version * 2 + b.0.to_u64() }
+    n
+}
+
+pub fn Source.end(mut s: Source) -> i64 {
+    let end = 0i64
+    for b in mut s.buffers { end = std.num.max(end, b.1.end()) }
+    end
+}

@@ -1,0 +1,366 @@
+/// What a media element does with its source: when it runs and when it waits, what it says about that ("ready states" and "playing the media resource" in HTML), and what the process that decodes has to get next.
+///
+/// Nothing here looks at a clock or draws. The caller says what time it is, passes on `orders`, and brings back the news.
+namespace film
+
+/// For the process that plays.
+@derive(Eq, Show)
+pub enum Order {
+    /// A new player that stands still at 0.
+    Open
+    /// The samples of this kind that follow are in this format.
+    Speak { format: Format }
+    Samples { round: u32, kind: Kind, list: Vec<Sample> }
+    /// Forget all samples. Those of the new round are to be shown from `at` on. It stands still again.
+    Restart { round: u32, at: i64 }
+    /// Go on with this speed, or stand still with 0.
+    Run { rate: f32 }
+    Volume { to: f32, muted: bool }
+    /// How many device pixels the pictures should have.
+    Fit { w: u32, h: u32 }
+    /// The picture in this slot has been copied.
+    Shown { slot: u32 }
+    /// This was the last sample of the round.
+    Finish { round: u32 }
+    Close
+}
+
+/// From the process that plays.
+@derive(Copy, Eq, Show)
+pub enum News {
+    /// At the moment `since`, in the nanoseconds of `std.perf.now_ns`, it was at `at` and ran with this speed.
+    Clock { round: u32, at: i64, since: u64, rate: f32 }
+    /// A picture that is due now lies in the shared memory. `dropped` counts those that came too late to be shown.
+    Picture { round: u32, slot: u32, w: u32, h: u32, at: i64, dropped: u32 }
+    /// It can't go on: the system's number for the reason.
+    Failed { code: i32 }
+}
+
+/// What scripts hear, in this order.
+@derive(Eq, Show)
+pub enum Happening {
+    Event { name: str }
+    /// All promises that `play()` gave until now are kept.
+    Kept
+    /// They are broken off, because it was paused or got another source.
+    BrokenOff
+}
+
+@derive(Copy) priv struct Clock { at: i64 = 0, since: u64 = 0, rate: f32 = 0.0 }
+
+/// What one of the two kinds of samples has been sent of a round.
+@derive(Copy) priv struct Sent { due: Option<i64> = .None, end: i64 = 0, format: Option<u32> = .None, done: bool = false }
+
+/// `HAVE_NOTHING` to `HAVE_ENOUGH_DATA`.
+pub const NOTHING: u8 = 0
+pub const METADATA: u8 = 1
+pub const CURRENT: u8 = 2
+pub const FUTURE: u8 = 3
+pub const ENOUGH: u8 = 4
+
+pub struct Playback {
+    pub paused: bool = true
+    pub seeking: bool = false
+    pub ended: bool = false
+    pub ready: u8 = NOTHING
+    pub speed: f64 = 1.0
+    pub volume: f64 = 1.0
+    pub muted: bool = false
+    pub lasts: Option<i64> = .None
+    /// Of the picture. `videoWidth` and `videoHeight`.
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub failed: bool = false
+    pub happened: Vec<Happening> = []
+    pub orders: Vec<Order> = []
+    /// Pictures shown and lost.
+    pub shown: u32 = 0
+    pub dropped: u32 = 0
+    pub played: Vec<Range> = []
+    /// Whether it wants to start by itself (`autoplay`) as soon as it can.
+    pub eager: bool = false
+    priv is_open: bool = false
+    priv round: u32 = 0
+    priv clock: Clock = Clock {}
+    /// What a script may have seen of this round.
+    priv floor: i64 = 0
+    priv running: f32 = 0.0
+    priv sent: [Sent; 2] = [Sent {}; 2]
+    priv finished: bool = false
+    /// Whether the picture for the place it was sent to is there, and since when it waits for that.
+    priv has_picture: bool = false
+    priv sought: u64 = 0
+    priv had_data: bool = false
+    priv seen: Option<u64> = .None
+    priv ranges: Vec<Range> = []
+    priv told: u64 = 0
+    priv stretch: i64 = 0
+}
+
+pub fn Playback.new(muted: bool = false) -> Playback { Playback { muted } }
+
+/// How far ahead of the clock samples are sent. It bridges a page that is busy with its scripts.
+priv const AHEAD: i64 = 4_000_000_000
+/// From here on it can run to the end without waiting, as far as anybody can know.
+priv const PLENTY: i64 = 3_000_000_000
+/// It begins to run with this much, and waits when only this little is left.
+priv const START_WITH: i64 = 400_000_000
+priv const STOP_WITH: i64 = 60_000_000
+/// Many files begin a little after 0, and film and sound never begin at the same moment.
+priv const EARLY: i64 = 200_000_000
+/// `timeupdate` comes this often (4.8.11.8 of HTML allows 15 to 250 ms).
+priv const TELL: u64 = 250_000_000
+/// How long a place that was sought waits for its picture.
+priv const PATIENCE: u64 = 1_500_000_000
+/// The most samples in one order. They become one message.
+priv const MOST_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+priv fn Playback.say(mut p: Playback, name: str) { p.happened.push(.Event { name: name.clone() }) }
+
+/// Where it is now.
+pub fn Playback.now(p: Playback, ns: u64) -> i64 {
+    let at = p.clock.at
+    if p.clock.rate != 0.0 && ns > p.clock.since { at += ((ns - p.clock.since).to_f64() * p.clock.rate.to_f64()).to_i64() }
+    // What isn't there can't have been played.
+    if around_early(p.ranges, p.clock.at) is .Some(r) { at = std.num.min(at, std.num.max(r.to, p.clock.at)) }
+    at = std.num.max(at, p.floor)
+    if p.lasts is .Some(l) { at = std.num.min(at, l) }
+    std.num.max(at, 0)
+}
+
+priv fn around_early(list: Vec<Range>, t: i64) -> Option<Range> {
+    if around(list, t) is .Some(r) { return .Some(r) }
+    for r in list { if t < r.from && t + EARLY >= r.from { return .Some(r) } }
+    .None
+}
+
+/// `play()`.
+pub fn Playback.play(mut p: Playback, ns: u64) {
+    if p.ended { p.seek(0, ns) }
+    if p.paused {
+        p.paused = false
+        p.say("play")
+        if p.ready < FUTURE { p.say("waiting") } else { p.say("playing"); p.happened.push(.Kept) }
+    } else if p.ready >= FUTURE { p.happened.push(.Kept) }
+    p.eager = false
+}
+
+/// `pause()`.
+pub fn Playback.pause(mut p: Playback, ns: u64) {
+    p.eager = false
+    if p.paused { return }
+    p.paused = true
+    p.stand(ns)
+    p.say("timeupdate")
+    p.say("pause")
+    p.happened.push(.BrokenOff)
+}
+
+/// Stops at once, and not only when the other process has heard of it.
+priv fn Playback.stand(mut p: Playback, ns: u64) {
+    p.clock = Clock { at: p.now(ns), since: ns, rate: 0.0 }
+    if p.running != 0.0 { p.running = 0.0; p.orders.push(.Run { rate: 0.0 }) }
+}
+
+/// Goes to another place ("seek" in HTML). `t` is where a script wants to go.
+pub fn Playback.seek(mut p: Playback, t: i64, ns: u64) {
+    let to = std.num.max(t, 0)
+    if p.lasts is .Some(l) { to = std.num.min(to, l) }
+    p.keep_stretch(p.now(ns))
+    p.stretch = to
+    p.ended = false
+    if p.ready == NOTHING { p.clock = Clock { at: to, since: ns }; return }
+    p.seeking = true
+    p.sought = ns
+    p.say("seeking")
+    p.restart(to, ns)
+}
+
+priv fn Playback.restart(mut p: Playback, to: i64, ns: u64) {
+    p.round += 1
+    p.floor = 0
+    p.clock = Clock { at: to, since: ns }
+    p.running = 0.0
+    p.sent = [Sent {}; 2]
+    p.finished = false
+    p.has_picture = false
+    if p.is_open { p.orders.push(.Restart { round: p.round, at: to }) }
+}
+
+pub fn Playback.set_speed(mut p: Playback, to: f64) {
+    if p.speed == to { return }
+    p.speed = to
+    p.say("ratechange")
+}
+
+pub fn Playback.set_volume(mut p: Playback, to: f64, muted: bool) {
+    if p.volume == to && p.muted == muted { return }
+    p.volume = to
+    p.muted = muted
+    p.say("volumechange")
+    if p.is_open { p.orders.push(.Volume { to: to.to_f32(), muted }) }
+}
+
+/// Another source, or none. The old one is gone with all that was known about it.
+pub fn Playback.leave(mut p: Playback) {
+    if p.is_open { p.orders.push(.Close) }
+    p.happened.push(.BrokenOff)
+    let (happened, orders) = (std.mem.take(mut p.happened), std.mem.take(mut p.orders))
+    let round = p.round + 1
+    p = Playback { paused: p.paused, speed: p.speed, volume: p.volume, muted: p.muted, eager: p.eager, round, happened, orders }
+}
+
+/// Takes what the process that plays has said.
+pub fn Playback.hear(mut p: Playback, n: News) {
+    match n {
+        .Clock { round, at, since, rate } => {
+            // While it stands, a script must not see it move, although the other process stopped a moment later. And it never goes back:
+            // the system's clock does when it begins, for as long as the loudspeaker needs to wake up.
+            if round == p.round && p.running != 0.0 { p.floor = p.now(since); p.clock = Clock { at, since, rate } }
+        }
+        .Picture { round, dropped, .. } => {
+            if round == p.round { p.has_picture = true }
+            p.shown = p.shown.wrapping_add(1)
+            p.dropped = dropped
+        }
+        .Failed { .. } => p.fail_with()
+    }
+}
+
+/// It can't be played ("MEDIA_ERR_DECODE").
+pub fn Playback.fail_with(mut p: Playback) {
+    if p.failed { return }
+    p.failed = true
+    p.running = 0.0
+    p.clock.rate = 0.0
+    p.say("error")
+    p.happened.push(.BrokenOff)
+}
+
+/// Whether time passes for it, so that somebody has to come back soon.
+pub fn Playback.is_running(p: Playback) -> bool { p.running != 0.0 }
+
+/// What is due now. `loops` is the attribute of the element.
+pub fn Playback.turn(mut p: Playback, mut s: Source, loops: bool, ns: u64) {
+    if p.failed || !s.is_known() { return }
+    let version = s.version()
+    let is_news = p.seen != .Some(version)
+    if is_news { p.seen = .Some(version); p.ranges = s.ranges(); p.look_at(s) }
+    let t = p.now(ns)
+    let here = around_early(p.ranges, t)
+    let is_last = here is .Some(r) && r == p.ranges[p.ranges.len() - 1] && s.ended
+    // Past the last sample, or where it would be.
+    let end = if s.ended { std.num.min(s.end(), p.lasts ?? FAR) } else { FAR }
+    let is_over = s.ended && t + 1_000_000 >= end
+    let ready = match here {
+        .None => if is_over { CURRENT } else { METADATA }
+        .Some(r) => {
+            let ahead = r.to - t
+            let enough = if p.ready >= FUTURE { STOP_WITH } else { START_WITH }
+            if is_last || ahead >= PLENTY { ENOUGH } else if ahead >= enough { FUTURE } else if t < r.to { CURRENT } else { METADATA }
+        }
+    }
+    p.become(ready, ns)
+    if p.seeking && p.ready >= CURRENT && (p.has_picture || !has_kind(s, .Video) || is_over || ns - p.sought > PATIENCE) {
+        p.seeking = false
+        p.say("timeupdate")
+        p.say("seeked")
+    }
+    if is_over && !p.seeking && !p.ended && p.speed >= 0.0 { p.finish(loops, end, ns); if !loops { return } }
+    // Sound that is there before it starts begins together with the picture.
+    p.send(s, ns)
+    let wanted = if !p.paused && !p.seeking && !p.ended && p.ready >= FUTURE { p.speed.to_f32() } else { 0.0f32 }
+    if wanted != p.running {
+        if p.running != 0.0 { p.clock = Clock { at: p.now(ns), since: ns, rate: 0.0 } }
+        p.running = wanted
+        p.orders.push(.Run { rate: wanted })
+    }
+    if p.running != 0.0 && ns - p.told >= TELL { p.told = ns; p.keep_stretch(p.now(ns)); p.say("timeupdate") }
+}
+
+priv fn has_kind(s: Source, kind: Kind) -> bool { s.buffers.any({ b => b.1.shelves.any({ x => x.kind == kind }) }) }
+
+/// Learns what there is.
+priv fn Playback.look_at(mut p: Playback, s: Source) {
+    if !p.is_open {
+        p.is_open = true
+        p.orders.push(.Open)
+        p.orders.push(.Volume { to: p.volume.to_f32(), muted: p.muted })
+        p.round += 1
+        p.orders.push(.Restart { round: p.round, at: p.clock.at })
+    }
+    if p.lasts != s.lasts { p.lasts = s.lasts; p.say("durationchange") }
+    let (width, height) = s.size() ?? (0, 0)
+    if width != p.width || height != p.height { p.width = width; p.height = height; p.say("resize") }
+    if p.ready == NOTHING { p.ready = METADATA; p.say("loadedmetadata") }
+}
+
+/// "Ready states": what is said when one becomes another.
+priv fn Playback.become(mut p: Playback, to: u8, ns: u64) {
+    let from = p.ready
+    if to == from { return }
+    p.ready = to
+    if to >= CURRENT && !p.had_data { p.had_data = true; p.say("loadeddata") }
+    if from >= FUTURE && to < FUTURE && !p.paused && !p.ended && !p.seeking { p.say("timeupdate"); p.say("waiting") }
+    if from < FUTURE && to >= FUTURE {
+        p.say("canplay")
+        if !p.paused { p.say("playing"); p.happened.push(.Kept) }
+    }
+    if to == ENOUGH {
+        p.say("canplaythrough")
+        if p.eager && p.paused { p.play(ns) }
+    }
+}
+
+/// It has reached the end.
+priv fn Playback.finish(mut p: Playback, loops: bool, end: i64, ns: u64) {
+    if loops && !p.paused { p.seek(0, ns); return }
+    p.clock = Clock { at: std.num.min(p.lasts ?? end, FAR), since: ns, rate: 0.0 }
+    if p.lasts is .Some(l) && l - end > SECOND { p.clock.at = end }
+    if p.running != 0.0 { p.running = 0.0; p.orders.push(.Run { rate: 0.0 }) }
+    p.keep_stretch(p.clock.at)
+    p.ended = true
+    p.say("timeupdate")
+    if !p.paused { p.paused = true; p.say("pause"); p.happened.push(.BrokenOff) }
+    p.say("ended")
+}
+
+/// Notes what has been played since the last time.
+priv fn Playback.keep_stretch(mut p: Playback, now: i64) {
+    if now > p.stretch { p.played.push(Range { from: p.stretch, to: now }); p.played = joined(std.mem.take(mut p.played), 0) }
+    p.stretch = now
+}
+
+/// Sends the samples of the next seconds.
+priv fn Playback.send(mut p: Playback, s: Source, ns: u64) {
+    if p.finished { return }
+    let t = p.now(ns)
+    let all_done = true
+    for b in s.buffers {
+        for shelf in b.1.shelves {
+            let k = if shelf.kind is .Video { 0u64 } else { 1 }
+            let list: Vec<Sample> = []
+            let bytes = 0u64
+            while p.sent[k].end < t + AHEAD || p.sent[k].due is .None {
+                let next: Option<(u64, u32)> = if p.sent[k].due is .Some(due) { shelf.next(due, false) } else if shelf.entry(t, EARLY) is .Some(due) { shelf.next(due, true) } else { Option<(u64, u32)>.None }
+                let .Some(found) = next else { break }
+                let x = shelf.sample(found.0)
+                // Behind a gap it only goes on when somebody seeks there.
+                if p.sent[k].due.is_some() && x.due > p.sent[k].end + SECOND { break }
+                if p.sent[k].format != .Some(found.1) {
+                    if !list.is_empty() { p.orders.push(.Samples { round: p.round, kind: shelf.kind, list: std.mem.take(mut list) }) }
+                    p.sent[k].format = .Some(found.1)
+                    p.orders.push(.Speak { format: shelf.format_at(found.1) })
+                }
+                p.sent[k].due = .Some(x.due)
+                p.sent[k].end = x.due + x.lasts
+                bytes += x.bytes.len()
+                list.push(x.to_owned())
+                if bytes >= MOST_BYTES { p.orders.push(.Samples { round: p.round, kind: shelf.kind, list: std.mem.take(mut list) }); bytes = 0 }
+            }
+            if !list.is_empty() { p.orders.push(.Samples { round: p.round, kind: shelf.kind, list }) }
+            if !(p.sent[k].due is .Some(due) && shelf.next(due, false) is .None) { all_done = false }
+        }
+    }
+    if s.ended && all_done { p.finished = true; p.orders.push(.Finish { round: p.round }) }
+}

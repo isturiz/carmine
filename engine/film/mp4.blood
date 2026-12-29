@@ -1,0 +1,414 @@
+/// MP4 in pieces (ISO/IEC 14496-12), as scripts hand it over (the "ISO BMFF Byte Stream Format" of Media Source Extensions): a header (`moov`), and then fragments that each say what is in them (`moof`) before they bring it (`mdat`).
+namespace film
+
+/// One track of a header.
+@derive(Eq, Show)
+pub struct Track { pub id: u32, pub format: Format, priv scale: u32, priv defaults: Defaults }
+
+@derive(Eq, Show)
+pub struct Header { pub lasts: Option<i64>, pub tracks: Vec<Track> }
+
+/// What a sample is like when its fragment doesn't say it.
+@derive(Copy, Eq, Show)
+priv struct Defaults { lasts: u32 = 0, size: u32 = 0, flags: u32 = 0 }
+
+@derive(Eq, Show)
+pub enum Part {
+    Header { header: Header }
+    Sample { track: u32, sample: Sample }
+}
+
+/// The longest box that is kept until it's whole. A header with its tables for two hours has less than 8 MiB.
+priv const MAX_BOX: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_SAMPLE: u64 = 32u64 * 1024u64 * 1024u64
+priv const MAX_TRACKS: u64 = 64
+/// Samples that one fragment may announce.
+priv const MAX_ANNOUNCED: u64 = 200_000
+
+/// `sample_is_non_sync_sample` in the flags of a sample (8.8.3.1).
+priv const NOT_SYNC: u32 = 0x10000
+
+/// A sample that a fragment has announced and that hasn't come yet.
+@derive(Copy)
+priv struct Awaited { track: u32, from: u64, len: u32, at: i64, due: i64, lasts: i64, key: bool }
+
+@derive(Copy)
+priv enum Place {
+    /// Before the next box.
+    Between
+    /// In a box that ends at this place of the stream and only matters for the samples in it, if at all.
+    Inside { until: u64 }
+}
+
+pub struct Mp4 {
+    priv bytes: std.bytes.Bytes
+    /// The place in the stream of the first of `bytes`.
+    priv base: u64 = 0
+    priv place: Place = .Between
+    priv header: Option<Header> = .None
+    priv awaited: std.VecDeque<Awaited>
+    /// What went wrong. It stays that way.
+    priv broken: Option<Broken> = .None
+}
+
+pub fn Mp4.new() -> Mp4 { Mp4 { bytes: std.bytes.Bytes.new(), awaited: std.VecDeque.new<Awaited>() } }
+
+/// Forgets the fragment that is under way, and keeps the header: "reset parser state" in 3.5.2 of Media Source Extensions.
+pub fn Mp4.reset(mut m: Mp4) {
+    m.bytes.clear()
+    m.base = 0
+    m.place = .Between
+    m.awaited.clear()
+}
+
+/// Whether it's in the middle of a fragment ("PARSING_MEDIA_SEGMENT").
+pub fn Mp4.is_in_fragment(m: Mp4) -> bool { !m.awaited.is_empty() }
+
+/// Takes the next bytes and gives what is whole now. After a failure it gives nothing more.
+pub fn Mp4.feed(mut m: Mp4, bytes: [u8]) -> Vec<Part> fails { Broken } {
+    if m.broken is .Some(b) { fail b }
+    m.bytes.push_bytes(bytes)
+    let out: Vec<Part> = []
+    try { m.go_on(mut out)? } catch { b => { m.broken = .Some(b); m.bytes.clear(); fail b } }
+    out
+}
+
+priv fn Mp4.go_on(mut m: Mp4, mut out: Vec<Part>) fails { Broken } {
+    // How much of `bytes` is done with.
+    let used = 0u64
+    loop {
+        let here = m.base + used
+        let left = m.bytes.len() - used
+        if m.place is .Inside { until } {
+            let end = m.base + m.bytes.len()
+            used = m.take_samples(mut out, used)?
+            if end < until {
+                // What nobody awaits needn't be kept.
+                let next = if m.awaited.front() is .Some(a) { std.num.clamp(a.from, m.base + used, end) } else { end }
+                used = std.num.max(used, next - m.base)
+                break
+            }
+            used = until - m.base
+            m.place = .Between
+            continue
+        }
+        if left < 8 { break }
+        let view = m.bytes.view_range(used, m.bytes.len())
+        let size = std.bytes.load_u32_be(view, 0).to_u64()
+        let kind = std.bytes.load_u32_be(view, 4)
+        let head = 8u64
+        if size == 1 {
+            if left < 16 { break }
+            size = std.bytes.load_u64_be(view, 8)
+            head = 16
+        }
+        // A size of 0 means "up to the end of the file", which a stream doesn't have.
+        if size < head || size > std.u64.MAX / 4 { fail Broken.Value }
+        if kind != MOOV && kind != MOOF {
+            m.place = .Inside { until: here + size }
+            used += head
+            continue
+        }
+        if size > MAX_BOX { fail Broken.TooLong }
+        if left < size { break }
+        let body = m.bytes.view_range(used + head, used + size).to_vec()
+        if kind == MOOV {
+            let header = read_header(body)?
+            m.awaited.clear()
+            out.push(.Header { header: header.clone() })
+            m.header = .Some(move header)
+        } else {
+            let .Some(header) = m.header else { fail Broken.Order }
+            let list = read_fragment(header, body, here)?
+            // What the fragment before has promised and not brought is lost.
+            m.awaited.clear()
+            for a in list { m.awaited.push_back(a) }
+        }
+        used += size
+    }
+    m.bytes.consume(used)
+    m.base += used
+    if m.bytes.len() > MAX_BOX + MAX_SAMPLE { fail Broken.TooLong }
+}
+
+/// Gives the samples that are whole now, and says how much of `bytes` is done with.
+priv fn Mp4.take_samples(mut m: Mp4, mut out: Vec<Part>, used: u64) -> u64 fails { Broken } {
+    let done = used
+    let end = m.base + m.bytes.len()
+    while m.awaited.front() is .Some(front) {
+        let a = front.to_owned()
+        // It points to before this box: into what is gone, or never was a sample.
+        if a.from < m.base + used { fail Broken.Value }
+        if a.from + a.len.to_u64() > end { break }
+        let _ = m.awaited.pop_front()
+        let from = a.from - m.base
+        let to = from + a.len.to_u64()
+        out.push(.Sample { track: a.track, sample: Sample { at: a.at, due: a.due, lasts: a.lasts, key: a.key, bytes: m.bytes.view_range(from, to).to_vec() } })
+        done = std.num.max(done, to)
+    }
+    done
+}
+
+
+priv const MOOV: u32 = 0x6d6f6f76
+priv const MOOF: u32 = 0x6d6f6f66
+
+/// The boxes in `bytes`, one after the other: what kind each is, and what is in it. One that is too long for `bytes` is a failure.
+priv fn boxes(bytes: [u8]) -> Vec<(str, u64, u64)> fails { Broken } {
+    let out: Vec<(str, u64, u64)> = []
+    let at = 0u64
+    // Some writers end a list with four zero bytes.
+    while bytes.len - at >= 8 {
+        let size = std.bytes.load_u32_be(bytes, at).to_u64()
+        let head = 8u64
+        if size == 1 {
+            if bytes.len - at < 16 { fail Broken.Cut }
+            size = std.bytes.load_u64_be(bytes, at + 8)
+            head = 16
+        } else if size == 0 { size = bytes.len - at }
+        if size < head { fail Broken.Value }
+        if size > bytes.len - at { fail Broken.Cut }
+        out.push((std.text.from_utf8_lossy(bytes[at + 4..at + 8]), at + head, at + size))
+        at += size
+    }
+    out
+}
+
+/// The first box of a kind, if there is one.
+priv fn find(bytes: [u8], kind: str) -> Option<[u8]> from { bytes } fails { Broken } {
+    for (name, from, to) in boxes(bytes)? { if name == kind { return .Some(bytes[from..to]) } }
+    .None
+}
+
+priv fn need(bytes: [u8], kind: str) -> [u8] from { bytes } fails { Broken } {
+    let .Some(b) = find(bytes, kind)? else { fail Broken.Value }
+    b
+}
+
+priv fn u8_of(mut r: std.bytes.Reader) -> u8 fails { Broken } { let .Some(x) = r.u8() else { fail Broken.Cut }; x }
+priv fn u16_of(mut r: std.bytes.Reader) -> u16 fails { Broken } { let .Some(x) = r.u16_be() else { fail Broken.Cut }; x }
+priv fn u32_of(mut r: std.bytes.Reader) -> u32 fails { Broken } { let .Some(x) = r.u32_be() else { fail Broken.Cut }; x }
+priv fn u64_of(mut r: std.bytes.Reader) -> u64 fails { Broken } { let .Some(x) = r.u64_be() else { fail Broken.Cut }; x }
+priv fn skip(mut r: std.bytes.Reader, n: u64) fails { Broken } { if r.skip(n) is .None { fail Broken.Cut } }
+
+/// A length in the 32 or 64 bits that the version of a box has for it. All bits set stand for "unknown".
+priv fn long_of(mut r: std.bytes.Reader, version: u8) -> Option<i64> fails { Broken } {
+    if version == 1 {
+        let x = u64_of(mut r)?
+        if x == std.u64.MAX { return .None }
+        if x > std.i64.MAX.to_u64() { fail Broken.Value }
+        return .Some(x.to_i64())
+    }
+    let x = u32_of(mut r)?
+    if x == std.u32.MAX { .None } else { .Some(x.to_i64()) }
+}
+
+/// `moov` (8.2.1).
+priv fn read_header(bytes: [u8]) -> Header fails { Broken } {
+    let r = std.bytes.Reader.new(need(bytes, "mvhd")?)
+    let version = u8_of(mut r)?
+    skip(mut r, if version == 1 { 19 } else { 11 })?
+    let scale = u32_of(mut r)?
+    let lasts = long_of(mut r, version)?
+    let all: Vec<(u32, Defaults)> = []
+    if find(bytes, "mvex")? is .Some(extends) {
+        if find(extends, "mehd")? is .Some(b) {
+            let r = std.bytes.Reader.new(b)
+            let version = u8_of(mut r)?
+            skip(mut r, 3)?
+            lasts = long_of(mut r, version)?
+        }
+        for (name, from, to) in boxes(extends)? {
+            if name != "trex" { continue }
+            let r = std.bytes.Reader.new(extends[from..to])
+            skip(mut r, 4)?
+            let id = u32_of(mut r)?
+            skip(mut r, 4)?
+            let (lasts, size, flags) = (u32_of(mut r)?, u32_of(mut r)?, u32_of(mut r)?)
+            if all.len() < MAX_TRACKS { all.push((id, Defaults { lasts, size, flags })) }
+        }
+    }
+    let tracks: Vec<Track> = []
+    for (name, from, to) in boxes(bytes)? {
+        if name != "trak" { continue }
+        if tracks.len() >= MAX_TRACKS { fail Broken.TooLong }
+        if read_track(bytes[from..to], all)? is .Some(t) {
+            if tracks.any({ x => x.id == t.id }) { fail Broken.Value }
+            tracks.push(t)
+        }
+    }
+    // An empty film has a length of 0 when nobody knew it yet.
+    let whole: Option<i64> = if lasts is .Some(n) && n > 0 { .Some(from_ticks(n, scale)?) } else { .None }
+    Header { lasts: whole, tracks }
+}
+
+/// `trak` (8.3.1). `None` for one that is neither film nor sound, or in a format that nobody here knows.
+priv fn read_track(bytes: [u8], all: Vec<(u32, Defaults)>) -> Option<Track> fails { Broken } {
+    let r = std.bytes.Reader.new(need(bytes, "tkhd")?)
+    let version = u8_of(mut r)?
+    skip(mut r, if version == 1 { 19 } else { 11 })?
+    let id = u32_of(mut r)?
+    let media = need(bytes, "mdia")?
+    let m = std.bytes.Reader.new(need(media, "mdhd")?)
+    let version = u8_of(mut m)?
+    skip(mut m, if version == 1 { 19 } else { 11 })?
+    let scale = u32_of(mut m)?
+    if scale == 0 { fail Broken.Value }
+    let described = need(need(need(media, "minf")?, "stbl")?, "stsd")?
+    if described.len < 8 { fail Broken.Cut }
+    let list = described[8..described.len]
+    for (name, from, to) in boxes(list)? {
+        if read_format(name, list[from..to])? is .Some(format) {
+            let defaults = Defaults {}
+            for (of, d) in all { if of == id { defaults = d } }
+            return .Some(Track { id, format, scale, defaults })
+        }
+    }
+    .None
+}
+
+/// An entry of `stsd` (12.1.3 and 12.2.3).
+priv fn read_format(kind: str, bytes: [u8]) -> Option<Format> fails { Broken } {
+    let codec: Codec = match kind {
+        "avc1" | "avc3" => .Avc, "hvc1" | "hev1" => .Hevc, "av01" => .Av1, "vp09" => .Vp9, "mp4a" => .Aac, "Opus" => .Opus
+        _ => return .None
+    }
+    let r = std.bytes.Reader.new(bytes)
+    skip(mut r, 8)?
+    if codec.kind() is .Video {
+        skip(mut r, 16)?
+        let (width, height) = (u16_of(mut r)?.to_u32(), u16_of(mut r)?.to_u32())
+        skip(mut r, 50)?
+        let rest = bytes[r.pos()..bytes.len]
+        let record = match codec { .Avc => "avcC", .Hevc => "hvcC", .Av1 => "av1C", _ => "vpcC" }
+        let config = need(rest, record)?
+        if width == 0 || height == 0 || config.is_empty() { fail Broken.Value }
+        return .Some(Format { codec, config: config.to_vec(), width, height })
+    }
+    // QuickTime has longer entries, which it says here.
+    let version = u16_of(mut r)?
+    skip(mut r, 6)?
+    let channels = u16_of(mut r)?.to_u32()
+    skip(mut r, 6)?
+    let rate = u32_of(mut r)? >> 16
+    skip(mut r, match version { 1 => 16, 2 => 36, _ => 0 })?
+    let rest = bytes[r.pos()..bytes.len]
+    let config: Vec<u8> = []
+    if codec is .Opus { config = need(rest, "dOps")?.to_vec() } else {
+        let b = need(rest, "esds")?
+        if b.len < 4 { fail Broken.Cut }
+        config = b[4..b.len].to_vec()
+        let .Some(sound) = read_descriptor(config)? else { return .None }
+        if sound.0 != 0 { rate = sound.0 }
+        if sound.1 != 0 { channels = sound.1 }
+    }
+    if channels == 0 || channels > 64 || rate > 768_000 { fail Broken.Value }
+    .Some(Format { codec, config, rate, channels })
+}
+
+/// The rate and the channels in an ES descriptor (ISO/IEC 14496-1, 7.2.6.5) with an AudioSpecificConfig (14496-3, 1.6.2.1). A zero says that it doesn't tell. `None` when the sound isn't AAC.
+priv fn read_descriptor(bytes: [u8]) -> Option<(u32, u32)> fails { Broken } {
+    let r = std.bytes.Reader.new(bytes)
+    if tag_of(mut r)?.0 != 3 { fail Broken.Value }
+    skip(mut r, 2)?
+    let flags = u8_of(mut r)?
+    if flags & 0x80 != 0 { skip(mut r, 2)? }
+    if flags & 0x40 != 0 { let n = u8_of(mut r)?.to_u64(); skip(mut r, n)? }
+    if flags & 0x20 != 0 { skip(mut r, 2)? }
+    if tag_of(mut r)?.0 != 4 { fail Broken.Value }
+    let object = u8_of(mut r)?
+    // MPEG-4 audio, and the three profiles of AAC in MPEG-2.
+    if object != 0x40 && !(object >= 0x66 && object <= 0x68) { return .None }
+    skip(mut r, 12)?
+    let (tag, len) = tag_of(mut r)?
+    if tag != 5 { return .Some((0, 0)) }
+    let .Some(config) = r.take(len) else { fail Broken.Cut }
+    if config.len < 2 { fail Broken.Cut }
+    let bits = std.bytes.load_u16_be(config, 0)
+    // The escapes for rare rates and object types are left to what the entry says itself.
+    if bits >> 11 == 31 { return .Some((0, 0)) }
+    let which = ((bits >> 7) & 15).to_u64()
+    let channels = ((bits >> 3) & 15).to_u32()
+    let rates = [96000u32, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+    if which == 15 { return .Some((0, 0)) }
+    if which >= rates.len() { fail Broken.Value }
+    .Some((rates[which], if channels == 7 { 8 } else if channels > 7 { 0 } else { channels }))
+}
+
+/// The tag of a descriptor and its length, which has seven bits in each of up to four bytes.
+priv fn tag_of(mut r: std.bytes.Reader) -> (u8, u64) fails { Broken } {
+    let tag = u8_of(mut r)?
+    let len = 0u64
+    for _ in 0..4u64 {
+        let b = u8_of(mut r)?
+        len = (len << 7) | (b & 0x7f).to_u64()
+        if b & 0x80 == 0 { return (tag, len) }
+    }
+    (tag, len)
+}
+
+/// `moof` (8.8.4). `here` is its place in the stream, from which the places of its samples count. Gives them in the order in which they come.
+priv fn read_fragment(header: Header, bytes: [u8], here: u64) -> Vec<Awaited> fails { Broken } {
+    let out: Vec<Awaited> = []
+    // Where the data of the track before ended, for writers from before `default-base-is-moof`.
+    let after = here
+    for (name, from, to) in boxes(bytes)? { if name == "traf" { after = read_run(header, bytes[from..to], here, after, mut out)? } }
+    out.sort_by { a, b => a.from.cmp(b.from) }
+    out
+}
+
+/// `traf` (8.8.6) with its `tfhd`, `tfdt` and `trun`s. Says where its data ends.
+priv fn read_run(header: Header, bytes: [u8], here: u64, after: u64, mut out: Vec<Awaited>) -> u64 fails { Broken } {
+    let r = std.bytes.Reader.new(need(bytes, "tfhd")?)
+    let flags = u32_of(mut r)? & 0xffffff
+    let id = u32_of(mut r)?
+    let base = if flags & 0x20000 != 0 { here } else { after }
+    if flags & 1 != 0 { base = u64_of(mut r)? }
+    if flags & 2 != 0 { skip(mut r, 4)? }
+    let track = header.tracks.find_index({ t => t.id == id })
+    let known = if track is .Some(i) { header.tracks[i].defaults } else { Defaults {} }
+    if flags & 8 != 0 { known.lasts = u32_of(mut r)? }
+    if flags & 0x10 != 0 { known.size = u32_of(mut r)? }
+    if flags & 0x20 != 0 { known.flags = u32_of(mut r)? }
+    let clock = 0i64
+    if find(bytes, "tfdt")? is .Some(b) {
+        let t = std.bytes.Reader.new(b)
+        let version = u8_of(mut t)?
+        skip(mut t, 3)?
+        clock = long_of(mut t, version)? ?? { fail Broken.Value }
+    } else if track.is_some() { fail Broken.Value }
+    let next = base
+    for (name, from, to) in boxes(bytes)? {
+        if name != "trun" { continue }
+        let r = std.bytes.Reader.new(bytes[from..to])
+        let word = u32_of(mut r)?
+        let (version, has) = (word >> 24, word & 0xffffff)
+        let count = u32_of(mut r)?.to_u64()
+        if has & 1 != 0 {
+            let offset = u32_of(mut r)?.to_i32().to_i64()
+            let at = base.to_i64() + offset
+            if at < 0 || base > std.u64.MAX / 4 { fail Broken.Value }
+            next = at.to_u64()
+        }
+        let first: Option<u32> = if has & 4 != 0 { .Some(u32_of(mut r)?) } else { .None }
+        if count + out.len() > MAX_ANNOUNCED { fail Broken.TooLong }
+        for i in 0..count {
+            let lasts = if has & 0x100 != 0 { u32_of(mut r)? } else { known.lasts }
+            let size = if has & 0x200 != 0 { u32_of(mut r)? } else { known.size }
+            let own = if has & 0x400 != 0 { u32_of(mut r)? } else if i == 0 && first is .Some(f) { f } else { known.flags }
+            let shift = 0i64
+            if has & 0x800 != 0 { let x = u32_of(mut r)?; shift = if version == 0 { x.to_i64() } else { x.to_i32().to_i64() } }
+            if size.to_u64() > MAX_SAMPLE { fail Broken.TooLong }
+            if track is .Some(t) && size > 0 {
+                let scale = header.tracks[t].scale
+                let due = from_ticks(clock, scale)?
+                // From end to end, so that rounding leaves no gaps.
+                let end = from_ticks(clock + lasts.to_i64(), scale)?
+                out.push(Awaited { track: id, from: next, len: size, at: from_ticks(clock + shift, scale)?, due, lasts: end - due, key: own & NOT_SYNC == 0 || header.tracks[t].format.codec.kind() is .Audio })
+            }
+            clock += lasts.to_i64()
+            next += size.to_u64()
+        }
+    }
+    next
+}

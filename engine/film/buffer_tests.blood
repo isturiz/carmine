@@ -1,0 +1,126 @@
+namespace film
+
+priv const MS: i64 = 1_000_000
+
+/// A buffer with one track, and samples of 100 ms of which every fifth can be decoded by itself.
+priv fn empty() -> Buffer { Buffer { shelves: [Shelf { kind: .Video, id: 1, formats: [Format { codec: .Avc, width: 10, height: 10 }] }], has_header: true } }
+priv fn sample(ms: i64, key: bool, size: u64 = 10) -> Sample { Sample { at: ms * MS, due: ms * MS, lasts: 100 * MS, key, bytes: Vec.filled<u8>(size, 0) } }
+priv fn fill(mut b: Buffer, from: i64, to: i64) { let t = from; while t < to { b.put(1, sample(t, (t - from) % 500 == 0)); t += 100 } }
+priv fn seen(mut b: Buffer) -> Vec<(i64, i64)> { [(r.from / MS, r.to / MS) for r in b.ranges(false)] }
+priv fn count(b: Buffer) -> u64 { b.shelves[0].samples.len() }
+
+/// What holds after anything that can happen.
+priv fn is_sound(b: Buffer) -> bool {
+    for s in b.shelves {
+        let bytes = 0u64
+        for i in 0..s.samples.len() { bytes += s.samples[i].bytes.len(); if i > 0 && s.samples[i - 1].due > s.samples[i].due { return false } }
+        if bytes != s.bytes || s.samples.len() != s.formats_of.len() { return false }
+        if s.samples.len() > 0 && !s.samples[0].key { return false }
+    }
+    true
+}
+
+test "samples that follow each other are one stretch, and a gap makes two" {
+    let b = empty()
+    fill(mut b, 0, 1000)
+    assert seen(mut b) == [(0, 1000)]
+    b.reset()
+    fill(mut b, 5000, 6000)
+    assert seen(mut b) == [(0, 1000), (5000, 6000)]
+    // Until then it isn't decodable.
+    b.reset()
+    b.put(1, sample(8000, false))
+    assert seen(mut b) == [(0, 1000), (5000, 6000)] && is_sound(b)
+}
+
+test "a better version of a stretch takes the place of the old one, with what leaned on it" {
+    let b = empty()
+    fill(mut b, 0, 2000)
+    b.reset()
+    fill(mut b, 700, 1200)
+    // 500 and 600 stay, 700 to 1100 are new, and 1200 to 1400 leaned on 1000, which is gone.
+    assert seen(mut b) == [(0, 1200), (1500, 2000)]
+    assert is_sound(b)
+}
+
+test "removing takes away up to the next sample that stands by itself" {
+    let b = empty()
+    fill(mut b, 0, 2000)
+    b.remove(300 * MS, 700 * MS)
+    assert seen(mut b) == [(0, 300), (1000, 2000)] && is_sound(b)
+    b.remove(0, FAR)
+    assert seen(mut b).is_empty() && b.shelves[0].bytes == 0
+}
+
+test "an offset moves samples, and a window cuts them" {
+    let b = empty()
+    b.offset = 10_000 * MS
+    fill(mut b, 0, 1000)
+    assert seen(mut b) == [(10_000, 11_000)]
+    b.reset()
+    b.offset = 0
+    b.window_from = 200 * MS
+    b.window_to = 900 * MS
+    fill(mut b, 0, 1000)
+    // The first that can be decoded by itself in the window is at 500, and 900 would reach past its end.
+    assert seen(mut b) == [(500, 900), (10_000, 11_000)]
+}
+
+test "in a sequence each group follows the one before, whatever its own times say" {
+    let b = empty()
+    b.mode = .Sequence
+    b.group_from = .Some(0)
+    fill(mut b, 7000, 8000)
+    b.reset()
+    fill(mut b, 200, 700)
+    assert seen(mut b) == [(0, 1500)]
+}
+
+test "a full buffer gives up what was seen a while ago, and nothing that is still to come" {
+    let b = empty()
+    let t = 0i64
+    while t < 100_000 { b.put(1, sample(t, t % 500 == 0, 100_000)); t += 100 }
+    assert b.make_room(50_000 * MS, 60_000_000)
+    let r = seen(mut b)
+    assert r.len() == 1 && r[0].0 > 0 && r[0].0 <= 40_000 && r[0].1 == 100_000 && is_sound(b)
+    assert !b.make_room(0, 100_000_000)
+}
+
+test "whatever is put in, moved and removed, a buffer stays in order" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let b = empty()
+    for _ in 0..200u64 {
+        match t.pick(8) {
+            0 => b.reset()
+            1 => b.remove(t.pick(9000).to_i64() * MS, t.pick(9000).to_i64() * MS)
+            2 => b.offset = t.pick(3000).to_i64() * MS - 1500 * MS
+            3 => { b.mode = if t.bool() { .Segments } else { .Sequence } }
+            4 => { let _ = b.make_room(t.pick(9000).to_i64() * MS, t.pick(200_000_000)) }
+            _ => { let from = t.pick(8000).to_i64(); fill(mut b, from, from + t.pick(1500).to_i64()) }
+        }
+        assert is_sound(b)
+        let r = b.ranges(t.bool())
+        for i in 0..r.len() { assert r[i].from < r[i].to && (i == 0 || r[i - 1].to < r[i].from) }
+    }
+}
+
+test "a real film fills one stretch of two seconds" {
+    provide { std.sys.Host } {
+        let b = Buffer {}
+        b.take(clip(COLOURS)?)?
+        let r = b.ranges(false)
+        assert r == [Range { from: 66_666_666, to: r[0].to }] && (r[0].to - 2_066_666_666).abs() < 10
+        assert is_sound(b)
+        // The same again changes nothing.
+        b.reset()
+        b.take(clip(COLOURS)?)?
+        assert count(b) == 60 && b.shelves[0].formats.len() == 1
+    }
+}
+
+test "ranges join and meet" {
+    let list: Vec<Range> = [Range { from: 5, to: 7 }, Range { from: 0, to: 2 }, Range { from: 2, to: 4 }, Range { from: 9, to: 9 }]
+    assert joined(list.clone(), 0) == [Range { from: 0, to: 4 }, Range { from: 5, to: 7 }]
+    assert joined(list, 1) == [Range { from: 0, to: 7 }]
+    assert common([Range { from: 0, to: 4 }, Range { from: 6, to: 9 }], [Range { from: 3, to: 7 }]) == [Range { from: 3, to: 4 }, Range { from: 6, to: 7 }]
+}

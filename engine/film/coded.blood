@@ -1,0 +1,70 @@
+/// The words that the parsers, the buffers and the player share.
+namespace film
+
+/// Times are whole nanoseconds. The clocks of files, such as 1/15360 s or 1/44100 s, don't fit into each other, and `f64` seconds drift when they're added up.
+pub const SECOND: i64 = 1_000_000_000
+/// No file is longer than this, and sums of a few times can't overflow below it: about 29 years.
+pub const FAR: i64 = 1_000_000_000 * 900_000_000
+
+@derive(Copy, Eq, Show) pub enum Kind { Video, Audio }
+
+@derive(Copy, Eq, Show) pub enum Codec { Avc, Hevc, Av1, Vp9, Aac, Opus }
+
+pub fn Codec.kind(c: Codec) -> Kind { if c is .Aac | .Opus { .Audio } else { .Video } }
+
+/// What a decoder has to know before the first sample.
+@derive(Eq, Show)
+pub struct Format {
+    pub codec: Codec
+    /// The record that the file has for this: `avcC`, `hvcC`, `av1C`, `vpcC`, `dOps`, or the descriptor in `esds`.
+    pub config: Vec<u8> = []
+    /// Of a picture, in pixels.
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// Of a sound.
+    pub rate: u32 = 0
+    pub channels: u32 = 0
+}
+
+/// One picture or a short piece of sound, still compressed. It's decoded after the ones before it, and shown from `at` on.
+@derive(Eq, Show)
+pub struct Sample {
+    pub at: i64
+    /// When it has to be decoded.
+    pub due: i64
+    pub lasts: i64
+    /// Decoding can start with it.
+    pub key: bool
+    pub bytes: Vec<u8>
+}
+
+/// Why a file can't be read any further.
+@derive(Copy, Eq, Show)
+pub enum Broken {
+    /// A box ends in the middle of a field, or is longer than the one around it.
+    Cut
+    /// A length or a count is over its limit.
+    TooLong
+    /// A field has a value that it can't have.
+    Value
+    /// Samples come before what says how to read them.
+    Order
+}
+
+/// `n` ticks of a clock with `scale` ticks to the second, in nanoseconds.
+pub fn from_ticks(n: i64, scale: u32) -> i64 fails { Broken } {
+    if scale == 0 { fail Broken.Value }
+    let s = scale.to_i64()
+    let whole = n / s
+    if whole > FAR / SECOND || whole < -(FAR / SECOND) { fail Broken.Value }
+    // The rest is below 2^32, so the product stays below 2^62.
+    whole * SECOND + (n % s) * SECOND / s
+}
+
+/// Seconds of a script. What isn't a time, or is too far away, is `None`.
+pub fn from_seconds(s: f64) -> Option<i64> {
+    if !s.is_finite() || s.abs() > FAR.to_f64() / 1e9 { return .None }
+    .Some((s * 1e9).round().to_i64())
+}
+
+pub fn to_seconds(t: i64) -> f64 { t.to_f64() / 1e9 }

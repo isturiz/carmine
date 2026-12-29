@@ -1,0 +1,12 @@
+/// The two clips that the tests share. They are ours: ffmpeg drew the picture and made the tone (`clips/README.md`).
+namespace film
+
+/// Two seconds of 320 by 180 pixels, 30 pictures a second, H.264 with pictures that lean on later ones.
+pub const COLOURS: str = "colours.mp4"
+/// Two seconds of a tone in stereo at 48 kHz, AAC.
+pub const TONE: str = "tone.mp4"
+
+/// This package belongs to two workspaces, and a test starts in the folder of its own.
+pub fn clip(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("film/clips/$name")? { std.sys.Fs.read("film/clips/$name")? } else { std.sys.Fs.read("engine/film/clips/$name")? }
+}

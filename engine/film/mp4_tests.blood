@@ -1,0 +1,127 @@
+namespace film
+
+/// All parts of a file that comes in pieces of `size` bytes.
+priv fn in_pieces(bytes: [u8], size: u64) -> Vec<Part> fails { Broken } {
+    let m = Mp4.new()
+    let out: Vec<Part> = []
+    let at = 0u64
+    while at < bytes.len {
+        let end = std.num.min(at + size, bytes.len)
+        for p in m.feed(bytes[at..end])? { out.push(p.clone()) }
+        at = end
+    }
+    out
+}
+
+priv fn samples(parts: Vec<Part>) -> Vec<Sample> {
+    let out: Vec<Sample> = []
+    for p in parts { if p is .Sample { sample, .. } { out.push(sample.clone()) } }
+    out
+}
+
+test "a film gives its format and every picture, with the times that ffprobe says" {
+    provide { std.sys.Host } {
+        let parts = in_pieces(clip(COLOURS)?, 1 << 30)?
+        let .Header { header } = parts[0] else { assert false; return }
+        assert header.tracks.len() == 1
+        let f = header.tracks[0].format
+        assert f.codec == .Avc && f.width == 320 && f.height == 180
+        // avcC begins with its version and the profile, which is High.
+        assert f.config[0] == 1 && f.config[1] == 100
+        let all = samples(parts)
+        assert all.len() == 60
+        let ms: Vec<(i64, i64, bool)> = []
+        for i in 0..4u64 { ms.push((all[i].due / 1_000_000, all[i].at / 1_000_000, all[i].key)) }
+        assert ms == [(0, 66, true), (33, 166, false), (66, 100, false), (100, 133, false)]
+        assert all[0].bytes.len() == 2583 && all[1].bytes.len() == 183
+        let keys = 0u64
+        for s in all { if s.key { keys += 1 } }
+        assert keys == 2
+        for i in 1..all.len() { assert all[i - 1].due + all[i - 1].lasts == all[i].due }
+    }
+}
+
+test "a sound gives its rate, its channels and pieces without gaps" {
+    provide { std.sys.Host } {
+        let parts = in_pieces(clip(TONE)?, 1 << 30)?
+        let .Header { header } = parts[0] else { assert false; return }
+        let f = header.tracks[0].format
+        assert f.codec == .Aac && f.rate == 48000 && f.channels == 2
+        let all = samples(parts)
+        assert all.len() == 95
+        for s in all { assert s.key }
+        for i in 1..all.len() { assert all[i - 1].at + all[i - 1].lasts == all[i].at }
+    }
+}
+
+test "however a file is cut into pieces, the same comes out" (seed: u64) {
+    provide { std.sys.Host } {
+        let t = std.tape.fresh(seed)
+        for name in [COLOURS, TONE] {
+            let bytes = clip(name)?
+            assert in_pieces(bytes, 1 + t.pick(5000))? == in_pieces(bytes, 1 << 30)?
+        }
+    }
+}
+
+test "a file with changed, missing or repeated bytes gives parts or a failure" (seed: u64) {
+    provide { std.sys.Host } {
+        let t = std.tape.fresh(seed + 1000)
+        let bytes = clip(if t.bool() { COLOURS } else { TONE })?
+        for _ in 0..1 + t.pick(12) {
+            // Most of a file is samples, which nobody reads here. The boxes lie at its start.
+            let at = t.pick(if t.bool() { 1500 } else { bytes.len() })
+            match t.pick(4) {
+                0 => bytes[at] = t.pick(256).to_u8()
+                1 => bytes[at] = 255
+                2 => bytes[at] = 0
+                _ => { let n = std.num.min(t.pick(40), bytes.len() - at); let tail = bytes.slice(at + n, bytes.len()); bytes.truncate(at); bytes.append_move(move tail) }
+            }
+        }
+        match try in_pieces(bytes, 1 + t.pick(20_000)) { .Ok(_) => (), .Err(_) => () }
+    }
+}
+
+test "random bytes never trap" (seed: u64) {
+    let t = std.tape.fresh(seed + 2000)
+    let m = Mp4.new()
+    let given = 0u64
+    for _ in 0..20u64 { match try m.feed(t.bytes(400)) { .Ok(parts) => given += parts.len(), .Err(_) => break } }
+    assert given < 8_000
+}
+
+test "samples before a header are a failure, and it stays one" {
+    provide { std.sys.Host } {
+        let bytes = clip(COLOURS)?
+        let at = 0u64
+        while bytes[at..at + 4] != b"moof" { at += 1 }
+        let m = Mp4.new()
+        let first = try m.feed(bytes[at - 4..bytes.len()])
+        assert first == .Err(.Order)
+        let again = try m.feed(bytes)
+        assert again == .Err(.Order)
+    }
+}
+
+test "after a reset a new fragment can come, and the header holds" {
+    provide { std.sys.Host } {
+        let bytes = clip(COLOURS)?
+        let at = 0u64
+        while bytes[at..at + 4] != b"moof" { at += 1 }
+        let m = Mp4.new()
+        let _ = m.feed(bytes[0..at + 300])?
+        m.reset()
+        let parts = m.feed(bytes[at - 4..bytes.len()])?
+        assert parts.len() == 60
+    }
+}
+
+test "ticks become nanoseconds without drift, and nonsense is a failure" {
+    assert from_ticks(15360, 15360)? == SECOND
+    assert from_ticks(-1, 2)? == -SECOND / 2
+    assert from_ticks(44100 * 3600, 44100)? == 3600 * SECOND
+    assert (try from_ticks(1, 0)) == .Err(.Value)
+    assert (try from_ticks(std.i64.MAX, 1)) == .Err(.Value)
+    assert from_seconds(1.5) == .Some(SECOND + SECOND / 2)
+    assert from_seconds(std.f64.NAN) is .None && from_seconds(1e300) is .None
+}

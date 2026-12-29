@@ -1,0 +1,34 @@
+/// Stretches of time: sorted, apart from each other, each with its start and without its end.
+namespace film
+
+@derive(Copy, Eq, Show) pub struct Range { pub from: i64, pub to: i64 }
+
+/// Sorts them and joins those between which there's no more than `gap`.
+pub fn joined(move list: Vec<Range>, gap: i64) -> Vec<Range> {
+    list.retain({ r => r.from < r.to })
+    list.sort_by { a, b => a.from.cmp(b.from) }
+    let out: Vec<Range> = []
+    for r in list {
+        let last = out.len()
+        if last > 0 && r.from <= out[last - 1].to + gap { out[last - 1].to = std.num.max(out[last - 1].to, r.to) } else { out.push(r) }
+    }
+    out
+}
+
+/// What is in both.
+pub fn common(a: Vec<Range>, b: Vec<Range>) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let (i, j) = (0u64, 0u64)
+    while i < a.len() && j < b.len() {
+        let r = Range { from: std.num.max(a[i].from, b[j].from), to: std.num.min(a[i].to, b[j].to) }
+        if r.from < r.to { out.push(r) }
+        if a[i].to < b[j].to { i += 1 } else { j += 1 }
+    }
+    out
+}
+
+/// The stretch that a time lies in.
+pub fn around(list: Vec<Range>, t: i64) -> Option<Range> {
+    for r in list { if t >= r.from && t < r.to { return .Some(r) } }
+    .None
+}

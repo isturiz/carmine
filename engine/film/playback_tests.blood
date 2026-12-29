@@ -1,0 +1,153 @@
+namespace film
+
+/// A player that decodes nothing: it does what it is told, and its clock follows the test's.
+@derive(Copy)
+struct Fake { round: u32 = 0, at: i64 = 0, since: u64 = 0, rate: f32 = 0.0, pictures: u64 = 0, sounds: u64 = 0, finished: bool = false, owes: bool = false }
+
+struct Room { p: Playback = Playback {}, s: Source = Source {}, f: Fake = Fake {}, ns: u64 = 1_000_000_000, said: Vec<str> = [] }
+
+priv fn Room.obey(mut r: Room) {
+    for o in std.mem.take(mut r.p.orders) {
+        match o {
+            .Restart { round, at } => r.f = Fake { round, at, since: r.ns, pictures: r.f.pictures, sounds: r.f.sounds, owes: true }
+            .Run { rate } => {
+                r.f.at += ((r.ns - r.f.since).to_f64() * r.f.rate.to_f64()).to_i64()
+                r.f.since = r.ns
+                r.f.rate = rate
+                r.p.hear(.Clock { round: r.f.round, at: r.f.at, since: r.ns, rate })
+            }
+            .Samples { round, kind, list } => {
+                assert round == r.f.round && !list.is_empty()
+                if kind is .Video { r.f.pictures += list.len(); if r.f.owes { r.f.owes = false; r.p.hear(.Picture { round, slot: 0, w: 1, h: 1, at: 0, dropped: 0 }) } } else { r.f.sounds += list.len() }
+            }
+            .Finish { .. } => r.f.finished = true
+            _ => ()
+        }
+    }
+}
+
+priv fn Room.pass(mut r: Room, ms: u64, loops: bool = false) {
+    for _ in 0..ms / 10 {
+        r.ns += 10_000_000
+        r.p.turn(mut r.s, loops, r.ns)
+        r.obey()
+        for h in std.mem.take(mut r.p.happened) { match h { .Event { name } => if name != "timeupdate" { r.said.push(name.clone()) }, .Kept => r.said.push("kept"), .BrokenOff => r.said.push("broken off") } }
+    }
+}
+
+priv fn Room.hears(mut r: Room) -> str { std.text.join(std.mem.take(mut r.said), " ") }
+priv fn Room.ms(r: Room) -> i64 { r.p.now(r.ns) / 1_000_000 }
+
+/// Both clips are there, and nothing more comes.
+priv fn furnished() -> Room needs { std.sys.Fs } fails { std.sys.IoError, Broken } {
+    let r = Room {}
+    for name in [COLOURS, TONE] { let id = r.s.add(); let at = r.s.at(id) ?? 0; r.s.buffers[at].1.take(clip(name)?)? }
+    r.s.lasts = .Some(2 * SECOND)
+    r.s.ended = true
+    r
+}
+
+test "it learns, plays, and ends, and says so in the order of the specification" {
+    provide { std.sys.Host } {
+        let r = furnished()?
+        r.pass(50)
+        assert r.hears() == "durationchange resize loadedmetadata loadeddata canplay canplaythrough"
+        assert r.ms() == 0 && r.p.width == 320 && r.p.height == 180
+        r.p.play(r.ns)
+        r.pass(1000)
+        assert r.hears() == "play playing kept"
+        assert (r.ms() - 990).abs() <= 20
+        r.pass(1500)
+        assert r.hears() == "pause broken off ended"
+        assert r.p.ended && r.p.paused && r.ms() == 2000
+        assert r.f.pictures == 60 && r.f.sounds == 95 && r.f.finished
+        assert r.p.played == [Range { from: 0, to: 2 * SECOND }]
+    }
+}
+
+test "without more data it waits where it is, and goes on when some comes" {
+    provide { std.sys.Host } {
+        let r = Room {}
+        let id = r.s.add()
+        let bytes = clip(COLOURS)?
+        // The second fragment begins here.
+        let cut = bytes.len()
+        for at in 5000..bytes.len() - 4 { if bytes[at..at + 4] == b"moof" { cut = at - 4; break } }
+        assert cut < bytes.len()
+        r.s.buffers[0].1.take(bytes[0..cut])?
+        r.p.play(r.ns)
+        r.pass(2000)
+        assert r.hears() == "play waiting durationchange resize loadedmetadata loadeddata canplay playing kept waiting" || r.p.lasts is .None
+        assert !r.p.is_running() && r.ms() > 900 && r.ms() < 1100 && !r.p.paused
+        let _ = r.hears()
+        r.s.buffers[0].1.take(bytes[cut..bytes.len()])?
+        r.pass(100)
+        assert r.p.is_running() && r.hears() == "canplay playing kept"
+        assert id == 0
+    }
+}
+
+test "seeking goes there, shows it, and goes on" {
+    provide { std.sys.Host } {
+        let r = furnished()?
+        r.p.play(r.ns)
+        r.pass(300)
+        let _ = r.hears()
+        r.p.seek(1500 * 1_000_000, r.ns)
+        assert r.p.seeking && r.ms() == 1500
+        r.pass(100)
+        assert r.hears() == "seeking seeked" && r.ms() > 1500 && !r.p.seeking
+        r.p.pause(r.ns)
+        let at = r.ms()
+        r.pass(200)
+        assert r.ms() == at && r.hears() == "pause broken off"
+        // To the end and past it.
+        r.p.seek(99 * SECOND, r.ns)
+        r.pass(100)
+        assert r.ms() == 2000 && r.p.ended
+    }
+}
+
+test "a loop starts again and never says that it has ended" {
+    provide { std.sys.Host } {
+        let r = furnished()?
+        r.p.play(r.ns)
+        r.pass(3000, true)
+        assert !r.p.ended && !r.p.paused && r.ms() > 800 && r.ms() < 1100
+        assert !r.hears().contains("ended")
+    }
+}
+
+test "news of a round that is over changes nothing" {
+    provide { std.sys.Host } {
+        let r = furnished()?
+        r.p.play(r.ns)
+        r.pass(100)
+        let old = r.f.round
+        r.p.seek(SECOND, r.ns)
+        r.p.hear(.Clock { round: old, at: 77, since: r.ns, rate: 1.0 })
+        assert r.ms() == 1000
+    }
+}
+
+test "whatever a script does, the clock stays in the film and orders name the round they are for" (seed: u64) {
+    provide { std.sys.Host } {
+        let t = std.tape.fresh(seed)
+        let r = furnished()?
+        for _ in 0..60u64 {
+            match t.pick(9) {
+                0 => r.p.play(r.ns)
+                1 => r.p.pause(r.ns)
+                2 => r.p.seek(t.pick(3000).to_i64() * 1_000_000 - 500_000_000, r.ns)
+                3 => r.p.set_speed([0.0f64, 0.5, 1.0, 2.0][t.pick(4)])
+                4 => r.p.set_volume(t.pick(100).to_f64() / 100.0, t.bool())
+                5 => r.s.ended = t.bool()
+                6 => { let i = t.pick(2); r.s.buffers[i].1.remove(t.pick(2000).to_i64() * 1_000_000, t.pick(3000).to_i64() * 1_000_000) }
+                7 => { let i = t.pick(2); r.s.buffers[i].1.reset(); r.s.buffers[i].1.take(clip(if i == 0 { COLOURS } else { TONE })?)? }
+                _ => ()
+            }
+            r.pass(10 + t.pick(300), t.bool())
+            assert r.ms() >= 0 && r.ms() <= 2000
+        }
+    }
+}
